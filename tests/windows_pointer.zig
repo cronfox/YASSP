@@ -20,11 +20,14 @@ fn run() !void {
     const preview = FindWindowW(wide("YASSP.Surface"), null);
     if (preview == 0) return error.MissingPreview;
 
-    // WindowFromPoint can skip STATIC text controls. Use a native clickable
-    // witness that does not activate when a press reaches it through a hole.
+    // A BUTTON can focus itself and capture on mouse-down. The witness
+    // must neither rise above the preview nor capture the matching up.
+    const witness = WindowClass{ .instance = GetModuleHandleW(null) orelse return error.MissingModule };
+    if (RegisterClassW(&witness) == 0) return error.RegistrationFailed;
+    defer _ = UnregisterClassW(witness.name, witness.instance);
     const no_activate = 0x08000000;
     const popup = 0x80000000;
-    const underlay = CreateWindowExW(no_activate, wide("BUTTON"), null, popup, 0, 0, 0, 0, 0, null, null, null);
+    const underlay = CreateWindowExW(no_activate, witness.name, null, popup, 0, 0, 0, 0, 0, null, witness.instance, null);
     if (underlay == 0) return error.MissingUnderlay;
     defer _ = DestroyWindow(underlay);
 
@@ -49,7 +52,9 @@ fn exercise(preview: usize, underlay: usize, width: i32, height: i32, solid: i32
         if (GetTickCount64() >= deadline) return error.WrongPreviewSize;
         Sleep(10);
     }
-    if (SetWindowPos(underlay, preview, rect.left, rect.top, width, height, 0x0050) == 0) // SWP_NOACTIVATE | SWP_SHOWWINDOW
+    // Keep the witness at the top of the normal band, not in the preview's
+    // topmost band. HWND_TOP does not promote a regular window to topmost.
+    if (SetWindowPos(underlay, 0, rect.left, rect.top, width, height, 0x0050) == 0) // SWP_NOACTIVATE | SWP_SHOWWINDOW
         return error.PositionFailed;
     // Hidden or non-overlapping windows can sit between the two HWNDs in
     // global Z order. Only the actual targets at these two points matter.
@@ -88,7 +93,12 @@ fn click(preview: usize, underlay: usize, rect: Rect, body: Point, gap: Point, t
         var current: Rect = undefined;
         if (IsWindowVisible(preview) == 0 or IsWindowVisible(underlay) == 0) return error.HiddenWindow;
         if (GetWindowRect(preview, &current) == 0 or !std.meta.eql(current, rect)) return error.PreviewMoved;
-        if (WindowFromPoint(body) != preview or WindowFromPoint(gap) != underlay) return error.LostWindowStack;
+        if (WindowFromPoint(body) != preview or WindowFromPoint(gap) != underlay) {
+            std.debug.print("  body={x} expected={x}, hole={x} expected={x}, held={}\n", .{
+                WindowFromPoint(body), preview, WindowFromPoint(gap), underlay, held,
+            });
+            return error.LostWindowStack;
+        }
         var msg: Message = undefined;
         if (PeekMessageW(&msg, 0, 0, 0, 1) != 0) { // PM_REMOVE
             _ = DispatchMessageW(&msg);
@@ -119,6 +129,24 @@ fn click(preview: usize, underlay: usize, rect: Rect, body: Point, gap: Point, t
     return if (through) error.UnderlayClickTimeout else error.PreviewCaptureTimeout;
 }
 
+fn witnessProc(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) isize {
+    if (msg == 0x0021) return 3; // WM_MOUSEACTIVATE: MA_NOACTIVATE, keep the click
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+const WindowClass = extern struct {
+    style: u32 = 0,
+    proc: *const @TypeOf(witnessProc) = witnessProc,
+    class_extra: i32 = 0,
+    window_extra: i32 = 0,
+    instance: *anyopaque,
+    icon: ?*anyopaque = null,
+    cursor: ?*anyopaque = null,
+    brush: ?*anyopaque = null,
+    menu: ?Wide = null,
+    name: Wide = wide("YASSP.PointerWitness"),
+};
+
 const Point = extern struct { x: i32, y: i32 };
 const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 const Message = extern struct {
@@ -142,6 +170,10 @@ const GuiThreadInfo = extern struct {
     caret_rect: Rect,
 };
 
+extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?*anyopaque;
+extern "user32" fn RegisterClassW(*const WindowClass) callconv(.winapi) u16;
+extern "user32" fn UnregisterClassW(Wide, *anyopaque) callconv(.winapi) i32;
+extern "user32" fn DefWindowProcW(usize, u32, usize, isize) callconv(.winapi) isize;
 extern "kernel32" fn GetEnvironmentVariableW(Wide, [*]u16, u32) callconv(.winapi) u32;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
