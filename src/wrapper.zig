@@ -77,8 +77,16 @@ fn i386Wrapper(arena: Allocator, self_exe: Bytes) !Bytes {
     return Io.Dir.path.join(arena, &.{ dir, "yassp-wrapper-i386.exe" });
 }
 
-/// The supervisor only inspects headers. Wine inherits PATH and WINEPREFIX;
-/// its default Z: drive maps to the Linux filesystem root.
+/// Check the resolved module, not its extension. Desktop selection happens
+/// before creating the child, outside the IPC startup deadline.
+pub fn needsWine(io: Io, dll_path: Bytes) !bool {
+    if (builtin.os.tag != .linux) return false;
+    const file = try Io.Dir.openFileAbsolute(io, dll_path, .{});
+    defer file.close(io);
+    return try moduleMachine(io, file) == .I386;
+}
+
+/// Build argv without running Wine or consulting the user's prefixes.
 pub fn command(io: Io, arena: Allocator, self_exe: Bytes, kind: Bytes, dll_path: Bytes) ![]const Bytes {
     const path = if (Io.Dir.path.isAbsolute(dll_path)) dll_path else try Io.Dir.cwd().realPathFileAlloc(io, dll_path, arena);
     const file = try Io.Dir.openFileAbsolute(io, path, .{});
@@ -97,6 +105,27 @@ pub fn command(io: Io, arena: Allocator, self_exe: Bytes, kind: Bytes, dll_path:
         else => return error.UnsupportedPlatform,
     };
     return arena.dupe(Bytes, &.{ exe, "__wrapper", kind, path });
+}
+
+/// DLL dispatch is shared by desktop Ghosts, diagnostic probes and plugins.
+/// A desktop caller may already have resolved the session's Wine prefix.
+pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, dll: Bytes, selected: ?Bytes) !ipc.Client {
+    const argv = try command(io, arena, exe, kind, dll);
+    if (builtin.os.tag != .linux or !std.mem.eql(u8, argv[0], "wine"))
+        return ipc.Client.spawn(io, gpa, argv);
+    Io.Dir.accessAbsolute(io, argv[1], .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingWineWrapper,
+        else => return err,
+    };
+    const prefix = selected orelse blk: {
+        const wine = @import("wine.zig");
+        const env = try wine.environment(arena);
+        break :blk try wine.select(io, arena, exe, &env, false);
+    };
+    return ipc.Client.spawnWithEnv(io, gpa, argv, "WINEPREFIX", prefix) catch |err| switch (err) {
+        error.FileNotFound => return error.WineNotFound,
+        else => return err,
+    };
 }
 
 const Win = struct {
@@ -292,10 +321,16 @@ fn redirectOutput() !void {
     } else if (std.c.dup2(stderr.handle, std.posix.STDOUT_FILENO) < 0) return error.OutputRedirectionFailed;
 }
 
+pub fn protocolOutput(io: Io) !Io.File {
+    const output = try privateOutput();
+    errdefer output.close(io);
+    try redirectOutput();
+    return output;
+}
+
 pub fn run(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !void {
-    const output = privateOutput() catch |err| return ipc.send(io, .stdout(), .failure, @errorName(err));
+    const output = protocolOutput(io) catch |err| return ipc.send(io, .stdout(), .failure, @errorName(err));
     defer output.close(io);
-    redirectOutput() catch |err| return ipc.send(io, output, .failure, @errorName(err));
     return serve(io, allocator, kind, dll_path, .stdin(), output);
 }
 
@@ -377,6 +412,7 @@ test "Linux selects Wine only for i386 PE files and preserves paths as single ar
     const filename = "Test & 日本語.dll";
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = &image });
     const path = try tmp.dir.realPathFileAlloc(io, filename, arena);
+    try testing.expect(try needsWine(io, path));
     const argv = try command(io, arena, "/my app/yassp", "plugin", path);
     try testing.expectEqual(@as(usize, 5), argv.len);
     try testing.expectEqualStrings("wine", argv[0]);
@@ -405,6 +441,7 @@ test "native ELF stays in a native child even with a DLL suffix" {
     @memcpy(image[16..20], "\x03\x00\x3e\x00");
     try tmp.dir.writeFile(io, .{ .sub_path = "native.dll", .data = &image });
     const path = try tmp.dir.realPathFileAlloc(io, "native.dll", arena);
+    try testing.expect(!try needsWine(io, path));
     const argv = try command(io, arena, "/bin/yassp", "shiori", path);
     try testing.expectEqual(@as(usize, 4), argv.len);
     try testing.expectEqualStrings("/bin/yassp", argv[0]);

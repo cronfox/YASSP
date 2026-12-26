@@ -1,0 +1,232 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk+" version="3.24"/>
+  <object class="GtkWindow" id="settings">
+    <property name="default-width">660</property>
+    <property name="default-height">320</property>
+    <property name="window-position">center</property>
+    <child>
+      <object class="GtkBox">
+        <property name="orientation">vertical</property>
+        <child>
+          <object class="GtkBox">
+            <property name="vexpand">True</property>
+            <child>
+              <object class="GtkListBox" id="categories">
+                <property name="selection-mode">browse</property>
+                <property name="width-request">152</property>
+                <style><class name="sidebar"/></style>
+                <child>
+                  <object class="GtkListBoxRow" id="general_row">
+                    <child>
+                      <object class="GtkLabel" id="general">
+                        <property name="margin">12</property>
+                        <property name="xalign">0</property>
+                        <property name="max-width-chars">18</property>
+                        <property name="ellipsize">end</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkListBoxRow" id="playback_row">
+                    <child>
+                      <object class="GtkLabel" id="playback">
+                        <property name="margin">12</property>
+                        <property name="xalign">0</property>
+                        <property name="max-width-chars">18</property>
+                        <property name="ellipsize">end</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkSeparator">
+                <property name="orientation">vertical</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkStack" id="pages">
+                <property name="hexpand">True</property>
+                <property name="margin">24</property>
+                <child>
+                  <object class="GtkBox" id="general_page">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">12</property>
+                    <child>
+                      <object class="GtkLabel" id="language">
+                        <property name="xalign">0</property>
+                        <property name="max-width-chars">48</property>
+                        <property name="ellipsize">end</property>
+                        <property name="mnemonic-widget">languages</property>
+                        <attributes><attribute name="weight" value="bold"/></attributes>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkBox">
+                        <property name="spacing">8</property>
+                        <child>
+                          <object class="GtkComboBoxText" id="languages">
+                            <property name="hexpand">True</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkButton" id="import_button">
+                            <child>
+                              <object class="GtkLabel" id="import_language">
+                                <property name="max-width-chars">24</property>
+                                <property name="ellipsize">end</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="language_help">
+                        <property name="xalign">0</property>
+                        <property name="wrap">True</property>
+                        <property name="wrap-mode">word-char</property>
+                        <property name="max-width-chars">48</property>
+                        <property name="ellipsize">end</property>
+                        <property name="lines">3</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator"><property name="margin-top">6</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkCheckButton" id="ghost_menu_check">
+                        <child>
+                          <object class="GtkLabel" id="ghost_menu">
+                            <property name="xalign">0</property>
+                            <property name="wrap">True</property>
+                            <property name="wrap-mode">word-char</property>
+                            <property name="max-width-chars">48</property>
+                            <property name="ellipsize">end</property>
+                            <property name="lines">3</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="playback_page">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">12</property>
+                    <child>
+                      <object class="GtkLabel" id="media_help">
+                        <property name="xalign">0</property>
+                        <property name="wrap">True</property>
+                        <property name="wrap-mode">word-char</property>
+                        <property name="max-width-chars">48</property>
+                        <property name="ellipsize">end</property>
+                        <property name="lines">3</property>
+                        <attributes><attribute name="weight" value="bold"/></attributes>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkCheckButton" id="music_check">
+                        <child>
+                          <object class="GtkLabel" id="music">
+                            <property name="xalign">0</property>
+                            <property name="wrap">True</property>
+                            <property name="wrap-mode">word-char</property>
+                            <property name="max-width-chars">48</property>
+                            <property name="ellipsize">end</property>
+                            <property name="lines">3</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkCheckButton" id="video_check">
+                        <child>
+                          <object class="GtkLabel" id="video">
+                            <property name="xalign">0</property>
+                            <property name="wrap">True</property>
+                            <property name="wrap-mode">word-char</property>
+                            <property name="max-width-chars">48</property>
+                            <property name="ellipsize">end</property>
+                            <property name="lines">3</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child><object class="GtkSeparator"/></child>
+                    <child>
+                      <object class="GtkLabel" id="media_privacy">
+                        <property name="xalign">0</property>
+                        <property name="wrap">True</property>
+                        <property name="wrap-mode">word-char</property>
+                        <property name="max-width-chars">48</property>
+                        <property name="ellipsize">end</property>
+                        <property name="lines">3</property>
+                        <style><class name="dim-label"/></style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="playback_status">
+                        <property name="no-show-all">True</property>
+                        <property name="xalign">0</property>
+                        <property name="wrap">True</property>
+                        <property name="wrap-mode">word-char</property>
+                        <property name="max-width-chars">48</property>
+                        <property name="ellipsize">end</property>
+                        <property name="lines">3</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child><object class="GtkSeparator"/></child>
+        <child>
+          <object class="GtkBox">
+            <property name="margin">12</property>
+            <property name="spacing">8</property>
+            <property name="halign">end</property>
+            <property name="homogeneous">True</property>
+            <child>
+              <object class="GtkButton" id="ok_button">
+                <property name="width-request">88</property>
+                <style><class name="suggested-action"/></style>
+                <child>
+                  <object class="GtkLabel" id="ok">
+                    <property name="max-width-chars">16</property>
+                    <property name="ellipsize">end</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton" id="cancel_button">
+                <child>
+                  <object class="GtkLabel" id="cancel">
+                    <property name="max-width-chars">16</property>
+                    <property name="ellipsize">end</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton" id="apply_button">
+                <child>
+                  <object class="GtkLabel" id="apply">
+                    <property name="max-width-chars">16</property>
+                    <property name="ellipsize">end</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: recursive
       - &zig
         name: Install Zig 0.17.1
         working-directory: ${{ runner.temp }}
@@ -59,7 +60,7 @@ jobs:
     steps:
       - *checkout
       - *zig
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsdl3-0 libpangocairo-1.0-0 fonts-noto-cjk
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-0t64 libpangocairo-1.0-0 fonts-noto-cjk libsystemd0 dbus-daemon python3-dbus python3-gi gir1.2-glib-2.0
       - run: zig build test fuzz-test
       - run: zig build fuzz -- 10000 12345
       - run: zig build fuzz-test --fuzz=1000
@@ -68,6 +69,10 @@ jobs:
           zig build install fixtures
           python3 tests/host_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
           python3 tests/stdio_smoke.py zig-out/bin/yassp
+          python3 tests/loop_smoke.py zig-out/bin/yassp
+          python3 tests/fetch_examples.py watersurface
+          python3 tests/nar_smoke.py zig-out/bin/yassp
+          /usr/bin/python3 tests/media_smoke.py zig-out/bin/yassp
       - name: Balloon artwork, Pango text and Shell composition
         run: python3 tests/balloon_smoke.py zig-out/bin/yassp
 
@@ -150,7 +155,7 @@ jobs:
         env:
           YASSP_TEST_DISPLAY: '1'
         run: |
-          zig build-exe tests/windows_pointer.zig -target x86_64-windows-gnu -lc -luser32 -lgdi32 -femit-bin=zig-out/windows-pointer.exe
+          zig build-exe tests/windows_pointer.zig -target x86_64-windows-gnu -lc -luser32 -lgdi32 '-femit-bin=zig-out/windows-pointer.exe'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/pointer_smoke.py zig-out/bin/yassp.exe windows --probe zig-out/windows-pointer.exe
 
@@ -169,10 +174,10 @@ jobs:
       - *checkout
       - *zig
       - run: zig build
-      - name: Install SDL3 and display tools
+      - name: Install GTK, SDL3 input witness and display tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
+          sudo apt-get install -y --no-install-recommends libgtk-3-0t64 'libsdl3-0=3.4.*' imagemagick \
             xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk
       - name: X11 on bare Xvfb
         if: matrix.backend == 'x11'
@@ -180,6 +185,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1280x800x24' sh -ec '
             python3 tests/gui_smoke.py zig-out/bin/yassp x11 --iterations 60 --seed 12345
             python3 tests/pointer_smoke.py zig-out/bin/yassp x11
+            python3 tests/desktop_smoke.py zig-out/bin/yassp x11
           '
       - name: Native Wayland on headless labwc
         if: matrix.backend == 'wayland'
@@ -196,6 +202,7 @@ jobs:
           labwc -C "$XDG_RUNTIME_DIR" -S "sh -ec '
             python3 tests/gui_smoke.py zig-out/bin/yassp wayland --iterations 60 --seed 12345
             python3 tests/pointer_smoke.py zig-out/bin/yassp wayland
+            python3 tests/desktop_smoke.py zig-out/bin/yassp wayland
             touch $XDG_RUNTIME_DIR/passed
           '"
           test -f "$XDG_RUNTIME_DIR/passed"

@@ -17,13 +17,21 @@ pub const Ghost = struct {
     argv: []const Bytes = &.{},
     name: Bytes,
     sakura: Bytes,
+    selfname2: Bytes = "",
     kero: Bytes,
     dll: Bytes,
     shell: Bytes,
     shell_name: Bytes = "default",
     default_surface: u32,
+    partner_surface: ?u32 = null,
+    preferred_balloon: ?Bytes = null,
+    legacy: ?Bytes = null,
+    no_move: bool = false,
+    always_translate: bool = false,
     charset: Bytes,
     load_charset: Bytes = "UTF-8",
+    // Ghost fallbacks only: renderWithOptions reads the current Shell on
+    // every new picture, including when a replacement removes an override.
     alpha: ?Bytes,
     paint_black: ?bool = null,
 };
@@ -32,10 +40,17 @@ pub const Ghost = struct {
 const Descriptor = struct {
     name: ?Bytes = null,
     @"sakura.name": ?Bytes = null,
+    @"sakura.name2": ?Bytes = null,
     @"kero.name": ?Bytes = null,
     @"name.allowoverride": ?Bytes = null,
     @"seriko.defaultsurfacedirectoryname": ?Bytes = null,
     @"sakura.seriko.defaultsurface": ?Bytes = null,
+    @"kero.seriko.defaultsurface": ?Bytes = null,
+    balloon: ?Bytes = null,
+    @"shiori.version": ?Bytes = null,
+    @"disable.onmousemove": ?Bytes = null,
+    @"don't need onmousemove": ?Bytes = null,
+    @"sstp.alwaystranslate": ?Bytes = null,
     @"seriko.use_self_alpha": ?Bytes = null,
     @"seriko.paint_transparent_region_black": ?Bytes = null,
     shiori: ?Bytes = null,
@@ -338,6 +353,12 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
     };
     const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
     const surface = skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0";
+    const partner = (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "";
+    const second = skin.@"kero.seriko.defaultsurface" orelse ghost.@"kero.seriko.defaultsurface";
+    const version = ghost.@"shiori.version" orelse "3.0";
+    const legacy = @import("shiori_wire").legacy(version);
+    const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
+    const translate = ghost.@"sstp.alwaystranslate" orelse "0";
     return .{
         .root = dir,
         .master = master,
@@ -348,15 +369,21 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
             try displayName(arena, value)
         else
             name,
-        .kero = try displayName(arena, (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse ""),
+        .selfname2 = try displayName(arena, (if (override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse ""),
+        .kero = try displayName(arena, partner),
+        .partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (partner.len > 0) 10 else null,
+        .preferred_balloon = ghost.balloon,
+        .legacy = if (legacy) version else null,
+        .no_move = eql(no_move, "1") or eql(no_move, "true"),
+        .always_translate = eql(translate, "1") or eql(translate, "true"),
         .dll = if (ini != null) link.argv[0] else try shioriPath(io, arena, master, ghost.shiori, transport),
         .shell = shell,
         .shell_name = try displayName(arena, skin.name orelse "default"),
         .default_surface = try std.fmt.parseInt(u32, surface, 10),
-        .charset = ghost.@"shiori.encoding" orelse "UTF-8",
+        .charset = ghost.@"shiori.encoding" orelse if (legacy) "Shift_JIS" else "UTF-8",
         .load_charset = link.load_charset,
-        .alpha = skin.@"seriko.use_self_alpha" orelse ghost.@"seriko.use_self_alpha",
-        .paint_black = skin.paintBlack() orelse ghost.paintBlack(),
+        .alpha = ghost.@"seriko.use_self_alpha",
+        .paint_black = ghost.paintBlack(),
     };
 }
 
@@ -472,7 +499,7 @@ test "ghost: PATH ignores relative directories and non-executable interpreter fi
     try testing.expectEqualStrings("/usr/bin/awk", try searchPath(io, a, "awk", dirs));
 }
 
-test "ghost: external transports select executables instead of DLLs, with shell paint precedence" {
+test "ghost: external transports select executables and retain Ghost paint defaults across shell changes" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -501,7 +528,7 @@ test "ghost: external transports select executables instead of DLLs, with shell 
     const exe = try load(io, a, root);
     try testing.expect(exe.transport == .shiori_exe);
     try testing.expectEqualStrings(try path.join(a, &.{ master, "bin", "service" }), exe.dll);
-    try testing.expect(!exe.paint_black.?);
+    try testing.expect(exe.paint_black.?);
 
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = settings ++ "shiori.transport,shiolink\nshiori,../other\n" });
     try testing.expectError(error.UnsafePath, load(io, a, root));
@@ -613,7 +640,7 @@ test "ghost: Windows package paths and independent shell overrides survive chars
     try testing.expectEqualStrings(try path.join(a, &.{ root, "shell", "night sky" }), g.shell);
     try testing.expectEqualStrings(try path.join(a, &.{ root, "ghost", "master", "Bin", "Engine.dll" }), g.dll);
     try testing.expectEqualStrings("UTF-8", g.charset);
-    try testing.expectEqualStrings("full", g.alpha.?);
+    try testing.expectEqualStrings("0", g.alpha.?);
     try testing.expectEqual(@as(u32, 31), g.default_surface);
     try testing.expectEqualStrings(g.dll, try findModule(io, a, "shiori", root));
 }

@@ -20,6 +20,14 @@ const transport = @import("shiori_transport");
 const help =
     \\YASSP | Yet Another SakuraScript Player
     \\
+    \\  yassp [--ghost NAME_OR_DIR ...] [--balloon NAME_OR_DIR] [--trace]
+    \\        [--sstp-listen PORT|none] [--headless [--direct] [--limit N]]
+    \\        [--media | --no-media]         override saved music and video sharing for this run
+    \\  yassp FILE.nar [--ghost TARGET]     install a local package without running it
+    \\  yassp --install [--accept-terms SHA256] FILE.nar [--ghost TARGET]
+    \\  With no arguments, start the desktop using the last installed Ghost.
+    \\  YASSP_HOME overrides .portable beside the executable and the user data folder.
+    \\
     \\  render  SHELL ID [-o PNG] [--compare PNG] [selection...]
     \\  preview SHELL ID [selection...]
     \\  selection: --scope N, --base, --frame A:P, --bind A, --unbind A
@@ -35,8 +43,8 @@ const help =
     \\  request GHOST [FILE|-]              send a SHIORI/2.x or 3.0 request after OnBoot
     \\  snapshot GHOST ID -o PNG             render in the Ghost process
     \\  module TYPE PATH [FILE|-]           call an isolated shiori, plugin, headline or saori
+    \\  wine-prefixes                       list usable Linux Wine prefixes without running Wine
     \\  stdio MODE FILE PROGRAM [ARG]...    direct shiolink or shiori-exe exchange
-    \\  run [--port PORT | --direct] [--limit N] GHOST...
     \\  send PORT [FILE|-]                  loopback SSTP or SSTP over HTTP
     \\  direct NAME_OR_HWND [FILE|-]        Windows DirectSSTP
     \\
@@ -59,8 +67,8 @@ const Command = enum {
     request,
     snapshot,
     module,
+    @"wine-prefixes",
     stdio,
-    run,
     send,
     direct,
 };
@@ -329,39 +337,6 @@ fn drawBalloon(io: Io, gpa: Allocator, args: []const Bytes, out: *Writer) !u8 {
     return show(io, gpa, image);
 }
 
-fn listen(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, args: []const Bytes) !u8 {
-    var port: ?u16 = 9801;
-    var selected = false;
-    var limit: ?usize = null;
-    var i: usize = 0;
-    while (i < args.len and std.mem.startsWith(u8, args[i], "--")) {
-        const key = args[i];
-        i += 1;
-        if (is(key, "--")) break;
-        if (is(key, "--limit")) {
-            if (limit != null or i == args.len) return error.InvalidLimit;
-            limit = try number(usize, args[i]);
-            if (limit == 0) return error.InvalidLimit;
-            i += 1;
-        } else if (is(key, "--direct") or is(key, "--port")) {
-            if (selected) return error.ConflictingTransports;
-            selected = true;
-            if (is(key, "--direct")) {
-                if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
-                port = null;
-            } else {
-                if (i == args.len) return error.MissingArgument;
-                port = try number(u16, args[i]);
-                i += 1;
-            }
-        } else return error.UnknownOption;
-    }
-    var supervisor = try host.Supervisor.start(io, arena, exe, args[i..]);
-    defer supervisor.close();
-    try supervisor.serve(gpa, port, limit);
-    return @intFromBool(supervisor.failed != 0);
-}
-
 fn stdioRequest(io: Io, gpa: Allocator, arena: Allocator, args: []const Bytes) !Bytes {
     if (args.len < 3) return error.MissingArgument;
     const mode: transport.Mode = if (is(args[0], "shiolink")) .shiolink else if (is(args[0], "shiori-exe")) .shiori_exe else return error.InvalidTransport;
@@ -377,7 +352,8 @@ fn stdioRequest(io: Io, gpa: Allocator, arena: Allocator, args: []const Bytes) !
 }
 
 pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *Writer) !u8 {
-    if (argv.len == 0 or is(argv[0], "--help") or is(argv[0], "-h")) {
+    if (argv.len == 0) return error.MissingCommand;
+    if (is(argv[0], "--help") or is(argv[0], "-h")) {
         try out.writeAll(help);
         return 0;
     }
@@ -395,6 +371,14 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *
             }
             try inspect.write(arena, format, try input(io, arena, args), out);
         },
+        .@"wine-prefixes" => {
+            if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+            if (args.len != 0) return error.UnexpectedArgument;
+            const wine = @import("wine.zig");
+            const env = try wine.environment(arena);
+            const exe = try std.process.executablePathAlloc(io, arena);
+            for (try wine.inventory(io, arena, exe, &env)) |dir| try out.print("{s}\n", .{dir});
+        },
         .stdio => try out.writeAll(try stdioRequest(io, gpa, arena, args)),
         .send, .direct => {
             if (args.len == 0) return error.MissingArgument;
@@ -411,7 +395,6 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *
             const exe = try std.process.executablePathAlloc(io, arena);
             try out.writeAll(try host.module(io, arena, exe, args[0], args[1], try input(io, arena, args[2..])));
         },
-        .run => return listen(io, gpa, arena, try std.process.executablePathAlloc(io, arena), args),
         .boot, .request, .snapshot => {
             if (args.len == 0) return error.MissingGhost;
             if (cmd == .snapshot and (args.len != 4 or !is(args[2], "-o"))) return error.InvalidSnapshotArguments;

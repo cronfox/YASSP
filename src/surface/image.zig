@@ -153,12 +153,12 @@ const View = struct {
 
 // Coefficients for one destination coordinate. Work in premultiplied color
 // while filtering, so hidden RGB in transparent pixels cannot tint an edge.
-const Filter = struct {
+pub const Filter = struct {
     first: usize,
     weights: []const u32,
     total: u32,
 
-    fn init(input: u32, output: u32, index: u32, buf: []u32) Filter {
+    pub fn init(input: u32, output: u32, index: u32, buf: []u32) Filter {
         if (input < output * 2) {
             // Pixel centers, with SSP's truncated fixed-point step and fraction.
             const step = (input << 16) / output;

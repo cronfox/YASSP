@@ -1,4 +1,4 @@
-"""Absolute left clicks for the private, single-seat headless labwc test."""
+"""Absolute clicks for the private, single-seat headless labwc tests."""
 
 from contextlib import contextmanager
 from itertools import count
@@ -9,7 +9,7 @@ import time
 
 
 _MANAGER = b"zwlr_virtual_pointer_manager_v1\0"
-_BTN_LEFT = 0x110  # Linux input event code
+_BUTTONS = {"left": 0x110, "right": 0x111}  # Linux input event codes
 
 
 @contextmanager
@@ -68,12 +68,13 @@ def pointer():
             request(device, 4)  # zwlr_virtual_pointer_v1.frame
             roundtrip()
 
-        def click(x, y, width, height):
+        def click(x, y, width, height, button="left"):
             if not (0 <= x < width and 0 <= y < height):
                 raise ValueError("click outside test desktop")
+            code = _BUTTONS[button]
             # Aim at the pixel centre, not a boundary subject to rounding.
             frame(1, 2 * x + 1, 2 * y + 1, 2 * width, 2 * height)  # motion_absolute
-            frame(2, _BTN_LEFT, 1)  # button pressed
-            frame(2, _BTN_LEFT, 0)  # button released
+            frame(2, code, 1)  # button pressed
+            frame(2, code, 0)  # button released
 
         yield click

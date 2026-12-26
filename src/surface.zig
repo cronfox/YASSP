@@ -1,5 +1,7 @@
 const std = @import("std");
 const model = @import("surface/model.zig");
+const t = @import("live_types.zig");
+const Layout = @import("surface/collision.zig").Layout;
 const charset = @import("charset.zig");
 const fold = @import("filename.zig").fold;
 const shell = @import("surface/shell.zig");
@@ -11,11 +13,36 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
 
-/// Borrowed from the render scratch arena. Allows Balloon placement without
-/// opening the Shell and expanding the surface definitions a second time.
+/// Borrowed from the render scratch arena, including active hit masks.
 pub const Metadata = struct {
     descriptor: Bytes = "",
     surface: ?model.Surface = null,
+    layout: Layout = .{},
+    scope: u32 = 0,
+    no_move: bool = false,
+    options: std.array_hash_map.Auto(model.CollisionOption, Bytes) = .empty,
+    left: i32 = 0,
+    top: i32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+
+    /// x,y are signed surface coordinates including the Canvas origin.
+    /// Alpha hit testing belongs to the caller's displayed bitmap.
+    pub fn hit(self: *const Metadata, x: i32, y: i32) t.Region {
+        var result: t.Region = .{ .no_move = self.no_move };
+        if (x < self.left or y < self.top or @as(i64, x) - self.left >= self.width or
+            @as(i64, y) - self.top >= self.height) return result;
+        result.name = self.layout.hit(x, y);
+        if (result.name.len == 0) return result;
+        for (self.options.keys(), self.options.values()) |key, value| {
+            if (key.scope != self.scope or !std.ascii.eqlIgnoreCase(result.name, value)) continue;
+            switch (key.kind) {
+                .nodrag => result.nodrag = true,
+                .nocontextmenu => result.nocontextmenu = true,
+            }
+        }
+        return result;
+    }
 };
 
 pub const Settings = struct {
@@ -24,6 +51,8 @@ pub const Settings = struct {
     /// When provided, only the returned RGBA pixels outlive the scratch arena.
     output: ?Allocator = null,
     metadata: ?*Metadata = null,
+    /// Ghost fallback; the shell can explicitly re-enable mouse movement.
+    no_move: bool = false,
 };
 
 pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, selection: model.Selection, ghost_alpha: ?Bytes) !model.Canvas {
@@ -35,44 +64,87 @@ pub fn renderWithOptions(io: Io, arena: Allocator, dir: Bytes, id: u32, selectio
     defer loader.close();
     loader.alpha = alphaMode(settings.alpha orelse "0");
     loader.paint_black = settings.paint_black;
-    var descriptor: Bytes = "";
-
+    const descriptor = try loader.textFile("descript.txt") orelse "";
+    var no_move = settings.no_move;
     var bindings: Bindings = .{};
-    var files: std.ArrayList(model.File) = .empty;
-    for (loader.entries) |*entry| {
-        if (entry.kind == .directory) continue;
-        const name = entry.name;
-        if (std.ascii.eqlIgnoreCase(name, "descript.txt")) {
-            descriptor = try loader.readText(entry);
-            var lines = std.mem.tokenizeAny(u8, descriptor, "\r\n");
-            while (lines.next()) |line| {
-                const comma = std.mem.findScalar(u8, line, ',') orelse continue;
-                const key = std.mem.trim(u8, line[0..comma], " \t");
-                const value = std.mem.trim(u8, line[comma + 1 ..], " \t");
-                if (std.ascii.eqlIgnoreCase(key, "seriko.use_self_alpha")) {
-                    loader.alpha = alphaMode(value);
-                } else if (std.ascii.eqlIgnoreCase(key, "seriko.paint_transparent_region_black")) {
-                    if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false")) loader.paint_black = false;
-                    if (std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true")) loader.paint_black = true;
-                } else if (selection.defaults or selection.binds.len != 0) {
-                    try bindings.read(arena, selection.scope, key, value);
-                }
-            }
-        } else if (std.ascii.startsWithIgnoreCase(name, "surfaces") and std.ascii.endsWithIgnoreCase(name, ".txt")) {
-            if (files.items.len >= 4096) return error.TooManyShellFiles;
-            try files.append(arena, .{ .name = name, .text = try loader.readText(entry) });
-        } else if (surfaceId(name)) |number| {
-            const index = if (std.ascii.endsWithIgnoreCase(name, ".png")) &loader.images else &loader.masks;
-            const slot = try index.getOrPut(arena, number);
-            // Prefer the canonical spelling over a zero-padded alias.
-            if (!slot.found_existing or name.len < slot.value_ptr.*.name.len) slot.value_ptr.* = entry;
+    var lines = std.mem.tokenizeAny(u8, descriptor, "\r\n");
+    while (lines.next()) |line| {
+        const comma = std.mem.findScalar(u8, line, ',') orelse continue;
+        const key = std.mem.trim(u8, line[0..comma], " \t");
+        const value = std.mem.trim(u8, line[comma + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(key, "seriko.use_self_alpha")) {
+            loader.alpha = alphaMode(value);
+        } else if (std.ascii.eqlIgnoreCase(key, "seriko.paint_transparent_region_black")) {
+            if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false")) loader.paint_black = false;
+            if (std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true")) loader.paint_black = true;
+        } else if (std.ascii.eqlIgnoreCase(key, "disable.onmousemove") or std.ascii.eqlIgnoreCase(key, "don't need onmousemove")) {
+            no_move = std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true");
+        } else if (selection.defaults or selection.binds.len != 0) {
+            try bindings.read(arena, selection.scope, key, value);
         }
     }
-    const definitions = try shell.parse(arena, files.items, loader.images.keys());
-    if (settings.metadata) |out| out.* = .{ .descriptor = descriptor, .surface = definitions.surfaces.get(id) };
+    const definitions = try loader.definitions(false);
     const dressed = try bindings.select(arena, selection);
     const snapshot = if (selection.defaults) try startup.select(arena, &definitions, id, dressed) else dressed;
-    return renderer.compose(arena, &definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{ .output = settings.output });
+    var layout: Layout = .{};
+    const canvas = try renderer.compose(arena, &definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
+        .output = settings.output,
+        .layout = if (settings.metadata != null) &layout else null,
+    });
+    errdefer if (settings.output) |output| output.free(canvas.bitmap.pixels);
+    if (settings.metadata) |out| {
+        try loader.loadMasks(layout.base);
+        for (layout.foreground.items) |group| try loader.loadMasks(group);
+        for (layout.background.items) |group| try loader.loadMasks(group);
+        out.* = .{
+            .descriptor = descriptor,
+            .surface = definitions.surfaces.get(id),
+            .layout = layout,
+            .scope = selection.scope,
+            .no_move = no_move,
+            .options = definitions.collision_options,
+            .left = canvas.x,
+            .top = canvas.y,
+            .width = canvas.bitmap.width,
+            .height = canvas.bitmap.height,
+        };
+    }
+    return canvas;
+}
+
+pub fn readDefinitions(io: Io, arena: Allocator, dir: Bytes) !model.Shell {
+    var loader = try Loader.open(io, arena, dir);
+    defer loader.close();
+    return loader.definitions(true);
+}
+
+/// Resolve explicit aliases without decoding any images. Repeated entries
+/// in a candidate list retain their weighting; missing IDs are not targets.
+pub fn resolveAlias(io: Io, arena: Allocator, dir: Bytes, scope: u32, name: Bytes) !?u32 {
+    const definitions = try readDefinitions(io, arena, dir);
+    var aliases = std.mem.reverseIterator(definitions.aliases);
+    while (aliases.next()) |alias| {
+        if (alias.scope != scope or !std.mem.eql(u8, name, alias.name)) continue;
+        var ids = std.mem.tokenizeScalar(u8, alias.candidates, ',');
+        var chosen: ?u32 = null;
+        var count: u32 = 0;
+        var generator: std.Random.DefaultPrng = undefined;
+        while (ids.next()) |token| {
+            const digits = std.mem.trim(u8, token, " \t");
+            if (std.mem.findScalar(u8, digits, '_') != null) continue;
+            const id = std.fmt.parseInt(u32, digits, 10) catch continue;
+            if (!definitions.surfaces.contains(id)) continue;
+            count += 1;
+            if (count == 2) {
+                var seed: u64 = undefined;
+                io.random(std.mem.asBytes(&seed));
+                generator = .init(seed);
+            }
+            if (count == 1 or generator.random().uintLessThan(u32, count) == 0) chosen = id;
+        }
+        if (chosen) |id| return id;
+    }
+    return definitions.names.get(name);
 }
 
 pub fn alphaMode(raw: Bytes) model.Alpha {
@@ -174,6 +246,50 @@ pub const Loader = struct {
             return .{ .name = name, .bitmap = bitmap };
         }
         return null;
+    }
+
+    fn definitions(self: *Loader, legacy_aliases: bool) !model.Shell {
+        var files: std.ArrayList(model.File) = .empty;
+        for (self.entries) |*entry| {
+            if (entry.kind == .directory) continue;
+            const name = entry.name;
+            if ((std.ascii.startsWithIgnoreCase(name, "surfaces") and std.ascii.endsWithIgnoreCase(name, ".txt")) or
+                (legacy_aliases and std.ascii.eqlIgnoreCase(name, "alias.txt")))
+            {
+                if (files.items.len >= 4096) return error.TooManyShellFiles;
+                try files.append(self.arena, .{ .name = name, .text = try self.readText(entry) });
+            } else if (surfaceId(name)) |number| {
+                const index = if (std.ascii.endsWithIgnoreCase(name, ".png")) &self.images else &self.masks;
+                const slot = try index.getOrPut(self.arena, number);
+                // Prefer the canonical spelling over a zero-padded alias.
+                if (!slot.found_existing or name.len < slot.value_ptr.*.name.len) slot.value_ptr.* = entry;
+            }
+        }
+        return shell.parse(self.arena, files.items, self.images.keys());
+    }
+
+    fn loadMasks(self: *Loader, regions: []const model.Collision) !void {
+        for (regions) |region| {
+            if (region.shape != .region) continue;
+            const mask = region.shape.region;
+            // Optional hit maps must never hide an otherwise usable shell.
+            // As-is decoding preserves RGB independently of transparency.
+            mask.bitmap = load(self, self.arena, mask.file, true) catch |err| switch (err) {
+                error.FileNotFound,
+                error.NotDir,
+                error.UnsafeShellPath,
+                error.AccessDenied,
+                error.InvalidPng,
+                error.InvalidImageSize,
+                error.FileTooBig,
+                error.ImageBudgetExceeded,
+                error.TooManyShellFiles,
+                error.NameTooLong,
+                error.UnexpectedEndOfFile,
+                => null,
+                else => return err,
+            };
+        }
     }
 
     fn scan(self: *Loader, dir: Io.Dir) ![]Entry {
@@ -281,6 +397,193 @@ const testing = std.testing;
 fn swatch(arena: Allocator, shade: u8, alpha: u8) !Bytes {
     var pixel = [_]model.Pixel{.{ .r = shade, .g = shade, .b = shade, .a = alpha }};
     return image.encode(arena, .{ .width = 1, .height = 1, .pixels = &pixel });
+}
+
+test "shell loader clips signed collisions, sorts IDs after appends and uses scoped mouse options" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "dot.png", .data = try swatch(a, 128, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "disable.onmousemove,0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\collision-sort,ascend
+        \\}
+        \\surface3-4
+        \\{
+        \\element0,overlay,dot.png,-4,-2
+        \\element1,overlay,dot.png,5,6
+        \\collision12,-20,-20,20,20,Body
+        \\collisionex1,Old,rect,-4,-2,3,5
+        \\}
+        \\surface.append4
+        \\{
+        \\collision1,-4,-2,1,2,Head
+        \\}
+        \\char2.collisionoption
+        \\{
+        \\nodrag0,head
+        \\nocontextmenu0,HEAD
+        \\}
+        \\kero.collisionoption
+        \\{
+        \\nodrag0,Body
+        \\}
+    });
+    var meta: Metadata = .{};
+    _ = try renderWithOptions(io, a, root, 4, .{ .scope = 2 }, .{ .metadata = &meta, .no_move = true });
+    const head = meta.hit(-3, -1);
+    try testing.expectEqualStrings("Head", head.name);
+    try testing.expect(head.nodrag and head.nocontextmenu and !head.no_move);
+    const body = meta.hit(2, 3);
+    try testing.expectEqualStrings("Body", body.name);
+    try testing.expect(!body.nodrag and !body.nocontextmenu);
+    try testing.expectEqualStrings("", meta.hit(-5, 0).name);
+    try testing.expectEqualStrings("", meta.hit(6, 6).name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "don't need onmousemove,1\n" });
+    _ = try renderWithOptions(io, a, root, 3, .{}, .{ .metadata = &meta });
+    const original = meta.hit(-3, -1);
+    try testing.expectEqualStrings("Old", original.name);
+    try testing.expect(original.no_move and !original.nodrag);
+}
+
+test "shell loader evaluates frontmost active animation, bind and replacement base in moved coordinates" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = try swatch(a, 1, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface1.png", .data = try swatch(a, 2, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\animation-sort,ascend
+        \\}
+        \\surface0
+        \\{
+        \\collision8,0,0,2,2,Base
+        \\collision1,0,0,2,2,Later
+        \\animation9.interval,bind
+        \\animation9.pattern0,overlay,1,0,3,0
+        \\animation9.collision1,0,0,2,2,Bind
+        \\animation2.interval,never
+        \\animation2.pattern0,overlay,1,0,0,0
+        \\animation2.pattern1,overlay,-1,0,0,0
+        \\animation2.collisionex1,Foreground,rect,0,0,2,2
+        \\animation1.interval,bind
+        \\animation1.option,background
+        \\animation1.pattern0,overlay,1,0,4,0
+        \\animation1.collision0,0,0,5,1,Back
+        \\animation3.interval,never
+        \\animation3.pattern0,base,Other,0,10,10
+        \\animation4.interval,never
+        \\animation4.pattern0,move,0,0,-8,2
+        \\animation8.interval,bind
+        \\animation8.pattern0,overlay,-2,0
+        \\animation8.pattern1,overlay,1,0,1,0
+        \\animation8.collision0,1,0,2,1,Visible
+        \\}
+        \\surface1
+        \\{
+        \\name,Other
+        \\collision0,0,0,5,1,New
+        \\}
+    });
+    var meta: Metadata = .{};
+    const settings: Settings = .{ .metadata = &meta };
+    const binds = &[_]u32{ 1, 9 };
+    _ = try renderWithOptions(io, a, root, 0, .{ .binds = binds, .frames = &.{.{ .animation = 2, .pattern = 0 }} }, settings);
+    try testing.expectEqualStrings("Foreground", meta.hit(0, 0).name);
+    _ = try renderWithOptions(io, a, root, 0, .{ .binds = binds, .frames = &.{.{ .animation = 2, .pattern = 1 }} }, settings);
+    try testing.expectEqualStrings("Bind", meta.hit(0, 0).name);
+    _ = try renderWithOptions(io, a, root, 0, .{ .binds = &.{1} }, settings);
+    try testing.expectEqualStrings("Base", meta.hit(0, 0).name);
+    try testing.expectEqualStrings("Back", meta.hit(4, 0).name);
+    _ = try renderWithOptions(io, a, root, 0, .{ .binds = &.{1}, .frames = &.{
+        .{ .animation = 3, .pattern = 0 }, .{ .animation = 4, .pattern = 0 },
+    } }, settings);
+    try testing.expectEqualStrings("New", meta.hit(-8, 2).name);
+    try testing.expectEqualStrings("Back", meta.hit(-4, 2).name);
+    try testing.expectEqualStrings("", meta.hit(0, 0).name);
+    _ = try renderWithOptions(io, a, root, 0, .{ .binds = &.{8} }, settings);
+    try testing.expectEqualStrings("Visible", meta.hit(1, 0).name);
+}
+
+test "shell loader matches region masks by original RGB and bounds even for inverted regions" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var pixels = [_]model.Pixel{
+        .{ .r = 120, .g = 25, .b = 0, .a = 0 }, .{ .r = 0, .g = 42, .b = 0, .a = 255 },
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "Mask.PNG", .data = try image.encode(a, .{ .width = 2, .height = 1, .pixels = &pixels }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface2.png", .data = try swatch(a, 20, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\collision-sort,descend
+        \\}
+        \\surface2
+        \\{
+        \\element1,overlay,surface2.png,3,0
+        \\collisionex2,Other,region,mask.png,120,25,0,true
+        \\collisionex1,All,rect,0,0,5,1
+        \\collisionex3,Specific,region,mask.png,120,25,0
+        \\collisionex4,Missing,region,bad.png,0,0,0,true
+        \\collisionex5,Unsafe,region,../outside.png,0,0,0,true
+        \\}
+    });
+    var meta: Metadata = .{};
+    _ = try renderWithOptions(io, a, root, 2, .{}, .{ .metadata = &meta, .no_move = true });
+    try testing.expectEqualStrings("Specific", meta.hit(0, 0).name);
+    try testing.expectEqualStrings("Other", meta.hit(1, 0).name);
+    try testing.expectEqualStrings("All", meta.hit(2, 0).name);
+    try testing.expect(meta.hit(0, 0).no_move);
+}
+
+test "shell aliases select only defined surfaces in their own scope" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // A definition lookup indexes PNG names but never decodes any pixels.
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface7.png", .data = "not an image" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alias.txt", .data = "char2.surface.alias\n{\nLegacy,[7]\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface3
+        \\{
+        \\name,Smile
+        \\}
+        \\sakura.surface.alias
+        \\{
+        \\Wave,[8, 7]
+        \\}
+        \\kero.surface.alias
+        \\{
+        \\Wave,[3]
+        \\}
+    });
+    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 0, "Wave"));
+    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 1, "Wave"));
+    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 2, "Smile"));
+    try testing.expectEqual(@as(?u32, null), try resolveAlias(io, a, root, 2, "Wave"));
+    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 2, "Legacy"));
 }
 
 test "preview owns only its final pixels after the shell arena is released" {

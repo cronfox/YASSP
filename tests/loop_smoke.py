@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Linux resident session smoke: python3 tests/loop_smoke.py PATH_TO_EXE"""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+FORBIDDEN = r"\![raise,OnCheckForbidden]\e"
+WAKE = r"\![raise,OnCheckWoken,external]\e"
+FAREWELL = r"\![notify,OnCheckFarewell,bye]\-"
+SSTP_REPLIES = {"OnCheckWake": WAKE, "OnCheckStop": FORBIDDEN}
+
+
+def playback(exe, root):
+    from host_smoke import expect
+
+    # Only the translation, not the original Value, can start the chain.
+    # The embed must return to its suffix; the successful raise must not.
+    master = install(root, {
+        **SSTP_REPLIES,
+        "version": FORBIDDEN,
+        "OnInitialize": FORBIDDEN,
+        "OnBoot": FORBIDDEN,
+        "OnTranslate": {"Reference2": {"OnBoot": (
+            r"\0\![notify,OnCheckPing,first]\![embed,OnCheckInline,inside]"
+            r"\![raise,OnCheckStep,雪,,42]" + FORBIDDEN)}},
+        "OnCheckPing": {
+            "Value": FORBIDDEN,
+            "ValueNotify": r"\![embed,OnCheckForbidden]\![notify,OnCheckReceipt,received]",
+        },
+        "OnCheckInline": r"\![notify,OnCheckInner,inline]",
+        "OnCheckStep": r"\0A\_w[180]\![raise,OnCheckNext,ok]\e",
+        "OnCheckNext": r"\![timerraise,200,1,OnCheckReady,ready]\e" + FORBIDDEN,
+        "OnClose": FAREWELL,
+    })
+    for first in (True, False):
+        events = session(exe, root, master)
+        expect("translated playback and lifecycle", sequence(events), [
+            "load", "OnInitialize", *(["OnFirstBoot"] if first else []), "OnBoot", "translate:OnBoot",
+            "OnCheckPing", "OnCheckReceipt", "OnCheckInline", "translate:OnCheckInline", "OnCheckInner",
+            "OnCheckStep", "translate:OnCheckStep", "OnCheckNext", "translate:OnCheckNext", "OnCheckReady",
+            "OnCheckWake", "translate:OnCheckWake", "OnCheckWoken", "OnCheckStop", "OnCloseAll", "OnClose",
+            "translate:OnClose", "OnCheckFarewell", "OnDestroy", "unload",
+        ])
+        if first:
+            check(events, "OnFirstBoot", Reference0="0", BaseID="OnBoot")
+        check(events, "OnBoot", Reference0="master")
+        check(events, "OnTranslate", source="OnBoot", Reference0=FORBIDDEN)
+        check(events, "OnCheckPing", "NOTIFY", Reference0="first")
+        check(events, "OnCheckReceipt", "NOTIFY", Reference0="received")
+        check(events, "OnCheckInline", Reference0="inside")
+        check(events, "OnCheckInner", "NOTIFY", Reference0="inline")
+        step = check(events, "OnCheckStep", Reference0="雪", Reference1="", Reference2="42",
+                     SenderType="internal,raise", SecurityLevel="local")
+        check(events, "OnTranslate", source="OnCheckStep", Reference3="雪\x01\x0142",
+              SenderType="internal,raise", SecurityLevel="local")
+        next_step = check(events, "OnCheckNext", Reference0="ok")
+        ready = check(events, "OnCheckReady", Reference0="ready")
+        # Allow for tick granularity, but neither wait may be executed eagerly.
+        for start, end in ((step, next_step), (next_step, ready)):
+            elapsed = end["observed"] - start["observed"]
+            if elapsed < 0.12:
+                raise AssertionError(f"{end['ID']} arrived after only {elapsed:.3f}s")
+        check(events, "OnClose", Reference0="user")
+
+
+def guarded(exe, root):
+    from host_smoke import expect
+
+    # A notification timer cannot replace a runaway script. The host must
+    # break the chain itself, retain the timer and accept a new external event.
+    loop = r"\![raise,OnCheckLoop]\e"
+    master = install(root, {
+        **SSTP_REPLIES,
+        "OnFirstBoot": r"\![timernotify,400,1,OnCheckReady,recovered]" + loop,
+        "OnCheckLoop": [loop] * 256 + [FORBIDDEN],
+        "OnCloseAll": FAREWELL,
+    })
+    events = session(exe, root, master)
+    trace = sequence(events)
+    count = trace.count("OnCheckLoop")
+    if not 1 <= count <= 256:
+        raise AssertionError(f"unbounded or absent self-raise: {count}")
+    expect("guard, first boot and handled close", trace, [
+        "load", "OnInitialize", "OnFirstBoot", "translate:OnFirstBoot",
+        *(["OnCheckLoop", "translate:OnCheckLoop"] * count), "OnCheckReady",
+        "OnCheckWake", "translate:OnCheckWake", "OnCheckWoken", "OnCheckStop", "OnCloseAll",
+        "translate:OnCloseAll", "OnCheckFarewell", "OnDestroy", "unload",
+    ])
+    check(events, "OnCheckReady", "NOTIFY", Reference0="recovered")
+
+
+def peers(exe, root):
+    """A call and a following directed event may share one supervisor batch."""
+    from host_smoke import TIMEOUT, expect, stop_session
+
+    first = install(root, {
+        "OnBoot": r"\![call,ghost,Second]\![raiseother,Bob,OnRouted,雪,,42]\e",
+        "OnCommunicate": r"\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\-",
+    })
+    second = install(root.parent / "second", {
+        "OnBoot": r"\e",
+        "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra"},
+        "OnDone": r"\-",
+    })
+    second_path = root / "ghost/second"
+    second.parents[1].rename(second_path)
+    second = second_path / "ghost/master"
+    desc = second / "descript.txt"
+    desc.write_text(desc.read_text().replace("name,Loop", "name,Second").replace("sakura.name,Kitsune", "sakura.name,Bob"))
+    env = dict(os.environ, YASSP_HOME=str(root))
+    with subprocess.Popen([exe, "--headless", "--sstp-listen", "none", "--ghost", "loop"],
+                          cwd=root.parent, env=env, start_new_session=True) as proc:
+        try:
+            expect("cross-Ghost close", proc.wait(timeout=TIMEOUT), 0)
+        except BaseException:
+            stop_session(proc)
+            raise
+    alice, bob = read_events(first), read_events(second)
+    check(bob, "OnRouted", Reference0="雪", Reference1="", Reference2="42")
+    check(alice, "OnCommunicate", Reference0="Bob", Reference1=r"\0Reply\e", Reference2="extra")
+    check(alice, "OnCheckReply", "NOTIFY")
+    check(bob, "OnDone")
+    for events in (alice, bob):
+        expect("single load and unload", [e["ID"] for e in events if e["ID"] in ("load", "unload")], ["load", "unload"])
+
+
+def sequence(events):
+    # Do not constrain unrelated resource queries or periodic clock events.
+    lifecycle = {"load", "OnInitialize", "OnFirstBoot", "OnBoot", "OnCloseAll", "OnClose", "OnDestroy", "unload"}
+    return ["translate:" + e.get("Reference2", "") if e["ID"] == "OnTranslate" else e["ID"]
+            for e in events if e["ID"] in lifecycle or e["ID"].startswith("OnCheck") or e["ID"] == "OnTranslate"]
+
+
+def check(events, event, method="GET", *, source=None, **headers):
+    matches = [e for e in events if e["ID"] == event and (source is None or e.get("Reference2") == source)]
+    expected = {"Method": method, **headers}
+    if len(matches) != 1 or any(matches[0].get(k) != v for k, v in expected.items()):
+        raise AssertionError(f"{event}: expected {expected!r}, got {matches!r}")
+    return matches[0]
+
+
+def session(exe, root, master):
+    from host_smoke import TIMEOUT, expect, listener_port, response, stop_session
+
+    (master / "events.jsonl").unlink(missing_ok=True)
+    env = dict(os.environ, YASSP_HOME=str(root), HOME=str(root.parent), XDG_DATA_HOME=str(root.parent / "xdg"))
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+        env.pop(name, None)
+    cmd = [exe, "--headless", "--sstp-listen", "0", "--limit", "2"]
+    with subprocess.Popen(cmd, cwd=root.parent, env=env, start_new_session=True) as proc:
+        try:
+            port = listener_port(proc)
+
+            def until(event):
+                deadline = time.monotonic() + TIMEOUT
+                while True:
+                    trace = sequence(read_events(master))
+                    if "OnCheckForbidden" in trace or proc.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(f"waiting for {event}, exit={proc.poll()}, events={trace[-30:]}")
+                    if event in trace:
+                        return
+                    time.sleep(0.01)
+
+            def send(event, option=""):
+                frame = ("SEND SSTP/1.4\r\nCharset: UTF-8\r\nSender: loop-test\r\nReceiverGhostName: Kitsune\r\n"
+                         f"Event: {event}\r\nReference0: wake雪\r\n{option}Connection: close\r\n\r\n")
+                with socket.create_connection(("127.0.0.1", port), TIMEOUT) as sock, sock.makefile("rb") as stream:
+                    sock.sendall(frame.encode())
+                    status, headers, _ = response(stream.read())
+                    return status, headers.get(b"script")
+
+            until("OnCheckReady")
+            expect("SSTP original script", send("OnCheckWake"), (b"SSTP/1.4 200 OK", WAKE.encode()))
+            until("OnCheckWoken")
+            expect("SSTP notification", send("OnCheckStop", "Option: notify\r\n"), (b"SSTP/1.4 204 No Content", None))
+            expect("graceful exit", proc.wait(timeout=TIMEOUT), 0)
+        except BaseException:
+            stop_session(proc)
+            raise
+    events = read_events(master)
+    check(events, "OnInitialize", "NOTIFY")
+    check(events, "OnCheckWake", Sender="loop-test", Reference0="wake雪", SecurityLevel="external")
+    check(events, "OnTranslate", source="OnCheckWake", Reference0=WAKE, Reference3="wake雪",
+          SenderType="external,sstp", SecurityLevel="external")
+    check(events, "OnCheckWoken", Reference0="external", SecurityLevel="external")
+    check(events, "OnCheckStop", "NOTIFY", Reference0="wake雪")
+    check(events, "OnCloseAll", Reference0="user")
+    check(events, "OnCheckFarewell", "NOTIFY", Reference0="bye")
+    check(events, "OnDestroy", "NOTIFY")
+    return events
+
+
+def install(root, replies):
+    """Install one local Ghost in a fresh YASSP_HOME. Return its log directory."""
+    from fetch_examples import example
+
+    package = root / "ghost/loop"
+    master = package / "ghost/master"
+    master.mkdir(parents=True)
+    peer = master / "loop-engine"
+    shutil.copyfile(__file__, peer)
+    peer.chmod(0o700)
+    (master / "replies.json").write_text(json.dumps(replies), encoding="utf-8")
+    (master / "descript.txt").write_text(
+        "charset,UTF-8\ntype,ghost\nname,Loop\nsakura.name,Kitsune\nsakura.seriko.defaultsurface,0\n"
+        "kero.seriko.defaultsurface,-1\nshiori,loop-engine\nshiori.transport,shiori-exe\n", encoding="utf-8")
+    shutil.copytree(example("kitsune") / "shell", package / "shell")
+    shutil.copytree(example("watersurface"), root / "balloon/watersurface")
+    return master
+
+
+def read_events(master):
+    """Read committed requests while the peer may still be appending a line."""
+    try:
+        with (master / "events.jsonl").open("rb") as log:
+            return [json.loads(line) for line in log if line.endswith(b"\n")]
+    except FileNotFoundError:
+        return []
+
+
+def answer(replies, event):
+    # A script, a response header map, or a branch on a numbered reference.
+    # A list supplies successive answers for the matching branch only.
+    value = replies.get(event["ID"])
+    if isinstance(value, dict) and len(value) == 1:
+        key = next(iter(value))
+        if key.startswith("Reference"):
+            value = value[key].get(event.get(key))
+    if isinstance(value, list):
+        value = value.pop(0) if value else None
+    if not value:
+        return b"SHIORI/3.0 204 No Content\r\n\r\n"
+    headers = {"Value": value} if isinstance(value, str) else value
+    fields = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    return f"SHIORI/3.0 200 OK\r\nCharset: UTF-8\r\n{fields}\r\n".encode()
+
+
+def engine():
+    # Only the copied executable and its data are needed in the child.
+    replies = json.loads(Path("replies.json").read_text(encoding="utf-8"))
+    source, out = sys.stdin.buffer, sys.stdout.buffer
+    with Path("events.jsonl").open("a", encoding="utf-8") as log:
+        while True:
+            verb, size = source.readline().rstrip(b"\r\n").split(b":")
+            body = source.read(int(size))
+            if verb == b"request":
+                if not body.endswith(b"\r\n\r\n"):
+                    raise ValueError(body)
+                line, *headers = body[:-4].decode().split("\r\n")
+                method, protocol = line.split()
+                if protocol != "SHIORI/3.0":
+                    raise ValueError(line)
+                event = {"Method": method}
+                for header in headers:
+                    key, value = header.split(":", 1)
+                    event[key] = value.removeprefix(" ")
+                reply = answer(replies, event)
+            elif verb in (b"load", b"unload"):
+                event = {"ID": verb.decode()}
+                reply = b"1\r\n\r\n"
+            else:
+                raise ValueError(verb)
+            print(json.dumps(event | {"observed": time.monotonic()}), file=log, flush=True)
+            out.write(verb + b":" + str(len(reply)).encode() + b"\r\n" + reply)
+            out.flush()
+            if verb == b"unload":
+                return
+
+
+if __name__ == "__main__":
+    if Path(__file__).name == "loop-engine":
+        engine()
+    else:
+        binary = Path(sys.argv[1]).resolve(strict=True)
+        for case in (playback, guarded, peers):
+            with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
+                case(binary, Path(directory) / "data")
+            print(f"Headless {case.__name__} passed")

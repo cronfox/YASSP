@@ -40,6 +40,33 @@ pub const Pattern = struct {
     wait_max_ms: u32 = 0,
     scale: ?Scale = null,
 };
+pub const Collision = struct {
+    id: u32,
+    name: Bytes,
+    order: Order = .none,
+    shape: Shape,
+
+    pub const Order = enum { none, ascend, descend };
+    pub const Point = struct { x: i32, y: i32 };
+    pub const Mask = struct {
+        file: Bytes,
+        rgb: [3]u8,
+        inverted: bool,
+        bitmap: ?Bitmap = null,
+    };
+    pub const Shape = union(enum) {
+        rect: Clip,
+        ellipse: Clip,
+        circle: struct { center: Point, radius: i32 },
+        polygon: []const Point,
+        region: *Mask,
+    };
+};
+pub const CollisionOption = struct {
+    scope: u32,
+    id: u32,
+    kind: enum { nodrag, nocontextmenu },
+};
 pub const Animation = struct {
     id: u32,
     interval: Bytes,
@@ -47,6 +74,7 @@ pub const Animation = struct {
     background: bool = false,
     ascend: ?bool = null,
     patterns: []const Pattern = &.{},
+    collisions: []const Collision = &.{},
 };
 pub const BalloonOffset = struct {
     pub const Direction = enum { any, left, right, center, bottom };
@@ -64,11 +92,16 @@ pub const Surface = struct {
     elements: []const Element = &.{},
     animations: []const Animation = &.{},
     balloon_offsets: []const BalloonOffset = &.{},
+    collisions: []const Collision = &.{},
     ascend: bool = false,
 };
 pub const Shell = struct {
     surfaces: std.AutoHashMapUnmanaged(u32, Surface) = .empty,
     names: std.StringHashMapUnmanaged(u32) = .empty,
+    collision_options: std.array_hash_map.Auto(CollisionOption, Bytes) = .empty,
+    aliases: []const Alias = &.{},
+
+    pub const Alias = struct { scope: u32, name: Bytes, candidates: Bytes };
 };
 pub const Frame = struct { animation: u32, pattern: u32 };
 pub const Selection = struct {

@@ -90,6 +90,21 @@ def events(exe, package, name, label, env, cases):
     print(f"{name} ({label}): {', '.join(row[0] for row in cases)} passed; host exited cleanly", flush=True)
 
 
+def nested_raises(exe, package, name, env):
+    # The second ID combines state set at boot with Reference2 after an empty slot.
+    # A host that just parses the scripts, or drops a reply, never reaches \-.
+    cmd = [exe, "--ghost", package, "--headless", "--sstp-listen", "none", "--trace"]
+    with tempfile.TemporaryDirectory(prefix="yassp-home-") as home:
+        result = subprocess.run(cmd, env=dict(os.environ if env is None else env, YASSP_HOME=home),
+                                stderr=subprocess.PIPE, timeout=60)
+    expected = [b"SHIORI GET OnBoot", b"SHIORI GET OnLoopStage", b"SHIORI GET OnLoopPing42"]
+    seen = [line for line in result.stderr.splitlines() if line in expected]
+    if result.returncode or seen != expected:
+        raise AssertionError(f"{name} nested raises: exit={result.returncode}, events={seen!r}, "
+                             f"stderr={result.stderr[-2048:]!r}")
+    print(f"{name}: nested raises and script termination passed", flush=True)
+
+
 def minato_template(exe, data):
     # Independent of our dictionary and Kitsune. Do not install the NAR or
     # use its paths as destinations outside the fresh temporary package.
@@ -125,6 +140,8 @@ def exercise(exe, name, cache, native, with_dll):
         # A successful native run must not be the Windows DLL running in Wine.
         env = dict(os.environ, PATH=str(package / "no-wine")) if native else None
         events(exe, package, name, library, env, cases)
+        if name in ("yaya", "minato"):
+            nested_raises(exe, package, name, env)
         if with_dll:
             master = package / "ghost/master"
             dll, _ = install_dll(name, master, cache)

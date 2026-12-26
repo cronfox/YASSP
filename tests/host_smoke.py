@@ -54,9 +54,9 @@ def stop_session(proc):
 
 
 @contextmanager
-def process(*args):
+def process(*args, env=None):
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          start_new_session=True) as proc:
+                          start_new_session=True, env=env) as proc:
         try:
             yield proc
         except BaseException:
@@ -194,7 +194,8 @@ def main():
         alice = ghost(root, "Alice", fixture)
         bob = ghost(root, "Bob", fixture)
         commands(exe, fixture, alice, bob, root)
-        with process(exe, "run", "--port", "0", "--limit", "2", alice, bob) as proc:
+        with process(exe, "--headless", "--sstp-listen", "0", "--limit", "2", "--ghost", alice, bob,
+                     env=dict(os.environ, YASSP_HOME=str(root / "profile"))) as proc:
             port = listener_port(proc)
             http(exe, port, root)
             isolation(port)

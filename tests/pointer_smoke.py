@@ -154,7 +154,8 @@ def linux(exe, root, driver):
     os.environ.pop("WAYLAND_SOCKET", None)
     os.environ.pop("DISPLAY" if driver == "wayland" else "WAYLAND_DISPLAY", None)
     # The underlay must report the focus-activating click itself, not the next one.
-    os.environ.update(SDL_VIDEO_DRIVER=driver, SDL_RENDER_DRIVER="software", SDL_MOUSE_FOCUS_CLICKTHROUGH="1")
+    os.environ.update(GDK_BACKEND=driver, SDL_VIDEO_DRIVER=driver, SDL_RENDER_DRIVER="software",
+                      SDL_MOUSE_FOCUS_CLICKTHROUGH="1")
     if driver == "wayland":
         from wayland_pointer import pointer
         device = pointer()

@@ -1,0 +1,352 @@
+//! Per-Ghost shell lifetime and the handoff from playback to the UI. Expensive
+//! image decoding belongs to Scene on the render thread, never to a timer tick.
+const std = @import("std");
+const t = @import("live_types.zig");
+const relay = @import("relay.zig");
+const Menu = @import("menu.zig");
+const Player = @import("player.zig").Player;
+const Wardrobe = @import("wardrobe.zig").Wardrobe;
+const Motion = @import("motion.zig").Motion;
+const Prompt = @import("prompt.zig").Prompt;
+const Ghost = @import("ghost.zig").Ghost;
+const sm = @import("surface/model.zig");
+const surface = @import("surface.zig");
+const charset = @import("charset.zig");
+const library = @import("library.zig");
+const Arena = std.heap.ArenaAllocator;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Bytes = t.Bytes;
+
+const Outfit = struct {
+    pool: Arena,
+    definitions: sm.Shell,
+    wardrobe: Wardrobe,
+    motion: Motion = .{},
+    poses: std.AutoHashMapUnmanaged(u32, i32) = .empty,
+    dimensions: std.AutoHashMapUnmanaged(u64, t.Point) = .empty,
+
+    fn load(io: Io, gpa: Allocator, shell: t.Pack) !Outfit {
+        var pool = Arena.init(gpa);
+        errdefer pool.deinit();
+        const a = pool.allocator();
+        const defs = try surface.readDefinitions(io, a, shell.path);
+        const dir = try Io.Dir.openDirAbsolute(io, shell.path, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        const data = library.descriptor(io, a, dir) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        // Finish all allocations before moving the arena: its head can change
+        // while decoding the descriptor or parsing a large bind menu.
+        const wardrobe = try Wardrobe.init(a, try charset.text(a, data));
+        return .{ .pool = pool, .definitions = defs, .wardrobe = wardrobe };
+    }
+
+    fn deinit(self: *Outfit, gpa: Allocator) void {
+        self.motion.deinit(gpa);
+        self.pool.deinit();
+    }
+};
+
+test "an outfit owns large converted descriptors through the last wardrobe allocation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const comment: [8192]u8 = @splat(0xb1);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "descript.txt",
+        .data = "charset,Shift_JIS\n//" ++ &comment ++ "\nsakura.bindgroup0.name,hat,\x95\x5c\n",
+    });
+    var outfit = try Outfit.load(io, gpa, .{ .name = "Test", .path = path });
+    defer outfit.deinit(gpa);
+    var scratch = Arena.init(gpa);
+    defer scratch.deinit();
+    const entries = try outfit.wardrobe.entries(scratch.allocator(), 0);
+    try std.testing.expectEqual(1, entries.len);
+    try std.testing.expect(std.mem.find(u8, entries[0].name, "表") != null);
+}
+
+test "disabling Ghost menus shows hidden shells and clothes without clearing Ghost policy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup0.name,hat,Red\n" });
+    var scratch = Arena.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const shell: t.Pack = .{ .name = "Day", .path = path };
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = undefined,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = shell, .shells = &.{shell}, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var props: @import("runtime_properties.zig").Properties = .{};
+    defer props.deinit(gpa);
+    const vars = try props.variables(io, a, stage.info, .{}, "", .{ 0, -1 });
+    for ([_]Bytes{ "currentghost.shelllist(Day).menu", "currentghost.sakura.bind.menu" }) |key| {
+        _ = try props.command(gpa, a, .{ .kind = .set_property, .args = &.{ "set", "property", key, "hidden" } }, vars, undefined);
+    }
+    for ([_]bool{ false, true }) |enabled| {
+        stage.ghost_menu = enabled;
+        try stage.publish(&props, .{}, 0, &.{});
+        var popup = bridge.take() orelse return error.MissingPopup;
+        defer popup.memory.deinit();
+        const count: usize = if (enabled) 0 else 1;
+        try std.testing.expectEqual(count, popup.shells.len);
+        try std.testing.expectEqual(count, popup.dress.len);
+    }
+}
+
+fn copyPack(a: Allocator, pack: t.Pack) !t.Pack {
+    var result: t.Pack = undefined;
+    inline for (comptime std.meta.fieldNames(t.Pack)) |key| {
+        @field(result, key) = try a.dupe(u8, @field(pack, key));
+    }
+    return result;
+}
+
+fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
+    const out = try a.alloc(t.Pack, items.len);
+    for (items, out) |pack, *item| item.* = try copyPack(a, pack);
+    return out;
+}
+
+pub const Stage = struct {
+    bridge: *relay.Bridge,
+    g: *const Ghost,
+    info: t.Identity,
+    catalog: Arena,
+    outfit: Outfit,
+    player: Player,
+    prompt: Prompt = .{},
+    ghost_menu: bool,
+    shell_scale: u32 = 100,
+    balloon_scale: u32 = 100,
+    topmost: bool = false,
+    dirty: bool = true,
+    reset: bool = false,
+    generation: u64 = 1,
+    revision: u64 = 0,
+    shell_revision: u64 = 0,
+    lengths: [16]usize = @splat(0),
+    waiting: ?struct { scope: u32, id: u32 } = null,
+
+    pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
+        const info = bridge.config.identity;
+        return .{
+            .bridge = bridge,
+            .g = g,
+            .ghost_menu = bridge.config.settings.ghost_menu,
+            .info = info,
+            .catalog = .init(bridge.gpa),
+            .outfit = try Outfit.load(bridge.io, bridge.gpa, info.shell),
+            .player = Player.init(bridge.gpa, g.default_surface, g.partner_surface),
+        };
+    }
+
+    pub fn deinit(self: *Stage) void {
+        self.prompt.deinit(self.bridge.gpa);
+        self.player.deinit();
+        self.outfit.deinit(self.bridge.gpa);
+        self.catalog.deinit();
+    }
+
+    pub fn refresh(self: *Stage) !void {
+        var next = Arena.init(self.bridge.gpa);
+        errdefer next.deinit();
+        const a = next.allocator();
+        const io = self.bridge.io;
+        const base = self.bridge.config.base;
+        var info = self.info;
+        info.installed = try library.list(io, a, base, .ghost);
+        info.balloons = try library.list(io, a, base, .balloon);
+        info.shells = try library.list(io, a, self.g.root, .shell);
+        info.shell = library.match(info.shells, info.shell.path) orelse try copyPack(a, info.shell);
+        info.balloon = library.match(info.balloons, info.balloon.path) orelse try copyPack(a, info.balloon);
+        self.catalog.deinit();
+        self.catalog = next;
+        self.info = info;
+        self.dirty = true;
+    }
+
+    pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
+        const fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack);
+        self.outfit.deinit(self.bridge.gpa);
+        self.outfit = fresh;
+        self.info.shell = pack;
+        self.shell_revision +%= 1;
+        self.waiting = null;
+        try self.activate(a, now);
+    }
+
+    pub fn activate(self: *Stage, a: Allocator, now: u64) !void {
+        for (try self.player.actors(a)) |actor| try self.pose(a, actor.scope, actor.surface, now);
+    }
+
+    pub fn pose(self: *Stage, a: Allocator, scope: u32, id: i32, now: u64) !void {
+        const def = if (id >= 0) self.outfit.definitions.surfaces.getPtr(@intCast(id)) else null;
+        try self.outfit.motion.setSurface(self.bridge.gpa, scope, def, now);
+        try self.outfit.poses.put(self.outfit.pool.allocator(), scope, id);
+        try self.applyBinds(a, scope, now);
+    }
+
+    pub fn applyBinds(self: *Stage, a: Allocator, scope: u32, now: u64) !void {
+        var actor: t.Actor = .{ .scope = scope };
+        try self.outfit.wardrobe.apply(a, &actor);
+        self.outfit.motion.setBinds(scope, actor.binds, now);
+        self.dirty = true;
+    }
+
+    /// Surface-change events need the true unscaled dimensions even in an
+    /// unattended session. Measure once per new logical pose, never per glyph.
+    pub fn dimensions(self: *Stage, scope: u32, id: i32) !t.Point {
+        if (id < 0) return .{};
+        const key = (@as(u64, scope) << 32) | @as(u32, @intCast(id));
+        if (self.outfit.dimensions.get(key)) |point| return point;
+        var scratch = Arena.init(self.bridge.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var actor: t.Actor = .{ .scope = scope };
+        try self.outfit.wardrobe.apply(a, &actor);
+        const view = surface.renderWithOptions(self.bridge.io, a, self.info.shell.path, @intCast(id), .{
+            .scope = scope,
+            .defaults = false,
+            .binds = actor.binds,
+            .unbinds = actor.unbinds,
+            .frames = try self.outfit.motion.frames(a, scope),
+        }, .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black }) catch |err| switch (err) {
+            error.SurfaceNotFound, error.FileNotFound => return .{},
+            else => return err,
+        };
+        const point: t.Point = .{ .x = @intCast(view.bitmap.width), .y = @intCast(view.bitmap.height) };
+        if (self.outfit.dimensions.count() >= 512) self.outfit.dimensions.clearRetainingCapacity();
+        try self.outfit.dimensions.put(self.outfit.pool.allocator(), key, point);
+        return point;
+    }
+
+    pub fn animation(self: *Stage, c: t.Control, now: u64) !void {
+        if (c.args.len == 0) return;
+        const motion = &self.outfit.motion;
+        if (std.mem.eql(u8, c.args[0], "anim")) {
+            if (std.mem.eql(u8, c.args[1], "resume")) try motion.trigger(self.bridge.gpa, c.scope, c.value, now) else motion.stop(c.scope, c.value);
+        } else {
+            const only_wait = std.mem.eql(u8, c.args[0], "animation");
+            if (!only_wait) try motion.trigger(self.bridge.gpa, c.scope, c.value, now);
+            if (only_wait or (c.args.len >= 2 and std.mem.eql(u8, c.args[1], "wait"))) self.waiting = .{ .scope = c.scope, .id = c.number };
+        }
+        self.dirty = true;
+    }
+
+    pub fn ready(self: *Stage, now: u64) bool {
+        if (self.waiting) |wait| {
+            var buf: [10]u8 = undefined;
+            const id = std.fmt.bufPrint(&buf, "{d}", .{wait.id}) catch unreachable;
+            if (self.outfit.motion.running(wait.scope, id)) return false;
+            self.waiting = null;
+            self.player.due = @max(self.player.due, now);
+        }
+        return true;
+    }
+
+    pub fn start(self: *Stage, script: Bytes, external: bool, now: u64) !void {
+        try self.player.start(script, external, now);
+        self.generation +%= 1;
+        self.waiting = null;
+        self.lengths = @splat(0);
+    }
+
+    pub fn clear(self: *Stage) void {
+        self.player.clear();
+        self.dirty = true;
+        self.generation +%= 1;
+        self.waiting = null;
+        self.lengths = @splat(0);
+    }
+
+    pub fn updateSpeech(self: *Stage, a: Allocator, now: u64, finished: bool) !void {
+        if (self.player.revision == self.revision and !finished) return;
+        self.revision = self.player.revision;
+        self.dirty = true;
+        for (try self.player.actors(a), 0..) |actor, i| {
+            const prior_len = self.lengths[i];
+            self.lengths[i] = actor.text.len;
+            if (actor.text.len > prior_len) {
+                const count = std.unicode.utf8CountCodepoints(actor.text[prior_len..]) catch 1;
+                self.outfit.motion.talk(actor.scope, count, now);
+            }
+            if (finished) self.outfit.motion.endTalk(actor.scope, now);
+        }
+        if (finished) self.outfit.motion.yenE(now);
+    }
+
+    pub fn publish(self: *Stage, properties: *const @import("runtime_properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
+        if (self.bridge.config.headless or (!self.dirty and popup == null)) return;
+        var data = relay.Snapshot{
+            .memory = .init(self.bridge.gpa),
+            .shell = self.info.shell,
+            .balloon = self.info.balloon,
+            .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.shell_scale, .balloon_scale = self.balloon_scale },
+            .generation = self.generation,
+            .input = self.prompt.active(),
+            .topmost = self.topmost,
+            .reset = self.reset,
+        };
+        errdefer data.memory.deinit();
+        const a = data.memory.allocator();
+        // A package refresh may retire a catalog while a frame or submenu
+        // is still on screen. Only popup frames need the full catalog.
+        data.shell = try copyPack(a, self.info.shell);
+        data.balloon = try copyPack(a, self.info.balloon);
+        data.scene.shell = data.shell.path;
+        data.scene.balloon = data.balloon.path;
+        const actors = try self.player.actors(a);
+        if (data.input) {
+            try self.prompt.appendEditor(a, &actors[0]);
+        }
+        for (actors) |*actor| {
+            try self.outfit.wardrobe.apply(a, actor);
+            actor.frames = try self.outfit.motion.frames(a, actor.scope);
+        }
+        data.scene.actors = actors;
+        if (popup) |point| {
+            data.popup = .{ .point = point, .scope = scope };
+            var shells: std.ArrayList(t.Pack) = .empty;
+            for (self.info.shells) |pack| {
+                if (self.ghost_menu and !properties.shellVisible(pack)) continue;
+                try shells.append(a, try copyPack(a, pack));
+            }
+            data.ghosts = try copyList(a, self.info.installed);
+            data.balloons = try copyList(a, self.info.balloons);
+            data.shells = shells.items;
+            var dress: std.ArrayList(Menu.Dress) = .empty;
+            for (try self.outfit.wardrobe.entries(a, scope)) |item| {
+                if (self.ghost_menu and !properties.dressVisible(scope, item.id)) continue;
+                try dress.append(a, .{ .id = item.id, .name = try a.dupe(u8, item.name), .enabled = item.enabled });
+            }
+            data.dress = dress.items;
+            const theme = try a.alloc(t.Resource, resources.len);
+            for (resources, theme) |item, *dest| dest.* = .{ .id = try a.dupe(u8, item.id), .value = try a.dupe(u8, item.value) };
+            data.resources = theme;
+        }
+        try data.freeze(actors);
+        self.bridge.publish(data);
+        self.dirty = false;
+        self.reset = false;
+    }
+};

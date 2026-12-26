@@ -6,6 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const windows = std.os.windows;
+const EnvOverride = if (builtin.os.tag == .linux) @import("shiori_transport").process.EnvOverride else void;
 
 pub const max_payload: usize = 16 * 1024 * 1024;
 
@@ -17,6 +18,16 @@ pub const Kind = enum(u8) {
     shutdown = 5,
     render = 6,
     script = 7,
+    configure = 8,
+    poll = 9,
+    signal = 10,
+    request_untranslated = 11,
+    script_untranslated = 12,
+    value_notify = 13,
+
+    fn requestsShiori(kind: Kind) bool {
+        return kind == .request or kind == .request_untranslated;
+    }
 };
 
 pub const Frame = struct {
@@ -84,17 +95,23 @@ pub const Client = struct {
     const unload_seconds = 3;
 
     pub fn spawn(io: Io, allocator: Allocator, argv: []const Bytes) !Client {
-        return start(io, allocator, argv, false);
+        return start(io, allocator, argv, false, null);
+    }
+
+    /// Start a Linux wrapper with one child-local environment assignment.
+    pub fn spawnWithEnv(io: Io, allocator: Allocator, argv: []const Bytes, key: Bytes, value: Bytes) !Client {
+        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+        return start(io, allocator, argv, false, .{ .key = key, .value = value });
     }
 
     /// Start an isolated process tree with ordered, pipelined Ghost calls.
     pub fn spawnGhost(io: Io, allocator: Allocator, argv: []const Bytes) !Client {
-        return start(io, allocator, argv, true);
+        return start(io, allocator, argv, true, null);
     }
 
-    fn start(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool) !Client {
+    fn start(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool, env_override: ?EnvOverride) !Client {
         var client: Client = .{
-            .child = try startChild(io, allocator, argv, ghost),
+            .child = try startChild(io, allocator, argv, ghost, env_override),
             .allocator = allocator,
             .ready = "",
             .ghost = ghost,
@@ -123,6 +140,7 @@ pub const Client = struct {
     pub fn call(self: *Client, io: Io, arena: Allocator, kind: Kind, input: Bytes) !Frame {
         switch (kind) {
             .request, .render, .script => {},
+            .configure, .poll, .signal, .request_untranslated, .script_untranslated, .value_notify => if (!self.ghost) return error.InvalidFrame,
             else => return error.InvalidFrame,
         }
         if (input.len > max_payload) return error.FrameTooLarge;
@@ -144,7 +162,10 @@ pub const Client = struct {
     // A Ghost has four worker slots, but only one SHIORI thread; leave
     // room for local work instead of queueing more calls to the same DLL.
     fn reserve(self: *Client, io: Io, kind: Kind) !u64 {
-        self.mutex.lockUncancelable(io);
+        if (kind == .shutdown or kind == .ready)
+            self.mutex.lockUncancelable(io)
+        else
+            try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         if (kind == .shutdown) {
             if (self.closing) return error.ChildDisconnected;
@@ -154,15 +175,16 @@ pub const Client = struct {
         } else {
             const capacity: usize = if (self.ghost) 4 else 1;
             while (!self.closing and !self.aborted and
-                (self.writing or self.pending == capacity or (kind == .request and self.shiori_pending)))
+                (self.writing or self.pending == capacity or (kind.requestsShiori() and self.shiori_pending)))
                 try self.changed.wait(io, &self.mutex);
+            if (kind != .ready) try io.checkCancel();
             if (self.closing) return error.ChildDisconnected;
         }
         if (self.aborted) return error.ChildDisconnected;
         const ticket = self.next_reply +% self.pending;
         self.pending += 1;
         self.writing = true;
-        if (kind == .request) self.shiori_pending = true;
+        if (kind.requestsShiori()) self.shiori_pending = true;
         return ticket;
     }
 
@@ -190,7 +212,7 @@ pub const Client = struct {
         defer self.mutex.unlock(io);
         self.pending -= 1;
         self.next_reply +%= 1;
-        if (kind == .request) self.shiori_pending = false;
+        if (kind.requestsShiori()) self.shiori_pending = false;
         // Only the last operation can release handles or the process ID.
         if (self.pending == 0 and (self.aborted or kind == .shutdown)) self.reap(io);
         self.changed.broadcast(io);
@@ -201,6 +223,13 @@ pub const Client = struct {
     fn transact(self: *Client, io: Io, arena: Allocator, outgoing: ?Frame, limit: Io.Duration) !?Frame {
         const kind: Kind = if (outgoing) |frame| frame.kind else .ready;
         const ticket = try self.reserve(io, kind);
+        // Only admitted Ghost calls own a position on the shared wire. A
+        // listener can cancel a queued call, but not abandon half a frame.
+        // The exchange task and its timeout remain independently cancelable.
+        const old = if (self.ghost and kind != .ready and kind != .shutdown) io.swapCancelProtection(.blocked) else null;
+        defer if (old) |state| {
+            _ = io.swapCancelProtection(state);
+        };
         defer self.retire(io, kind);
         var done: Io.Event = .unset;
         var work = io.concurrent(exchange, .{ self, io, arena, outgoing, ticket, &done }) catch |err| {
@@ -351,12 +380,13 @@ pub fn protectPipes() !void {
     }
 }
 
-fn startChild(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool) !std.process.Child {
+fn startChild(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool, env_override: ?EnvOverride) !std.process.Child {
     if (builtin.os.tag == .linux) {
         // Self and sibling executable paths are exact. A bare launcher such
         // as wine is resolved in PATH, without a shell or argument parsing.
         return @import("shiori_transport").process.spawn(allocator, argv, .{
             .search_path = !ghost and argv.len > 0 and std.mem.findScalar(u8, argv[0], '/') == null,
+            .env_override = env_override,
             .new_process_group = ghost,
             .inherit_stderr = ghost,
         });
@@ -491,6 +521,54 @@ test "bare launcher name searches PATH and the new process retains the parent en
     try testing.expectEqualStrings("path", client.ready);
 }
 
+test "wrapper environment replaces one inherited key without duplicates or parent changes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const path = std.mem.span(std.c.getenv("PATH") orelse return error.SkipZigTest);
+    const home = std.mem.span(std.c.getenv("HOME") orelse return error.SkipZigTest);
+    const original = try testing.allocator.dupe(u8, home);
+    defer testing.allocator.free(original);
+    var client = try Client.spawnWithEnv(testing.io, testing.allocator, &.{
+        "sh",  "-c",
+        \\test "$PATH" = "$1" || exit 1
+        \\test "$(grep -zc '^HOME=' /proc/$$/environ)" = 1 || exit 2
+        \\printf 'YSP1\001\004\000\000\000%s' "$HOME"
+        \\IFS= read -r stop
+        ,
+        "ipc", path,
+    }, "HOME", "a =b");
+    defer client.close(testing.io);
+    try testing.expectEqualStrings("a =b", client.ready);
+    try testing.expectEqualStrings(original, std.mem.span(std.c.getenv("HOME").?));
+}
+
+test "wrapper environment adds an empty value without hiding longer keys" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const path = std.mem.span(std.c.getenv("PATH") orelse return error.SkipZigTest);
+    var client = try Client.spawnWithEnv(testing.io, testing.allocator, &.{
+        "/bin/sh", "-c",
+        \\test "$PATH" = "$1" || exit 1
+        \\test "${PAT-unset}" = "" || exit 2
+        \\printf 'YSP1\001\003\000\000\000set'
+        \\IFS= read -r stop
+        ,
+        "ipc",     path,
+    }, "PAT", "");
+    defer client.close(testing.io);
+    try testing.expectEqualStrings("set", client.ready);
+}
+
+test "wrapper environment rejects malformed assignments before executing the launcher" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]struct { Bytes, Bytes }{
+        .{ "", "value" },
+        .{ "NAME=OTHER", "value" },
+        .{ "NAME\x00OTHER", "value" },
+        .{ "NAME", "v\x00alue" },
+    }) |pair| {
+        try testing.expectError(error.InvalidArgument, Client.spawnWithEnv(testing.io, testing.allocator, &.{ "/bin/sh", "-c", "exit 1" }, pair[0], pair[1]));
+    }
+}
+
 test "client preserves ready and per-request failure, then sends shutdown before reaping" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
@@ -548,6 +626,31 @@ test "closed request pipe, EOF and truncated responses each disconnect only that
         try testing.expectError(error.ChildDisconnected, client.call(io, testing.allocator, .request, "event\n"));
         try testing.expectError(error.ChildDisconnected, client.call(io, testing.allocator, .request, "next\n"));
     }
+}
+
+test "listener cancellation drops queued Ghost work but admitted frames keep their deadline" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var client = try Client.spawnGhost(io, testing.allocator, &.{
+        "/bin/sh", "-c",
+        \\printf 'YSP1\001\000\000\000\000'
+        \\IFS= read -r request || exit 1
+        \\exec /bin/sleep 5
+    });
+    defer client.close(io);
+    const frame: Frame = .{ .kind = .request, .payload = "stall\n" };
+    var first = try io.concurrent(Client.transact, .{ &client, io, testing.allocator, frame, .fromMilliseconds(250) });
+    defer _ = first.cancel(io) catch {};
+    {
+        client.mutex.lockUncancelable(io);
+        defer client.mutex.unlock(io);
+        while (!client.aborted and (!client.shiori_pending or client.writing))
+            try client.changed.wait(io, &client.mutex);
+    }
+    var queued = try io.concurrent(Client.call, .{ &client, io, testing.allocator, .request, "queued\n" });
+    try testing.expectError(error.Canceled, queued.cancel(io));
+    try testing.expectError(error.Timeout, first.cancel(io));
+    try testing.expectError(error.ChildDisconnected, client.call(io, testing.allocator, .request, "after timeout"));
 }
 
 test "deadline interrupts a blocked pipe write even if the child ignores SIGTERM" {

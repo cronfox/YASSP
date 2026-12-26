@@ -1,5 +1,6 @@
 //! Declared Balloon state only. All text is literal UTF-8, never SakuraScript.
 const std = @import("std");
+const t = @import("../live_types.zig");
 pub const Bytes = []const u8;
 
 pub const Fields = struct {
@@ -102,12 +103,16 @@ pub const Options = struct {
     scope: u32 = 0,
     input: bool = false,
     text: Bytes = "",
+    /// Ordered half-open byte ranges. With spans, labels supply link metadata
+    /// only; without spans, labels follow the body on separate lines.
+    spans: []const t.Span = &.{},
     labels: []const Label = &.{},
     selected: ?u32 = null,
     disabled: bool = false,
     placeholder: bool = false,
     marker: bool = false,
     wait: bool = false,
+    optional_wait: bool = false,
     online: ?u32 = null,
     sender: ?Bytes = null,
     number: ?Bytes = null,
@@ -123,6 +128,7 @@ pub const Run = struct {
     text: Bytes,
     bounds: Rect,
     label: ?u32 = null,
+    span: ?u32 = null,
 };
 pub const Page = struct {
     runs: []const Run = &.{},

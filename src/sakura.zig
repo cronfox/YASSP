@@ -10,6 +10,7 @@ pub const Token = struct {
     name: Bytes = "",
     args: []const Bytes = &.{},
     text: Bytes = "",
+    legacy_choice: bool = false,
 
     /// Options remain in args in source order. Repeated names are significant.
     pub fn options(self: *const Token) Options {
@@ -160,7 +161,7 @@ const Parser = struct {
                 if (self.pos > start + name.len) return self.extension(offset, self.source[start..self.pos]);
                 return error.MissingArguments;
             }
-            args = try self.arguments(.required, false);
+            args = try self.arguments(.required, false, null);
             if (args[0].len == 0) return error.MissingArguments;
         }
         return .{ .kind = .variable, .offset = offset, .raw = self.source[offset..self.pos], .name = name, .args = args };
@@ -181,6 +182,7 @@ const Parser = struct {
         const syntax = form(prefix);
         var name = prefix;
         var args: []const Bytes = &.{};
+        var legacy_choice = false;
         if (syntax == .short and self.pos < self.source.len and std.ascii.isDigit(self.source[self.pos])) {
             if (is(prefix, "w") and self.at('0')) return error.InvalidWait;
             args = try self.arena.dupe(Bytes, &.{self.source[self.pos..][0..1]});
@@ -209,7 +211,7 @@ const Parser = struct {
             }
             if (syntax == .unknown) return self.extension(offset, prefix);
             if (syntax != .bare and self.at('[') and !is(prefix, "w")) {
-                args = try self.arguments(syntax, name.len != prefix.len);
+                args = try self.arguments(syntax, name.len != prefix.len, &legacy_choice);
             } else if (syntax != .bare and syntax != .optional) {
                 return error.MissingArguments;
             }
@@ -220,6 +222,7 @@ const Parser = struct {
             .raw = self.source[offset..self.pos],
             .name = name,
             .args = args,
+            .legacy_choice = legacy_choice,
         };
     }
 
@@ -290,7 +293,7 @@ const Parser = struct {
         }
     }
 
-    fn arguments(self: *Parser, syntax: Form, numbered: bool) ![]const Bytes {
+    fn arguments(self: *Parser, syntax: Form, numbered: bool, legacy_choice: ?*bool) ![]const Bytes {
         self.pos += 1; // [
         const first = try self.field(false, null);
         if (self.at(']')) {
@@ -301,6 +304,7 @@ const Parser = struct {
             self.pos += 1;
             const title = try self.field(true, null);
             self.pos += 1;
+            legacy_choice.?.* = true;
             return self.arena.dupe(Bytes, &.{ first, title });
         }
         if (numbered) return error.InvalidChoice;

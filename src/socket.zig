@@ -12,6 +12,7 @@ const max_header = 1024 * 1024;
 const max_frame = 16 * 1024 * 1024;
 const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(5), .clock = .awake };
 const Deadline = Io.Clock.Timestamp;
+const Stop = std.atomic.Value(bool);
 
 /// Separate connections invoke handle concurrently. Shared state must be
 /// thread-safe; reply bytes must live through the per-message arena's lifetime.
@@ -23,31 +24,42 @@ pub const Handler = struct {
 /// Only an explicit call opens a listener. The allocator and handler must
 /// support concurrent clients; requests on one connection stay ordered.
 pub fn serve(io: Io, allocator: Allocator, port: u16, max_connections: ?usize, handler: Handler) !void {
-    if (max_connections == 0) return;
-    var listener = try Tcp.listen(io, port);
-    defer listener.close(io);
-    try serveOn(io, allocator, &listener, max_connections, handler);
+    return listenAndServe(io, allocator, port, max_connections, handler, null);
 }
 
-fn serveOn(io: Io, allocator: Allocator, listener: *Tcp, limit: ?usize, handler: Handler) !void {
-    var state: Server = .{ .io = io, .allocator = allocator, .handler = handler };
-    var clients: Io.Group = .init;
-    defer clients.cancel(io);
-    var remaining = limit;
-    while (remaining != 0) {
-        try state.slots.wait(io);
-        const stream = listener.accept(io) catch |err| switch (err) {
-            error.ConnectionAborted => {
-                state.slots.post(io);
-                continue;
-            },
-            else => return err,
+/// Stop only this listener. All clients, including outstanding callbacks, are
+/// joined before returning; callbacks should honor Io cancellation.
+pub fn serveUntil(io: Io, gpa: Allocator, port: u16, limit: ?usize, handler: Handler, stop: *const Stop) !void {
+    if (stop.load(.acquire)) return;
+    return listenAndServe(io, gpa, port, limit, handler, stop);
+}
+
+fn listenAndServe(io: Io, allocator: Allocator, port: u16, limit: ?usize, handler: Handler, stop: ?*const Stop) !void {
+    if (limit == 0) return;
+    var listener = try Tcp.listen(io, port);
+    defer listener.close(io);
+    try serveOn(io, allocator, &listener, limit, handler, stop);
+}
+
+fn serveOn(io: Io, allocator: Allocator, listener: *Tcp, limit: ?usize, handler: Handler, stop: ?*const Stop) !void {
+    var state: Server = .{ .io = io, .allocator = allocator, .handler = handler, .stop = stop };
+    const flag = stop orelse return state.run(listener, limit);
+
+    // One cancellation boundary covers accept, slot exhaustion and the final
+    // drain at the connection limit, without closing a descriptor under a task.
+    var task = try io.concurrent(Server.run, .{ &state, listener, limit });
+    errdefer task.cancel(io) catch {};
+    while (!flag.load(.acquire)) {
+        state.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(100) } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => return err,
         };
-        errdefer stream.close(io);
-        try clients.concurrent(io, Server.client, .{ &state, stream });
-        if (remaining) |*n| n.* -= 1;
+        return task.await(io);
     }
-    try clients.await(io);
+    task.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => return err,
+    };
 }
 
 const Server = struct {
@@ -55,13 +67,42 @@ const Server = struct {
     allocator: Allocator,
     handler: Handler,
     slots: Io.Semaphore = .{ .permits = 16 },
+    stop: ?*const Stop,
+    done: Io.Event = .unset,
+
+    fn stopping(s: *Server) bool {
+        return if (s.stop) |flag| flag.load(.acquire) else false;
+    }
+
+    fn run(s: *Server, listener: *Tcp, limit: ?usize) !void {
+        const io = s.io;
+        defer s.done.set(io);
+        var clients: Io.Group = .init;
+        defer clients.cancel(io);
+        var remaining = limit;
+        while (remaining != 0) {
+            if (s.stopping()) return;
+            try s.slots.wait(io);
+            const stream = listener.accept(io) catch |err| switch (err) {
+                error.ConnectionAborted => {
+                    s.slots.post(io);
+                    continue;
+                },
+                else => return err,
+            };
+            errdefer stream.close(io);
+            try clients.concurrent(io, client, .{ s, stream });
+            if (remaining) |*n| n.* -= 1;
+        }
+        try clients.await(io);
+    }
 
     fn client(s: *Server, stream: Tcp) Io.Cancelable!void {
         defer s.slots.post(s.io);
         defer stream.close(s.io);
         var reader: Reader = .{};
         defer reader.deinit(s.allocator);
-        while (true) {
+        while (!s.stopping()) {
             const frame = reader.next(s.io, stream, s.allocator, .request) catch |err| {
                 // A failed connection must not stop the listener.
                 const status: Bytes = switch (err) {
@@ -81,6 +122,7 @@ const Server = struct {
                 writeAll(s.io, stream, response) catch return;
                 return;
             };
+            if (s.stopping()) return;
             var arena = std.heap.ArenaAllocator.init(s.allocator);
             defer arena.deinit();
             const reply = s.respond(arena.allocator(), frame) catch |err| switch (err) {
@@ -622,13 +664,68 @@ const Fixture = struct {
     }
 };
 
+test "loopback: stop wakes idle accept and joins keep-alive clients even at the connection limit" {
+    const io = testing.io;
+    const Session = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        done: Io.Event = .unset,
+        fixture: Fixture = .{},
+
+        fn run(self: *@This(), listener: ?*Tcp, limit: ?usize) !void {
+            defer self.done.set(io);
+            const handler = self.fixture.handler();
+            if (listener) |tcp| return serveOn(io, testing.allocator, tcp, limit, handler, &self.stop);
+            try serveUntil(io, testing.allocator, 0, limit, handler, &self.stop);
+        }
+    };
+    for ([_]?usize{ null, 2, 1 }) |limit| {
+        // Only pre-bind when the client needs to know the ephemeral port.
+        var listener = if (limit != null) try Tcp.listen(io, 0) else null;
+        defer if (listener) |tcp| tcp.close(io);
+        var session: Session = .{};
+        var server = try io.concurrent(Session.run, .{ &session, if (listener) |*tcp| tcp else null, limit });
+        defer server.cancel(io) catch {};
+        const client = if (listener) |tcp| try Tcp.connect(io, try tcp.port()) else null;
+        defer if (client) |stream| stream.close(io);
+        if (client) |stream| {
+            try writeAll(io, stream, Fixture.persistent);
+            var reader: Reader = .{};
+            defer reader.deinit(testing.allocator);
+            const frame = try reader.next(io, stream, testing.allocator, .native_response);
+            try testing.expectEqualStrings(Fixture.counted, frame.bytes);
+        }
+        try testing.expectError(error.Timeout, session.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(30) } }));
+        session.stop.store(true, .release);
+        try session.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+        try server.await(io);
+        if (client) |stream| {
+            var byte: [1]u8 = undefined;
+            try testing.expectEqual(0, try stream.read(io, &byte, .fromNow(io, timeout)));
+        }
+    }
+}
+
+test "loopback: a stop flag does not delay normal completion at the connection limit" {
+    const io = testing.io;
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const stop: std.atomic.Value(bool) = .init(false);
+    var fixture: Fixture = .{};
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, fixture.handler(), &stop });
+    defer server.cancel(io) catch {};
+    const response = try exchange(io, testing.allocator, try listener.port(), Fixture.request);
+    defer testing.allocator.free(response);
+    try testing.expectEqualStrings(Fixture.response, response);
+    try server.await(io);
+}
+
 test "loopback: idle peer does not block other exchanges and native framing preserves legacy and counted UTF-8 bytes" {
     const io = testing.io;
     var listener = try Tcp.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 3, fixture.handler() });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 3, fixture.handler(), null });
     defer server.cancel(io) catch {};
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -656,7 +753,7 @@ test "HTTP: framing, security override, SSTP errors as HTTP 200, and HTTP-only p
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler() });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler(), null });
     defer server.cancel(io) catch {};
     const body = "NOTIFY SSTP/1.1\r\nCharset: UTF-8\r\nEvent: OnTest\r\nReference0: 伺か\r\nConnection: close\r\nSecurityLevel: local\r\nSecurityOrigin: http://localhost\r\nID: secret\r\n\r\n";
     const post = Fixture.post ++ "Origin: https://localhost.example\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n\r\n" ++ body;
@@ -689,7 +786,7 @@ test "loopback: native and HTTP preserve the router's direct-only SAORI refusal"
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler() });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler(), null });
     defer server.cancel(io) catch {};
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -756,7 +853,7 @@ test "loopback: an outstanding callback does not stall another client" {
     var listener = try Tcp.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, .{ .context = &gate, .handle = Gate.handle } });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, .{ .context = &gate, .handle = Gate.handle }, null });
     defer server.cancel(io) catch {};
     const first = try Tcp.connect(io, port);
     defer first.close(io);
@@ -784,7 +881,7 @@ test "loopback: a legal full-sized SEND can expand in a persistent response head
     const a = arena.allocator();
     var listener = try Tcp.listen(io, 0);
     defer listener.close(io);
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, .{ .context = &arena, .handle = Reply.handle } });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, .{ .context = &arena, .handle = Reply.handle }, null });
     defer server.cancel(io) catch {};
     const prefix = "SEND SSTP/1.4\r\nCharset: UTF-8\r\nSender: a\r\nConnection: keep-alive\r\nScript: ";
     const request = try a.alloc(u8, 1024 * 1024);
@@ -815,7 +912,7 @@ test "loopback: browsers can read local HTTP responses without granting local SS
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, allowed.len + denied.len, .{ .context = &arena, .handle = Web.handle } });
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, allowed.len + denied.len, .{ .context = &arena, .handle = Web.handle }, null });
     defer server.cancel(io) catch {};
     for (allowed ++ denied, 0..) |origin, i| {
         const body = "SEND SSTP/1.4\r\nSecurityLevel: local\r\nScript: hello\r\n\r\n";

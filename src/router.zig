@@ -18,6 +18,17 @@ pub const Target = struct {
     charset: Bytes = "UTF-8",
     context: *anyopaque,
     request: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
+    /// A live session handles its own SHIORI scripts, including ValueNotify.
+    live_request: ?*const fn (*anyopaque, Allocator, Bytes, notranslate: bool) anyerror!Bytes = null,
+    /// Only selected, validated external SSTP scripts (UTF-8). The notify
+    /// option restricts playback to the commands permitted in ValueNotify.
+    script: ?*const fn (*anyopaque, Allocator, Bytes, notranslate: bool, notify: bool) anyerror!void = null,
+};
+
+const Delivery = struct {
+    target: *const Target,
+    notranslate: bool = false,
+    notify: bool = false,
 };
 
 const Connection = enum { implicit, close, keep_alive };
@@ -157,6 +168,13 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
     const target = selected orelse return error.NoTarget;
     const sender = common.sender orelse common.user_agent orelse return error.BadRequest;
     if (sender.len == 0) return error.BadRequest;
+    var delivery: Delivery = .{ .target = &target };
+    // SSTP NOTIFY and SEND are equivalent. Only Option: notify requests
+    // SHIORI NOTIFY and limits playback of the caller's own script.
+    for (common.options) |opt| {
+        if (is(opt, "notranslate")) delivery.notranslate = true;
+        if ((payload == .sstp_send or payload == .sstp_notify) and is(opt, "notify")) delivery.notify = true;
+    }
     var event: Event = .{};
     var fallback: ?Bytes = null;
     switch (payload) {
@@ -164,14 +182,11 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
             fallback = chooseScript(target, p.scripts);
             if (p.event == null) {
                 if (p.scripts.len == 0) return error.BadRequest;
-                return scriptReply(arena, fallback orelse return error.NoTarget, false);
+                return scriptReply(arena, fallback orelse return error.NoTarget, delivery);
             }
             event.id = p.event.?;
             event.entries = p.entries;
             event.references = p.references;
-            for (common.options) |opt| {
-                if (is(opt, "notify")) event.notify = true;
-            }
         },
         .sstp_communicate => |p| {
             event.id = "OnCommunicate";
@@ -194,15 +209,18 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
         else => unreachable,
     }
     if (event.id.len == 0) return error.BadRequest;
-    const request = try event.build(arena, target.charset, common, sender);
-    const raw = target.request(target.context, arena, request) catch |err| switch (err) {
+    const request = try event.build(arena, delivery, common, sender);
+    const raw = (if (target.live_request) |live|
+        live(target.context, arena, request, delivery.notranslate)
+    else
+        target.request(target.context, arena, request)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidShioriResponse => return .{ .status = 500 },
         error.Timeout, error.TimedOut => return .{ .status = 408 },
         else => return .{ .status = 503 },
     };
-    const req: Request = .{ .method = if (event.notify) .notify else .get, .id = event.id };
-    return moduleReply(arena, raw, target.charset, req, fallback) catch |err| {
+    const req: Request = .{ .method = if (delivery.notify) .notify else .get, .id = event.id };
+    return moduleReply(arena, raw, delivery, req, fallback) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .status = 500 };
     };
@@ -253,20 +271,20 @@ fn chooseScript(target: Target, scripts: []const messages.Script) ?Bytes {
 
 const Event = struct {
     id: Bytes = "",
-    notify: bool = false,
     speaker: ?Bytes = null,
     text: ?Bytes = null,
     surface: ?Bytes = null,
     references: []const messages.Indexed = &.{},
     entries: []const Bytes = &.{},
 
-    fn build(self: Event, arena: Allocator, encoding: Bytes, common: messages.SstpCommon, sender: Bytes) !Bytes {
+    fn build(self: Event, arena: Allocator, delivery: Delivery, common: messages.SstpCommon, sender: Bytes) !Bytes {
+        const encoding = delivery.target.charset;
         var out: Buffer = .empty;
         // ID (Owned SSTP), SecurityLevel and SenderType are never accepted as
         // authority, even via DirectSSTP. Only well-defined data is relayed.
         try out.print(arena, "{s} SHIORI/3.0\r\nCharset: {s}\r\nSender: {s}\r\nSenderType: external,sstp{s}\r\n" ++
             "SecurityLevel: external\r\nSecurityOrigin: {s}\r\nID: {s}\r\n", .{
-            if (self.notify) "NOTIFY" else "GET",             encoding,                             sender,
+            if (delivery.notify) "NOTIFY" else "GET",         encoding,                             sender,
             if (self.speaker != null) ",communicate" else "", common.security_origin orelse "null", self.id,
         });
         if (self.speaker) |name| try out.print(arena, "Reference0: {s}\r\n", .{name});
@@ -291,10 +309,10 @@ const Event = struct {
     }
 };
 
-fn moduleReply(arena: Allocator, raw: Bytes, encoding: Bytes, req: Request, fallback: ?Bytes) !Reply {
+fn moduleReply(arena: Allocator, raw: Bytes, delivery: Delivery, req: Request, fallback: ?Bytes) !Reply {
     const wire = try protocol.parse(arena, raw);
     if (wire.protocol != .shiori or wire.status == null) return error.BadResponse;
-    const msg = try decoded(arena, wire, raw, encoding);
+    const msg = try decoded(arena, wire, raw, delivery.target.charset);
     const status = msg.status.?;
     // Treat a continuation as a script result only; never prompt or send a
     // second event on behalf of the caller.
@@ -310,19 +328,26 @@ fn moduleReply(arena: Allocator, raw: Bytes, encoding: Bytes, req: Request, fall
     }
     const value: Bytes = if (req.scriptHeader(msg, status)) |name| msg.get(name) orelse "" else "";
     var reply = if (value.len != 0)
-        try scriptReply(arena, value, true)
+        try scriptReply(arena, value, null)
     else
-        try scriptReply(arena, fallback orelse "", false);
+        try scriptReply(arena, fallback orelse "", delivery);
     reply.module_headers = msg.headers;
     return reply;
 }
 
-fn scriptReply(arena: Allocator, script: Bytes, from_module: bool) !Reply {
+fn scriptReply(arena: Allocator, script: Bytes, external: ?Delivery) !Reply {
     if (script.len == 0) return .{ .status = 204 };
     _ = sakura.parse(arena, script) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .status = if (from_module) 500 else 400 };
+        return .{ .status = if (external == null) 500 else 400 };
     };
+    // A SHIORI result already went through the session's request path.
+    if (external) |delivery| {
+        if (delivery.target.script) |play| {
+            play(delivery.target.context, arena, script, delivery.notranslate, delivery.notify) catch
+                return .{ .status = 503 };
+        }
+    }
     return .{ .status = 200, .script = script };
 }
 
@@ -377,6 +402,12 @@ fn fmo(arena: Allocator, targets: []const Target, local: bool) !Reply {
 const Capture = struct {
     input: ?Bytes = null,
     reply: anyerror!Bytes = "SHIORI/3.0 204 No Content\r\nCharset: UTF-8\r\n\r\n",
+    live_notranslate: ?bool = null,
+    played: ?Bytes = null,
+    plays: usize = 0,
+    script_notranslate: bool = false,
+    script_notify: bool = false,
+    script_error: ?anyerror = null,
 
     fn request(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
         const self: *Capture = @ptrCast(@alignCast(ctx));
@@ -386,6 +417,28 @@ const Capture = struct {
 
     fn target(self: *Capture, name: Bytes, sakura_name: Bytes) Target {
         return .{ .name = name, .sakura = sakura_name, .kero = "Teddy", .context = self, .request = request };
+    }
+
+    fn liveRequest(ctx: *anyopaque, arena: Allocator, raw: Bytes, notranslate: bool) !Bytes {
+        const self: *Capture = @ptrCast(@alignCast(ctx));
+        self.live_notranslate = notranslate;
+        return request(ctx, arena, raw);
+    }
+
+    fn play(ctx: *anyopaque, _: Allocator, script: Bytes, notranslate: bool, notify: bool) !void {
+        const self: *Capture = @ptrCast(@alignCast(ctx));
+        self.plays += 1;
+        self.played = script;
+        self.script_notranslate = notranslate;
+        self.script_notify = notify;
+        if (self.script_error) |err| return err;
+    }
+
+    fn liveTarget(self: *Capture) Target {
+        var t = self.target("one", "Alice");
+        t.live_request = liveRequest;
+        t.script = play;
+        return t;
     }
 };
 
@@ -450,6 +503,99 @@ test "router SEND and NOTIFY use event result, then the matching fallback withou
     const script = try protocol.parse(a, try route(a, &targets, null, "SEND SSTP/1.4\r\nCharset: UTF-8\r\nSender: test\r\nScript: \\![raise,OnTrack]\\e\r\n\r\n"));
     try std.testing.expectEqualStrings("\\![raise,OnTrack]\\e", script.get("Script").?);
     try std.testing.expect(ghost.input == null);
+}
+
+test "router plays the selected external script once as UTF-8 while preserving the SSTP charset" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{};
+    const req = "SEND SSTP/1.4\r\nCharset: CP932\r\nSender: app\r\nOption: nobreak, NoTranslate\r\n" ++
+        "Script: default\r\nIfGhost: Alice,Teddy\r\nScript: \x82\xa0\\e\r\n\r\n";
+    const result = try protocol.parse(a, try route(a, &.{ghost.liveTarget()}, null, req));
+    try std.testing.expectEqual(200, result.status);
+    try std.testing.expectEqualStrings("\x82\xa0\\e", result.get("Script") orelse "");
+    try std.testing.expect(ghost.input == null);
+    try std.testing.expectEqual(1, ghost.plays);
+    try std.testing.expectEqualStrings("あ\\e", ghost.played orelse "");
+    try std.testing.expect(ghost.script_notranslate);
+    try std.testing.expect(!ghost.script_notify);
+
+    const notify = "NOTIFY SSTP/1.4\r\nSender: app\r\nOption: notify\r\nScript: \\![raise,OnTrack]\r\n\r\n";
+    _ = try route(a, &.{ghost.liveTarget()}, null, notify);
+    try std.testing.expectEqual(2, ghost.plays);
+    try std.testing.expect(ghost.script_notify and !ghost.script_notranslate);
+}
+
+test "router live NOTIFY requests a script unless Option notify and never replays a SHIORI result" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{ .reply = "SHIORI/3.0 200 OK\r\nValue: answer\\e\r\n\r\n" };
+    const targets = [_]Target{ghost.liveTarget()};
+    const req = "NOTIFY SSTP/1.4\r\nSender: app\r\nEvent: OnTrack\r\nSecurityLevel: local\r\nScript: fallback\\e\r\n";
+    const answer = try protocol.parse(a, try route(a, &targets, 0, req ++ "Option: notranslate\r\n\r\n"));
+    const event = try protocol.parse(a, ghost.input orelse return error.MissingRequest);
+    try std.testing.expectEqualStrings("GET", event.method orelse "");
+    try std.testing.expectEqualStrings("external", event.get("SecurityLevel") orelse "");
+    try std.testing.expectEqual(true, ghost.live_notranslate);
+    try std.testing.expectEqualStrings("answer\\e", answer.get("Script") orelse "");
+    try std.testing.expectEqual(0, ghost.plays);
+
+    const forced = try protocol.parse(a, try route(a, &targets, 0, req ++ "Option: notify\r\n\r\n"));
+    const notification = try protocol.parse(a, ghost.input orelse return error.MissingRequest);
+    try std.testing.expectEqualStrings("NOTIFY", notification.method orelse "");
+    try std.testing.expectEqual(false, ghost.live_notranslate);
+    try std.testing.expectEqualStrings("fallback\\e", forced.get("Script") orelse "");
+    try std.testing.expectEqual(1, ghost.plays);
+    try std.testing.expectEqualStrings("fallback\\e", ghost.played orelse "");
+    try std.testing.expect(ghost.script_notify and !ghost.script_notranslate);
+}
+
+test "router plays fallback on no content despite stale Value but not on refusal or malformed responses" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{};
+    const targets = [_]Target{ghost.liveTarget()};
+    const req = "SEND SSTP/1.4\r\nSender: app\r\nEvent: OnTrack\r\nOption: notranslate\r\n" ++
+        "Script: default\r\nIfGhost: Alice\r\nScript: selected\r\n\r\n";
+    for ([_]struct { Bytes, u16 }{
+        .{ "SHIORI/3.0 420 Refuse\r\nValue: stale\r\n\r\n", 420 },
+        .{ "SHIORI/3.0 311 Not Enough\r\nValue: wrong event\r\n\r\n", 500 },
+        .{ "SHIORI/3.0 200 OK\r\nValue: \\s[10\r\n\r\n", 500 },
+        .{ "SHIORI/3.0 204 No Content\r\nValueNotify: \\s[10\r\n\r\n", 500 },
+    }) |case| {
+        ghost.reply = case[0];
+        const rejected = try protocol.parse(a, try route(a, &targets, null, req));
+        try std.testing.expectEqual(case[1], rejected.status);
+        try std.testing.expectEqual(0, ghost.plays);
+    }
+    ghost.reply = "SHIORI/3.0 204 No Content\r\nValue: stale\r\n\r\n";
+    const result = try protocol.parse(a, try route(a, &targets, null, req));
+    try std.testing.expectEqualStrings("selected", result.get("Script") orelse "");
+    try std.testing.expectEqual(1, ghost.plays);
+    try std.testing.expectEqualStrings("selected", ghost.played orelse "");
+    try std.testing.expect(ghost.script_notranslate);
+}
+
+test "router validates external scripts before playback and reports a failed delivery as unavailable" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{ .script_error = error.ChildRequestFailed };
+    const targets = [_]Target{ghost.liveTarget()};
+    const req = "SEND SSTP/1.4\r\nSender: app\r\n";
+    inline for (.{ "", "Event: OnTrack\r\n" }, 0..) |event, i| {
+        const prefix = req ++ event ++ "Script: ";
+        const invalid = try protocol.parse(a, try route(a, &targets, null, prefix ++ "\\s[10\r\n\r\n"));
+        try std.testing.expectEqual(400, invalid.status);
+        try std.testing.expectEqual(i, ghost.plays);
+        const unavailable = try protocol.parse(a, try route(a, &targets, null, prefix ++ "hello\r\n\r\n"));
+        try std.testing.expectEqual(503, unavailable.status);
+        try std.testing.expect(unavailable.get("Script") == null);
+        try std.testing.expectEqual(i + 1, ghost.plays);
+    }
 }
 
 test "router returns request-specific continuation scripts without following communication targets" {

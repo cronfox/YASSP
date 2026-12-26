@@ -1,0 +1,539 @@
+const std = @import("std");
+const t = @import("live_types.zig");
+const protocol = @import("protocol.zig");
+const wire = @import("shiori_wire");
+const charset = @import("charset.zig");
+const reply = @import("shiori_reply.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = t.Bytes;
+const Buffer = std.ArrayList(u8);
+const is = std.ascii.eqlIgnoreCase;
+
+fn field(value: Bytes) !Bytes {
+    if (std.mem.findAny(u8, value, "\r\n\x00") != null) return error.InvalidHeader;
+    return value;
+}
+
+fn header(a: Allocator, out: *Buffer, name: Bytes, value: Bytes) !void {
+    try out.print(a, "{s}: {s}\r\n", .{ name, try field(value) });
+}
+
+fn checkId(id: Bytes) !void {
+    _ = try field(id);
+    if (std.mem.trim(u8, id, " \t").len == 0) return error.InvalidShioriRequest;
+    for (id) |c| if (std.ascii.isControl(c)) return error.InvalidShioriRequest;
+}
+
+// Parse first so an untrusted encoding label cannot affect frame boundaries.
+// All supported code pages preserve ASCII; avoid a second parse for UTF-8.
+fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, comptime invalid: anyerror) !protocol.Message {
+    const msg = try protocol.parse(a, raw);
+    if (msg.protocol != .shiori) return invalid;
+    var label: ?Bytes = null;
+    for (msg.headers) |h| {
+        if (!is(h.name, "Charset")) continue;
+        if (label != null) return invalid;
+        label = h.value;
+    }
+    const utf8 = try charset.decode(a, raw, label orelse fallback);
+    return if (utf8.ptr == raw.ptr) msg else protocol.parse(a, utf8);
+}
+
+fn age(msg: protocol.Message) !?u32 {
+    const value = msg.get("Age") orelse return null;
+    if (std.mem.findNone(u8, value, "0123456789") != null) return error.InvalidAge;
+    return std.fmt.parseUnsigned(u32, value, 10) catch return error.InvalidAge;
+}
+
+fn numbered(name: Bytes) !?usize {
+    const prefix = "Reference";
+    if (name.len <= prefix.len or !is(name[0..prefix.len], prefix)) return null;
+    const digits = name[prefix.len..];
+    if (std.mem.findNone(u8, digits, "0123456789") != null) return null;
+    // Bound sparse expansion independently of the number of digits supplied.
+    return std.fmt.parseUnsigned(u16, digits, 10) catch return error.ReferenceOutOfRange;
+}
+
+// Modern events put the speaker and text (or the word being taught) before
+// the numbered extras. A missing slot is not an empty string.
+fn references(a: Allocator, msg: protocol.Message, prefix: []const ?Bytes) ![]const ?Bytes {
+    var count: usize = 0;
+    for (msg.headers) |h| {
+        if (try numbered(h.name)) |n| count = @max(count, n + 1);
+    }
+    if (count + prefix.len == 0) return &.{};
+    const refs = try a.alloc(?Bytes, prefix.len + count);
+    @memcpy(refs[0..prefix.len], prefix);
+    const rest = refs[prefix.len..];
+    @memset(rest, null);
+    for (msg.headers) |h| {
+        const n = try numbered(h.name) orelse continue;
+        if (rest[n] == null) rest[n] = h.value;
+    }
+    return refs;
+}
+
+fn methodName(method: wire.Method) Bytes {
+    return switch (method) {
+        .get => "GET",
+        .notify => "NOTIFY",
+        .version => "GET Version",
+        .sentence => "GET Sentence",
+        .word => "GET Word",
+        .status => "GET Status",
+        .string => "GET String",
+        .owner_ghost => "NOTIFY OwnerGhostName",
+        .other_ghost => "NOTIFY OtherGhostName",
+        .communicate => "COMMUNICATE Sentence",
+        .teach => "TEACH",
+    };
+}
+
+fn methodFor(ev: t.Event, legacy: bool) wire.Method {
+    if (!legacy) return if (ev.notify) .notify else .get;
+    if (ev.notify) {
+        if (std.mem.eql(u8, ev.id, "ownerghostname")) return .owner_ghost;
+        if (std.mem.eql(u8, ev.id, "otherghostname")) return .other_ghost;
+    }
+    if (std.mem.eql(u8, ev.id, "OnTeach")) return .teach;
+    if (reply.isResource(ev.id)) return .string;
+    return .sentence;
+}
+
+fn encode(a: Allocator, ev: t.Event, encoding: Bytes, version: Bytes, method: wire.Method) !Bytes {
+    const legacy = wire.legacy(version);
+    const communicating = method == .sentence and std.mem.eql(u8, ev.id, "OnCommunicate");
+    var refs = ev.refs;
+    const sender = if (communicating and refs.len != 0) refs[0] orelse ev.sender else ev.sender;
+    var out: Buffer = .empty;
+    try out.print(a, "{s} SHIORI/{s}\r\n", .{ methodName(method), version });
+    try header(a, &out, "Charset", encoding);
+    try header(a, &out, "Sender", sender);
+    if (!legacy) try header(a, &out, "SenderType", ev.sender_type);
+    try header(a, &out, "SecurityLevel", if (ev.external) "external" else "local");
+    if (ev.security_origin) |origin| try header(a, &out, "SecurityOrigin", origin);
+    switch (method) {
+        .get, .notify => {
+            try header(a, &out, "Status", ev.status);
+            try header(a, &out, "ID", ev.id);
+            if (ev.base) |base| try header(a, &out, "BaseID", base);
+        },
+        .owner_ghost, .other_ghost => {
+            for (refs) |ref| if (ref) |value| {
+                try header(a, &out, if (method == .owner_ghost) "Ghost" else "GhostEx", value);
+            };
+            refs = &.{};
+        },
+        .string => try header(a, &out, "ID", ev.id),
+        .teach => if (refs.len != 0) {
+            if (refs[0]) |word| try header(a, &out, "Word", word);
+            refs = refs[1..];
+        },
+        .sentence => {
+            if (communicating) {
+                if (refs.len > 1) {
+                    if (refs[1]) |text| try header(a, &out, "Sentence", text);
+                }
+                refs = refs[@min(2, refs.len)..];
+            } else try header(a, &out, "Event", ev.id);
+            // SHIORI 2.2/2.3 define Reference0 through Reference7.
+            refs = refs[0..@min(8, refs.len)];
+        },
+        else => unreachable,
+    }
+    if (ev.age) |n| try out.print(a, "Age: {d}\r\n", .{n});
+    if (ev.surface) |surface| try header(a, &out, "Surface", surface);
+    for (refs, 0..) |ref, n| {
+        if (ref) |value| try out.print(a, "Reference{d}: {s}\r\n", .{ n, try field(value) });
+    }
+    try out.appendSlice(a, "\r\n");
+    return charset.encode(a, out.items, encoding);
+}
+
+const Incoming = struct {
+    msg: protocol.Message,
+    req: reply.Request,
+    sender_type: Bytes,
+    verbatim: bool,
+
+    fn parse(a: Allocator, raw: Bytes, fallback: Bytes) !Incoming {
+        const msg = try decoded(a, raw, fallback, error.InvalidShioriRequest);
+        const method = wire.classify(msg.version, msg.method orelse return error.InvalidShioriRequest) orelse
+            return error.InvalidShioriRequest;
+        var level: ?Bytes = null;
+        var sender_type: ?Bytes = null;
+        var id: ?Bytes = null;
+        var event: ?Bytes = null;
+        var ordered = true;
+        for (msg.headers) |h| {
+            const slot = if (is(h.name, "SecurityLevel"))
+                &level
+            else if (is(h.name, "SenderType"))
+                &sender_type
+            else if (is(h.name, "ID"))
+                &id
+            else if (is(h.name, "Event"))
+                &event
+            else
+                continue;
+            if (slot.* != null) return error.InvalidShioriRequest;
+            if (slot == &level and (id != null or event != null)) ordered = false;
+            slot.* = h.value;
+        }
+        const name = switch (method) {
+            .get, .notify, .string => id orelse return error.InvalidShioriRequest,
+            .version => "version",
+            .status => "status",
+            .word => "word",
+            .sentence => event orelse "OnCommunicate",
+            .communicate => "OnCommunicate",
+            .teach => "OnTeach",
+            .owner_ghost => "ownerghostname",
+            .other_ghost => "otherghostname",
+        };
+        try checkId(name);
+
+        // Live wire is an external entrypoint. Only the provenance emitted by
+        // the SSTP router may pass through unchanged, never a local claim.
+        const source = sender_type orelse "";
+        const known = std.mem.eql(u8, source, "external") or std.mem.eql(u8, source, "external,sstp") or
+            std.mem.eql(u8, source, "external,sstp,communicate");
+        return .{
+            .msg = msg,
+            .req = .{ .method = method, .id = name },
+            .sender_type = if (known) source else "external",
+            .verbatim = ordered and std.mem.eql(u8, level orelse "", "external") and
+                (known or (wire.legacy(msg.version) and sender_type == null)),
+        };
+    }
+
+    fn eventRefs(self: Incoming, a: Allocator) ![]const ?Bytes {
+        const msg = self.msg;
+        switch (self.req.method) {
+            .owner_ghost, .other_ghost => {
+                var ghosts: std.ArrayList(?Bytes) = .empty;
+                for (msg.headers) |h| {
+                    if (is(h.name, "Ghost") or is(h.name, "GhostEx")) try ghosts.append(a, h.value);
+                }
+                return ghosts.items;
+            },
+            .teach => return references(a, msg, &.{msg.get("Word")}),
+            .sentence, .communicate => if (msg.get("Event") == null)
+                return references(a, msg, &.{ msg.get("Sender"), msg.get("Sentence") }),
+            else => {},
+        }
+        return references(a, msg, &.{});
+    }
+
+    fn externalFrame(self: Incoming, a: Allocator, raw: Bytes, status: ?Bytes, encoding: Bytes) !Bytes {
+        const msg = self.msg;
+        const set_status = status != null and !wire.legacy(msg.version) and
+            !std.mem.eql(u8, status.?, msg.get("Status") orelse "");
+        if (self.verbatim and !set_status) return raw;
+        var out: Buffer = .empty;
+        try out.print(a, "{s} SHIORI/{s}\r\n", .{ msg.method.?, msg.version });
+        if (msg.get("Charset")) |label| try header(a, &out, "Charset", label);
+        if (!wire.legacy(msg.version)) try header(a, &out, "SenderType", self.sender_type);
+        try header(a, &out, "SecurityLevel", "external");
+        if (set_status) try header(a, &out, "Status", status.?);
+        for (msg.headers) |h| {
+            if (is(h.name, "Charset") or is(h.name, "SenderType") or is(h.name, "SecurityLevel") or
+                (set_status and is(h.name, "Status"))) continue;
+            try header(a, &out, h.name, h.value);
+        }
+        try out.appendSlice(a, "\r\n");
+        return charset.encode(a, out.items, encoding);
+    }
+};
+
+/// One synchronous exchange. The caller owns the arena and all scheduling;
+/// this layer never plays a script, translates it or requests a continuation.
+pub const Client = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
+    charset: Bytes,
+    legacy: ?Bytes = null,
+    trace: bool = false,
+
+    pub fn request(self: *Client, a: Allocator, ev: t.Event) !t.Answer {
+        if (ev.wire) |raw| return self.forward(a, raw, ev.status);
+        try checkId(ev.id);
+        if (self.legacy) |version| if (!wire.legacy(version)) return error.UnsupportedVersion;
+        const kind = methodFor(ev, self.legacy != null);
+        const raw = try encode(a, ev, self.charset, self.legacy orelse "3.0", kind);
+        // A legacy busy timer is still a GET Sentence, but its result must
+        // be treated as a notification, not as an invitation to talk.
+        const req: reply.Request = .{ .method = if (ev.notify) .notify else kind, .id = ev.id };
+        return self.exchange(a, raw, methodName(kind), req, self.charset, ev.external);
+    }
+
+    pub fn incoming(self: *Client, a: Allocator, raw: Bytes) !t.Event {
+        const input = try Incoming.parse(a, raw, self.charset);
+        const msg = input.msg;
+        return .{
+            .id = input.req.id,
+            .refs = try input.eventRefs(a),
+            .notify = switch (input.req.method) {
+                .notify, .owner_ghost, .other_ghost => true,
+                else => false,
+            },
+            .base = msg.get("BaseID"),
+            .sender = msg.get("Sender") orelse "YASSP",
+            .sender_type = input.sender_type,
+            .external = true,
+            .security_origin = msg.get("SecurityOrigin"),
+            .status = msg.get("Status") orelse "",
+            .age = try age(msg),
+            .surface = msg.get("Surface"),
+            .wire = if (std.mem.eql(u8, msg.version, self.legacy orelse "3.0")) raw else null,
+        };
+    }
+
+    pub fn sendRaw(self: *Client, a: Allocator, raw: Bytes) !t.Answer {
+        return self.forward(a, raw, null);
+    }
+
+    fn forward(self: *Client, a: Allocator, raw: Bytes, status: ?Bytes) !t.Answer {
+        const input = try Incoming.parse(a, raw, self.charset);
+        const encoding = input.msg.get("Charset") orelse self.charset;
+        const frame = try input.externalFrame(a, raw, status, encoding);
+        return self.exchange(a, frame, input.msg.method.?, input.req, encoding, true);
+    }
+
+    fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
+        if (self.trace) std.debug.print("SHIORI {s} {s}\n", .{ method, req.id });
+        const raw = try self.call(self.context, a, frame);
+        const msg = try decoded(a, raw, encoding, error.InvalidShioriResponse);
+        const status = msg.status orelse return error.InvalidShioriResponse;
+        const success = status >= 200 and status < 300;
+        var answer: t.Answer = .{ .raw = raw, .status = status, .external = external };
+        var notifies: std.ArrayList(Bytes) = .empty;
+        for (msg.headers) |h| {
+            if (is(h.name, "SecurityLevel") and !is(h.value, "local")) answer.external = true;
+            if (success and is(h.name, "ValueNotify")) try notifies.append(a, h.value);
+        }
+        answer.notifies = notifies.items;
+        if (req.scriptHeader(msg, status)) |name| {
+            answer.script = msg.get(name);
+            if (answer.script != null) {
+                const refs = try references(a, msg, &.{});
+                if (is(name, "Sentence")) {
+                    answer.target = msg.get("To");
+                    answer.extras = refs;
+                } else if (refs.len != 0) {
+                    answer.target = refs[0];
+                    answer.extras = refs[1..];
+                }
+                answer.age = try age(msg);
+            }
+        } else if (success and status != 204) {
+            answer.value = switch (req.method) {
+                .get => msg.get("Value"),
+                .string => msg.get("String"),
+                .version => msg.get("Version"),
+                .word => msg.get("Word"),
+                .status => msg.get("Status"),
+                else => null,
+            };
+        }
+        return answer;
+    }
+};
+
+const testing = std.testing;
+
+fn required(value: ?Bytes) !Bytes {
+    return value orelse error.TestUnexpectedNull;
+}
+
+fn expectText(expected: Bytes, actual: ?Bytes) !void {
+    try testing.expectEqualStrings(expected, try required(actual));
+}
+
+const Peer = struct {
+    sent: ?Bytes = null,
+    response: Bytes = "SHIORI/3.0 204 No Content\r\n\r\n",
+
+    fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+        const self: *Peer = @ptrCast(@alignCast(ctx));
+        self.sent = frame;
+        return self.response;
+    }
+
+    fn client(self: *Peer) Client {
+        return .{ .context = self, .call = call, .charset = "UTF-8" };
+    }
+};
+
+test "event client preserves numbered holes, empty values and CP932 script bytes" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue:  \x95\x5c\\e \r\nReference0: \x82\xa0\r\nReference3:  here \r\nAge: 8\r\n\r\n" };
+    var client = peer.client();
+    client.charset = "Shift_JIS";
+    const answer = try client.request(pool.allocator(), .{
+        .id = "custom",
+        .base = "OnBoot",
+        .status = "talking,balloon(0=2)",
+        .sender_type = "internal,raise",
+        .security_origin = "sstp://host:9801",
+        .external = true,
+        .refs = &.{ " あ ", null, "", "a\x01b" },
+    });
+    try expectText("GET SHIORI/3.0\r\nCharset: Shift_JIS\r\nSender: YASSP\r\nSenderType: internal,raise\r\n" ++
+        "SecurityLevel: external\r\nSecurityOrigin: sstp://host:9801\r\nStatus: talking,balloon(0=2)\r\nID: custom\r\nBaseID: OnBoot\r\n" ++
+        "Reference0:  \x82\xa0 \r\nReference2: \r\nReference3: a\x01b\r\n\r\n", peer.sent);
+    try testing.expectEqualStrings(peer.response, answer.raw);
+    try expectText(" 表\\e ", answer.script);
+    try testing.expect(answer.external);
+    try expectText("あ", answer.target);
+    try testing.expectEqual(@as(?u32, 8), answer.age);
+    try testing.expectEqual(3, answer.extras.len);
+    try testing.expect(answer.extras[0] == null and answer.extras[1] == null);
+    try expectText(" here ", answer.extras[2]);
+}
+
+test "event client isolates data, notifications, failures and continuations" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const headers = "Charset: CP932\r\nValue: \x82\xa0\\e\r\nValueNotify: first\r\nvaluenotify:  \x82\xa2 \r\nSecurityLevel: external\r\n\r\n";
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\n" ++ headers };
+    var client = peer.client();
+    const data = try client.request(a, .{ .id = "closebutton.caption" });
+    try expectText("あ\\e", data.value);
+    try testing.expect(data.script == null and data.external);
+    const notify = try client.request(a, .{ .id = "custom", .notify = true });
+    try expectText("NOTIFY", (try protocol.parse(a, try required(peer.sent))).method);
+    try testing.expect(notify.script == null and notify.value == null);
+    try testing.expectEqual(2, notify.notifies.len);
+    try testing.expectEqualStrings("first", notify.notifies[0]);
+    try testing.expectEqualStrings(" い ", notify.notifies[1]);
+    peer.response = "SHIORI/3.0 204 No Content\r\n" ++ headers;
+    const empty = try client.request(a, .{ .id = "OnFirstBoot" });
+    try testing.expectEqual(204, empty.status);
+    try testing.expect(empty.script == null and empty.value == null);
+    peer.response = "SHIORI/3.0 500 Error\r\n" ++ headers;
+    const failed = try client.request(a, .{ .id = "OnFirstBoot" });
+    try testing.expect(failed.script == null and failed.value == null and failed.notifies.len == 0);
+    peer.response = "SHIORI/3.0 312 Advice\r\n" ++ headers;
+    try testing.expect((try client.request(a, .{ .id = "other" })).script == null);
+    const advice = try client.request(a, .{ .id = "OnTeach" });
+    try expectText("あ\\e", advice.script);
+    try testing.expectEqual(0, advice.notifies.len);
+}
+
+test "event client never promotes incoming requests or a second security header" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: hi\r\n\r\n" };
+    var client = peer.client();
+    const raw = "GET SHIORI/3.0\r\nCharset: CP932\r\nSender: Bob\r\nSenderType: external,sstp\r\nSecurityLevel: external\r\n" ++
+        "SecurityOrigin: null\r\nID: \x82\xa0\r\nReference002:  \x82\xa2 \r\nX-SSTP-PassThru-A: yes\r\nEntry: key\r\n\r\n";
+    const event = try client.incoming(a, raw);
+    try testing.expectEqualStrings("あ", event.id);
+    try testing.expectEqualStrings("external,sstp", event.sender_type);
+    try testing.expectEqual(3, event.refs.len);
+    try testing.expect(event.external and event.refs[0] == null and event.refs[1] == null);
+    try expectText(" い ", event.refs[2]);
+    try testing.expect((try client.request(a, event)).external);
+    try expectText(raw, peer.sent);
+    const claim = "GET SHIORI/3.0\r\nSenderType: internal\r\nID: custom\r\nSecurityLevel: local\r\nX-SSTP-PassThru-A: a:b\r\n\r\n";
+    const untrusted = try client.incoming(a, claim);
+    try testing.expect(untrusted.external);
+    try testing.expect((try client.sendRaw(a, claim)).external);
+    const frame = try required(peer.sent);
+    const sent = try protocol.parse(a, frame);
+    try expectText("external", sent.get("SecurityLevel"));
+    try expectText("external", sent.get("SenderType"));
+    try expectText("a:b", sent.get("X-SSTP-PassThru-A"));
+    const security = std.mem.find(u8, frame, "SecurityLevel") orelse return error.TestUnexpectedNull;
+    const id = std.mem.find(u8, frame, "ID:") orelse return error.TestUnexpectedNull;
+    try testing.expect(security < id);
+    peer.response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nsecuritylevel: external\r\nValue: talk\r\n\r\n";
+    try testing.expect((try client.request(a, .{ .id = "OnBoot" })).external);
+}
+
+test "event client rejects injected, ambiguous and malformed frames before dispatch" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{};
+    var client = peer.client();
+    for ([_]t.Event{
+        .{ .id = "custom\r\nID: OnBoot" },
+        .{ .id = "ok", .sender = "bad\r" },
+        .{ .id = "ok", .sender_type = "bad\n" },
+        .{ .id = "ok", .base = "bad\x00" },
+        .{ .id = "ok", .security_origin = "bad\n" },
+        .{ .id = "ok", .status = "ok\r\nSecurityLevel: local" },
+        .{ .id = "ok", .refs = &.{ null, "bad\r\nID: evil" } },
+    }) |event| try testing.expectError(error.InvalidHeader, client.request(a, event));
+    try testing.expectError(error.InvalidShioriRequest, client.sendRaw(a, "GET SHIORI/3.0\r\nID: name\r\nid: custom\r\n\r\n"));
+    try testing.expectError(error.InvalidShioriRequest, client.sendRaw(a, "NOTIFY SHIORI/3.0\r\n\r\n"));
+    try testing.expectError(error.InvalidShioriRequest, client.sendRaw(a, "GET PLUGIN/2.0\r\nID: name\r\n\r\n"));
+    try testing.expectError(error.ReferenceOutOfRange, client.incoming(a, "GET SHIORI/3.0\r\nID: id\r\nReference18446744073709551616: bad\r\n\r\n"));
+    try testing.expectError(error.TrailingData, client.sendRaw(a, "GET SHIORI/3.0\r\nID: id\r\n\r\nextra"));
+    try testing.expect(peer.sent == null);
+    peer.response = "GET SHIORI/3.0\r\nID: id\r\n\r\n";
+    try testing.expectError(error.InvalidShioriResponse, client.request(a, .{ .id = "id" }));
+}
+
+test "event client maps legacy sentences, silent timers, data and ghost lists" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/2.5 200 OK\r\nSentence: talk\r\nString: C:\\w0\r\n\r\n" };
+    var client = peer.client();
+    client.legacy = "2.5";
+    const talk = try client.request(a, .{ .id = "custom", .refs = &.{ null, "argument" } });
+    try expectText("GET Sentence SHIORI/2.5\r\nCharset: UTF-8\r\nSender: YASSP\r\nSecurityLevel: local\r\nEvent: custom\r\nReference1: argument\r\n\r\n", peer.sent);
+    try expectText("talk", talk.script);
+    const silent = try client.request(a, .{ .id = "OnSecondChange", .notify = true, .refs = &.{ "1", "0", "0", "0" } });
+    try expectText("GET Sentence", (try protocol.parse(a, try required(peer.sent))).method);
+    try testing.expect(silent.script == null);
+    const data = try client.request(a, .{ .id = "username" });
+    const get = try protocol.parse(a, try required(peer.sent));
+    try expectText("GET String", get.method);
+    try expectText("username", get.get("ID"));
+    try expectText("C:\\w0", data.value);
+    try testing.expect(data.script == null);
+    _ = try client.request(a, .{ .id = "ownerghostname", .notify = true, .refs = &.{"Owner"} });
+    const owner = try protocol.parse(a, try required(peer.sent));
+    try expectText("NOTIFY OwnerGhostName", owner.method);
+    try expectText("Owner", owner.get("Ghost"));
+    _ = try client.request(a, .{ .id = "otherghostname", .notify = true, .refs = &.{ "One\x010\x0110", "Two\x012\x0110" } });
+    try testing.expect(std.mem.endsWith(u8, try required(peer.sent), "GhostEx: One\x010\x0110\r\nGhostEx: Two\x012\x0110\r\n\r\n"));
+}
+
+test "event client shifts legacy teach and communicate extras and preserves external security" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/2.4 311 Not Enough\r\nSentence: ask\r\n\r\n" };
+    var client = peer.client();
+    client.legacy = "2.4";
+    const ask = try client.request(a, .{ .id = "OnTeach", .refs = &.{ "word", "detail" } });
+    const teach = try protocol.parse(a, try required(peer.sent));
+    try expectText("TEACH", teach.method);
+    try expectText("word", teach.get("Word"));
+    try expectText("detail", teach.get("Reference0"));
+    try expectText("ask", ask.script);
+    peer.response = "SHIORI/2.4 200 OK\r\nSentence: hi\r\nTo: Bob\r\nAge: 4\r\nReference0: extra\r\n\r\n";
+    const event = try client.incoming(a, "GET SHIORI/3.0\r\nID: OnCommunicate\r\nReference0: Bob\r\nReference1: hello\r\nReference3: extra\r\nAge: 3\r\nSurface: 0,10\r\n\r\n");
+    const answer = try client.request(a, event);
+    const sent = try protocol.parse(a, try required(peer.sent));
+    try expectText("GET Sentence", sent.method);
+    try expectText("Bob", sent.get("Sender"));
+    try expectText("hello", sent.get("Sentence"));
+    try expectText("external", sent.get("SecurityLevel"));
+    try expectText("3", sent.get("Age"));
+    try expectText("0,10", sent.get("Surface"));
+    try testing.expect(sent.get("Reference0") == null and sent.get("Event") == null);
+    try expectText("extra", sent.get("Reference1"));
+    try expectText("Bob", answer.target);
+    try testing.expectEqual(@as(?u32, 4), answer.age);
+    try testing.expectEqual(1, answer.extras.len);
+    try expectText("extra", answer.extras[0]);
+}

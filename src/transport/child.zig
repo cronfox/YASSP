@@ -7,8 +7,11 @@ const Io = std.Io;
 const Bytes = []const u8;
 const Argv = [*:null]const ?[*:0]const u8;
 
+pub const EnvOverride = struct { key: Bytes, value: Bytes };
+
 pub const Options = struct {
     cwd: ?Bytes = null,
+    env_override: ?EnvOverride = null,
     search_path: bool = false,
     new_process_group: bool = false,
     inherit_stderr: bool = false,
@@ -59,6 +62,29 @@ fn check(rc: c_int) !void {
     };
 }
 
+// posix_spawn borrows envp until it returns. Only the pointer table and the
+// replacement entry belong to the spawn arena; all other strings are shared.
+fn environment(arena: std.mem.Allocator, override: ?EnvOverride) !Argv {
+    const inherited: Argv = @ptrCast(std.c.environ);
+    const change = override orelse return inherited;
+    if (change.key.len == 0 or std.mem.findAny(u8, change.key, "=\x00") != null or
+        std.mem.findScalar(u8, change.value, 0) != null) return error.InvalidArgument;
+
+    const entry = try std.mem.concatWithSentinel(arena, u8, &.{ change.key, "=", change.value }, 0);
+    const prefix = entry[0 .. change.key.len + 1];
+    const source = std.mem.span(inherited);
+    const envp = try arena.alloc(?[*:0]const u8, source.len + 2);
+    var n: usize = 0;
+    for (source) |item| {
+        if (std.mem.startsWith(u8, std.mem.span(item.?), prefix)) continue;
+        envp[n] = item;
+        n += 1;
+    }
+    envp[n] = entry.ptr;
+    envp[n + 1] = null;
+    return envp[0 .. n + 1 :null].ptr;
+}
+
 pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options) !std.process.Child {
     if (argv.len == 0 or argv[0].len == 0) return error.InvalidArgument;
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -70,6 +96,7 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
         z.* = (try a.dupeSentinel(u8, arg, 0)).ptr;
     }
 
+    const envp = try environment(a, options.env_override);
     var attrs: Attributes = undefined;
     if (options.new_process_group) try check(posix_spawnattr_init(&attrs));
     defer if (options.new_process_group) {
@@ -105,7 +132,7 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
 
     const launch = if (options.search_path) &posix_spawnp else &posix_spawn;
     var pid: std.posix.pid_t = undefined;
-    try check(launch(&pid, args[0].?, &actions, if (options.new_process_group) &attrs else null, args.ptr, @ptrCast(std.c.environ)));
+    try check(launch(&pid, args[0].?, &actions, if (options.new_process_group) &attrs else null, args.ptr, envp));
     return .{
         .id = pid,
         .thread_handle = {},

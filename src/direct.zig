@@ -13,6 +13,8 @@ pub const Handler = struct {
     handle: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
 };
 const Dispatch = *const fn (*anyopaque, Allocator, usize, Bytes) anyerror!Bytes;
+const Stop = std.atomic.Value(bool);
+const poll_ms = 100;
 pub const Published = struct { id: [32]u8, hwnd: usize, name: Bytes };
 
 var registry_lock: usize = 0;
@@ -37,16 +39,22 @@ fn setRegistry(entries: []const Published) !void {
 }
 
 pub fn serve(io: Io, allocator: Allocator, names: []const Bytes, max_requests: ?usize, context: *anyopaque, handle: Dispatch) !void {
+    return serveUntil(io, allocator, names, max_requests, context, handle, &.init(false));
+}
+
+/// Run on a dedicated message thread; registration and all windows belong
+/// to this call, including during shutdown of an in-flight dispatch.
+pub fn serveUntil(io: Io, gpa: Allocator, names: []const Bytes, limit: ?usize, context: *anyopaque, handle: Dispatch, stop: *const Stop) !void {
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
     if (names.len == 0) return error.InvalidGhostName;
     for (names) |name| try validateName(name);
-    if (max_requests == 0) return;
+    if (limit == 0 or stop.load(.acquire)) return;
 
-    var server = Server{ .io = io, .allocator = allocator, .context = context, .handle = handle, .remaining = max_requests };
-    const entries = try allocator.alloc(Published, names.len);
-    defer allocator.free(entries);
-    const endpoints = try allocator.alloc(Endpoint, names.len);
-    defer allocator.free(endpoints);
+    var server = Server{ .io = io, .allocator = gpa, .context = context, .handle = handle, .remaining = limit, .stop = stop };
+    const entries = try gpa.alloc(Published, names.len);
+    defer gpa.free(entries);
+    const endpoints = try gpa.alloc(Endpoint, names.len);
+    defer gpa.free(endpoints);
     var opened: usize = 0;
     defer for (entries[0..opened]) |entry| {
         _ = api.DestroyWindow(entry.hwnd);
@@ -61,21 +69,14 @@ pub fn serve(io: Io, allocator: Allocator, names: []const Bytes, max_requests: ?
 
     const presence = api.CreateMutexW(null, 0, wide("sakura")) orelse return error.MutexUnavailable;
     defer win.CloseHandle(presence);
-    const unicode = try Table.publish(allocator, entries, .utf8);
+    const unicode = try Table.publish(gpa, entries, .utf8);
     defer unicode.close(entries);
-    const legacy = try Table.publish(allocator, entries, .ansi);
+    const legacy = try Table.publish(gpa, entries, .ansi);
     defer legacy.close(entries);
     try setRegistry(entries);
     defer setRegistry(&.{}) catch unreachable;
 
-    server.accepting = true;
-    defer server.accepting = false;
-    var message: api.Message = undefined;
-    while (true) switch (api.GetMessageW(&message, 0, 0, 0)) {
-        -1 => return error.MessagePumpFailed,
-        0 => return,
-        else => _ = api.DispatchMessageW(&message),
-    };
+    try server.pump();
 }
 
 pub fn exchange(_: Io, arena: Allocator, target: Bytes, request: Bytes) !Bytes {
@@ -170,25 +171,62 @@ const Server = struct {
     context: *anyopaque,
     handle: Dispatch,
     remaining: ?usize,
+    stop: *const Stop = &.init(false),
     accepting: bool = false,
     dispatching: bool = false,
 
-    fn run(handle: Dispatch, context: *anyopaque, arena: Allocator, index: usize, request: Bytes, done: win.HANDLE) anyerror!Bytes {
-        defer _ = api.SetEvent(done);
-        return handle(context, arena, index, request);
+    fn pump(self: *Server) !void {
+        self.accepting = true;
+        defer self.accepting = false;
+        while (self.accepting and !self.stop.load(.acquire)) {
+            try self.io.checkCancel();
+            switch (api.MsgWaitForMultipleObjectsEx(0, null, poll_ms, api.qs_allinput, api.mwmo_inputavailable)) {
+                0 => {
+                    var message: api.Message = undefined;
+                    // Peek also dispatches synchronous sends, even if no
+                    // posted message remains when it returns.
+                    if (api.PeekMessageW(&message, 0, 0, 0, api.pm_remove) == 0) continue;
+                    if (message.message == api.wm_quit) return;
+                    _ = api.DispatchMessageW(&message);
+                },
+                api.wait_timeout => continue,
+                else => return error.MessagePumpFailed,
+            }
+        }
+    }
+
+    fn run(self: *Server, arena: Allocator, index: usize, request: Bytes, done: *Io.Event) anyerror!Bytes {
+        defer done.set(self.io);
+        return self.handle(self.context, arena, index, request);
+    }
+
+    // Cancel and join off the window thread: a callback may synchronously
+    // probe this HWND even while unwinding cancellation. Keep COPYDATA and
+    // its arena borrowed until that callback has actually returned.
+    fn supervise(self: *Server, arena: Allocator, index: usize, request: Bytes, joined: win.HANDLE) anyerror!Bytes {
+        defer _ = api.SetEvent(joined);
+        var done: Io.Event = .unset;
+        var work = try self.io.concurrent(run, .{ self, arena, index, request, &done });
+        errdefer _ = work.cancel(self.io) catch {};
+        const started = api.GetTickCount64();
+        while (!self.stop.load(.acquire)) {
+            const remaining = remainingBudget(dispatch_ms, api.GetTickCount64() - started) orelse return error.Timeout;
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@min(poll_ms, remaining)) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return err,
+            };
+            return work.await(self.io);
+        }
+        return error.Canceled;
     }
 
     fn dispatch(self: *Server, arena: Allocator, index: usize, request: Bytes) !Bytes {
         const done = api.CreateEventW(null, 1, 0, null) orelse return error.EventUnavailable;
         defer win.CloseHandle(done);
-        var work = try self.io.concurrent(run, .{ self.handle, self.context, arena, index, request, done });
-        // Never let a task outlive the borrowed COPYDATA or message arena.
+        var work = try self.io.concurrent(supervise, .{ self, arena, index, request, done });
         errdefer _ = work.cancel(self.io) catch {};
-        const started = api.GetTickCount64();
         while (true) {
-            const elapsed = api.GetTickCount64() - started;
-            const remaining = remainingBudget(dispatch_ms, elapsed) orelse return error.Timeout;
-            switch (api.MsgWaitForMultipleObjectsEx(1, &.{done}, remaining, api.qs_sendmessage, api.mwmo_inputavailable)) {
+            switch (api.MsgWaitForMultipleObjectsEx(1, &.{done}, poll_ms, api.qs_sendmessage, api.mwmo_inputavailable)) {
                 0 => return work.await(self.io),
                 1 => {
                     // PeekMessage dispatches sent messages, including a
@@ -196,25 +234,22 @@ const Server = struct {
                     var message: api.Message = undefined;
                     _ = api.PeekMessageW(&message, 0, 0, 0, 0);
                 },
-                api.wait_timeout => return error.Timeout,
+                api.wait_timeout => continue,
                 else => return error.MessagePumpFailed,
             }
         }
     }
 
     fn receive(self: *Server, index: usize, hwnd: usize, sender: usize, request: Bytes) isize {
-        if (!self.accepting) return 0;
         const nested = self.dispatching;
+        if (!nested and (!self.accepting or self.stop.load(.acquire))) return 0;
         self.dispatching = true;
         // A nested exchange is part of its outer transaction. Only the outer
         // call owns its request slot and may terminate the message loop.
         defer if (!nested) {
             self.dispatching = false;
             if (self.remaining) |*n| n.* -= 1;
-            if (self.remaining == 0) {
-                self.accepting = false;
-                api.PostQuitMessage(0);
-            }
+            if (self.remaining == 0) self.accepting = false;
         };
         var message = std.heap.ArenaAllocator.init(if (nested) std.heap.page_allocator else self.allocator);
         defer message.deinit();
@@ -222,6 +257,7 @@ const Server = struct {
         const failed = "SSTP/1.4 500 Internal Server Error\r\n\r\n";
         const result = (if (nested) nestedReply(self.handle, self.context, a, index, request) else self.dispatch(a, index, request)) catch |err| switch (err) {
             error.Timeout => "SSTP/1.4 408 Request Timeout\r\n\r\n",
+            error.Canceled => "SSTP/1.4 503 Service Unavailable\r\n\r\n",
             else => failed,
         };
         const destination = replyWindow(request, sender) catch return 1;
@@ -240,7 +276,7 @@ fn windowProc(hwnd: usize, message: u32, wparam: usize, lparam: isize) callconv(
     if (state == 0) return 0;
     const endpoint: *Endpoint = @ptrFromInt(state);
     if (message == api.wm_close) {
-        if (endpoint.* == .ghost) api.PostQuitMessage(0);
+        if (endpoint.* == .ghost) endpoint.ghost.server.accepting = false;
         return 0;
     }
     if (lparam == 0) return 0;
@@ -425,6 +461,24 @@ fn snapshot(encoding: Encoding, output: *Mapping) !bool {
     return true;
 }
 
+/// Only an endpoint advertised by a running baseware is eligible for
+/// automated delivery. Explicit diagnostic sends may still name a raw HWND.
+pub fn registeredWindow(allocator: Allocator, hwnd: usize) !bool {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    if (hwnd == 0 or hwnd == 0xffff or api.IsWindow(hwnd) == 0) return false;
+    var copy: Mapping = undefined;
+    for ([_]Encoding{ .utf8, .ansi }) |encoding| {
+        if (!try snapshot(encoding, &copy)) continue;
+        const records = try discovery.parseFmo(allocator, &copy);
+        defer allocator.free(records);
+        for (records) |record| {
+            if (!std.mem.eql(u8, record.key, "hwnd")) continue;
+            if ((decimalWindow(record.value) catch continue) == hwnd) return true;
+        }
+    }
+    return false;
+}
+
 const Match = struct { hwnd: usize, next: usize };
 
 fn nextWindow(records: []const discovery.Record, target: Bytes, start: usize) ?Match {
@@ -555,6 +609,85 @@ test "Direct: only SAORI probes bypass an occupied SHIORI dispatch slot" {
     try std.testing.expectEqualStrings("SAORI/1.0 200 OK\r\nResult: 7\r\n\r\n", try nestedReply(Probe.handle, &context, a, 7, "GET Version SAORI/1.0\r\nModule: internal_text\r\n\r\n"));
     const blocked = try nestedReply(Probe.handle, &context, a, 7, "SEND SSTP/1.4\r\nSender: GET Version SAORI/1.0\r\n\r\n");
     try std.testing.expect(std.mem.startsWith(u8, blocked, "SSTP/1.4 409 "));
+}
+
+test "Direct: stop wakes an idle message pump without publishing any windows" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Session = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        done: Io.Event = .unset,
+
+        fn handle(_: *anyopaque, _: Allocator, _: usize, _: Bytes) !Bytes {
+            return error.UnexpectedRequest;
+        }
+
+        fn run(self: *@This()) !void {
+            defer self.done.set(io);
+            var server = Server{
+                .io = io,
+                .allocator = std.testing.allocator,
+                .context = self,
+                .handle = handle,
+                .remaining = null,
+                .stop = &self.stop,
+            };
+            try server.pump();
+        }
+    };
+    var session: Session = .{};
+    var server = try io.concurrent(Session.run, .{&session});
+    defer server.cancel(io) catch {};
+    try std.testing.expectError(error.Timeout, session.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(30) } }));
+    session.stop.store(true, .release);
+    try session.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+    try server.await(io);
+}
+
+test "Direct: stop joins a callback while continuing to pump its synchronous SAORI cleanup" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Request = struct {
+        target: Bytes = "",
+        stop: std.atomic.Value(bool) = .init(false),
+        cleaned: bool = false,
+        const probe = "GET Version SAORI/1.0\r\nModule: internal_text\r\n\r\n";
+        const result = "SAORI/1.0 200 OK\r\n\r\n";
+
+        fn handle(raw: *anyopaque, arena: Allocator, _: usize, input: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, input, probe)) return result;
+            self.stop.store(true, .release);
+            var pending: Io.Event = .unset;
+            pending.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } }) catch |err| {
+                if (err != error.Canceled) return err;
+                const response = try exchange(std.testing.io, arena, self.target, probe);
+                self.cleaned = std.mem.eql(u8, result, response);
+                return err;
+            };
+            return error.UnexpectedSignal;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var request: Request = .{};
+    var server = Server{
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .context = &request,
+        .handle = Request.handle,
+        .remaining = 1,
+        .stop = &request.stop,
+        .accepting = true,
+    };
+    var endpoint = Endpoint{ .ghost = .{ .server = &server, .index = 0 } };
+    const hwnd = try api.createWindow(windowProc, &endpoint);
+    defer _ = api.DestroyWindow(hwnd);
+    request.target = try a.print("{d}", .{hwnd});
+    const response = try exchange(std.testing.io, a, request.target, "NOTIFY SSTP/1.4\r\nEvent: OnStop\r\n\r\n");
+    try std.testing.expect(std.mem.startsWith(u8, response, "SSTP/1.4 503 "));
+    try std.testing.expect(request.cleaned);
+    try std.testing.expect(!server.accepting);
 }
 
 test "Direct: a blocking callback can synchronously probe SAORI through its own HWND" {

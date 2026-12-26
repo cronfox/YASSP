@@ -16,7 +16,8 @@ fn run() !void {
     if (GetEnvironmentVariableW(wide("YASSP_TEST_DISPLAY"), &guard, guard.len) != 1 or guard[0] != '1')
         return error.RequiresIsolatedTestDisplay;
     if (SetThreadDpiAwarenessContext(-3) == 0) return error.DpiAwarenessFailed;
-    const preview = FindWindowW(wide("YASSP.Surface"), wide("YASSP · Surface"));
+    // This private desktop contains one preview. Its caption is localizable.
+    const preview = FindWindowW(wide("YASSP.Surface"), null);
     if (preview == 0) return error.MissingPreview;
 
     // SS_NOTIFY makes the STATIC class accept mouse input instead of passing
@@ -135,7 +136,7 @@ extern "kernel32" fn GetEnvironmentVariableW(Wide, [*]u16, u32) callconv(.winapi
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 extern "user32" fn SetThreadDpiAwarenessContext(isize) callconv(.winapi) isize;
-extern "user32" fn FindWindowW(Wide, Wide) callconv(.winapi) usize;
+extern "user32" fn FindWindowW(Wide, ?Wide) callconv(.winapi) usize;
 extern "user32" fn CreateWindowExW(u32, Wide, ?Wide, u32, i32, i32, i32, i32, usize, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) usize;
 extern "user32" fn DestroyWindow(usize) callconv(.winapi) i32;
 extern "user32" fn GetWindowRect(usize, *Rect) callconv(.winapi) i32;

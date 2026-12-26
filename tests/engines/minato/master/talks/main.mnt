@@ -1,5 +1,16 @@
 OnBoot => {
-    Kitsune: YASSP-boot
+    global work.loopTarget = "OnLoop"
+    Kitsune: YASSP-boot\![raise,OnLoopStage,go,,Ping42]
+}
+
+OnLoopStage => {
+    if (reference["0"] == "go" && reference["1"] == "" && reference["2"] == "Ping42") {
+        Kitsune: \![raise,${work.loopTarget}${reference["2"]}]
+    }
+}
+
+OnLoopPing42 => {
+    Kitsune: \-
 }
 
 OnTest => {

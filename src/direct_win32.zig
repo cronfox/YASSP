@@ -31,6 +31,9 @@ pub const Message = extern struct {
 
 pub const wm_copydata = 0x004a;
 pub const wm_close = 0x0010;
+pub const wm_quit = 0x0012;
+pub const pm_remove = 0x0001;
+pub const qs_allinput = 0x04ff;
 pub const qs_sendmessage = 0x0040;
 pub const mwmo_inputavailable = 0x0004;
 pub const smto_block = 0x0001;

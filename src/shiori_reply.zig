@@ -18,6 +18,8 @@ const menu_items = std.StaticStringMap(void).initComptime(.{
     .{"alwaystrayiconvisiblebutton"},
     .{"balloonhistorybutton"},
     .{"balloonrootbutton"},
+    .{"balloonscalerootbutton"},
+    .{"communicatebutton"},
     .{"biffallbutton"},
     .{"biffbutton"},
     .{"calendarbutton"},
@@ -106,7 +108,7 @@ const menu_items = std.StaticStringMap(void).initComptime(.{
 
 // UKADOC list/shiori-resource: these GETs return ordinary text, which can
 // contain e.g. Windows paths. Lowercase custom event IDs are still events.
-fn isResource(id: Bytes) bool {
+pub fn isResource(id: Bytes) bool {
     if (id.len == 0 or !std.ascii.isLower(id[0])) return false;
     if (matches(id, &.{
         "version",             "craftman",            "craftmanw",             "name",                "log_path",   "homeurl",      "useorigin1",      "username",

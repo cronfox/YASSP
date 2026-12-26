@@ -2,6 +2,7 @@
 const std = @import("std");
 const surface = @import("surface.zig");
 const sm = @import("surface/model.zig");
+const t = @import("live_types.zig");
 const Face = @import("balloon/font.zig").Face;
 const positioning = @import("balloon/positioning.zig");
 const paint = @import("balloon/paint.zig");
@@ -44,9 +45,20 @@ fn validate(id: u32, opt: Options) !void {
     var remaining: usize = max_text;
     try checkText(opt.text, &remaining);
     if (opt.labels.len > 4096) return error.TooManyLabels;
-    for (opt.labels) |label| {
-        if (label.text.len == 0) return error.EmptyLabel;
-        try checkText(label.text, &remaining);
+    if (opt.spans.len == 0) {
+        for (opt.labels) |label| {
+            if (label.text.len == 0) return error.EmptyLabel;
+            try checkText(label.text, &remaining);
+        }
+    } else {
+        // Inline labels are already part of opt.text. Only the font family
+        // is additional text passed to a native backend.
+        for (opt.spans) |span| {
+            const name = span.style.name orelse continue;
+            if (std.mem.findAny(u8, name, "\r\n") != null) return error.InvalidText;
+            var limit: usize = max_text;
+            try checkText(name, &limit);
+        }
     }
     for ([_]?Bytes{ opt.sender, opt.number, opt.font }) |item| {
         const value = item orelse continue;
@@ -100,14 +112,69 @@ fn decoration(theme: *const model.Styles, opt: Options, index: u32) model.Decora
     };
 }
 
+// Native maps and device contexts are expensive. Share faces across color
+// and link changes, bounding the active resources even for long scripts.
+const BodyFonts = struct {
+    arena: Allocator,
+    base: model.Font,
+    vertical: bool,
+    spans: []const t.Span,
+    entries: [8]?Entry = @splat(null),
+    next: usize = 0,
+
+    const Entry = struct { font: model.Font, face: Face };
+
+    fn deinit(self: *BodyFonts) void {
+        for (&self.entries) |*slot| if (slot.*) |*entry| entry.face.deinit();
+    }
+
+    fn font(self: *const BodyFonts, index: ?u32) model.Font {
+        var result = self.base;
+        const style = self.spans[index orelse return result].style;
+        inline for (.{ "name", "height", "bold", "italic", "underline", "strike" }) |key| {
+            if (@field(style, key)) |value| @field(result, key) = value;
+        }
+        if (style.color) |rgb| result.color = .{
+            .r = @truncate(rgb >> 16),
+            .g = @truncate(rgb >> 8),
+            .b = @truncate(rgb),
+        };
+        return result;
+    }
+
+    fn get(self: *BodyFonts, spec: model.Font) !*Face {
+        var shape = spec;
+        if (self.vertical) shape.underline = false;
+        for (&self.entries) |*slot| {
+            const entry = if (slot.*) |*value| value else break;
+            const key = entry.font;
+            if (key.height == shape.height and key.bold == shape.bold and key.italic == shape.italic and
+                key.underline == shape.underline and key.strike == shape.strike and std.mem.eql(u8, key.name, shape.name))
+                return &entry.face;
+        }
+        const face = try Face.init(self.arena, shape);
+        const slot = &self.entries[self.next];
+        if (slot.*) |*old| old.face.deinit();
+        slot.* = .{ .font = shape, .face = face };
+        self.next = (self.next + 1) % self.entries.len;
+        return &slot.*.?.face;
+    }
+};
+
 // SSP advances body rows by the requested pixel height plus two, not by
 // the font mapper's variable leading. The native metrics still size masks.
 const BodyMetrics = struct {
-    face: *Face,
+    fonts: *BodyFonts,
     line_height: u32,
+    span: ?u32 = null,
+
+    pub fn forSpan(self: BodyMetrics, index: ?u32) BodyMetrics {
+        return .{ .fonts = self.fonts, .line_height = self.line_height, .span = index };
+    }
 
     pub fn measure(self: BodyMetrics, text: Bytes) !u32 {
-        return self.face.measure(text);
+        const face = try self.fonts.get(self.fonts.font(self.span));
+        return face.measure(text);
     }
 };
 
@@ -118,34 +185,38 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     if (opt.font) |name| spec.name = name;
     if (opt.font_height) |height| spec.height = height;
     const vertical = geo.vertical and !opt.input;
-    const underline = vertical and spec.underline;
-    if (vertical) spec.underline = false;
-    var face = try Face.init(arena, spec);
-    defer face.deinit();
-    const metrics: BodyMetrics = .{ .face = &face, .line_height = @as(u32, spec.height) + 2 };
-    const dy = @divTrunc(@as(i32, spec.height) - @as(i32, @intCast(face.line_height)), 2);
+    var fonts = BodyFonts{ .arena = arena, .base = spec, .vertical = vertical, .spans = opt.spans };
+    defer fonts.deinit();
+    const metrics: BodyMetrics = .{ .fonts = &fonts, .line_height = @as(u32, spec.height) + 2 };
     const page = try flow.layout(arena, geo, opt, metrics, indent);
     const clip = if (opt.input) geo.box else geo.valid;
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     for (page.runs) |run| {
         defer _ = scratch.reset(.retain_capacity);
+        var font = fonts.font(run.span);
+        const face = try fonts.get(font);
+        const dy = @divTrunc(@as(i32, font.height) - @as(i32, @intCast(face.line_height)), 2);
         const pos = model.Point{ .x = run.bounds.left, .y = run.bounds.top + dy };
         const mask = try face.paint(scratch.allocator(), run.text);
         const style = if (run.label) |i| decoration(theme, opt, i) else null;
         const raster = if (style) |s| paint.usesRasterOp(s) else false;
-        const font = if (!raster and style != null) style.?.font else spec;
+        if (!raster) if (style) |s| {
+            if (run.span == null or opt.spans[run.span.?].style.color == null) font.color = s.font.color;
+            font.shadow = s.font.shadow;
+            font.shadow_style = s.font.shadow_style;
+        };
         var cell = run.bounds;
         if (vertical) {
             // A narrow glyph is centered in a square cell. Underline the
             // column, not the individual glyph's horizontal baseline.
-            const step: i32 = @intCast(metrics.line_height);
+            const step = cell.height();
             cell.left -= @divFloor(step - cell.width(), 2);
             cell.right = cell.left + step;
         }
         if (style) |s| if (!raster) paint.decorate(dst, cell, clip, s, vertical);
         paint.text(dst, mask, pos, clip, font);
-        if (underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
+        if (vertical and font.underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
         if (style) |s| if (raster) paint.decorate(dst, cell, clip, s, vertical);
     }
     return page;
@@ -237,7 +308,7 @@ pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Resu
     }
     if (opt.up or page.first != 0) try parts.draw(dst, .arrow_up, 0, geo.arrow[0], opt.up);
     if (opt.down or page.first + page.visible < page.lines) try parts.draw(dst, .arrow_down, 0, geo.arrow[1], opt.down);
-    if (opt.wait) try parts.draw(dst, .wait, 0, geo.wait, true);
+    if (opt.wait) try parts.draw(dst, .wait, 0, geo.wait, !opt.optional_wait);
     if (opt.online) |frame| try parts.draw(dst, .online, frame, geo.online, true);
     if (opt.sender) |sender| {
         try parts.draw(dst, .sstp, 0, geo.sstp, false);
@@ -245,6 +316,56 @@ pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Resu
     }
     if (opt.number) |number| try caption(arena, dst, geo, theme.number, number, true);
     return .{ .canvas = .{ .bitmap = dst }, .asset = bg.name, .scope = opt.scope, .id = id, .input = opt.input, .geometry = geo, .page = page };
+}
+
+/// Resident text surface when no Balloon pack is installed. Use the same
+/// text flow and page metadata as installed Balloons, including link hits.
+pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
+    try validate(id, opt);
+    const dst = try sm.Bitmap.init(arena, 320, 160);
+    const ink = model.Color{ .r = 32, .g = 36, .b = 43 };
+    const paper = model.Color{ .r = 255, .g = 254, .b = 248 };
+    const blue = model.Color{ .r = 20, .g = 73, .b = 156 };
+    const green = model.Color{ .r = 0, .g = 99, .b = 76 };
+    @memset(dst.pixels, .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = 255 });
+    paint.fill(dst, .{ .left = 1, .top = 1, .right = @intCast(dst.width - 1), .bottom = @intCast(dst.height - 1) }, paper);
+    var geo = try geometry.resolve(&.{}, dst.width, dst.height, null);
+    geo.valid.left = geo.origin.x;
+    geo.valid.top = geo.origin.y;
+    geo.valid.right -= geo.origin.x;
+    geo.wrap = geo.valid.right;
+    geo.box = geo.valid;
+    // The built-in Balloon has no author-supplied font list. Windows
+    // installations without the Japanese language pack need a CJK fallback.
+    const body = model.Font{
+        .name = if (@import("builtin").os.tag == .windows)
+            "ＭＳ ゴシック,MS Gothic,Yu Gothic UI,Meiryo,Microsoft YaHei UI,Microsoft YaHei,Noto Sans CJK JP,Noto Sans CJK SC,SimSun,Segoe UI"
+        else
+            "sans-serif",
+        .height = 16,
+        .color = ink,
+    };
+    const selected = model.Decoration{ .square = true, .pen = blue, .brush = blue, .font = .{ .color = paper } };
+    const theme = model.Styles{
+        .body = body,
+        .box = body,
+        .choice = .{ .font = .{ .color = blue }, .pen = blue, .underline = true },
+        .anchor = .{ .font = .{ .color = green }, .pen = green, .underline = true },
+        .visited = .{ .font = .{ .color = ink }, .pen = ink, .underline = true },
+        .selected = selected,
+        .hovered = selected,
+    };
+    const page = try drawBody(arena, dst, geo, opt, &theme, if (opt.marker) 12 else 0);
+    if (opt.marker and page.first == 0) {
+        const x = geo.origin.x;
+        const y = geo.origin.y + 5;
+        paint.fill(dst, .{ .left = x, .top = y, .right = x + 6, .bottom = y + 6 }, ink);
+    }
+    if (opt.wait) {
+        const p = geo.wait;
+        paint.fill(dst, .{ .left = p.x, .top = p.y, .right = p.x + 7, .bottom = p.y + 7 }, blue);
+    }
+    return .{ .canvas = .{ .bitmap = dst }, .asset = "", .scope = opt.scope, .id = id, .input = opt.input, .geometry = geo, .page = page };
 }
 
 /// Place a snapshot next to one Shell surface, preserving both extents.
@@ -266,6 +387,91 @@ pub fn beside(io: Io, arena: Allocator, output: Allocator, result: Result, dir: 
     paint.image(dst, character.bitmap, .{ .x = -left, .y = -top }, true);
     paint.image(dst, balloon, .{ .x = point.x - left, .y = point.y - top }, true);
     return .{ .bitmap = dst, .x = x, .y = y };
+}
+
+test "inline styled text uses the same native metrics and ink as an equivalent body font" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const geo = try geometry.resolve(&.{}, 180, 80, null);
+    const actual = try sm.Bitmap.init(a, 180, 80);
+    const expected = try sm.Bitmap.init(a, 180, 80);
+    const clear = sm.Pixel{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    @memset(actual.pixels, clear);
+    @memset(expected.pixels, clear);
+    const text = "Agあ";
+    const page = drawBody(a, actual, geo, .{
+        .text = text,
+        .spans = &.{.{ .start = 0, .end = text.len, .style = .{
+            .name = "serif",
+            .height = 22,
+            .color = 0xc3185b,
+            .bold = true,
+            .italic = true,
+            .underline = true,
+            .strike = true,
+        } }},
+    }, &.{}, 0) catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    const ref = try drawBody(a, expected, geo, .{ .text = text }, &.{ .body = .{
+        .name = "serif",
+        .height = 22,
+        .color = .{ .r = 0xc3, .g = 0x18, .b = 0x5b },
+        .bold = true,
+        .italic = true,
+        .underline = true,
+        .strike = true,
+    } }, 0);
+    try std.testing.expectEqual(1, page.runs.len);
+    try std.testing.expectEqual(1, ref.runs.len);
+    try std.testing.expectEqual(ref.runs[0].bounds, page.runs[0].bounds);
+    try std.testing.expectEqualSlices(sm.Pixel, expected.pixels, actual.pixels);
+}
+
+test "inline plain balloon highlights the selected anchor without moving surrounding text" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var opt: Options = .{
+        .text = "前Go後",
+        .labels = &.{.{ .text = "Go", .kind = .anchor }},
+        .spans = &.{.{ .start = 3, .end = 5, .label = 0 }},
+    };
+    const normal = plain(a, 0, opt) catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    opt.selected = 0;
+    const hovered = try plain(a, 0, opt);
+    try std.testing.expectEqual(3, normal.page.runs.len);
+    try std.testing.expectEqual(3, hovered.page.runs.len);
+    try std.testing.expectEqual(@as(?u32, 0), normal.page.runs[1].label);
+    const rect = normal.page.runs[1].bounds;
+    try std.testing.expectEqual(rect, hovered.page.runs[1].bounds);
+    try std.testing.expectEqual(normal.page.runs[2].bounds, hovered.page.runs[2].bounds);
+    const x: u32 = @intCast(rect.left);
+    const y: u32 = @intCast(rect.top);
+    try std.testing.expect(!std.meta.eql(normal.canvas.bitmap.at(x, y).*, hovered.canvas.bitmap.at(x, y).*));
+}
+
+test "inline wait permits a missing icon only for live playback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = std.testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const bitmap = try sm.Bitmap.init(a, 80, 60);
+    const white = sm.Pixel{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    @memset(bitmap.pixels, white);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons0.png", .data = try @import("surface/png.zig").encode(a, bitmap) });
+    try std.testing.expectError(error.BalloonPartNotFound, render(io, a, path, 0, .{ .wait = true }));
+    const result = try render(io, a, path, 0, .{ .wait = true, .optional_wait = true });
+    try std.testing.expectEqual(white, result.canvas.bitmap.at(20, 30).*);
 }
 
 test {

@@ -1,6 +1,7 @@
 //! Layout of literal text and labels in Balloon bitmap coordinates.
 const std = @import("std");
 const m = @import("model.zig");
+const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = m.Bytes;
 
@@ -9,7 +10,18 @@ const Bytes = m.Bytes;
 /// `indent` reserves inline marker pixels on logical line zero only.
 pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, indent: u32) !m.Page {
     if (face.line_height == 0 or face.line_height > 1 << 20) return error.InvalidFontMetrics;
-    const step: i32 = @intCast(face.line_height);
+    var min_step = face.line_height;
+    var previous: usize = 0;
+    for (opt.spans) |span| {
+        if (span.start < previous or span.start >= span.end or span.end > opt.text.len or
+            opt.text[span.start] & 0xc0 == 0x80 or (span.end < opt.text.len and opt.text[span.end] & 0xc0 == 0x80) or
+            (span.label != null and span.label.? >= opt.labels.len)) return error.InvalidSpan;
+        if (span.style.height) |height| {
+            if (height == 0 or height > 512) return error.InvalidFontHeight;
+            min_step = @min(min_step, @as(u32, height) + 2);
+        }
+        previous = span.end;
+    }
     const vertical = geo.vertical and !opt.input;
     const clip = if (opt.input) geo.box else geo.valid;
     const origin: m.Point = if (opt.input) .{ .x = clip.left, .y = clip.top } else geo.origin;
@@ -24,56 +36,122 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
         .scroll = opt.scroll,
         // Use complete lines when possible, but allow clipping a single
         // oversized line in a small nonempty viewport.
-        .capacity = if (clip.width() == 0 or clip.height() == 0 or available <= 0) 0 else @intCast(@max(1, @divTrunc(available, step))),
+        .capacity = if (clip.width() == 0 or clip.height() == 0 or available <= 0) 0 else @max(1, @as(u32, @intCast(available)) / min_step),
         .vertical = vertical,
-        .extent = @intCast(if (vertical) @max(1, @divTrunc(limit, step)) else @max(0, limit)),
-        .first_extent = if (indent == 0) null else if (vertical) remaining / face.line_height else remaining,
+        .extent = @intCast(@max(0, limit)),
+        .first_extent = if (indent == 0) null else remaining,
+        .spans = opt.spans,
     };
     if (opt.text.len > 0) try window.add(face, opt.text, null);
-    for (opt.labels, 0..) |label, i| try window.add(face, label.text, @intCast(i));
+    if (opt.spans.len == 0) {
+        for (opt.labels, 0..) |label, i| try window.add(face, label.text, @intCast(i));
+    }
 
-    const visible = @min(window.capacity, window.total);
-    if (visible == 0) return .{ .lines = window.total };
-    const first = @min(opt.scroll, window.total - visible);
+    if (window.lines.items.len == 0) return .{ .lines = window.total };
+    // Capacity is an upper bound when heights vary. Fill forward from the
+    // requested row, then backfill only when we reached the end of the text.
+    var first = @min(opt.scroll, window.total - 1);
+    var visible: u32 = 1;
+    var room = @as(u32, @intCast(available)) -| window.lineAt(first).step;
+    while (first + visible < window.total and visible < window.capacity) : (visible += 1) {
+        const step = window.lineAt(first + visible).step;
+        if (step > room) break;
+        room -= step;
+    }
+    while (first + visible == window.total and first > 0 and visible < window.capacity) {
+        const step = window.lineAt(first - 1).step;
+        if (step > room) break;
+        room -= step;
+        first -= 1;
+        visible += 1;
+    }
     var runs: std.ArrayList(m.Run) = .empty;
+    var offset: i32 = 0;
     for (0..visible) |i| {
-        const line = window.lines.items[(first + i) % visible];
-        if (line.text.len == 0) continue;
-        const offset = @as(i32, @intCast(i)) * step;
+        const line = window.lineAt(first + i);
+        const size: i32 = @intCast(line.step);
+        defer offset += size;
         const inset: i32 = if (first + i == 0) @intCast(indent) else 0;
-        if (!vertical) {
-            const y = origin.y + offset;
-            const width = line.width orelse try face.measure(line.text);
-            try appendRun(arena, &runs, clip, line, origin.x + inset, y, step, width, false);
-        } else {
-            const left = origin.x - offset - step;
-            var y = origin.y + inset;
-            var it = std.unicode.Utf8View.initUnchecked(line.text).iterator();
-            while (it.nextCodepointSlice()) |glyph| : (y += step) {
-                if (y >= clip.bottom) break;
-                if (y + step <= clip.top) continue;
-                const cell: Line = .{ .text = glyph, .label = line.label };
-                try appendRun(arena, &runs, clip, cell, left, y, step, try face.measure(glyph), true);
+        var pen = start + inset;
+        var cursor = line.start;
+        const end = cursor.offset + line.text.len;
+        while (cursor.offset < end) {
+            const part = cursor.next(opt.spans, end, face.line_height);
+            const text = line.text[cursor.offset - line.start.offset .. part.end - line.start.offset];
+            cursor.offset = part.end;
+            const style = try selectFace(face, part.span);
+            const step: i32 = @intCast(part.step);
+            const label = if (part.span) |id| opt.spans[id].label else line.label;
+            if (!vertical) {
+                const width = line.width orelse try style.measure(text);
+                try appendRun(arena, &runs, clip, text, label, part.span, pen, origin.y + offset + size - step, step, width, false);
+                pen += @intCast(width);
+            } else {
+                const left = origin.x - offset - @divTrunc(size + step, 2);
+                var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+                while (it.nextCodepointSlice()) |glyph| : (pen += step) {
+                    if (pen >= clip.bottom) break;
+                    if (pen + step <= clip.top) continue;
+                    try appendRun(arena, &runs, clip, glyph, label, part.span, left, pen, step, try style.measure(glyph), true);
+                }
             }
+            if (pen >= edge) break;
         }
     }
     return .{ .runs = runs.items, .first = first, .lines = window.total, .visible = visible };
 }
 
+// Absolute byte offsets survive soft breaks, CRLF, skipped spaces, and the
+// rolling page. Unmarked gaps inherit the body font and are not clickable.
+const Cursor = struct {
+    offset: usize = 0,
+    index: usize = 0,
+
+    const Part = struct { end: usize, step: u32, span: ?u32 = null };
+
+    fn next(self: *Cursor, spans: []const t.Span, end: usize, step: u32) Part {
+        while (self.index < spans.len) : (self.index += 1) {
+            const span = spans[self.index];
+            if (self.offset >= span.end) continue;
+            if (self.offset < span.start) return .{ .end = @min(end, span.start), .step = step };
+            return .{
+                .end = @min(end, span.end),
+                .step = if (span.style.height) |height| @as(u32, height) + 2 else step,
+                .span = @intCast(self.index),
+            };
+        }
+        return .{ .end = end, .step = step };
+    }
+};
+
+// A single-face caller can still lay out labeled text. Native body metrics
+// select the same shaped face here as the painter will use for this run.
+fn selectFace(face: anytype, span: ?u32) !@TypeOf(face) {
+    const T = switch (@typeInfo(@TypeOf(face))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(face),
+    };
+    if (@hasDecl(T, "forSpan")) return face.forSpan(span);
+    return face;
+}
+
 const Line = struct {
     text: Bytes,
     label: ?u32,
+    start: Cursor = .{},
+    step: u32,
     width: ?u32 = null,
 };
 
-fn appendRun(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, line: Line, x: i32, y: i32, step: i32, width: u32, vertical: bool) !void {
+fn appendRun(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, text: Bytes, label: ?u32, span: ?u32, x: i32, y: i32, step: i32, width: u32, vertical: bool) !void {
     if (width > 1 << 20) return error.InvalidFontMetrics;
     const w: i32 = @intCast(width);
     const left = if (vertical) x + @divFloor(step - w, 2) else x;
     if (w == 0 or left >= clip.right or left + w <= clip.left or y >= clip.bottom or y + step <= clip.top) return;
     try runs.append(arena, .{
-        .text = line.text,
-        .label = line.label,
+        .text = text,
+        .label = label,
+        .span = span,
         .bounds = .{ .left = left, .right = left + w, .top = y, .bottom = y + step },
     });
 }
@@ -85,10 +163,15 @@ const Window = struct {
     scroll: u32,
     capacity: u32,
     vertical: bool,
-    extent: u32, // pixels horizontally, cells vertically
+    extent: u32,
     first_extent: ?u32,
+    spans: []const t.Span,
     lines: std.ArrayList(Line) = .empty,
     total: u32 = 0,
+
+    fn lineAt(self: *const Window, index: usize) Line {
+        return self.lines.items[index % self.lines.items.len];
+    }
 
     fn push(self: *Window, line: Line) !void {
         if (self.total < self.capacity) {
@@ -99,46 +182,80 @@ const Window = struct {
         self.total += 1;
     }
 
+    // Shape complete pieces until the first overflow. Break words across
+    // style boundaries only after fitting, just as for unmarked paragraphs.
+    fn fitLine(self: *const Window, face: anytype, text: Bytes, start: Cursor, end: usize, limit: u32, marked: bool) !Fit {
+        var cursor = start;
+        var remaining = limit;
+        var width: ?u32 = null;
+        while (cursor.offset < end) {
+            const part = cursor.next(self.spans, end, face.line_height);
+            const piece = text[cursor.offset..part.end];
+            const fit = if (self.vertical)
+                columnFit(piece, part.step, remaining)
+            else
+                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), remaining, .wrap);
+            const advance = fit.width.?;
+            // Oversized first glyphs advance only on a fresh, unmarked line.
+            if (advance > remaining and (marked or cursor.offset != start.offset)) break;
+            width = if (cursor.offset == start.offset) advance else null;
+            cursor.offset += fit.end;
+            if (cursor.offset != part.end or advance >= remaining) break;
+            remaining -= advance;
+        }
+        return .{ .end = cursor.offset - start.offset, .width = width };
+    }
+
     fn add(self: *Window, face: anytype, text: Bytes, label: ?u32) !void {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
-        var rest = text;
+        var cursor: Cursor = .{};
+        const blank = Line{ .text = "", .label = label, .step = face.line_height };
         while (true) {
-            const end = std.mem.findAny(u8, rest, "\r\n") orelse rest.len;
-            var paragraph = rest[0..end];
-            if (end == 0 or (self.total == 0 and self.first_extent == 0))
-                try self.push(.{ .text = "", .label = label });
-            while (paragraph.len > 0) {
+            const end = std.mem.findAnyPos(u8, text, cursor.offset, "\r\n") orelse text.len;
+            if (cursor.offset == end) try self.push(blank);
+            while (cursor.offset < end) {
                 const marked = self.total == 0 and self.first_extent != null;
                 const limit = if (marked) self.first_extent.? else self.extent;
-                const span: Span = .{ .text = paragraph };
-                const fit = if (self.vertical) columnFit(paragraph, limit) else try span.fitWidth(face, limit, .wrap);
-                if (marked and (fit.width orelse 0) > limit) {
-                    // Only the marker fits. Advancing total removes the inset;
-                    // leave all text for the next line, even if it's oversized.
-                    try self.push(.{ .text = "", .label = label });
+                const fit = try self.fitLine(face, text, cursor, end, limit, marked);
+                if (fit.end == 0) {
+                    try self.push(blank);
                     continue;
                 }
-                const br = wordBreak(paragraph, fit.end);
+                const start = cursor;
+                const br = wordBreak(text[start.offset..end], fit.end);
+                const last = start.offset + br.end;
+                var step: u32 = 0;
+                while (cursor.offset < last) {
+                    const part = cursor.next(self.spans, last, face.line_height);
+                    step = @max(step, part.step);
+                    cursor.offset = part.end;
+                }
                 try self.push(.{
-                    .text = paragraph[0..br.end],
+                    .text = text[start.offset..last],
+                    .start = start,
                     .label = label,
+                    .step = step,
                     .width = if (br.end == fit.end) fit.width else null,
                 });
-                paragraph = paragraph[br.next..];
+                cursor.offset = start.offset + br.next;
             }
-            if (end == rest.len) break;
-            const crlf = rest[end] == '\r' and end + 1 < rest.len and rest[end + 1] == '\n';
-            rest = rest[end + 1 + @as(usize, @intFromBool(crlf)) ..];
+            if (end == text.len) break;
+            const crlf = text[end] == '\r' and end + 1 < text.len and text[end + 1] == '\n';
+            cursor.offset = end + 1 + @as(usize, @intFromBool(crlf));
         }
     }
 };
 
 const Fit = struct { end: usize, width: ?u32 = null };
 
-fn columnFit(text: Bytes, cells: u32) Fit {
+fn columnFit(text: Bytes, step: u32, limit: u32) Fit {
     var it = std.unicode.Utf8View.initUnchecked(text).iterator();
-    for (0..cells) |_| _ = it.nextCodepointSlice() orelse break;
-    return .{ .end = it.i };
+    var advance: u32 = 0;
+    for (0..@max(1, limit / step)) |_| {
+        _ = it.nextCodepointSlice() orelse break;
+        advance += step;
+    }
+    return .{ .end = it.i, .width = advance };
 }
 
 /// Keep the visible part of a left- or right-aligned caption, including a
@@ -296,6 +413,89 @@ test "shaped line widths, soft word breaks and multiline label identity" {
     try std.testing.expectEqualStrings("う", page.runs[4].text);
     try std.testing.expectEqual(@as(?u32, 0), page.runs[4].label);
     try std.testing.expectEqual(@as(?u32, 1), page.runs[5].label);
+}
+
+test "inline links occupy their UTF-8 substring, not another line after the body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    const page = try layout(arena.allocator(), testGeometry(), .{
+        .text = "A𠮷BあいZ",
+        .spans = &.{ .{ .start = 1, .end = 5, .label = 1 }, .{ .start = 6, .end = 12, .label = 0 } },
+        .labels = &.{ .{ .text = "あい" }, .{ .text = "𠮷", .kind = .anchor } },
+    }, &face, 0);
+    try std.testing.expectEqual(3, page.lines);
+    try std.testing.expectEqual(6, page.runs.len);
+    for (page.runs, [_]?u32{ null, 1, null, 0, 0, null }, [_]Bytes{ "A", "𠮷", "B", "あ", "い", "Z" }) |run, label, text| {
+        try std.testing.expectEqualStrings(text, run.text);
+        try std.testing.expectEqual(label, run.label);
+    }
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 17, .bottom = 15 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 25, .right = 13, .bottom = 35 }, page.runs[4].bounds);
+    try std.testing.expectEqual(13, page.runs[5].bounds.left);
+}
+
+test "inline style changes preserve link identity and scroll by actual line heights" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.valid.bottom = 35;
+    const opt: m.Options = .{
+        .text = "A\r\nB字\nC",
+        .spans = &.{
+            .{ .start = 0, .end = 4, .label = 0 },
+            .{ .start = 4, .end = 7, .label = 0, .style = .{ .height = 18 } },
+        },
+        .labels = &.{.{ .text = "A\r\nB字" }},
+        .scroll = std.math.maxInt(u32),
+    };
+    const page = try layout(arena.allocator(), geo, opt, &face, 0);
+    try std.testing.expectEqual(3, page.lines);
+    try std.testing.expectEqual(1, page.first);
+    try std.testing.expectEqual(2, page.visible);
+    try std.testing.expectEqual(3, page.runs.len);
+    try std.testing.expectEqual(@as(?u32, 0), page.runs[0].label);
+    try std.testing.expectEqual(@as(?u32, 0), page.runs[1].label);
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 17, .bottom = 25 }, page.runs[1].bounds);
+    try std.testing.expectEqual(null, page.runs[2].label);
+    try std.testing.expectEqual(25, page.runs[2].bounds.top);
+}
+
+test "inline vertical links keep their indices through marker, wrap, and scroll" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 23;
+    geo.wrap = 25;
+    const page = try layout(arena.allocator(), geo, .{
+        .text = "A甲乙丙Z",
+        .spans = &.{.{ .start = 1, .end = 10, .label = 0 }},
+        .labels = &.{.{ .text = "甲乙丙" }},
+        .scroll = 1,
+    }, &face, 6);
+    try std.testing.expectEqual(3, page.lines);
+    try std.testing.expectEqual(4, page.runs.len);
+    for (page.runs, [_]?u32{ 0, 0, 0, null }, [_]Bytes{ "甲", "乙", "丙", "Z" }) |run, label, text| {
+        try std.testing.expectEqualStrings(text, run.text);
+        try std.testing.expectEqual(label, run.label);
+    }
+    try std.testing.expectEqual(m.Rect{ .left = 13, .top = 5, .right = 23, .bottom = 15 }, page.runs[0].bounds);
+    try std.testing.expectEqual(3, page.runs[2].bounds.left);
+}
+
+test "inline spans cannot split a scalar, overlap, or index a missing label" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    for ([_]m.Options{
+        .{ .text = "あ", .spans = &.{.{ .start = 1, .end = 3 }} },
+        .{ .text = "abc", .spans = &.{ .{ .start = 0, .end = 2 }, .{ .start = 1, .end = 3 } } },
+        .{ .text = "abc", .spans = &.{.{ .start = 0, .end = 4 }} },
+        .{ .text = "abc", .spans = &.{.{ .start = 0, .end = 1, .label = 0 }} },
+    }) |opt| try std.testing.expectError(error.InvalidSpan, layout(arena.allocator(), testGeometry(), opt, &face, 0));
 }
 
 test "mixed hard line breaks preserve blank lines and clamp scrolling to the last page" {

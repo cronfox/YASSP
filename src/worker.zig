@@ -115,16 +115,49 @@ fn validateResponse(arena: Allocator, req: Request, raw: Bytes, fallback: Bytes)
     }
 }
 
-const Backend = union(enum) {
+test "existing mixed-case save directory is reused, never shadowed by profile" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Profile/state", .data = "saved" });
+    // Open the master after installation, as in Backend.spawn. A directory
+    // opened before population can represent a stale snapshot on FUSE.
+    const master = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer master.close(io);
+    try prepareProfile(io, testing.allocator, master);
+    const found = try @import("library.zig").childName(io, testing.allocator, master, "profile");
+    defer testing.allocator.free(found);
+    try testing.expectEqualStrings("Profile", found);
+    try tmp.dir.access(io, "Profile/state", .{});
+}
+
+fn prepareProfile(io: Io, a: Allocator, master: Io.Dir) !void {
+    const name = @import("library.zig").childName(io, a, master, "profile") catch |err| switch (err) {
+        error.FileNotFound => {
+            const perms: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir;
+            _ = try master.createDirPathStatus(io, "profile", perms);
+            return;
+        },
+        else => return err,
+    };
+    defer a.free(name);
+    const dir = try master.openDir(io, name, .{ .follow_symlinks = false });
+    dir.close(io);
+}
+
+pub const Backend = union(enum) {
     dll: ipc.Client,
     direct: stdio.Client,
 
-    fn spawn(io: Io, arena: Allocator, self_exe: Bytes, g: *const ghost.Ghost) !Backend {
+    pub fn spawn(io: Io, arena: Allocator, self_exe: Bytes, g: *const ghost.Ghost, wine_prefix: ?Bytes) !Backend {
+        // A distributed Ghost normally excludes its save directory. It must
+        // exist before load(), even when the engine lives under a subdirectory.
+        const master = try Io.Dir.openDirAbsolute(io, g.master, .{ .iterate = true, .follow_symlinks = false });
+        defer master.close(io);
+        try prepareProfile(io, arena, master);
         switch (g.transport) {
-            .dll => {
-                const argv = try wrapper.command(io, arena, self_exe, "shiori", g.dll);
-                return .{ .dll = try ipc.Client.spawn(io, arena, argv) };
-            },
+            .dll => return .{ .dll = try wrapper.spawn(io, arena, arena, self_exe, "shiori", g.dll, wine_prefix) },
             .shiolink, .shiori_exe => {
                 try ipc.protectPipes();
                 const argv: []const Bytes = if (g.argv.len != 0) g.argv else &.{g.dll};
@@ -137,14 +170,14 @@ const Backend = union(enum) {
         }
     }
 
-    fn call(self: *Backend, io: Io, arena: Allocator, input: Bytes) !ipc.Frame {
+    pub fn call(self: *Backend, io: Io, arena: Allocator, input: Bytes) !ipc.Frame {
         return switch (self.*) {
             .dll => |*client| try client.call(io, arena, .request, input),
             .direct => |*client| .{ .kind = .response, .payload = try client.request(io, arena, input) },
         };
     }
 
-    fn close(self: *Backend, io: Io) void {
+    pub fn close(self: *Backend, io: Io) void {
         switch (self.*) {
             inline else => |*client| client.close(io),
         }
@@ -180,7 +213,7 @@ const Shiori = struct {
     fn main(self: *Shiori, io: Io, allocator: Allocator, startup: Allocator, self_exe: Bytes, g: *const ghost.Ghost) void {
         var pool = Arena.init(allocator);
         defer pool.deinit();
-        var client = Backend.spawn(io, pool.allocator(), self_exe, g) catch |err| return self.publish(io, failure(err));
+        var client = Backend.spawn(io, pool.allocator(), self_exe, g, null) catch |err| return self.publish(io, failure(err));
         defer client.close(io);
 
         const boot = lifecycle(startup, g.charset, "OnBoot", g.shell_name) catch |err| return self.publish(io, failure(err));
@@ -301,7 +334,7 @@ test "worker honors SHIORI-EXE load refusal without routing the executable throu
         ,
     });
     const g = try ghost.load(io, a, try tmp.dir.realPathFileAlloc(io, ".", a));
-    try testing.expectError(error.LoadFailed, Backend.spawn(io, a, "nonexistent-wrapper", &g));
+    try testing.expectError(error.LoadFailed, Backend.spawn(io, a, "nonexistent-wrapper", &g, null));
 }
 
 test "worker launches SHIOLINK in master directly, orders render replies and closes after a malformed script" {
@@ -333,6 +366,7 @@ test "worker launches SHIOLINK in master directly, orders render replies and clo
         .data =
         \\#!/bin/sh
         \\[ -f descript.txt ] && [ "$#" = 2 ] && [ "$1" = "two words" ] && [ "$2" = explicit ] || exit 1
+        \\printf 'saved' > profile/engine.dat || exit 8
         \\cr=$(printf '\r')
         \\IFS= read -r line || exit 2
         \\case "$line" in '*L:'*"/$(printf '\225\134')/ghost/master$cr") ;; *) exit 3 ;; esac

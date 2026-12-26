@@ -1,20 +1,33 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const enc = @import("encoding");
+const pages = [_]enc.Encoding{ .shift_jis, .gbk, .gb18030, .big5, .euc_kr };
+const Decoder = enc.DecoderFor(&pages);
+const Encoder = enc.EncoderFor(&pages);
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
-const Page = enum(u32) {
-    utf8 = 65001,
-    ascii = 20127,
-    cp932 = 932,
-    cp936 = 936,
-    cp949 = 949,
-    cp950 = 950,
-    gb18030 = 54936,
+const Page = enum {
+    utf8,
+    ascii,
+    cp932,
+    cp936,
+    cp949,
+    cp950,
+    gb18030,
+
+    fn encoding(self: Page) enc.Encoding {
+        return switch (self) {
+            .utf8, .ascii => unreachable, // Validated or borrowed without transcoding.
+            .cp932 => .shift_jis,
+            .cp936 => .gbk,
+            .cp949 => .euc_kr,
+            .cp950 => .big5,
+            .gb18030 => .gb18030,
+        };
+    }
 
     fn parse(charset: Bytes) !Page {
-        // Only pass known names to iconv: never allow //IGNORE or //TRANSLIT
-        // directives supplied by a file or a protocol peer.
+        // Preserve Ghost-specific labels: unlike HTML, ASCII is never Windows-1252.
         const aliases = [_]struct { page: Page, labels: []const Bytes }{
             .{ .page = .utf8, .labels = &.{ "UTF-8", "UTF8", "UTF_8", "CP65001", "65001" } },
             .{ .page = .cp932, .labels = &.{
@@ -67,114 +80,87 @@ pub fn text(arena: Allocator, bytes: Bytes) !Bytes {
     return convert(arena, contents, .cp932, .utf8);
 }
 
-fn convert(arena: Allocator, input: Bytes, from: Page, to: Page) !Bytes {
-    if (from == .utf8 and !std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
-    if (from == to) return input;
-    // All supported legacy pages preserve ASCII, including embedded NULs.
-    for (input) |c| {
-        if (!std.ascii.isAscii(c)) break;
-    } else return input;
-
-    if (from == .ascii) return error.InvalidEncoding;
-    if (to == .ascii) return error.UnrepresentableCharacter;
-    return switch (builtin.os.tag) {
-        .windows => win32.convertBytes(arena, input, from, to),
-        .linux => libc.convertBytes(arena, input, from, to),
-        else => error.UnsupportedPlatform,
-    };
+test "short CP932 kana can expand past 128 bytes and back without loss" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const chars: [43][3]u8 = @splat("ｱ".*);
+    const kana = std.mem.asBytes(&chars);
+    const sjis: [43]u8 = @splat(0xb1);
+    try std.testing.expectEqualStrings(kana, try decode(a, &sjis, "CP932"));
+    try std.testing.expectEqualStrings(&sjis, try encode(a, kana, "CP932"));
+    try std.testing.expectError(error.InvalidEncoding, decode(a, "\x81\x30\x81\x30", "GBK"));
+    const prefix: [600][3]u8 = @splat("表".*);
+    try check(std.mem.asBytes(&prefix), "CP932");
+    try std.testing.expectError(error.UnrepresentableCharacter, check(std.mem.asBytes(&prefix) ++ "¥e", "CP932"));
 }
 
-const libc = struct {
-    const Handle = *opaque {};
-    extern "c" fn iconv_open(to: [*:0]const u8, from: [*:0]const u8) Handle;
-    extern "c" fn iconv_close(handle: Handle) c_int;
-    extern "c" fn iconv(handle: Handle, src: *[*]const u8, src_left: *usize, dst: *[*]u8, dst_left: *usize) usize;
+fn ascii(input: Bytes) bool {
+    for (input) |c| if (!std.ascii.isAscii(c)) return false;
+    return true;
+}
 
-    fn convertBytes(arena: Allocator, input: Bytes, from: Page, to: Page) !Bytes {
-        // A single CP932 kana byte can need three UTF-8 bytes. In reverse,
-        // only GB18030 can expand (two UTF-8 bytes to four GB18030 bytes).
-        const factor: usize = if (to == .utf8) 3 else if (to == .gb18030) 2 else 1;
-        const size = std.math.mul(usize, input.len, factor) catch return error.InputTooLarge;
-        const output = try arena.alloc(u8, size);
-        errdefer arena.free(output);
-        const result = try transcode(input, from, output, to) orelse
-            return if (to == .utf8) error.InvalidEncoding else error.UnrepresentableCharacter;
+fn decoder(page: Page) Decoder {
+    return .init(page.encoding(), .{ .mode = .fatal, .bom = .keep });
+}
 
-        // iconv can report success for lossy mappings such as U+00A5 to
-        // CP932 0x5C. Verify the Unicode round trip, not byte identity:
-        // multiple legacy sequences can legitimately decode to one scalar.
-        if (to != .utf8) {
-            const scratch = try arena.alloc(u8, input.len);
-            defer arena.free(scratch);
-            const check = try transcode(result, to, scratch, .utf8) orelse return error.UnrepresentableCharacter;
-            if (!std.mem.eql(u8, check, input)) return error.UnrepresentableCharacter;
-        }
-        _ = arena.resize(output, result.len);
-        return result;
+// Some otherwise valid mappings change the text (e.g. U+00A5 would
+// become a SakuraScript backslash). Compare Unicode, not legacy aliases.
+fn reversible(page: Page, wire: Bytes, utf8: Bytes) bool {
+    var d = decoder(page);
+    var buf: [1024]u8 = undefined;
+    var input = wire;
+    var expected = utf8;
+    while (true) {
+        const r = d.decodeToUtf8(input, &buf, true);
+        if (r.status == .malformed or !std.mem.startsWith(u8, expected, buf[0..r.written])) return false;
+        expected = expected[r.written..];
+        if (r.status == .input_empty) return expected.len == 0;
+        input = input[r.read..];
     }
+}
 
-    fn transcode(input: Bytes, from: Page, output: []u8, to: Page) !?Bytes {
-        const handle = iconv_open(@tagName(to), @tagName(from));
-        if (@intFromPtr(handle) == std.math.maxInt(usize)) return error.UnsupportedCharset;
-        defer _ = iconv_close(handle);
-        var src = input.ptr;
-        var src_left = input.len;
-        var dst = output.ptr;
-        var dst_left = output.len;
-        // The pages are stateless. Reject both (size_t)-1 and non-reversible
-        // conversions, including libc implementations that substitute '?'.
-        if (iconv(handle, &src, &src_left, &dst, &dst_left) != 0) return null;
-        return output[0 .. output.len - dst_left];
+/// A dry run for editable input and optional fields. Do not allocate a second
+/// full-size frame or lose the user's draft when a character is unrepresentable.
+pub fn check(utf8: Bytes, label: Bytes) !void {
+    const page = try Page.parse(label);
+    if (!std.unicode.utf8ValidateSlice(utf8)) return error.InvalidUtf8;
+    if (page == .utf8 or ascii(utf8)) return;
+    if (page == .ascii) return error.UnrepresentableCharacter;
+    var e = Encoder.init(page.encoding(), .{ .mode = .fatal });
+    var buf: [1024]u8 = undefined;
+    var input = utf8;
+    while (true) {
+        const r = e.encodeFromUtf8(input, &buf, true);
+        if (r.status == .unmappable or !reversible(page, buf[0..r.written], input[0..r.read])) return error.UnrepresentableCharacter;
+        if (r.status == .input_empty) return;
+        input = input[r.read..];
     }
-};
+}
 
-const win32 = struct {
-    const MB_ERR_INVALID_CHARS = 0x00000008;
-    const WC_ERR_INVALID_CHARS = 0x00000080;
-    const WC_NO_BEST_FIT_CHARS = 0x00000400;
-
-    extern "kernel32" fn MultiByteToWideChar(
-        page: u32,
-        flags: u32,
-        src: [*]const u8,
-        len: i32,
-        dst: [*]u16,
-        capacity: i32,
-    ) callconv(.winapi) i32;
-    extern "kernel32" fn WideCharToMultiByte(
-        page: u32,
-        flags: u32,
-        src: [*]const u16,
-        len: i32,
-        dst: ?[*]u8,
-        capacity: i32,
-        default_char: ?[*]const u8,
-        used_default: ?*i32,
-    ) callconv(.winapi) i32;
-
-    fn convertBytes(arena: Allocator, input: Bytes, from: Page, to: Page) !Bytes {
-        const len = std.math.cast(i32, input.len) orelse return error.InputTooLarge;
-        // None of these pages produces more UTF-16 units than input bytes.
-        const wide = try arena.alloc(u16, input.len);
-        defer arena.free(wide);
-        const units = MultiByteToWideChar(@backingInt(from), MB_ERR_INVALID_CHARS, input.ptr, len, wide.ptr, len);
-        if (units == 0) return error.InvalidEncoding;
-
-        // UTF-8 and GB18030 have different flag requirements from DBCS pages.
-        const unicode = to == .utf8 or to == .gb18030;
-        const flags: u32 = if (unicode) WC_ERR_INVALID_CHARS else WC_NO_BEST_FIT_CHARS;
-        var substituted: i32 = 0;
-        const check: ?*i32 = if (unicode) null else &substituted;
-        const page = @backingInt(to);
-        const size = WideCharToMultiByte(page, flags, wide.ptr, units, null, 0, null, check);
-        if (size == 0 or substituted != 0) return error.UnrepresentableCharacter;
-        const output = try arena.alloc(u8, @intCast(size));
-        errdefer arena.free(output);
-        const written = WideCharToMultiByte(page, flags, wide.ptr, units, output.ptr, size, null, check);
-        if (written != size or substituted != 0) return error.UnrepresentableCharacter;
-        return output;
+fn convert(arena: Allocator, input: Bytes, from: Page, to: Page) !Bytes {
+    if (from == .utf8 and !std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
+    if (from == to or ascii(input)) return input;
+    if (from == .ascii) return error.InvalidEncoding;
+    if (to == .ascii) return error.UnrepresentableCharacter;
+    if (to == .utf8) {
+        var d = decoder(from);
+        const buf = try arena.alloc(u8, d.maxUtf8Len(input.len) orelse return error.InputTooLarge);
+        errdefer arena.free(buf);
+        const r = d.decodeToUtf8(input, buf, true);
+        if (r.status != .input_empty) return error.InvalidEncoding;
+        // WHATWG uses the GB18030 decoder for GBK. A four-byte-only
+        // character must not slip through a narrower CP936 declaration.
+        if (from == .cp936) check(buf[0..r.written], "GBK") catch return error.InvalidEncoding;
+        return arena.realloc(buf, r.written);
     }
-};
+    var e = Encoder.init(to.encoding(), .{ .mode = .fatal });
+    const buf = try arena.alloc(u8, e.maxLenFromUtf8(input.len) orelse return error.InputTooLarge);
+    errdefer arena.free(buf);
+    const r = e.encodeFromUtf8(input, buf, true);
+    if (r.status != .input_empty or !reversible(to, buf[0..r.written], input)) return error.UnrepresentableCharacter;
+    return arena.realloc(buf, r.written);
+}
 
 test "code page aliases preserve exact wire bytes, extensions and embedded NULs" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -184,6 +170,7 @@ test "code page aliases preserve exact wire bytes, extensions and embedded NULs"
     for ([_]Case{
         .{ .label = "Shift_JIS", .wire = "\x82\xa0\x00\x87\x40\xb1", .utf8 = "あ\x00①ｱ" },
         .{ .label = "windows-31J", .wire = "\x87\x40", .utf8 = "①" },
+        .{ .label = "CP932", .wire = "\x95\x5c\\e", .utf8 = "表\\e" },
         .{ .label = "sjis", .wire = "\xb1\xb1", .utf8 = "ｱｱ" },
         .{ .label = "gb2312", .wire = "\xd6\xd0\xce\xc4", .utf8 = "中文" },
         .{ .label = "CP936", .wire = "\xd6\xd0", .utf8 = "中" },

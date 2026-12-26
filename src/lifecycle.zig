@@ -1,0 +1,320 @@
+const std = @import("std");
+const t = @import("live_types.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = t.Bytes;
+
+fn notify(a: Allocator, d: t.Dispatcher, id: Bytes, refs: []const ?Bytes) !void {
+    _ = try d.send(a, .{ .id = id, .refs = refs, .notify = true });
+}
+
+/// The dispatcher consumes each event synchronously. Reuse one reference list
+/// for every catalogue, retaining empty names so indices still identify peers.
+pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    if (!info.legacy) {
+        for ([_]Bytes{ "version", "craftman", "craftmanw", "name" }) |id|
+            _ = try d.send(a, .{ .id = id });
+        try notify(a, d, "OnInitialize", if (info.reload) &.{"reload"} else &.{});
+        try notify(a, d, "capability", &.{
+            "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify",
+        });
+        try notify(a, d, "basewareversion", &.{ "0.1.0", "YASSP", "100" });
+        if (info.hwnd != 0) {
+            // All shells and balloons share the same native composite window.
+            const handles = if (info.kero.len == 0)
+                try std.fmt.allocPrint(a, "{d}", .{info.hwnd})
+            else
+                try std.fmt.allocPrint(a, "{d}\x01{d}", .{ info.hwnd, info.hwnd });
+            try notify(a, d, "hwnd", &.{ handles, handles });
+        }
+        try notify(a, d, "uniqueid", &.{info.id});
+    }
+
+    const refs = try a.alloc(?Bytes, info.others.len);
+    defer a.free(refs);
+    try notify(a, d, "ownerghostname", &.{info.name});
+    // Each entry is an already packed sakura-name/SOH/surface0/SOH/surface1.
+    for (info.others, 0..) |other, i| refs[i] = other;
+    try notify(a, d, "otherghostname", refs[0..info.others.len]);
+    if (info.legacy) return;
+    try catalog(a, d, info);
+    try shellInfo(a, d, info);
+    try notify(a, d, "OnNotifyBalloonInfo", &.{ info.balloon.name, info.balloon.path });
+}
+
+pub fn catalog(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    const refs = try a.alloc(?Bytes, @max(info.installed.len, info.shells.len, info.balloons.len));
+    defer a.free(refs);
+    inline for (.{ "sakura", "kero", "name" }, .{ "installedsakuraname", "installedkeroname", "installedghostname" }) |field, id| {
+        for (info.installed, 0..) |pack, i| refs[i] = @field(pack, field);
+        try notify(a, d, id, refs[0..info.installed.len]);
+    }
+    for (info.shells, 0..) |pack, i| refs[i] = pack.name;
+    try notify(a, d, "installedshellname", refs[0..info.shells.len]);
+    for (info.balloons, 0..) |pack, i| refs[i] = pack.name;
+    try notify(a, d, "installedballoonname", refs[0..info.balloons.len]);
+}
+
+fn shellInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    try notify(a, d, "OnNotifySelfInfo", &.{
+        info.name, info.sakura, info.kero, info.shell.name, info.shell.path, info.balloon.name, info.balloon.path,
+    });
+    try notify(a, d, "OnNotifyShellInfo", &.{ info.shell.name, info.shell.path });
+}
+
+pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    if (!info.legacy) try shellInfo(a, d, info);
+    _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &.{ info.shell.name, info.name, info.shell.path } });
+}
+
+/// A special event falls back to its base only on an explicit no-content
+/// response. In particular a successful but empty Value need not mean 204.
+fn dispatch(a: Allocator, d: t.Dispatcher, special: ?t.Event, base: t.Event) !void {
+    if (special) |event| {
+        var request = event;
+        request.base = base.id;
+        if ((try d.send(a, request)).status != 204) return;
+    }
+    _ = try d.send(a, base);
+}
+
+pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    var refs: [8]?Bytes = @splat(null);
+    var special: ?t.Event = null;
+    if (info.first) {
+        // Reference0 counts vanishes, not launches. YASSP has no vanish action.
+        special = .{ .id = "OnFirstBoot", .refs = &.{"0"} };
+    } else if (info.previous orelse info.caller) |sender| {
+        refs[0] = sender;
+        for (info.installed) |pack| {
+            if (!std.mem.eql(u8, pack.sakura, sender)) continue;
+            refs[2] = pack.name;
+            refs[3] = pack.path;
+            break;
+        }
+        refs[7] = info.shell.name;
+        special = .{ .id = if (info.previous != null) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
+    }
+    try dispatch(a, d, special, .{ .id = "OnBoot", .refs = &.{info.shell.name} });
+}
+
+pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, reason: Bytes) !void {
+    const owner = try std.fmt.allocPrint(a, "{d}", .{scope});
+    const refs = [_]?Bytes{ reason, owner, owner };
+    const special: ?t.Event = if (all) .{ .id = "OnCloseAll", .refs = &refs } else null;
+    try dispatch(a, d, special, .{ .id = "OnClose", .refs = &refs });
+}
+
+pub fn destroy(a: Allocator, d: t.Dispatcher, reload: bool) !void {
+    try notify(a, d, "OnDestroy", if (reload) &.{"reload"} else &.{});
+}
+
+fn flag(value: bool) Bytes {
+    return if (value) "1" else "0";
+}
+
+/// The caller schedules the hourly event once talk is possible. Second and
+/// minute changes still reach SHIORI while busy, as silent notifications.
+pub fn clock(a: Allocator, id: Bytes, values: t.Clock) !t.Event {
+    if (!values.can_talk and std.mem.eql(u8, id, "OnHourTimeSignal")) return error.NotTalkable;
+    return .{
+        .id = id,
+        .notify = !values.can_talk,
+        .refs = try a.dupe(?Bytes, &.{
+            try std.fmt.allocPrint(a, "{d}", .{values.uptime_hours}),
+            flag(values.offscreen),
+            flag(values.overlapping),
+            flag(values.can_talk),
+            try std.fmt.allocPrint(a, "{d}", .{values.idle_seconds}),
+        }),
+    };
+}
+
+pub fn surface(a: Allocator, ids: [2]i32, scope: u32, id: i32, width: u32, height: u32) !t.Event {
+    return .{
+        .id = "OnSurfaceChange",
+        .notify = true,
+        .refs = try a.dupe(?Bytes, &.{
+            try std.fmt.allocPrint(a, "{d}", .{ids[0]}),
+            try std.fmt.allocPrint(a, "{d}", .{ids[1]}),
+            try std.fmt.allocPrint(a, "{d},{d},{d},{d}", .{ scope, id, width, height }),
+        }),
+    };
+}
+
+// Compare at dispatch time: references can be borrowed for one call only.
+const Trace = struct {
+    expected: []const t.Event,
+    status: u16 = 204,
+
+    fn dispatcher(self: *Trace) t.Dispatcher {
+        return .{ .context = self, .call = capture };
+    }
+
+    fn capture(ctx: *anyopaque, _: Allocator, event: t.Event) !t.Answer {
+        const self: *Trace = @ptrCast(@alignCast(ctx));
+        if (self.expected.len == 0) return error.UnexpectedEvent;
+        try std.testing.expectEqualDeep(self.expected[0], event);
+        self.expected = self.expected[1..];
+        return .{ .status = self.status };
+    }
+
+    fn end(self: Trace) !void {
+        try std.testing.expectEqual(0, self.expected.len);
+    }
+};
+
+const example: t.Identity = .{
+    .id = "test-id",
+    .name = "Sun and Moon",
+    .sakura = "Sun",
+    .kero = "Moon",
+    .shell = .{ .name = "summer", .path = "/ghost/shell/1" },
+    .balloon = .{ .name = "cloud", .path = "/balloon/cloud" },
+    .installed = &.{
+        .{ .name = "Solo", .path = "/solo", .sakura = "Star" },
+        .{ .name = "Sun and Moon", .path = "/ghost", .sakura = "Sun", .kero = "Moon" },
+    },
+    .others = &.{"Star\x0112\x01-1"},
+    .shells = &.{.{ .name = "summer", .path = "/ghost/shell/1" }},
+    .balloons = &.{.{ .name = "cloud", .path = "/balloon/cloud" }},
+};
+
+const self_info: t.Event = .{
+    .id = "OnNotifySelfInfo",
+    .notify = true,
+    .refs = &.{ "Sun and Moon", "Sun", "Moon", "summer", "/ghost/shell/1", "cloud", "/balloon/cloud" },
+};
+const shell_info: t.Event = .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "summer", "/ghost/shell/1" } };
+
+test "startup sends resources before notifications and keeps installed identities aligned even for a missing partner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var info = example;
+    info.hwnd = 456;
+    info.reload = true;
+    var trace = Trace{ .expected = &.{
+        .{ .id = "version" },
+        .{ .id = "craftman" },
+        .{ .id = "craftmanw" },
+        .{ .id = "name" },
+        .{ .id = "OnInitialize", .notify = true, .refs = &.{"reload"} },
+        .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify" } },
+        .{ .id = "basewareversion", .notify = true, .refs = &.{ "0.1.0", "YASSP", "100" } },
+        .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01456", "456\x01456" } },
+        .{ .id = "uniqueid", .notify = true, .refs = &.{"test-id"} },
+        .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },
+        .{ .id = "otherghostname", .notify = true, .refs = &.{"Star\x0112\x01-1"} },
+        .{ .id = "installedsakuraname", .notify = true, .refs = &.{ "Star", "Sun" } },
+        .{ .id = "installedkeroname", .notify = true, .refs = &.{ "", "Moon" } },
+        .{ .id = "installedghostname", .notify = true, .refs = &.{ "Solo", "Sun and Moon" } },
+        .{ .id = "installedshellname", .notify = true, .refs = &.{"summer"} },
+        .{ .id = "installedballoonname", .notify = true, .refs = &.{"cloud"} },
+        self_info,
+        shell_info,
+        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "/balloon/cloud" } },
+    } };
+    try initialize(arena.allocator(), trace.dispatcher(), info);
+    try trace.end();
+}
+
+test "legacy initialization uses only ghost notifications and can clear a stale peer list" {
+    var info = example;
+    info.legacy = true;
+    info.others = &.{};
+    var trace = Trace{ .expected = &.{
+        .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },
+        .{ .id = "otherghostname", .notify = true },
+        .{ .id = "OnShellChanged", .refs = &.{ "summer", "Sun and Moon", "/ghost/shell/1" } },
+    } };
+    try initialize(std.testing.allocator, trace.dispatcher(), info);
+    try changed(std.testing.allocator, trace.dispatcher(), info);
+    try trace.end();
+}
+
+test "a shell switch refreshes current shell before the script-bearing event" {
+    var trace = Trace{ .expected = &.{
+        self_info,
+        shell_info,
+        .{ .id = "OnShellChanged", .refs = &.{ "summer", "Sun and Moon", "/ghost/shell/1" } },
+    } };
+    try changed(std.testing.allocator, trace.dispatcher(), example);
+    try trace.end();
+}
+
+test "first boot uses vanish count and falls back to the selected shell only on 204" {
+    var info = example;
+    info.first = true;
+    const events = [_]t.Event{
+        .{ .id = "OnFirstBoot", .base = "OnBoot", .refs = &.{"0"} },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+    };
+    for ([_]u16{ 200, 204, 400, 500 }) |status| {
+        var trace = Trace{ .expected = if (status == 204) &events else events[0..1], .status = status };
+        try boot(std.testing.allocator, trace.dispatcher(), info);
+        try trace.end();
+    }
+    var failing = Trace{ .expected = &.{} };
+    try std.testing.expectError(error.UnexpectedEvent, boot(std.testing.allocator, failing.dispatcher(), info));
+}
+
+test "change and call retain sparse slots through reference 7 even for a caller outside the library" {
+    var info = example;
+    var trace = Trace{ .expected = &.{
+        .{ .id = "OnGhostChanged", .base = "OnBoot", .refs = &.{ "Star", null, "Solo", "/solo", null, null, null, "summer" } },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+        .{ .id = "OnGhostCalled", .base = "OnBoot", .refs = &.{ "Guest", null, null, null, null, null, null, "summer" } },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+    } };
+    info.previous = "Star";
+    try boot(std.testing.allocator, trace.dispatcher(), info);
+    info.previous = null;
+    info.caller = "Guest";
+    try boot(std.testing.allocator, trace.dispatcher(), info);
+    try boot(std.testing.allocator, trace.dispatcher(), example);
+    try trace.end();
+}
+
+test "close all falls back only on 204, preserving reason and both scopes, without implicit destruction" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const events = [_]t.Event{
+        .{ .id = "OnCloseAll", .base = "OnClose", .refs = &.{ "system", "12", "12" } },
+        .{ .id = "OnClose", .refs = &.{ "system", "12", "12" } },
+    };
+    for ([_]u16{ 200, 204, 400, 500 }) |status| {
+        var trace = Trace{ .expected = if (status == 204) &events else events[0..1], .status = status };
+        try close(arena.allocator(), trace.dispatcher(), true, 12, "system");
+        try trace.end();
+    }
+    var trace = Trace{ .expected = &.{
+        .{ .id = "OnClose", .refs = &.{ "user", "0", "0" } },
+        .{ .id = "OnDestroy", .notify = true },
+        .{ .id = "OnDestroy", .notify = true, .refs = &.{"reload"} },
+    } };
+    try close(arena.allocator(), trace.dispatcher(), false, 0, "user");
+    try destroy(arena.allocator(), trace.dispatcher(), false);
+    try destroy(arena.allocator(), trace.dispatcher(), true);
+    try trace.end();
+}
+
+test "busy second and minute become silent while an hour requires talk permission" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var values = t.Clock{ .uptime_hours = 120, .offscreen = true, .can_talk = false, .idle_seconds = 17 };
+    for ([_]Bytes{ "OnSecondChange", "OnMinuteChange" }) |id| {
+        try std.testing.expectEqualDeep(t.Event{ .id = id, .notify = true, .refs = &.{ "120", "1", "0", "0", "17" } }, try clock(arena.allocator(), id, values));
+    }
+    try std.testing.expectError(error.NotTalkable, clock(arena.allocator(), "OnHourTimeSignal", values));
+    values.can_talk = true;
+    values.offscreen = false;
+    values.overlapping = true;
+    try std.testing.expectEqualDeep(t.Event{ .id = "OnHourTimeSignal", .refs = &.{ "120", "0", "1", "1", "17" } }, try clock(arena.allocator(), "OnHourTimeSignal", values));
+}
+
+test "surface change reports the changed partner's ID and keeps a hidden primary signed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(t.Event{ .id = "OnSurfaceChange", .notify = true, .refs = &.{ "-1", "23", "1,23,240,300" } }, try surface(arena.allocator(), .{ -1, 23 }, 1, 23, 240, 300));
+    try std.testing.expectEqualDeep(t.Event{ .id = "OnSurfaceChange", .notify = true, .refs = &.{ "0", "10", "2,45,240,300" } }, try surface(arena.allocator(), .{ 0, 10 }, 2, 45, 240, 300));
+}

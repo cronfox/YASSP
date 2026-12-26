@@ -27,6 +27,9 @@ const corpus = [_]Seed{
     .{ .target = .script, .data = "\\0\\s[12]雪%selfname2\\q[yes,OnChoose]\\e" },
     .{ .target = .script, .data = "\\![raise,OnX,,\"a,b\",--flag,--x=a=b]\\_?\\s[0]\\_?" },
     .{ .target = .script, .data = "%property[system.year]\\q2[OnX][a,b]\\vendor[\\]]" },
+    .{ .target = .script, .data = "\\0\\i[3,wait]\\__w[animation,3]\\![anim,stop,3]\\x\\![raise,OnDone]\\e" },
+    .{ .target = .script, .data = "\\__q[OnChoice]a\\f[bold,1]雪\\__q\\c[char,1]\\_a[tag]link\\_a\\z" },
+    .{ .target = .script, .data = "\\_q\\p[2]\\s[-1]\\![timerraise,120,0,OnTick]\\b[1]\\e" },
     .{ .target = .script, .data = "\\q[\"missing quote]", .valid = false },
     .{ .target = .message, .data = "Get Sentence SHIORI/2.2\r\nEvent: OnBoot\r\nReference1: \x82\xa0\r\n\r\n" },
     .{ .target = .message, .data = "NOTIFY OtherGhostName SHIORI/2.3\r\nGhostEx: 猫\x010\x0110\r\nGhost: fox\r\n\r\n" },
@@ -106,7 +109,33 @@ fn script(a: Allocator, input: Bytes) !bool {
         while (options.next()) |opt| try expect(opt.name.len != 0 and mem.findScalar(u8, opt.name, '=') == null);
     }
     try expect(cursor == input.len);
+    if (std.unicode.utf8ValidateSlice(input)) try playback(a, input);
     return true;
+}
+
+// Consume the VM's effects as data, never actually contact an engine. Every
+// interactive span must still name a live link after partial erasures.
+fn playback(a: Allocator, input: Bytes) !void {
+    var player = y.player.Player.init(a, 0, 10);
+    defer player.deinit();
+    try player.start(input, false, 0);
+    const now = std.math.maxInt(u64);
+    for (0..max_input + 1) |_| {
+        if (!player.busy) break;
+        if (player.waiting) player.advance(now);
+        _ = player.step(now) catch |err| switch (err) {
+            error.ScriptLimit => return,
+            else => return err,
+        };
+    } else return error.StuckPlayback;
+    for (try player.actors(a)) |actor| {
+        try expect(std.unicode.utf8ValidateSlice(actor.text));
+        for (actor.spans) |span| {
+            try expect(span.start <= span.end and span.end <= actor.text.len);
+            try expect(std.unicode.utf8ValidateSlice(actor.text[span.start..span.end]));
+            if (span.label) |index| try expect(index < actor.links.len);
+        }
+    }
 }
 
 // Remote suffixes are identifiers, not array offsets. Compare the typed view

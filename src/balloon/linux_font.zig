@@ -7,6 +7,8 @@ const FontMap = opaque {};
 const Context = opaque {};
 const Layout = opaque {};
 const Description = opaque {};
+const Metrics = opaque {};
+const Language = opaque {};
 const Attributes = opaque {};
 const Attribute = opaque {};
 const Surface = opaque {};
@@ -34,7 +36,11 @@ const Api = struct {
     pango_attr_list_unref: *const fn (*Attributes) callconv(.c) void,
     pango_attr_list_insert: *const fn (*Attributes, *Attribute) callconv(.c) void,
     pango_attr_underline_new: *const fn (c_int) callconv(.c) *Attribute,
-    pango_attr_strikethrough_new: *const fn (c_int) callconv(.c) *Attribute,
+    pango_context_get_metrics: *const fn (*Context, *Description, ?*Language) callconv(.c) *Metrics,
+    pango_font_metrics_get_strikethrough_position: *const fn (*Metrics) callconv(.c) c_int,
+    pango_font_metrics_get_strikethrough_thickness: *const fn (*Metrics) callconv(.c) c_int,
+    pango_font_metrics_unref: *const fn (*Metrics) callconv(.c) void,
+    pango_layout_get_baseline: *const fn (*Layout) callconv(.c) c_int,
     pango_layout_set_attributes: *const fn (*Layout, *Attributes) callconv(.c) void,
     pango_layout_set_single_paragraph_mode: *const fn (*Layout, c_int) callconv(.c) void,
     pango_layout_set_width: *const fn (*Layout, c_int) callconv(.c) void,
@@ -52,6 +58,8 @@ const Api = struct {
     cairo_create: *const fn (*Surface) callconv(.c) *Cairo,
     cairo_destroy: *const fn (*Cairo) callconv(.c) void,
     cairo_move_to: *const fn (*Cairo, f64, f64) callconv(.c) void,
+    cairo_rectangle: *const fn (*Cairo, f64, f64, f64, f64) callconv(.c) void,
+    cairo_fill: *const fn (*Cairo) callconv(.c) void,
     cairo_status: *const fn (*Cairo) callconv(.c) c_int,
 
     fn load(lib: *std.DynLib) !Api {
@@ -87,10 +95,17 @@ const Runtime = struct {
     }
 };
 
+fn pixelsFromPango(units: c_int) f64 {
+    return @as(f64, @floatFromInt(units)) / pango_scale;
+}
+
+const Strike = struct { position: f64, thickness: f64 };
+
 pub const Face = struct {
     api: *const Api,
     layout: *Layout,
     line_height: u32,
+    strike: ?Strike,
 
     pub fn init(arena: Allocator, spec: m.Font) !Face {
         const api = try Runtime.get();
@@ -113,12 +128,23 @@ pub const Face = struct {
         if (spec.bold) api.pango_font_description_set_weight(desc, 700); // PANGO_WEIGHT_BOLD
         if (spec.italic) api.pango_font_description_set_style(desc, 2); // PANGO_STYLE_ITALIC
         api.pango_layout_set_font_description(layout, desc);
-        if (spec.underline or spec.strike) {
+        if (spec.underline) {
             const attrs = api.pango_attr_list_new();
             defer api.pango_attr_list_unref(attrs);
-            if (spec.underline) api.pango_attr_list_insert(attrs, api.pango_attr_underline_new(1)); // PANGO_UNDERLINE_SINGLE
-            if (spec.strike) api.pango_attr_list_insert(attrs, api.pango_attr_strikethrough_new(1));
+            api.pango_attr_list_insert(attrs, api.pango_attr_underline_new(1)); // PANGO_UNDERLINE_SINGLE
             api.pango_layout_set_attributes(layout, attrs);
+        }
+
+        // Pango 1.57 draws strikes across glyph ink, which has zero width
+        // for spaces. Use the face metrics and draw over the whole advance.
+        var strike: ?Strike = null;
+        if (spec.strike) {
+            const metrics = api.pango_context_get_metrics(context, desc, null);
+            defer api.pango_font_metrics_unref(metrics);
+            strike = .{
+                .position = pixelsFromPango(api.pango_font_metrics_get_strikethrough_position(metrics)),
+                .thickness = pixelsFromPango(api.pango_font_metrics_get_strikethrough_thickness(metrics)),
+            };
         }
 
         // The caller controls line breaks. Cap native line width before
@@ -129,7 +155,7 @@ pub const Face = struct {
         var logical: Rectangle = undefined;
         api.pango_layout_get_pixel_extents(layout, null, &logical);
         if (logical.height <= 0) return error.FontUnavailable;
-        return .{ .api = api, .layout = layout, .line_height = @intCast(logical.height) };
+        return .{ .api = api, .layout = layout, .line_height = @intCast(logical.height), .strike = strike };
     }
 
     pub fn deinit(self: *Face) void {
@@ -154,10 +180,28 @@ pub const Face = struct {
     pub fn paint(self: *Face, arena: Allocator, utf8: Bytes) !m.Mask {
         var ink: Rectangle = undefined;
         const logical = try self.shape(utf8, &ink);
+        const api = self.api;
+        var strike_y: f64 = undefined;
+        if (self.strike) |strike| {
+            // The baseline can move with fallback fonts. Include the strike
+            // even if the glyphs lie entirely below it (e.g. a period).
+            strike_y = pixelsFromPango(api.pango_layout_get_baseline(self.layout)) - strike.position;
+            const top: c_int = @intFromFloat(@floor(strike_y));
+            const bottom: c_int = @intFromFloat(@ceil(strike_y + strike.thickness));
+            if (ink.width == 0 or ink.height == 0) {
+                ink = .{ .x = logical.x, .y = top, .width = logical.width, .height = bottom - top };
+            } else if (logical.width > 0) {
+                const right = @max(ink.x + ink.width, logical.x + logical.width);
+                const end = @max(ink.y + ink.height, bottom);
+                ink.x = @min(ink.x, logical.x);
+                ink.y = @min(ink.y, top);
+                ink.width = right - ink.x;
+                ink.height = end - ink.y;
+            }
+        }
         if (ink.width == 0 or ink.height == 0) return .{ .pixels = &.{}, .width = 0, .height = 0, .stride = 0 };
         // Cairo image surfaces are limited to signed 16-bit dimensions.
         if (ink.width > 32767 or ink.height > 32767) return error.MaskTooLarge;
-        const api = self.api;
         const stride = api.cairo_format_stride_for_width(cairo_format_a8, ink.width);
         if (stride <= 0 or stride * ink.height > 64 * 1024 * 1024) return error.MaskTooLarge;
         const pixels = try arena.alignedAlloc(u8, .@"16", @intCast(stride * ink.height));
@@ -171,6 +215,10 @@ pub const Face = struct {
         // including bearings and overhang outside the logical advance.
         api.cairo_move_to(cr, @floatFromInt(-ink.x), @floatFromInt(-ink.y));
         api.pango_cairo_show_layout(cr, self.layout);
+        if (self.strike) |strike| {
+            api.cairo_rectangle(cr, @floatFromInt(logical.x - ink.x), strike_y - @as(f64, @floatFromInt(ink.y)), @floatFromInt(logical.width), strike.thickness);
+            api.cairo_fill(cr);
+        }
         api.cairo_surface_flush(surface);
         if (api.cairo_status(cr) != 0 or api.cairo_surface_status(surface) != 0) return error.FontRenderFailed;
         return .{
@@ -290,6 +338,23 @@ test "Pango uses pixel size and applies underline and strike to otherwise blank 
     const middle = try strike.paint(a, "   ");
     try std.testing.expect(hasInk(lower) and hasInk(middle));
     try std.testing.expect(lower.y > middle.y);
+}
+
+test "Pango strike spans the advance even when punctuation ink lies below the line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face = try testFace(.{ .height = 24, .strike = true });
+    defer face.deinit();
+    const text = "   .   ";
+    const advance = try face.measure(text);
+    const mask = try face.paint(arena.allocator(), text);
+    try std.testing.expect(mask.x <= 0 and mask.x + @as(i32, @intCast(mask.width)) >= advance);
+    const start: usize = @intCast(-mask.x);
+    for (0..mask.height) |y| {
+        const row = mask.pixels[y * mask.stride + start ..][0..advance];
+        if (std.mem.findScalar(u8, row, 0) == null) return;
+    }
+    return error.TestExpectedStrike;
 }
 
 test "Pango weight and slant affect the glyphs independently of size" {

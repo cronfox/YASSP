@@ -1,0 +1,945 @@
+//! The sole SHIORI caller for a resident Ghost. A normal reply starts a new
+//! talk, an embed pushes a program, and a notification cannot speak via Value.
+//! No wait, animation or user prompt blocks incoming events on this thread.
+const std = @import("std");
+const t = @import("live_types.zig");
+const relay = @import("relay.zig");
+const ipc = @import("ipc.zig");
+const Backend = @import("worker.zig").Backend;
+const Ghost = @import("ghost.zig").Ghost;
+const library = @import("library.zig");
+const surface = @import("surface.zig");
+const events = @import("events.zig");
+const lifecycle = @import("lifecycle.zig");
+const directives = @import("directives.zig");
+const translate = @import("translate.zig");
+const sakura = @import("sakura.zig");
+const interaction = @import("interaction.zig");
+const nar = @import("nar.zig");
+const menu = @import("menu.zig");
+const lang = @import("i18n.zig");
+const Stage = @import("stage.zig").Stage;
+const Plugins = @import("plugin_events.zig").Plugins;
+const Properties = @import("runtime_properties.zig").Properties;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Arena = std.heap.ArenaAllocator;
+const Bytes = t.Bytes;
+const Mode = enum { replace, embed, restart };
+const max_depth = 64;
+
+fn is(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn speaks(reply: t.Answer) bool {
+    return if (reply.script) |script| script.len != 0 else false;
+}
+
+fn refs(a: Allocator, args: []const Bytes) ![]const ?Bytes {
+    const out = try a.alloc(?Bytes, args.len);
+    for (out, args) |*dst, src| dst.* = src;
+    return out;
+}
+
+/// Script-originated arguments may point into the program about to be
+/// replaced, including by a nested ValueNotify. Preserve them for this call.
+fn detached(a: Allocator, event: t.Event) !t.Event {
+    var result = event;
+    result.id = try a.dupe(u8, event.id);
+    const args = try a.alloc(?Bytes, event.refs.len);
+    for (args, event.refs) |*dst, src| dst.* = if (src) |v| try a.dupe(u8, v) else null;
+    result.refs = args;
+    return result;
+}
+
+fn installScript(a: Allocator, label: Bytes, detail: ?Bytes) !Bytes {
+    var script: std.ArrayList(u8) = .empty;
+    // The numeric scope command cannot absorb a following name[argument]
+    // as an extension of the quick-display command.
+    try script.appendSlice(a, "\\_q\\0");
+    try translate.appendText(a, &script, label);
+    if (detail) |reason| {
+        try script.appendSlice(a, ": ");
+        try translate.appendText(a, &script, reason);
+    }
+    try script.appendSlice(a, "\\e");
+    return script.items;
+}
+
+test "install feedback displays a bracketed translation and literal script characters immediately" {
+    var scratch = Arena.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var player = @import("player.zig").Player.init(std.testing.allocator, 0, null);
+    defer player.deinit();
+    try player.start(try installScript(a, "NAR[OK]", "\\e%username"), true, 0);
+    _ = try player.step(0);
+    try std.testing.expectEqualStrings("NAR[OK]: \\e%username", (try player.actors(a))[0].text);
+}
+
+const Channel = struct {
+    io: Io,
+    backend: Backend,
+    disconnection: ?anyerror = null,
+
+    fn exchange(context: *anyopaque, a: Allocator, input: Bytes) !Bytes {
+        const channel: *Channel = @ptrCast(@alignCast(context));
+        if (channel.disconnection) |err| return err;
+        const reply = channel.backend.call(channel.io, a, input) catch |err| {
+            // Locally rejected frames leave the channel usable. A dead peer
+            // cannot recover by dispatching yet another OnSecondChange.
+            switch (channel.backend) {
+                inline else => |*client| if (client.child.id == null) {
+                    channel.disconnection = err;
+                },
+            }
+            return err;
+        };
+        if (reply.kind != .response) return error.ChildRequestFailed;
+        return reply.payload;
+    }
+};
+
+pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Allocator) void {
+    defer bridge.finish();
+    var channel = Channel{ .io = bridge.io, .backend = Backend.spawn(bridge.io, lifetime, exe, g, bridge.config.wine_prefix) catch |err| {
+        bridge.failure = err;
+        return;
+    } };
+    defer channel.backend.close(bridge.io);
+    var self: Session = .{
+        .io = bridge.io,
+        .gpa = bridge.gpa,
+        .exe = exe,
+        .bridge = bridge,
+        .channel = &channel,
+        .lifetime = lifetime,
+        .plugins = .{ .wine_prefix = bridge.config.wine_prefix },
+        .client = .{ .context = &channel, .call = Channel.exchange, .charset = g.charset, .legacy = g.legacy, .trace = bridge.config.trace },
+        .stage = Stage.init(bridge, g) catch |err| {
+            bridge.failure = err;
+            return;
+        },
+        .peers = .init(bridge.gpa),
+        .observer = .init(bridge.gpa),
+    };
+    defer self.deinit();
+    self.startup() catch |err| {
+        bridge.failure = err;
+        return;
+    };
+    bridge.booted.set(bridge.io);
+    self.loop() catch |err| {
+        std.log.err("{s} session: {t}", .{ g.name, err });
+        bridge.signal(lifetime, .{ .kind = .failed }) catch {};
+    };
+    if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
+}
+
+const Hover = struct { scope: u32, label: u32, anchor: bool, at: ?u64 };
+const Session = struct {
+    io: Io,
+    gpa: Allocator,
+    exe: Bytes,
+    bridge: *relay.Bridge,
+    channel: *Channel,
+    lifetime: Allocator,
+    cause: u8 = 0,
+    client: events.Client,
+    stage: Stage,
+    properties: Properties = .{},
+    plugins: Plugins = .{},
+    timers: directives.Timers = .{},
+    peers: Arena,
+    observer: Arena,
+    talk: ?t.Event = null,
+    listen_talk: enum { disabled, before, after } = .disabled,
+    listen_surface: bool = false,
+    username: Bytes = "",
+    clock_second: i64 = 0,
+    hour_pending: bool = false,
+    idle_from: u64 = 0,
+    screen: t.Point = .{},
+    offscreen: bool = false,
+    passive: bool = false,
+    minimized: bool = false,
+    timeout_at: ?u64 = null,
+    restore_at: ?u64 = null,
+    close_by: ?u64 = null,
+    done: bool = false,
+    reload: bool = false,
+    // The synchronous nesting cap covers ValueNotify. The causal cap crosses
+    // await points, programs and peer IPC, not unrelated timers or clicks.
+    nesting: u8 = 0,
+    depth: u8 = 0,
+    exchanges_left: u16 = 128,
+    bytes_left: usize = ipc.max_payload,
+    pointer: t.Hit = .{},
+    focus: u32 = 0,
+    hover: ?Hover = null,
+
+    fn deinit(self: *Session) void {
+        self.timers.deinit(self.gpa);
+        self.plugins.deinit(self.io, self.gpa);
+        self.properties.deinit(self.gpa);
+        self.stage.deinit();
+        self.peers.deinit();
+        self.observer.deinit();
+        self.gpa.free(self.username);
+        self.gpa.free(self.pointer.region.name);
+    }
+
+    fn dispatcher(self: *Session) t.Dispatcher {
+        return .{ .context = self, .call = dispatch };
+    }
+
+    fn dispatch(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.fire(a, event, .replace, self.cause);
+    }
+
+    fn startup(self: *Session) !void {
+        var pool = Arena.init(self.gpa);
+        defer pool.deinit();
+        const a = pool.allocator();
+        const now = relay.time(self.io);
+        self.idle_from = now;
+        self.clock_second = Io.Clock.real.now(self.io).toSeconds();
+        self.plugins.dispatcher = self.dispatcher();
+        try self.stage.activate(a, now);
+        try lifecycle.initialize(a, self.dispatcher(), self.stage.info);
+        if (!self.stage.info.legacy) {
+            try self.languageChanged(a, true);
+            _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
+        }
+        const name = try self.send(a, .{ .id = "username" });
+        if (name.value) |value| self.username = try self.gpa.dupe(u8, value);
+        try lifecycle.boot(a, self.dispatcher(), self.stage.info);
+        try self.stage.publish(&self.properties, null, 0, &.{});
+    }
+
+    fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
+        const code = lang.currentCode();
+        const dir = lang.currentDirectory();
+        const charset = @import("charset.zig");
+        const label = lang.text(.name);
+        const name = if (charset.check(label, self.client.charset)) |_| label else |_| code.slice();
+        const folder = if (std.mem.findAny(u8, dir, "\r\n") == null and std.unicode.utf8ValidateSlice(dir) and
+            (if (charset.check(dir, self.client.charset)) |_| true else |_| false)) dir else "";
+        _ = try self.send(a, .{ .id = "OnLanguageChange", .notify = initial, .refs = &.{ name, code.slice(), folder, "" } });
+    }
+
+    fn variables(self: *Session, a: Allocator) !t.Variables {
+        return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, self.stage.player.surfaces());
+    }
+
+    fn status(self: *Session, a: Allocator) !Bytes {
+        const flags = try self.stage.player.status(a);
+        if (!self.passive and !self.minimized) return flags;
+        const extra: Bytes = if (self.passive and self.minimized) "passive,minimizing" else if (self.passive) "passive" else "minimizing";
+        return if (flags.len == 0) extra else std.mem.join(a, ",", &.{ flags, extra });
+    }
+
+    fn send(self: *Session, a: Allocator, event: t.Event) anyerror!t.Answer {
+        return self.fire(a, event, .replace, self.cause);
+    }
+
+    fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
+        if (depth > max_depth or self.nesting >= 8 or self.exchanges_left == 0) return error.EventChainLimit;
+        self.exchanges_left -= 1;
+        self.nesting += 1;
+        defer self.nesting -= 1;
+        const old_cause = self.cause;
+        self.cause = depth + 1;
+        defer self.cause = old_cause;
+        var ev = event;
+        ev.status = try self.status(a);
+        const answer = try self.client.request(a, ev);
+        if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
+        self.bytes_left -= answer.raw.len;
+        if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
+        ev.external = ev.external or answer.external;
+        for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth);
+        if (speaks(answer) and !self.done) {
+            const script = answer.script.?;
+            if (answer.target) |target| if (target.len != 0) {
+                const args = try a.alloc(?Bytes, 2 + answer.extras.len);
+                args[0] = self.stage.info.sakura;
+                args[1] = script;
+                @memcpy(args[2..], answer.extras);
+                try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .sender_type = "external,communicate", .external = ev.external } });
+            };
+            try self.play(a, ev, script, mode, depth);
+        }
+        return answer;
+    }
+
+    const Translation = struct {
+        owner: *Session,
+        external: bool,
+        depth: u8,
+
+        fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+            const self: *Translation = @ptrCast(@alignCast(ctx));
+            const response = try self.owner.client.request(a, event);
+            self.external = self.external or response.external;
+            for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth);
+            return response;
+        }
+    };
+
+    fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
+        if (text.len == 0) return;
+        if (text.len > 256 * 1024) return error.ScriptLimit;
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth };
+        const vars = try self.variables(a);
+        const script = if (self.stage.info.legacy) try translate.expand(a, text, vars) else try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
+        const now = relay.time(self.io);
+        if (mode == .replace) {
+            try self.finishTalk(a, true);
+            try self.stage.start(script, state.external, now);
+            self.hover = null;
+            self.timeout_at = null;
+            self.restore_at = null;
+            if (!ev.confidential and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
+        } else try self.stage.player.embed(script, state.external, mode == .restart);
+        self.depth = depth;
+    }
+
+    fn observe(self: *Session, a: Allocator, ev: t.Event, script: Bytes, external: bool, depth: u8) !void {
+        const owner = self.observer.allocator();
+        const references = try a.alloc(Bytes, ev.refs.len);
+        for (references, ev.refs) |*out, ref| out.* = ref orelse "";
+        const flags = try std.mem.concat(owner, u8, &.{
+            if (is(ev.id, "OnCommunicate")) @as(Bytes, "communicate,") else "",
+            if (ev.id.len == 0 and std.mem.find(u8, ev.sender_type, "sstp") != null) @as(Bytes, "sstp-send,") else "",
+            if (ev.notranslate) @as(Bytes, "notranslate,") else "",
+            if (external) @as(Bytes, "remote,") else "",
+        });
+        const info = self.stage.info;
+        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = info.sakura, .refs = try owner.dupe(?Bytes, &.{ info.name, info.sakura, std.mem.trimEnd(u8, flags, ","), try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
+        try self.bridge.signal(a, .{ .kind = .talk_before, .event = self.talk, .depth = depth + 1 });
+    }
+
+    fn finishTalk(self: *Session, a: Allocator, interrupted: bool) !void {
+        var event = self.talk orelse return;
+        defer {
+            self.talk = null;
+            _ = self.observer.reset(.free_all);
+        }
+        if (interrupted) {
+            const args = try a.dupe(?Bytes, event.refs);
+            const flags = args[2] orelse "";
+            args[2] = if (flags.len == 0) "break" else try std.mem.concat(a, u8, &.{ "break,", flags });
+            event.refs = args;
+        }
+        try self.bridge.signal(a, .{ .kind = .talk_after, .event = event, .depth = self.depth + 1 });
+    }
+
+    fn restricted(self: *Session, a: Allocator, script: Bytes, external: bool, depth: u8) anyerror!void {
+        if (script.len > 256 * 1024) return error.ScriptLimit;
+        for (try sakura.parse(a, script)) |token| {
+            if (token.kind != .command or !is(token.name, "!") or !directives.allowedNotify(token.args)) continue;
+            if (try directives.parse(token.args, external)) |d| {
+                try self.directive(a, d, depth);
+            } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
+                try self.property(a, .{ .kind = if (is(token.args[0], "get")) .get_property else .set_property, .args = token.args, .value = token.args[2] }, depth);
+            }
+        }
+    }
+
+    fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8) anyerror!void {
+        if (d.delay != null) return self.timers.set(self.gpa, relay.time(self.io), d);
+        if (depth >= max_depth) return error.EventChainLimit;
+        if (d.plugin) {
+            if (d.external) return;
+            if (try self.plugins.send(self.io, self.gpa, a, self.exe, self.bridge.config.base, self.stage.info, d)) |script| {
+                try self.play(a, .{ .id = "", .sender_type = "external,plugin", .external = true }, script, .replace, depth + 1);
+            }
+            return;
+        }
+        const inline_event = d.kind == .embed or d.kind == .embedrestart;
+        const event: t.Event = .{
+            .id = d.id,
+            .notify = d.kind == .notify,
+            .refs = try refs(a, d.refs),
+            .external = d.external,
+            .sender = if (d.target != null) self.stage.info.sakura else "YASSP",
+            .sender_type = if (d.target != null) "external,raise" else if (inline_event) "internal,embed" else "internal,raise",
+        };
+        if (d.target) |name| {
+            try self.bridge.signal(a, .{ .kind = .event, .target = name, .event = event, .depth = depth + 1 });
+        } else {
+            _ = try self.fire(a, try detached(a, event), switch (d.kind) {
+                .embed => .embed,
+                .embedrestart => .restart,
+                else => .replace,
+            }, depth + 1);
+        }
+    }
+
+    fn property(self: *Session, a: Allocator, c: t.Control, depth: u8) !void {
+        if (c.args.len < 4 or depth >= max_depth) return;
+        if (c.kind == .set_property) {
+            const key = c.args[2];
+            const balloon = std.mem.startsWith(u8, key, "currentghost.balloon.scope(");
+            const rest = std.mem.cutPrefix(u8, key, if (balloon) "currentghost.balloon.scope(" else "currentghost.scope(");
+            if (rest) |tail| if (std.mem.cutScalar(u8, tail, ')')) |pair| {
+                const scope = std.fmt.parseUnsigned(u32, pair[0], 10) catch return;
+                if (balloon and is(pair[1], ".num")) {
+                    try self.stage.player.setBalloon(scope, std.fmt.parseInt(i32, c.args[3], 10) catch return);
+                    return;
+                }
+                if (!balloon and is(pair[1], ".surface.num")) {
+                    const id = std.fmt.parseInt(i32, c.args[3], 10) catch return;
+                    if (self.stage.player.surface(scope) == id) return;
+                    try self.stage.player.setSurface(scope, id);
+                    try self.pose(a, scope);
+                    return;
+                }
+                if (!balloon and is(pair[1], ".animation.num")) {
+                    try self.stage.animation(.{ .kind = .animation, .scope = scope, .value = c.args[3], .args = c.args[3..] }, relay.time(self.io));
+                    return;
+                }
+            };
+        }
+        const vars = try self.variables(a);
+        if (try self.properties.command(self.gpa, a, c, vars, self.dispatcher())) |ev| _ = try self.fire(a, try detached(a, ev), .replace, depth + 1);
+    }
+
+    fn pose(self: *Session, a: Allocator, scope: u32) !void {
+        const id = self.stage.player.surface(scope) orelse return;
+        const previous = self.stage.outfit.poses.get(scope) orelse -1;
+        const external = self.stage.player.external;
+        const depth = self.depth + 1;
+        try self.stage.pose(a, scope, id, relay.time(self.io));
+        const size = try self.stage.dimensions(scope, id);
+        const ids = self.stage.player.surfaces();
+        var ev = try lifecycle.surface(a, ids, scope, id, @intCast(size.x), @intCast(size.y));
+        ev.external = external;
+        _ = try self.fire(a, ev, .replace, depth);
+        const info = self.stage.info;
+        try self.bridge.signal(a, .{ .kind = .surface, .ids = ids, .depth = depth, .event = .{
+            .id = "OnOtherSurfaceChange",
+            .sender = info.sakura,
+            .sender_type = "external",
+            .external = external,
+            .refs = &.{ info.name, info.sakura, try a.print("{d}", .{scope}), try a.print("{d}", .{id}), try a.print("{d}", .{previous}), try a.print("0,0,{d},{d}", .{ size.x, size.y }) },
+        } });
+    }
+
+    fn control(self: *Session, a: Allocator, c: t.Control, point: t.Point) anyerror!void {
+        const stage = &self.stage;
+        const now = relay.time(self.io);
+        switch (c.kind) {
+            .none => {},
+            .install => return error.NativeMenuOnly,
+            .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
+            .close_input => stage.prompt.closeInput(self.gpa, c.value),
+            .close, .quit, .reload, .switch_ghost, .call_ghost => {
+                if (self.close_by != null) return;
+                try self.bridge.signal(a, .{ .kind = switch (c.kind) {
+                    .close => .close,
+                    .quit => .quit,
+                    .reload => .reload,
+                    .switch_ghost => .switch_ghost,
+                    .call_ghost => .call_ghost,
+                    else => unreachable,
+                }, .target = c.value, .scope = c.scope });
+            },
+            .surface => {
+                if (c.value.len > 0) {
+                    const id = try surface.resolveAlias(self.io, a, stage.info.shell.path, c.scope, c.value) orelse return;
+                    const signed = std.math.cast(i32, id) orelse return;
+                    if (stage.player.surface(c.scope) == signed) return;
+                    try stage.player.setSurface(c.scope, signed);
+                }
+                try self.pose(a, c.scope);
+            },
+            .animation => try stage.animation(c, now),
+            .dress, .bind => {
+                if (try stage.outfit.wardrobe.change(c)) {
+                    stage.outfit.dimensions.clearRetainingCapacity();
+                    try stage.applyBinds(a, c.scope, now);
+                    for (try stage.outfit.wardrobe.notifications(a, c.scope)) |ev| _ = try self.fire(a, ev, .replace, self.depth + 1);
+                }
+            },
+            .shell => {
+                const pack = library.match(stage.info.shells, c.value) orelse return;
+                _ = try self.send(a, .{ .id = "OnShellChanging", .refs = &.{ pack.name, pack.path } });
+                try stage.changeShell(a, pack, now);
+                try lifecycle.changed(a, self.dispatcher(), stage.info);
+            },
+            .balloon => {
+                const pack = library.match(stage.info.balloons, c.value) orelse return;
+                stage.info.balloon = pack;
+                _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
+                _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
+            },
+            .reset => stage.reset = true,
+            .topmost => stage.topmost = !stage.topmost,
+            .shell_scale => stage.shell_scale = std.math.clamp(c.number, 25, 400),
+            .balloon_scale => stage.balloon_scale = std.math.clamp(c.number, 25, 400),
+            .hide_balloon => try self.interrupt(a),
+            .communicate, .input, .teach => {
+                try stage.prompt.open(self.gpa, c, now);
+                stage.prompt.encoding = self.client.charset;
+                if (c.kind == .teach) _ = try self.send(a, .{ .id = "OnTeachStart" });
+            },
+            .get_property, .set_property, .property => try self.property(a, c, self.depth),
+            .passive => self.passive = c.number != 0,
+            .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
+            .other_surface => self.listen_surface = is(c.value, "true") or is(c.value, "1"),
+            .menu => return self.openMenu(a, point, c.scope),
+            .script => try self.play(a, .{ .id = "" }, c.value, .replace, 0),
+        }
+        stage.dirty = true;
+    }
+
+    fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
+        if (self.bridge.config.headless) return;
+        if (!self.stage.ghost_menu) return self.stage.publish(&self.properties, point, scope, &.{});
+        var resources: std.ArrayList(t.Resource) = .empty;
+        for (menu.resource_ids) |id| {
+            const answer = try self.send(a, .{ .id = id });
+            if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
+        }
+        if (scope >= 2) for ([_]Bytes{ "visible", "type" }) |key| {
+            const id = try std.fmt.allocPrint(a, "char{d}.popupmenu.{s}", .{ scope, key });
+            const answer = try self.send(a, .{ .id = id });
+            if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
+        };
+        _ = try self.variables(a);
+        try self.stage.publish(&self.properties, point, scope, resources.items);
+    }
+
+    fn interrupt(self: *Session, a: Allocator) !void {
+        try self.finishTalk(a, true);
+        self.stage.clear();
+        self.hover = null;
+        self.timeout_at = null;
+        self.restore_at = relay.time(self.io) +| 15000;
+    }
+
+    fn choose(self: *Session, a: Allocator, target: interaction.Selection, external: bool) !bool {
+        if (target.script) |script| {
+            try self.play(a, .{ .id = "", .external = external }, try a.dupe(u8, script), .replace, 0);
+            return true;
+        }
+        const fallback = if (target.fallback) |ev| try detached(a, ev) else null;
+        if (target.primary) |ev| if (speaks(try self.send(a, try detached(a, ev)))) return true;
+        if (fallback) |ev| return speaks(try self.send(a, ev));
+        return false;
+    }
+
+    fn edit(self: *Session, a: Allocator, input: t.Input) !void {
+        self.stage.dirty = true;
+        const ev = try self.stage.prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
+        const answer = try self.send(a, ev);
+        if (!speaks(answer) and is(ev.id, "OnUserInputCancel") and ev.refs.len > 1 and is(ev.refs[1] orelse "", "timeout"))
+            _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs });
+    }
+
+    fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
+        const input = g.input;
+        const hit = g.hit;
+        const now = relay.time(self.io);
+        if (input.kind != .tick) self.idle_from = now;
+        if (g.control) |cmd| return self.control(a, cmd, input.point);
+        if (self.stage.prompt.active() and (input.kind == .key or input.kind == .text)) return self.edit(a, input);
+        const player = &self.stage.player;
+        switch (input.kind) {
+            .tick => {
+                if (input.screen.x > 0) self.screen = input.screen;
+                self.offscreen = input.offscreen;
+                if (input.hwnd != 0 and self.stage.info.hwnd != input.hwnd and !self.stage.info.legacy) {
+                    self.stage.info.hwnd = input.hwnd;
+                    const handles = if (self.stage.info.kero.len == 0) try std.fmt.allocPrint(a, "{d}", .{input.hwnd}) else try std.fmt.allocPrint(a, "{d}\x01{d}", .{ input.hwnd, input.hwnd });
+                    _ = try self.send(a, .{ .id = "hwnd", .notify = true, .refs = &.{ handles, handles } });
+                }
+            },
+            .minimize, .restore => {
+                self.minimized = input.kind == .minimize;
+                _ = try self.send(a, .{ .id = if (self.minimized) "OnWindowStateMinimize" else "OnWindowStateRestore", .notify = self.minimized });
+            },
+            .key => {
+                if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
+                if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.control(a, .{ .kind = .reset }, .{});
+                if (player.waiting and (input.vk == 13 or input.vk == 32)) {
+                    player.advance(now);
+                    return;
+                }
+                const response = try self.send(a, try interaction.key(a, input, self.focus));
+                if (!speaks(response) and input.vk == 27 and !player.no_break) try self.interrupt(a);
+            },
+            .drop => if (input.text.len != 0 and std.mem.findAny(u8, input.text, "\r\n\x00") == null) {
+                var packages: std.ArrayList(Bytes) = .empty;
+                var files: std.ArrayList(Bytes) = .empty;
+                var paths = std.mem.tokenizeScalar(u8, input.text, 1);
+                while (paths.next()) |path| {
+                    if (std.fs.path.isAbsolute(path) and nar.isArchive(path)) {
+                        try packages.append(a, path);
+                    } else try files.append(a, path);
+                }
+                if (packages.items.len != 0) try self.bridge.signal(a, .{ .kind = .install, .others = packages.items });
+                if (files.items.len != 0) {
+                    const names = try std.mem.join(a, "\x01", files.items);
+                    const result = try self.send(a, .{ .id = "OnFileDropEx", .refs = &.{names} });
+                    if (!speaks(result)) _ = try self.send(a, .{ .id = "OnFileDrop", .refs = &.{names} });
+                }
+            },
+            .move, .leave, .focus_lost => if (!player.critical) try self.move(a, g, now),
+            .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
+                if (player.critical or hit.part == .empty) return;
+                self.focus = hit.scope;
+                if (hit.part == .balloon) {
+                    if (input.kind != .up or g.moved or g.generation != self.stage.generation) return;
+                    if (input.button == 1) {
+                        if (!player.no_break) try self.interrupt(a);
+                    } else if (input.button == 0) {
+                        if (hit.label) |index| {
+                            if (player.link(hit.scope, index)) |link| {
+                                if (!try self.choose(a, try interaction.select(a, link), link.external) and !link.anchor) try self.interrupt(a);
+                            }
+                        } else if (player.waiting) player.advance(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
+                    }
+                    return;
+                }
+                if (input.kind == .up) {
+                    if (g.moved) {
+                        _ = try self.send(a, try interaction.mouse(a, "OnMouseUp", input, hit));
+                        return;
+                    }
+                    const handled = try self.choose(a, try interaction.release(a, input, hit), false);
+                    if (!handled and input.button == 1 and !hit.region.nocontextmenu) try self.openMenu(a, input.point, hit.scope);
+                    return;
+                }
+                const id: Bytes = switch (input.kind) {
+                    .down => "OnMouseDown",
+                    .double_click => "OnMouseDoubleClick",
+                    .wheel => "OnMouseWheel",
+                    .drag_start => "OnMouseDragStart",
+                    .drag_end => "OnMouseDragEnd",
+                    else => unreachable,
+                };
+                if (self.passive and (input.kind == .drag_start or input.kind == .drag_end)) return;
+                _ = try self.send(a, try interaction.mouse(a, id, input, hit));
+            },
+            .close, .text => {},
+        }
+    }
+
+    fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
+        const hit = g.hit;
+        const input = g.input;
+        if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label) {
+            self.hover = null;
+            _ = try self.send(a, try interaction.hover(a, null, h.anchor, false));
+        };
+        if (hit.label) |index| if (g.generation == self.stage.generation) {
+            if (self.stage.player.link(hit.scope, index)) |link| {
+                if (self.hover == null) {
+                    self.hover = .{ .scope = hit.scope, .label = index, .anchor = link.anchor, .at = now +| 500 };
+                    _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, false)));
+                } else self.hover.?.at = now +| 500;
+            }
+        };
+        const prev = self.pointer;
+        const owner_changed = prev.part != hit.part or prev.scope != hit.scope;
+        const changed = owner_changed or !is(prev.region.name, hit.region.name);
+        if (prev.part == .shell) {
+            if (changed and prev.region.name.len != 0) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeave", input, prev));
+            if (owner_changed) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeaveAll", input, prev));
+        }
+        if (hit.part == .shell) {
+            if (owner_changed) _ = try self.send(a, try interaction.mouse(a, "OnMouseEnterAll", input, hit));
+            if (changed and hit.region.name.len != 0) _ = try self.send(a, try interaction.mouse(a, "OnMouseEnter", input, hit));
+            if (!hit.region.no_move) _ = try self.send(a, try interaction.mouse(a, "OnMouseMove", input, hit));
+        }
+        const name = if (changed) try self.gpa.dupe(u8, hit.region.name) else prev.region.name;
+        if (changed) self.gpa.free(prev.region.name);
+        self.pointer = hit;
+        self.pointer.region.name = name;
+    }
+
+    fn installation(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        const d = self.dispatcher();
+        const prior = self.stage.generation;
+        switch (msg.kind) {
+            .install_begin => _ = try self.send(a, try nar.events.begin(a, "")),
+            .install_success => try nar.events.success(a, d, msg.result orelse return error.InvalidInstallResult),
+            .install_all => try nar.events.completeAll(a, d, msg.result orelse return error.InvalidInstallResult),
+            .install_reroute => try nar.events.reroute(a, d, msg.item orelse return error.InvalidInstallResult),
+            .install_error => if (msg.item) |item| try nar.events.refuse(a, d, item) else try nar.events.failed(a, d, msg.reason),
+            else => unreachable,
+        }
+        if (self.bridge.config.headless or self.stage.generation != prior) return;
+        if (msg.kind != .install_error and msg.kind != .install_success) return;
+        // Use literal, application-owned text only. Package names are never
+        // parsed as commands, even when the receiving Ghost has no handler.
+        const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
+        const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
+        try self.stage.start(script, true, relay.time(self.io));
+        self.timeout_at = null;
+        self.restore_at = null;
+        self.depth = 0;
+    }
+
+    fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
+        const settings = update.settings;
+        self.stage.ghost_menu = settings.ghost_menu;
+        if (update.reload_language) try lang.refresh(self.io, self.lifetime, self.bridge.config.base, settings.language);
+        if (!lang.needsApply(settings.language)) return;
+        lang.apply(settings.language);
+        self.stage.dirty = true;
+        if (!self.stage.info.legacy) try self.languageChanged(a, false);
+    }
+
+    fn notice(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        switch (msg.kind) {
+            .activate => self.bridge.activate.set(self.io),
+            .media => {
+                if (self.close_by != null) return;
+                const event = try @import("media.zig").forRecipient(a, msg.event orelse return, self.client.charset);
+                const answer = try self.send(a, event);
+                // This fallback belongs to the native player, not an arbitrary
+                // externally raised ID or SSTP GIVE Song.
+                if (answer.status == 204 and is(event.id, "OnMusicPlayEx")) {
+                    _ = try self.send(a, .{ .id = "OnMusicPlay", .external = true, .confidential = true, .refs = event.refs[0..2] });
+                }
+            },
+            .wine_prefix => if (self.plugins.wine_prefix == null) {
+                self.plugins.wine_prefix = try self.lifetime.dupe(u8, msg.target);
+            },
+            .refresh => {
+                const installed = msg.result orelse return error.InvalidInstallResult;
+                try self.stage.refresh();
+                for (installed.items) |item| {
+                    if (item.kind != .shell or !library.samePath(item.path, self.stage.info.shell.path)) continue;
+                    try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
+                    try lifecycle.changed(a, self.dispatcher(), self.stage.info);
+                    break;
+                }
+                if (!self.stage.info.legacy) try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
+            },
+            .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
+            .event, .talk_before, .talk_after, .surface => {
+                if (msg.kind == .talk_before and self.listen_talk != .before) return;
+                if (msg.kind == .talk_after and self.listen_talk != .after) return;
+                if (msg.kind == .surface and !self.listen_surface) return;
+                if (msg.event) |event| _ = try self.fire(a, event, .replace, msg.depth);
+            },
+            .peers => {
+                if (self.stage.info.others.len == msg.others.len) {
+                    for (msg.others, self.stage.info.others) |left, right| {
+                        if (!is(left, right)) break;
+                    } else return;
+                }
+                _ = self.peers.reset(.free_all);
+                self.stage.info.others = &.{};
+                const owner = self.peers.allocator();
+                const names = try owner.alloc(Bytes, msg.others.len);
+                for (names, msg.others) |*dst, src| dst.* = try owner.dupe(u8, src);
+                self.stage.info.others = names;
+                _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, names) });
+            },
+            .close, .quit, .switch_ghost, .reload => try self.close(a, msg),
+            else => {},
+        }
+    }
+
+    fn close(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        if (self.close_by != null or self.done) return;
+        self.close_by = relay.time(self.io) +| 10000;
+        self.reload = msg.kind == .reload;
+        self.stage.prompt.deinit(self.gpa);
+        self.stage.waiting = null;
+        try self.finishTalk(a, true);
+        self.stage.player.stop();
+        if (self.reload) {
+            self.done = true;
+            return;
+        }
+        if (msg.kind == .switch_ghost) {
+            const answer = try self.send(a, .{ .id = "OnGhostChanging", .base = "OnClose", .refs = &.{ msg.target, "manual" } });
+            if (answer.status != 204) {
+                self.done = !self.stage.player.busy;
+                return;
+            }
+        }
+        try lifecycle.close(a, self.dispatcher(), msg.kind == .quit, msg.scope, "user");
+        self.done = !self.stage.player.busy;
+    }
+
+    fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
+        const frame = switch (command) {
+            .signal => |msg| {
+                try self.notice(a, msg.*);
+                return "";
+            },
+            .frame => |frame| frame,
+        };
+        if (self.close_by != null) return error.GhostStopped;
+        switch (frame.kind) {
+            .request, .request_untranslated => {
+                var ev = try self.client.incoming(a, frame.payload);
+                ev.notranslate = frame.kind == .request_untranslated and !self.stage.g.always_translate;
+                return (try self.send(a, ev)).raw;
+            },
+            .script, .script_untranslated => try self.play(a, .{ .id = "", .external = true, .sender_type = "external,sstp", .notranslate = frame.kind == .script_untranslated and !self.stage.g.always_translate }, frame.payload, .replace, 0),
+            .value_notify => try self.restricted(a, frame.payload, true, 0),
+            else => return error.InvalidWorkerCommand,
+        }
+        return "";
+    }
+
+    fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
+        const player = &self.stage.player;
+        const free = !player.busy and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+        if (is(id, "OnHourTimeSignal")) {
+            if (!free) return;
+            self.hour_pending = false;
+        }
+        const uptime = if (@import("builtin").os.tag == .windows)
+            @import("direct_win32.zig").GetTickCount64() / 1000
+        else
+            @as(u64, @intCast(@max(0, Io.Clock.boot.now(self.io).toSeconds())));
+        const ev = try lifecycle.clock(a, id, .{
+            .can_talk = free,
+            .idle_seconds = (now -| self.idle_from) / 1000,
+            .uptime_hours = @intCast(@divFloor(uptime, 3600)),
+            .offscreen = self.offscreen,
+        });
+        _ = try self.send(a, ev);
+    }
+
+    fn scheduled(self: *Session, a: Allocator, now: u64) !void {
+        if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
+        if (self.hover) |*hover| if (hover.at) |due| if (now >= due) {
+            hover.at = null;
+            if (self.stage.player.link(hover.scope, hover.label)) |link| _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, true)));
+        };
+        if (self.timeout_at) |due| if (now >= due) {
+            const player = &self.stage.player;
+            const choices = player.choices();
+            const original = try a.dupe(u8, player.source);
+            const external = player.external;
+            try self.interrupt(a);
+            _ = try self.send(a, .{ .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout", .refs = if (choices) &.{original} else &.{ original, "0" }, .external = external });
+        };
+        if (self.restore_at) |due| if (now >= due) {
+            self.restore_at = null;
+            const ids = self.stage.player.surfaces();
+            _ = try self.send(a, .{ .id = "OnSurfaceRestore", .refs = &.{ try std.fmt.allocPrint(a, "{d}", .{ids[0]}), try std.fmt.allocPrint(a, "{d}", .{ids[1]}) } });
+        };
+        const second = Io.Clock.real.now(self.io).toSeconds();
+        if (second != self.clock_second) {
+            const previous = self.clock_second;
+            self.clock_second = second;
+            if (@divFloor(previous, 3600) != @divFloor(second, 3600)) self.hour_pending = true;
+            try self.timeEvent(a, now, "OnSecondChange");
+            if (@divFloor(previous, 60) != @divFloor(second, 60)) try self.timeEvent(a, now, "OnMinuteChange");
+        }
+        if (self.hour_pending) try self.timeEvent(a, now, "OnHourTimeSignal");
+        // Bound any one pass even if several hundred timers expire together.
+        for (0..16) |_| {
+            const d = try self.timers.pop(self.gpa, a, now) orelse break;
+            try self.directive(a, d, 0);
+        }
+    }
+
+    fn advance(self: *Session, now: u64) !void {
+        const stage = &self.stage;
+        if (try stage.outfit.motion.tick(self.gpa, now)) stage.dirty = true;
+        var scratch = Arena.init(self.gpa);
+        defer scratch.deinit();
+        for (0..64) |_| {
+            if (!stage.player.busy or self.done or !stage.ready(now)) break;
+            _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+            const a = scratch.allocator();
+            const effect = try stage.player.step(now);
+            try stage.updateSpeech(a, now, if (effect) |e| e == .finished else false);
+            switch (effect orelse break) {
+                .finished => {
+                    try self.finishTalk(a, false);
+                    const duration = if (stage.player.choices()) stage.player.choice_timeout else stage.player.balloon_timeout;
+                    self.timeout_at = if (duration) |ms| now +| ms else null;
+                    if (self.close_by != null) self.done = true;
+                },
+                .close => {
+                    try self.finishTalk(a, false);
+                    self.done = true;
+                },
+                .directive => |d| try self.directive(a, d, self.depth),
+                .control => |c| {
+                    self.cause = self.depth + 1;
+                    defer self.cause = 0;
+                    try self.control(a, c, .{});
+                },
+            }
+        }
+    }
+
+    fn wait(self: *Session, now: u64) void {
+        const wall = Io.Clock.real.now(self.io).toMilliseconds();
+        var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
+        const player = &self.stage.player;
+        if (player.busy and !player.waiting and self.stage.waiting == null) next = @min(next, player.due);
+        const hover_at: ?u64 = if (self.hover) |h| h.at else null;
+        for ([_]?u64{ self.stage.outfit.motion.next(), self.close_by }) |at| if (at) |due| {
+            next = @min(next, due);
+        };
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at }) |at| if (at) |due| {
+            next = @min(next, due);
+        };
+        const ms = next -| relay.time(self.io);
+        if (ms != 0) self.bridge.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } }) catch {};
+    }
+
+    fn loop(self: *Session) !void {
+        var scratch = Arena.init(self.gpa);
+        defer scratch.deinit();
+        const bridge = self.bridge;
+        while (!self.done) {
+            _ = scratch.reset(.{ .retain_with_limit = 128 * 1024 });
+            const a = scratch.allocator();
+            self.exchanges_left = 128;
+            self.bytes_left = ipc.max_payload;
+            // Reset before inspecting the queue: writers publishing during
+            // this pass must wake the following wait, never the previous one.
+            bridge.wake.reset();
+            if (bridge.stop.isSet() and self.close_by == null) try self.close(a, .{ .kind = .quit });
+            const job = bridge.next();
+            if (job) |item| switch (item) {
+                .exit => |exit| self.control(a, exit.control(self.focus), .{}) catch |err| std.log.warn("exit: {t}", .{err}),
+                .settings => |update| {
+                    if (self.close_by == null) self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err});
+                },
+                .request => |req| {
+                    req.result = self.handle(req.arena, req.command);
+                    req.done.set(self.io);
+                },
+                .input => |data| {
+                    var memory = data.memory;
+                    defer memory.deinit();
+                    self.gesture(a, data.value) catch |err| std.log.warn("input: {t}", .{err});
+                },
+            };
+            if (self.channel.disconnection) |err| return err;
+            if (self.done) break;
+            const now = relay.time(self.io);
+            if (self.close_by) |deadline| {
+                if (now >= deadline or !self.stage.player.busy) break;
+            } else self.scheduled(a, now) catch |err| std.log.warn("scheduled: {t}", .{err});
+            self.advance(relay.time(self.io)) catch |err| {
+                std.log.warn("playback: {t}", .{err});
+                self.stage.player.stop();
+                self.stage.waiting = null;
+            };
+            if (self.channel.disconnection) |err| return err;
+            try self.stage.publish(&self.properties, null, 0, &.{});
+            if (!self.done and job == null) self.wait(relay.time(self.io));
+        }
+    }
+};

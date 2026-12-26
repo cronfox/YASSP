@@ -1,0 +1,546 @@
+//! Profile selection, descriptor-only discovery and per-profile launch history.
+const std = @import("std");
+const builtin = @import("builtin");
+const charset = @import("charset.zig");
+const fold = @import("filename.zig").fold;
+const t = @import("live_types.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Bytes = t.Bytes;
+const Env = std.process.Environ.Map;
+const path = std.fs.path;
+const testing = std.testing;
+
+fn absolute(value: Bytes, comptime os: std.Target.Os.Tag) bool {
+    if (os != .windows) return path.isAbsolutePosix(value);
+    return switch (path.getWin32PathType(u8, value)) {
+        .drive_absolute, .unc_absolute, .local_device => true,
+        else => false,
+    };
+}
+
+fn installed(a: Allocator, env: *const Env, comptime os: std.Target.Os.Tag) !Bytes {
+    if (os == .windows) {
+        const roaming = env.get("APPDATA") orelse return error.InvalidDataRoot;
+        if (!absolute(roaming, os)) return error.InvalidDataRoot;
+        return std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, roaming, "\\/"), "\\YASSP" });
+    }
+    if (os != .macos) {
+        if (env.get("XDG_DATA_HOME")) |xdg| {
+            if (absolute(xdg, os)) return std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, xdg, "/"), "/YASSP" });
+        }
+    }
+    const home = env.get("HOME") orelse return error.InvalidDataRoot;
+    if (!absolute(home, os)) return error.InvalidDataRoot;
+    const suffix = if (os == .macos) "/Library/Application Support/YASSP" else "/.local/share/YASSP";
+    return std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, home, "/"), suffix });
+}
+
+fn portable(io: Io, a: Allocator, dir: Bytes) !bool {
+    const marker = try path.join(a, &.{ dir, ".portable" });
+    defer a.free(marker);
+    const stat = Io.Dir.cwd().statFile(io, marker, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return stat.kind == .file;
+}
+
+/// Resolve the profile location without creating it, e.g. for read-only
+/// discovery. Use the executable's actual path, never argv[0] or the CWD.
+pub fn dataLocation(io: Io, a: Allocator, exe: Bytes, env: *const Env) !Bytes {
+    const custom = env.get("YASSP_HOME") orelse "";
+    if (custom.len != 0) {
+        if (!absolute(custom, builtin.os.tag)) return error.InvalidDataRoot;
+        return a.dupe(u8, custom);
+    }
+    if (absolute(exe, builtin.os.tag)) {
+        const dir = path.dirname(exe) orelse return error.InvalidDataRoot;
+        if (try portable(io, a, dir)) return a.dupe(u8, dir);
+    }
+    return installed(a, env, builtin.os.tag);
+}
+
+pub fn dataRoot(io: Io, a: Allocator, exe: Bytes, env: *const Env) !Bytes {
+    const root = try dataLocation(io, a, exe, env);
+    defer a.free(root);
+    // createDirPath alone rejects an existing symlink at the final component.
+    const dir = try Io.Dir.cwd().createDirPathOpen(io, root, .{});
+    defer dir.close(io);
+    return dir.realPathFileAlloc(io, ".", a);
+}
+
+const Kind = enum { ghost, balloon, shell };
+const file_limit = 4 * 1024 * 1024;
+const dir_options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+
+/// Resolve a single component in an iterable directory. The returned spelling
+/// is the only allocation. Even an exact match must be unique under Windows
+/// ordinal folding, so discovery and installation cannot pick different paths.
+pub fn childName(io: Io, a: Allocator, dir: Io.Dir, name: Bytes) !Bytes {
+    var key_buf: [Io.Dir.max_name_bytes]u16 = undefined;
+    const key = try fold(name, &key_buf);
+    var found: ?Bytes = null;
+    errdefer if (found) |actual| a.free(actual);
+    var kind: Io.File.Kind = .unknown;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        var buf: [Io.Dir.max_name_bytes]u16 = undefined;
+        const candidate = fold(entry.name, &buf) catch continue;
+        if (!std.mem.eql(u16, key, candidate)) continue;
+        if (found != null) return error.AmbiguousPath;
+        found = try a.dupe(u8, entry.name);
+        kind = entry.kind;
+    }
+    const actual = found orelse return error.FileNotFound;
+    if (kind == .unknown) kind = (try dir.statFile(io, actual, .{ .follow_symlinks = false })).kind;
+    if (kind == .sym_link) return error.UnsafePath;
+    return actual;
+}
+
+fn readRegular(io: Io, a: Allocator, dir: Io.Dir, name: Bytes) !Bytes {
+    const stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidFileType;
+    if (stat.size > file_limit) return error.FileTooBig;
+    const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const bytes = try a.alloc(u8, @intCast(stat.size));
+    errdefer a.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.EndOfStream;
+    return bytes;
+}
+
+pub fn descriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
+    return readRegular(io, scratch, dir, try childName(io, scratch, dir, "descript.txt"));
+}
+
+fn ghostDescriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
+    const ghost = try dir.openDir(io, try childName(io, scratch, dir, "ghost"), dir_options);
+    defer ghost.close(io);
+    const master = try ghost.openDir(io, try childName(io, scratch, ghost, "master"), dir_options);
+    defer master.close(io);
+    return descriptor(io, scratch, master);
+}
+
+// Preserve literal name escapes just as the full Ghost loader does. Only
+// names survive the scratch arena, not whole descriptors or transcoded files.
+fn display(a: Allocator, value: Bytes) !Bytes {
+    const text = try a.dupe(u8, value);
+    var i = std.mem.findScalar(u8, value, '\\') orelse return text;
+    var n = i;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len and (text[i + 1] == '\\' or text[i + 1] == '%')) i += 1;
+        text[n] = text[i];
+        n += 1;
+    }
+    return text[0..n];
+}
+
+fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?Kind, root: Bytes) !t.Pack {
+    var is_ghost = kind == .ghost or kind == null;
+    const bytes = if (is_ghost) ghostDescriptor(io, scratch, dir) catch |err| blk: {
+        if (kind != null or err != error.FileNotFound) return err;
+        is_ghost = false;
+        break :blk try descriptor(io, scratch, dir);
+    } else try descriptor(io, scratch, dir);
+    const text = charset.text(scratch, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDescriptor,
+    };
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var name: ?Bytes = null;
+    var sakura: ?Bytes = null;
+    var kero: ?Bytes = null;
+    while (lines.next()) |line| {
+        const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
+        const field = std.mem.trim(u8, key, " \t");
+        const value = std.mem.trim(u8, raw, " \t");
+        if (value.len == 0) continue;
+        if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidDescriptor;
+        if (std.ascii.eqlIgnoreCase(field, "name")) name = value;
+        if (is_ghost and std.ascii.eqlIgnoreCase(field, "sakura.name")) sakura = value;
+        if (is_ghost and std.ascii.eqlIgnoreCase(field, "kero.name")) kero = value;
+    }
+    const title = try display(a, name orelse return error.InvalidDescriptor);
+    return .{
+        .name = title,
+        .path = root,
+        .folder = path.basename(root),
+        .sakura = if (sakura) |s| try display(a, s) else if (is_ghost) title else "",
+        .kero = if (kero) |s| try display(a, s) else "",
+    };
+}
+
+fn folderLess(_: void, lhs: t.Pack, rhs: t.Pack) bool {
+    return std.mem.lessThan(u8, lhs.folder, rhs.folder);
+}
+
+/// Direct children only. `base` is the canonical profile, or a Ghost root for
+/// shells. All returned metadata and paths belong to the caller's arena.
+pub fn list(io: Io, a: Allocator, base: Bytes, kind: Kind) ![]const t.Pack {
+    const profile = Io.Dir.openDirAbsolute(io, base, dir_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return &.{},
+        else => return err,
+    };
+    defer profile.close(io);
+    const parent = childName(io, a, profile, @tagName(kind)) catch |err| switch (err) {
+        error.FileNotFound, error.AmbiguousPath, error.UnsafePath => return &.{},
+        else => return err,
+    };
+    defer a.free(parent);
+    const dir = profile.openDir(io, parent, dir_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var packs: std.ArrayList(t.Pack) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory and entry.kind != .unknown) continue;
+        if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+        const child = dir.openDir(io, entry.name, dir_options) catch |err| switch (err) {
+            error.NotDir, error.FileNotFound, error.SymLinkLoop, error.AccessDenied, error.PermissionDenied => continue,
+            else => return err,
+        };
+        defer child.close(io);
+        defer _ = scratch.reset(.retain_capacity);
+        const root = try path.join(a, &.{ base, parent, entry.name });
+        const pack = describe(io, a, scratch.allocator(), child, kind, root) catch |err| switch (err) {
+            error.FileNotFound,
+            error.AmbiguousPath,
+            error.UnsafePath,
+            error.NotDir,
+            error.IsDir,
+            error.SymLinkLoop,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.InvalidDescriptor,
+            error.InvalidFileType,
+            error.FileTooBig,
+            error.EndOfStream,
+            error.NameTooLong,
+            error.BadPathName,
+            => {
+                a.free(root);
+                continue;
+            },
+            else => return err,
+        };
+        try packs.append(a, pack);
+    }
+    std.mem.sort(t.Pack, packs.items, {}, folderLess);
+    return packs.items;
+}
+
+/// Both operands must already use native separators and actual directory spelling.
+pub fn samePath(left: Bytes, right: Bytes) bool {
+    if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(left, right);
+    return std.mem.eql(u8, left, right);
+}
+
+/// Installed-only lookup; unlike resolve, never opens a path from a selector.
+pub fn match(packs: []const t.Pack, selector: Bytes) ?t.Pack {
+    if (selector.len == 0) return null;
+    for (packs) |pack| if (samePath(pack.path, selector)) return pack;
+    if (path.isAbsolute(selector)) return null;
+    inline for (.{ "folder", "name" }) |field| {
+        for (packs) |pack| if (std.mem.eql(u8, @field(pack, field), selector)) return pack;
+    }
+    inline for (.{ "folder", "name" }) |field| {
+        for (packs) |pack| if (std.ascii.eqlIgnoreCase(@field(pack, field), selector)) return pack;
+    }
+    return null;
+}
+
+/// Only user-supplied selectors may name a directory outside the catalog.
+pub fn resolve(io: Io, a: Allocator, packs: []const t.Pack, selector: Bytes) !t.Pack {
+    if (match(packs, selector)) |pack| return pack;
+    if (selector.len == 0 or std.mem.findScalar(u8, selector, 0) != null) return error.InvalidPath;
+    const dir = try Io.Dir.cwd().openDir(io, selector, dir_options);
+    defer dir.close(io);
+    const root = try dir.realPathFileAlloc(io, ".", a);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    return describe(io, a, scratch.allocator(), dir, null, root);
+}
+
+// Most-recent first, one NUL-terminated canonical path per launched Ghost.
+// NUL cannot be a path byte, even for folders containing line breaks.
+const state_file = ".yassp-state";
+
+fn history(io: Io, a: Allocator, dir: Io.Dir) !Bytes {
+    const bytes = readRegular(io, a, dir, state_file) catch |err| switch (err) {
+        error.FileNotFound, error.InvalidFileType, error.FileTooBig, error.EndOfStream => return "",
+        else => return err,
+    };
+    var paths = std.mem.splitScalar(u8, bytes, 0);
+    while (paths.next()) |entry| {
+        if (entry.len == 0 and paths.peek() == null) return bytes;
+        if (!absolute(entry, builtin.os.tag)) break;
+    }
+    a.free(bytes);
+    return "";
+}
+
+/// A hint only: auto-launch must match this path against the current catalog.
+pub fn last(io: Io, a: Allocator, base: Bytes) !?Bytes {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    const bytes = try history(io, a, dir);
+    if (bytes.len == 0) return null;
+    return std.mem.sliceTo(bytes, 0);
+}
+
+fn indexOf(bytes: Bytes, root: Bytes) ?usize {
+    var start: usize = 0;
+    var paths = std.mem.tokenizeScalar(u8, bytes, 0);
+    while (paths.next()) |entry| {
+        if (std.mem.eql(u8, entry, root)) return start;
+        start += entry.len + 1;
+    }
+    return null;
+}
+
+pub fn first(io: Io, a: Allocator, base: Bytes, root: Bytes) !bool {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    const bytes = try history(io, a, dir);
+    defer a.free(bytes);
+    return indexOf(bytes, root) == null;
+}
+
+pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes) !void {
+    if (!absolute(root, builtin.os.tag) or std.mem.findScalar(u8, root, 0) != null) return error.InvalidPath;
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    const bytes = try history(io, a, dir);
+    defer a.free(bytes);
+    const prev = indexOf(bytes, root);
+    if (prev == 0) return;
+    if (prev == null and bytes.len + root.len + 1 > file_limit) return error.FileTooBig;
+    var file = try dir.createFileAtomic(io, state_file, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, root);
+    try file.file.writeStreamingAll(io, "\x00");
+    try file.file.writeStreamingAll(io, bytes[0 .. prev orelse bytes.len]);
+    if (prev) |start| try file.file.writeStreamingAll(io, bytes[start + root.len + 1 ..]);
+    try file.replace(io);
+}
+
+test "installed profile uses absolute XDG or the platform's own user directory" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var env = Env.init(a);
+    try env.put("HOME", "/people/user/");
+    try env.put("XDG_DATA_HOME", "/files/");
+    try env.put("APPDATA", "C:\\Profiles\\User\\Roaming");
+    try testing.expectEqualStrings("/files/YASSP", try installed(a, &env, .linux));
+    try testing.expectEqualStrings("/people/user/Library/Application Support/YASSP", try installed(a, &env, .macos));
+    try testing.expectEqualStrings("C:\\Profiles\\User\\Roaming\\YASSP", try installed(a, &env, .windows));
+    try env.put("XDG_DATA_HOME", "rel/path");
+    try testing.expectEqualStrings("/people/user/.local/share/YASSP", try installed(a, &env, .linux));
+    try env.put("HOME", "");
+    try testing.expectError(error.InvalidDataRoot, installed(a, &env, .linux));
+    try env.put("APPDATA", "C:drive-relative");
+    try testing.expectError(error.InvalidDataRoot, installed(a, &env, .windows));
+}
+
+test "only a regular executable-side marker activates portable mode; YASSP_HOME takes precedence" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var env = Env.init(a);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const exe = try path.join(a, &.{ root, "bin", "yassp" });
+    try env.put("HOME", root);
+    try env.put("APPDATA", root);
+    try env.put("XDG_DATA_HOME", root);
+    try env.put("YASSP_HOME", "");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".portable", .data = "" });
+    try tmp.dir.createDirPath(io, "bin/.portable");
+    const user_root = try installed(a, &env, builtin.os.tag);
+    try testing.expectEqualStrings(user_root, try dataRoot(io, a, exe, &env));
+    try tmp.dir.access(io, user_root, .{});
+    try tmp.dir.deleteDir(io, "bin/.portable");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "../.portable", "bin/.portable", .{});
+        try testing.expectEqualStrings(user_root, try dataRoot(io, a, exe, &env));
+        try tmp.dir.deleteFile(io, "bin/.portable");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/.portable", .data = "" });
+    try testing.expectEqualStrings(try path.join(a, &.{ root, "bin" }), try dataRoot(io, a, exe, &env));
+    try env.put("YASSP_HOME", "relative/home");
+    try testing.expectError(error.InvalidDataRoot, dataRoot(io, a, exe, &env));
+    const custom = try path.join(a, &.{ root, "my profile" });
+    try env.put("YASSP_HOME", custom);
+    try testing.expectEqualStrings(custom, try dataRoot(io, a, exe, &env));
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "my profile", "alias", .{ .is_directory = true });
+        try env.put("YASSP_HOME", try path.join(a, &.{ root, "alias" }));
+        try testing.expectEqualStrings(custom, try dataRoot(io, a, exe, &env));
+    }
+}
+
+fn fixture(dir: Io.Dir, comptime folder: Bytes, text: Bytes) !void {
+    try dir.createDirPath(testing.io, folder);
+    try dir.writeFile(testing.io, .{ .sub_path = folder ++ "/descript.txt", .data = text });
+}
+
+test "portable catalog is flat, ordered by folder, and excludes missing, invalid and linked descriptors" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var env = Env.init(a);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".portable", .data = "" });
+    const root = try dataRoot(io, a, try path.join(a, &.{ base, "yassp" }), &env);
+    try testing.expectEqual(0, (try list(io, a, root, .ghost)).len);
+    try fixture(tmp.dir, "ghost/z/ghost/master", "name,Alpha\n");
+    try fixture(tmp.dir, "ghost/a/ghost/master", "charset,Shift_JIS\r\nName, \x82\xa0\r\nsakura.name,\x82\xa2\r\nkero.name,\x82\xa4\r\n");
+    try fixture(tmp.dir, "ghost/sub/nested/ghost/master", "name,nested");
+    try fixture(tmp.dir, "ghost/invalid/ghost/master", "charset,UTF-8\nname,\xff");
+    try fixture(tmp.dir, "ghost/empty/ghost/master", "name, \n");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "z", "ghost/linked", .{ .is_directory = true });
+        try tmp.dir.createDirPath(io, "ghost/inner/ghost");
+        try tmp.dir.symLink(io, "../../z/ghost/master", "ghost/inner/ghost/master", .{ .is_directory = true });
+        try tmp.dir.createDirPath(io, "ghost/file/ghost/master");
+        try tmp.dir.symLink(io, "../../../z/ghost/master/descript.txt", "ghost/file/ghost/master/descript.txt", .{});
+    }
+    const packs = try list(io, a, root, .ghost);
+    try testing.expectEqual(2, packs.len);
+    try testing.expectEqualStrings("a", packs[0].folder);
+    try testing.expectEqualStrings("あ", packs[0].name);
+    try testing.expectEqualStrings("い", packs[0].sakura);
+    try testing.expectEqualStrings("う", packs[0].kero);
+    try testing.expectEqualStrings("Alpha", packs[1].sakura);
+    try testing.expectEqualStrings(packs[1].path, (try resolve(io, a, packs, "z")).path);
+    try testing.expectEqualStrings(packs[0].path, (try resolve(io, a, packs, "あ")).path);
+    const explicit = try resolve(io, a, &.{}, try path.join(a, &.{ root, "ghost", "a", "." }));
+    try testing.expectEqualStrings(packs[0].path, explicit.path);
+    try testing.expectEqualStrings("a", explicit.folder);
+    try testing.expectEqualStrings("い", explicit.sakura);
+    try testing.expectEqualStrings("う", explicit.kero);
+}
+
+test "mixed-case NAR directories and descriptors preserve installed spelling and identities" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    inline for (.{
+        .{ "GHOST/Sample/Ghost/Master", "name,Sample\nsakura.name,A\nkero.name,B\n" },
+        .{ "GHOST/Sample/SHELL/Black", "name,Black Skin\n" },
+        .{ "BALLOON/Blue", "name,Blue Sky\n" },
+    }) |entry| {
+        try tmp.dir.createDirPath(io, entry[0]);
+        try tmp.dir.writeFile(io, .{ .sub_path = entry[0] ++ "/DESCRIPT.TXT", .data = entry[1] });
+    }
+    const ghosts = try list(io, a, base, .ghost);
+    try testing.expectEqual(1, ghosts.len);
+    const root = try path.join(a, &.{ base, "GHOST", "Sample" });
+    try testing.expectEqualStrings(root, ghosts[0].path);
+    try testing.expectEqualStrings("A", ghosts[0].sakura);
+    try testing.expectEqualStrings("B", (try resolve(io, a, &.{}, root)).kero);
+    const shells = try list(io, a, root, .shell);
+    try testing.expectEqual(1, shells.len);
+    try testing.expectEqualStrings(try path.join(a, &.{ root, "SHELL", "Black" }), shells[0].path);
+    const balloons = try list(io, a, base, .balloon);
+    try testing.expectEqual(1, balloons.len);
+    try testing.expectEqualStrings(try path.join(a, &.{ base, "BALLOON", "Blue" }), balloons[0].path);
+    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, &.{}, balloons[0].path)).name);
+}
+
+test "ordinal lookup rejects links and ambiguous case even with an exact match" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "GHOST/One/ghost/master", "name,Exact");
+    try fixture(tmp.dir, "GHOST/One/Ghost/master", "name,Other");
+    try testing.expectEqual(0, (try list(io, a, base, .ghost)).len);
+    try tmp.dir.symLink(io, "GHOST", "Balloon", .{ .is_directory = true });
+    try tmp.dir.createDirPath(io, "Δ");
+    try tmp.dir.createDirPath(io, "ghost");
+    const dir = try Io.Dir.openDirAbsolute(io, base, dir_options);
+    defer dir.close(io);
+    try testing.expectError(error.UnsafePath, childName(io, a, dir, "balloon"));
+    try testing.expectEqualStrings("Δ", try childName(io, a, dir, "δ"));
+    try testing.expectError(error.AmbiguousPath, childName(io, a, dir, "ghost"));
+    try testing.expectError(error.FileNotFound, childName(io, a, dir, "shell"));
+}
+
+test "installed catalog stays inside the profile and selects shells relative to their Ghost" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var env = Env.init(a);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try env.put("XDG_DATA_HOME", base);
+    try env.put("APPDATA", base);
+    try env.put("HOME", base);
+    try tmp.dir.createDirPath(io, "bin");
+    try fixture(tmp.dir, "bin/ghost/excluded/ghost/master", "name,Excluded");
+    const root = try dataRoot(io, a, try path.join(a, &.{ base, "bin", "yassp" }), &env);
+    const user = try Io.Dir.openDirAbsolute(io, root, .{});
+    defer user.close(io);
+    try fixture(user, "ghost/only/ghost/master", "name,Only");
+    try fixture(user, "ghost/only/shell/master", "name,Default");
+    try fixture(user, "balloon/blue", "name,Blue Sky");
+    const ghosts = try list(io, a, root, .ghost);
+    try testing.expectEqual(1, ghosts.len);
+    const shells = try list(io, a, ghosts[0].path, .shell);
+    try testing.expectEqualStrings("Default", (try resolve(io, a, shells, "MASTER")).name);
+    const balloons = try list(io, a, root, .balloon);
+    try testing.expectEqual(1, balloons.len);
+    try testing.expectEqualStrings("blue", (try resolve(io, a, balloons, "Blue Sky")).folder);
+    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, &.{}, balloons[0].path)).name);
+    try testing.expect(match(ghosts, balloons[0].path) == null);
+}
+
+test "remembering a different Ghost preserves previous first-boot flags and recovers after corrupt state" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const one = try path.join(a, &.{ base, "one" });
+    const two = try path.join(a, &.{ base, "two" });
+    try testing.expect(try last(io, a, base) == null);
+    try testing.expect(try first(io, a, base, one));
+    try remember(io, a, base, one);
+    try testing.expect(try first(io, a, base, two));
+    try remember(io, a, base, two);
+    try testing.expectEqualStrings(two, (try last(io, a, base)) orelse return error.TestUnexpectedResult);
+    try testing.expect(!try first(io, a, base, one));
+    try testing.expect(!try first(io, a, base, two));
+    try remember(io, a, base, one);
+    try testing.expectEqualStrings(one, (try last(io, a, base)) orelse return error.TestUnexpectedResult);
+    try testing.expect(!try first(io, a, base, two));
+    try tmp.dir.writeFile(io, .{ .sub_path = state_file, .data = "truncated" });
+    try testing.expect(try last(io, a, base) == null);
+    try testing.expect(try first(io, a, base, one));
+    try remember(io, a, base, two);
+    try testing.expectEqualStrings(two, (try last(io, a, base)) orelse return error.TestUnexpectedResult);
+}

@@ -2,6 +2,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const blend = @import("blend.zig");
 const image = @import("image.zig");
+const Layout = @import("collision.zig").Layout;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Pixel = model.Pixel;
@@ -34,6 +35,7 @@ const Bounds = struct {
 
 pub const Options = struct {
     output: ?Allocator = null,
+    layout: ?*Layout = null,
     bytes: usize = 384 * 1024 * 1024,
     work: usize = 8 * 1024 * 1024,
     visits: usize = 16 * 1024,
@@ -350,22 +352,29 @@ const Plan = struct {
             Track.paintOrder(tracks.items, state, true, s.ascend);
             for (tracks.items) |*t| {
                 if (t.state != state) continue;
-                try plan.expand(arena, tracks.items, t, t.animation.background, 0);
+                try plan.expand(arena, tracks.items, t, t.animation.background, 0, if (nested) null else budget.left.layout);
             }
         }
         return plan;
     }
 
-    fn expand(self: *Plan, arena: Allocator, tracks: []Track, t: *Track, background: bool, depth: usize) !void {
+    fn expand(self: *Plan, arena: Allocator, tracks: []Track, t: *Track, background: bool, depth: usize, layout: ?*Layout) !void {
         if (t.state == .drawn) return;
         if (depth >= max_depth) return error.SurfaceNestingTooDeep;
         t.state = .drawn;
         const dress = is(t.animation.interval, "bind");
+        var pending = layout;
         for (t.patterns) |*p| {
             if (std.mem.eql(u8, p.target, "-2")) continue;
+            if (pending) |out| {
+                // A bind can begin with control patterns. Record its regions
+                // once, at the first participating pattern in paint order.
+                try out.add(arena, t.animation.collisions, background);
+                pending = null;
+            }
             if (dress and is(p.method, "insert")) {
                 if (Track.inserted(tracks, p.target)) |other|
-                    try self.expand(arena, tracks, other, background, depth + 1);
+                    try self.expand(arena, tracks, other, background, depth + 1, layout);
                 continue;
             }
             const step: Step = .{ .pattern = p, .dress = dress };
@@ -433,6 +442,12 @@ const Composer = struct {
         self.budget.left.visits -= 1;
         try self.budget.spend(s.animations.len + s.elements.len);
         const plan = try Plan.build(self.budget, s, self.selection, depth != 0);
+        const layout = if (depth == 0) self.budget.left.layout else null;
+        if (layout) |out| {
+            out.x = plan.move_x;
+            out.y = plan.move_y;
+            out.base = s.collisions;
+        }
         const origin: Origin = if (depth == 0) self.origin else .{};
         const base_only = plan.background.items.len == 0 and plan.foreground.items.len == 0;
         const raw = try self.rawImage(s, asis);
@@ -450,6 +465,12 @@ const Composer = struct {
             }
             var fitted = layer;
             fitted.frame = &frame;
+            if (layout) |out| out.base_clip = .{
+                .left = frame.left,
+                .top = frame.top,
+                .right = std.math.lossyCast(i32, frame.right),
+                .bottom = std.math.lossyCast(i32, frame.bottom),
+            };
             break :blk fitted;
         } else try self.baseImage(s, raw, asis, if (base_only) origin else .{});
         if (base_only) {
@@ -527,6 +548,14 @@ const Composer = struct {
         const p = step.pattern;
         const method = try drawMethod(p.method, step.dress);
         const id = numericId(p.target) orelse self.shell.names.get(p.target) orelse return error.SurfaceNotFound;
+        // Only `base` replaces the owning surface's collision definitions.
+        // An overlay's PNG origin never translates animation*.collision.
+        if (base) {
+            if (self.budget.left.layout) |out| {
+                const replacement = self.shell.surfaces.getPtr(id) orelse return error.SurfaceNotFound;
+                out.base = replacement.collisions;
+            }
+        }
         if (step.dress and std.mem.findScalar(u32, self.path[0 .. depth + 1], id) != null) {
             self.cycles += 1;
             return null;

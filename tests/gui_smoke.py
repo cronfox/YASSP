@@ -159,7 +159,7 @@ def main():
         parser.error(f"set {display} explicitly to the private test display")
     os.environ.pop("WAYLAND_SOCKET", None)
     os.environ.pop("WAYLAND_DISPLAY" if args.driver == "x11" else "DISPLAY", None)
-    os.environ.update(SDL_VIDEO_DRIVER=args.driver, SDL_RENDER_DRIVER="software")
+    os.environ.update(GDK_BACKEND=args.driver)
 
     cmd = [args.exe.resolve(), "preview", example("kitsune") / "shell/master", "0"]
     print(f"{args.driver}: seed={args.seed} iterations={args.iterations}", flush=True)

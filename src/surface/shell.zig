@@ -1,5 +1,6 @@
 const std = @import("std");
 const model = @import("model.zig");
+const collision = @import("collision.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const testing = std.testing;
@@ -12,6 +13,8 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
     defer scratch.deinit();
     const temp = scratch.allocator();
     var index: Index = .{ .temp = temp };
+    var shell: model.Shell = .{};
+    var aliases: std.ArrayList(model.Shell.Alias) = .empty;
     for (image_ids) |id| try index.ids.put(temp, id, &index.root);
 
     for (files) |file| {
@@ -19,7 +22,22 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
         var blocks: Blocks = .{ .text = text };
         var settings: Settings = .{};
         while (blocks.next()) |block| {
-            if (eq(block.header, "descript")) try settings.read(block.body);
+            if (eq(block.header, "descript")) {
+                try settings.read(block.body);
+            } else if (std.mem.cutScalar(u8, block.header, '.')) |parts| {
+                const scope = scopeOf(parts[0]) orelse continue;
+                if (eq(parts[1], "collisionoption")) {
+                    try readOptions(allocator, &shell, scope, block.body);
+                } else if (eq(parts[1], "surface.alias")) {
+                    var lines = std.mem.tokenizeAny(u8, block.body, "\r\n");
+                    while (lines.next()) |line| {
+                        const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+                        const list = trim(value);
+                        if (list.len < 3 or list[0] != '[' or list[list.len - 1] != ']') continue;
+                        try aliases.append(allocator, .{ .scope = scope, .name = trim(key), .candidates = list[1 .. list.len - 1] });
+                    }
+                }
+            }
         }
         blocks = .{ .text = text };
         while (blocks.next()) |block| {
@@ -41,7 +59,7 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
         slot.*.work = 0;
     }
 
-    var shell: model.Shell = .{};
+    shell.aliases = aliases.items;
     try shell.surfaces.ensureTotalCapacity(allocator, index.ids.count());
     var draft: Draft = .{ .temp = temp, .allocator = allocator };
     var it = index.ids.iterator();
@@ -58,6 +76,33 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
         }
     }
     return shell;
+}
+
+fn scopeOf(prefix: Bytes) ?u32 {
+    const is = std.ascii.eqlIgnoreCase;
+    if (is(prefix, "sakura")) return 0;
+    if (is(prefix, "kero")) return 1;
+    if (!std.ascii.startsWithIgnoreCase(prefix, "char")) return null;
+    const digits = prefix["char".len..];
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return number(u32, digits) catch null;
+}
+
+fn readOptions(arena: Allocator, shell: *model.Shell, scope: u32, body: Bytes) !void {
+    var lines = std.mem.tokenizeAny(u8, body, "\r\n");
+    while (lines.next()) |line| {
+        const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+        const field = trim(key);
+        const name = trim(value);
+        if (name.len == 0) continue;
+        const drag = std.mem.cutPrefix(u8, field, "nodrag");
+        const digits = drag orelse std.mem.cutPrefix(u8, field, "nocontextmenu") orelse continue;
+        try shell.collision_options.put(arena, .{
+            .scope = scope,
+            .id = number(u32, digits) catch continue,
+            .kind = if (drag != null) .nodrag else .nocontextmenu,
+        }, name);
+    }
 }
 
 fn eq(a: Bytes, b: Bytes) bool {
@@ -102,6 +147,7 @@ const Blocks = struct {
 const Settings = struct {
     modern: bool = false,
     ascend: bool = false,
+    collision_order: model.Collision.Order = .none,
 
     fn read(self: *Settings, body: Bytes) !void {
         var lines = std.mem.tokenizeAny(u8, body, "\r\n");
@@ -115,6 +161,8 @@ const Settings = struct {
                 };
             } else if (eq(trim(key), "animation-sort")) {
                 self.ascend = eq(trim(value), "ascend");
+            } else if (eq(trim(key), "collision-sort")) {
+                self.collision_order = std.meta.stringToEnum(model.Collision.Order, trim(value)) orelse .none;
             }
         }
     }
@@ -250,9 +298,12 @@ const Draft = struct {
     temp: Allocator,
     patches: std.ArrayList(*const Patch) = .empty,
     animations: std.AutoHashMapUnmanaged(u32, AnimationDraft) = .empty,
+    animation_hits: std.AutoHashMapUnmanaged(u32, collision.Draft) = .empty,
 
     fn compile(self: *Draft, group: *const Group) !model.Surface {
         self.animations.clearRetainingCapacity();
+        self.animation_hits.clearRetainingCapacity();
+        var hits: collision.Draft = .{};
         self.patches.clearRetainingCapacity();
         var part = group;
         while (part.patch) |patch| {
@@ -273,7 +324,16 @@ const Draft = struct {
                 } else if (std.mem.cutPrefix(u8, key, "element")) |suffix| {
                     const id = number(u32, suffix) catch continue;
                     try elements.append(self.allocator, try element(id, value));
+                } else if (std.mem.startsWith(u8, key, "collision")) {
+                    try hits.add(self.allocator, self.temp, key, value, patch.settings.collision_order);
                 } else if (animationKey(key)) |anim| {
+                    // Collision extensions can precede the interval or arrive
+                    // in a separate append; never invent an animation for one.
+                    if (std.mem.startsWith(u8, anim.field, "collision")) {
+                        const draft = (try self.animation_hits.getOrPutValue(self.temp, anim.id, .{})).value_ptr;
+                        try draft.add(self.allocator, self.temp, anim.field, value, patch.settings.collision_order);
+                        continue;
+                    }
                     if (anim.modern != patch.settings.modern) return error.SerikoVersionMismatch;
                     if (eq(anim.field, "interval")) {
                         if (self.animations.count() == 0) surface.ascend = patch.settings.ascend;
@@ -306,6 +366,7 @@ const Draft = struct {
         }
 
         surface.balloon_offsets = offsets.items;
+        surface.collisions = hits.finish();
         if (!orderedUnique(model.Element, elements.items)) return error.DuplicateElement;
         surface.elements = elements.items;
         const animations = try self.allocator.alloc(model.Animation, self.animations.count());
@@ -316,6 +377,7 @@ const Draft = struct {
             if (!orderedUnique(model.Pattern, animation.patterns.items)) return error.DuplicatePattern;
             out.* = animation.data;
             out.patterns = animation.patterns.items;
+            if (self.animation_hits.getPtr(out.id)) |draft| out.collisions = draft.finish();
         }
         std.mem.sortUnstable(model.Animation, animations, {}, byId(model.Animation));
         surface.animations = animations;
@@ -356,7 +418,9 @@ fn animationKey(key: Bytes) ?AnimationKey {
     };
     if (std.mem.cutPrefix(u8, field, "pattern")) |suffix| {
         result.pattern_id = number(u32, suffix) catch return null;
-    } else if (!eq(field, "name") and !eq(field, "option") and !eq(field, "interval")) {
+    } else if (!eq(field, "name") and !eq(field, "option") and !eq(field, "interval") and
+        !std.mem.startsWith(u8, field, "collision"))
+    {
         return null;
     }
     return result;
@@ -374,12 +438,7 @@ pub const BalloonField = struct {
         if (is(prefix, "balloon")) return .{ .scope = null, .name = rest };
         if (is(prefix, "offset")) return .{ .scope = null, .name = key };
         if (!std.ascii.startsWithIgnoreCase(rest, "balloon.")) return null;
-        const scope: u32 = if (is(prefix, "sakura")) 0 else if (is(prefix, "kero")) 1 else blk: {
-            if (!std.ascii.startsWithIgnoreCase(prefix, "char")) return null;
-            const digits = prefix["char".len..];
-            for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
-            break :blk number(u32, digits) catch return null;
-        };
+        const scope = scopeOf(prefix) orelse return null;
         return .{ .scope = scope, .name = rest["balloon.".len..] };
     }
 

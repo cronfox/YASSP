@@ -1,8 +1,32 @@
 # YASSP v0.1.0 与 SSP 的功能对照
 
-本版是试用范围，不以完整替代 SSP 为目标。下表记录当前行为，不是后续 Baseware 核心功能的承诺。
+本版是试用范围，不以完整替代 SSP 为目标。下表记录当前行为，不是后续 Baseware 核心功能的承诺。下一版的 [Taromati2 互操作性验收](taromati2.md)单独记录，不计入本版已测结果。
 
-YASSP 可以离线合成立绘和气球、预览静态画面，也能启动 SHIORI/3 引擎并交换事件。**引擎会运行，返回的 SakuraScript 不会执行。** 要显示气球，请用 [`balloon`](balloon.md) 指定文字和显示状态；`OnBoot` 回复不会自动触发画面或台词。构建、依赖和命令示例见[使用指南](usage.md)。
+**无参数启动是常驻桌面，`--headless` 是同一事件循环的无界面模式。** 接入引擎后，脚本驱动立绘、文字和气球；点击、计时和脚本指令产生新的 SHIORI 事件。`parse-*`、`boot`、`request`、`snapshot`、`render`、`preview` 和 [`balloon`](balloon.md) 是独立的诊断或静态工具。目录规则及命令示例见[使用指南](usage.md)。
+
+## SHIORI 逐项对照
+
+| 查什么 | 对照表 | 判定依据 |
+| --- | --- | --- |
+| 请求、响应、状态码、标头、`ValueNotify` 可执行范围 | [SHIORI/3.0 协议](shiori3.md) | 区分规范基础、明确标注的扩展和实际实现 |
+| 哪些事件会自动发出、哪些参数不全、哪些是跨本体共同能力 | [SHIORI 事件](shiori-events.md) | 按 UKADOC 的 Materia、SSP、CROW、Ninix 四方支持标记求交集 |
+
+**“核心”是跨 Baseware 的交集，不是优先级。** 例如 `OnBoot` 是共同事件，但崩溃恢复参数并非四方共有。`OnCloseAll` 不在四方交集中，YASSP 仍实现它。下方功能矩阵涵盖桌面和协议之外的能力；没有逐本体证据时不猜测其他 Baseware 的支持情况。
+
+### 常用功能的核心判定示例
+
+同一类功能中，基本操作和扩展可能有不同结论。下表按明确的操作判定；协议页没有逐本体标记的项目保留“未标注”，不以 SSP 的实现代替交集证据。
+
+| SSP 支持的功能 | YASSP 当前实现 | 核心 | 交集依据 |
+| --- | --- | --- | --- |
+| [切回主角 `\0`、`\h`](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/scope/0-h.md) | 支持 | 是 | 四方都标注 |
+| [切换表面 `\s[ID]`](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/surface/s-ID.md) | 支持编号、隐藏和本地别名 | 是 | 四方都标注 |
+| [脚本回调 `\![raise]`](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/event/bang-raise-r0-r1-r2.md) | 支持按序传参，保留空槽 | 是 | 四方都标注 |
+| [打开输入框](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-open-inputbox-ID.md) | 支持单行输入、超时、选项与输入共存 | 是 | 四方都标注；扩展选项不全是共同能力 |
+| [按 ID 关闭输入框](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-close-inputbox-ID.md) | 支持 ID 和 `__SYSTEM_ALL_INPUT__` | 否 | SSP、Ninix |
+| [设置菜单标题](https://ukatech.shillest.net/ukadoc-spec/list/shiori-resource/ownerdraw-item-name/configurationrootbutton.caption.md) | 支持 `configurationrootbutton.caption` | 否 | 仅标注 SSP |
+| [脚本打开设置](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-open-configurationdialog-ID.md) | 部分：本地 `\![open,configurationdialog]` 打开同一窗口；不按 SSP 页 ID 定位 | 是 | 四方都标注 |
+| [播放器通知](#播放器通知) | 支持音乐回退，扩展元数据和视频分类部分支持 | 否 | 三个事件都只标注 SSP |
 
 ## 功能矩阵
 
@@ -10,17 +34,34 @@ YASSP 可以离线合成立绘和气球、预览静态画面，也能启动 SHIO
 
 | SSP 功能 | YASSP 当前可用 | 边界与差异 |
 | --- | --- | --- |
-| [Shell 与 Surface](https://ukatech.shillest.net/ukadoc-spec/descript/shell-surfaces/index.md) | `render` / `preview` 读取解包后的 `descript.txt`、`surfaces*.txt`、PNG/PNA；处理范围、排除、追加定义、色键与内嵌 Alpha、裁剪、缩放、偏移和多种图层混合 | 输出单张合成图；不播放 APNG，不将窗口点击转换为 Shell 碰撞区域事件 |
-| SERIKO 与换装 | 按 scope 选取默认换装，可用 `--bind` / `--unbind` 覆盖；`--frame A:P` 指定动画 A 的 pattern P，可选多条轨道 | 模拟启动姿态，不是实时播放器；不按时钟、随机触发或对话持续推进动画 |
-| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md) | `balloon` 选择角色、左右底图及逐图配置，排入 UTF-8 文字、选项和锚点，可画箭头、等待图标、SSTP 信息、输入框及组合立绘 | 单帧而非交互控件；竖排按直立字符排列。依赖系统字体，替代字体、抗锯齿和换行结果可能不同 |
-| [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | `parse-script` 输出文本、命令、变量、参数、分类和字节偏移，保留未知片段；处理转义、引号、空参数和原文区段 | 只解析，不求值、不执行 `raise`，不驱动 Balloon，也不验证所引用的资源是否存在 |
+| [Shell 与 Surface](https://ukatech.shillest.net/ukadoc-spec/descript/shell-surfaces/index.md) | 解析 `descript.txt`、`surfaces*.txt`、PNG/PNA；合成可见层，按实际命中区产生碰触、双击和滚轮事件 | 不播放 APNG；透明孔洞与碰撞区域分别处理 |
+| SERIKO 与换装 | 常驻模式推进动画、显式触发和等待、说话与换装；静态工具可指定 bind 和 `--frame A:P` | 静态工具不运行时钟，实时随机轨道不保证与 SSP 逐帧同步 |
+| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md) | 按角色和气球编号选择资源；常驻模式支持内联选项、锚点、点击等待、滚动和简单文本输入 | 每个 Ghost 使用一张合成画布，不是各角色独立窗口；竖排、字体、抗锯齿和折行可能不同 |
+| [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | 保留独立解析器；常驻模式执行对话、角色选择、换图、等待、选择与锚点、`raise`、`embed`、`notify`、跨 Ghost、定时事件及部分属性和插件指令 | 解析词表不等于全部指令均可执行。未实现完整 SSP 附属应用、外部命令、网络操作、多媒体和所有排版扩展 |
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
-| [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别 `GET Version/Sentence/Word/Status/String`、`NOTIFY OwnerGhostName/OtherGhostName`、`COMMUNICATE Sentence`、`TEACH`，保留 `GhostEx`、`Event`、`Sentence` 和 310–312 状态 | 使用 `module shiori` 或 `stdio` 可直接送旧版请求；不自动降级，不主动发起接续对话或弹出教学框 |
-| [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | `boot` 取启动响应，`request` 可再发送显式 2.x 或 3.0 请求；正常关闭时发送 `OnClose`。`run` 可同时托管多个 Ghost | 生命周期和 SSTP 转发仍产生 3.0 请求。`run` 是服务，不是桌面角色窗口。`snapshot` 在 Ghost 进程中合成指定 ID，不截取对话现场 |
-| [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 可单独调用 SHIORI、SAORI、PLUGIN、HEADLINE 库 | 不提供完整的插件管理、事件广播或新闻订阅界面；不通过 DirectSSTP 开放任意 SAORI 调用 |
-| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | `run` / `send` 使用本机回环 TCP，支持原生 SSTP 和 HTTP `POST /api/sstp/v1`；处理 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，可向 SHIORI 转发事件并返回 `Script` | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限；返回脚本不等于播放脚本 |
-| DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 可用 `run --direct` 发布并接收，`direct` 按名称或 HWND 发送；`parse-fmo` 可离线读快照 | Direct 模式与 TCP 监听二选一。Linux 未实现 DirectSSTP；能读 FMO 文件不表示已接入实时发现 |
-| 链接、安装与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | `parse-link` 解析 `x-ukagaka-link:`，`parse-updates` 读取 `updates2.dau` / `updates.txt` | 不激活链接、不安装 NAR、不执行网络更新 |
+| [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
+| [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 初始化、首次与常规启动、时钟、键鼠、选择、通信、教学、翻译、关闭和销毁；多 Ghost 独立运行 | 按[早期事件表](https://usada.sakura.vg/contents/specification2.html#shioriprotocol)与现行规范实现对话相关事件。空闲时长按本实例收到的输入计 |
+| [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、语言下拉框、[导入 `.lang`](usage.md#界面语言)、应用与取消、菜单覆盖开关、按数据目录保存 | 不含完整的 SSP 设置页，不直接解析 SSP 语言包格式 |
+| [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |
+| [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 单独调用 SHIORI、SAORI、PLUGIN、HEADLINE；本地脚本可向已安装插件传递事件 | 不提供完整的插件管理、事件广播或新闻订阅界面，不通过 DirectSSTP 开放任意 SAORI 调用 |
+| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限 |
+| DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面同时发布 Direct 端点；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送；`parse-fmo` 可离线读快照 | Linux 未实现 DirectSSTP；能读 FMO 文件不表示已接入实时发现 |
+| [本地安装](usage.md#安装-nar)、链接与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | 安装 NAR/ZIP，解析 `install.txt`、追加内容和组合包，向运行中的 Ghost 通知结果；`parse-link`、`parse-updates` 可检查链接与清单 | 不激活外部链接，不执行网络更新，不支持加密包、LZH 或自解压程序 |
+
+### 播放器通知
+
+[设置菜单](usage.md#播放通知)分别控制音乐和视频事件，默认不监听。Linux 读取 MPRIS，Windows 读取 GSMTC；不通过窗口标题猜歌名。每轮读取后等待约 800 毫秒，最多处理 16 个会话，同一曲目暂停后恢复不重复通知。短于采样间隔的变化可能遗漏，播放器不公开曲目 ID 时无法可靠区分连续同名同艺人的两次播放。
+
+桌面事件按 `external` 限制执行，`Reference0`、`Reference1` 是标题和艺人；扩展项按[规范](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMusicPlayEx)以字节 `0x01` 连接键和值。未采集封面。识别出的浏览器按视频处理；Linux MPRIS 没有统一的音视频类型。仅收到 SSTP `GIVE` 不能证明原生监测工作正常。
+
+- [Linux 验收](../tests/media_smoke.py)：`/usr/bin/python3 tests/media_smoke.py zig-out/bin/yassp` 在独立会话总线发布测试元数据，不访问原桌面或播放音频。需要 Python D-Bus、PyGObject、`dbus-run-session` 和已缓存的 Kitsune、Watersurface。
+- [Windows 验收](../tests/windows_media.ps1)：仅限没有其他媒体会话的私有 Windows 10 1809+ 本地控制台。在 Windows PowerShell 设置 `$env:YASSP_TEST_DISPLAY='1'`，执行 `powershell.exe -NoProfile -Mta -File tests\windows_media.ps1 zig-out\bin\yassp.exe`。先检查系统确实发布了测试元数据，再检查 Ghost 收到的事件。Wine 不代替此验证。
+
+### 桌面操作
+
+参考 [SSP 的两种菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/use.md)和[右键菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/rclick.md)。宿主菜单提供当前可用的缩放、对话、换装和切换操作，不是 SSP 设置中心的完整复制。`OnMouseUp` 有脚本时不再补发 `OnMouseClick`；右键事件已处理或命中禁用菜单的区域时不打开宿主菜单。选项、锚点和菜单按显示位置命中，不执行链接中的任意系统操作。
+
+`raise` 的新对话替换原脚本，`embed` 保留当前位置和后续脚本，`notify` 不执行普通 `Value`。`ValueNotify` 按受限指令集处理。一次自动事件链有深度上限，避免错误辞书在两个事件间无限递归。单次快照的像素对齐率不能衡量实时播放兼容性。
 
 ### 静态快照如何选帧
 
@@ -44,8 +85,8 @@ PNA 遮罩按左上角对齐，不拉伸。与 PNG 尺寸不同时，超出部�
 
 | 环境 | 显示与输入 | 验证边界 |
 | --- | --- | --- |
-| Linux / X11 | SDL 3 的 `x11` 驱动，X Shape 裁剪窗口和输入区域 | Xvfb 可检查显示和键盘缩放；半透明合成仍需在带合成器的桌面检查。XWayland 也属于这条路径 |
-| Linux / 原生 Wayland | SDL 3 的 `wayland` 驱动，设置 `wl_surface` 输入区域，由合成器处理拖动 | 在无 `DISPLAY` 的独立 labwc 会话检查；XWayland 结果不能代替。分数缩放、跨屏移动须在目标合成器检查 |
+| Linux / X11 | GTK 3.24 的 GDK X11 后端，按 Alpha 裁剪窗口和输入区域 | Xvfb 可检查显示和键盘缩放；半透明合成仍需在带合成器的桌面检查。XWayland 也属于这条路径 |
+| Linux / 原生 Wayland | GTK 3.24 的 GDK Wayland 后端，设置输入区域，由合成器处理拖动 | 在无 `DISPLAY` 的独立 labwc 会话检查；XWayland 结果不能代替。分数缩放、跨屏移动须在目标合成器检查 |
 | 原生 Windows | Win32 分层窗口，逐像素 Alpha、命中测试和拖动 | 在 Windows 桌面检查透明孔洞、焦点、跨屏 DPI 和层级。Wine 运行 Windows 程序的结果不能替代原生验证 |
 | macOS | 未实现 `preview` 后端 | 无桌面兼容性结论 |
 

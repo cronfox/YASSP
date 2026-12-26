@@ -14,7 +14,7 @@ B=zig-out/examples/watersurface
 "$Y" balloon "$B" 0 --text '你好，今天去哪里？' -o hello.png
 ```
 
-- **Linux**：文字渲染在运行时加载 PangoCairo（`libpangocairo-1.0.so.0`），使用系统字体。写 PNG 和比图不需要图形桌面；`--preview` 另需 SDL 3 运行库和 Wayland 或 X11 环境。
+- **Linux**：文字渲染在运行时加载 PangoCairo（`libpangocairo-1.0.so.0`），使用系统字体。写 PNG 和比图不需要图形桌面；`--preview` 另需 GTK 3.24 运行库和 Wayland 或 X11 环境。
 - **Windows**：文字使用 GDI 和系统字体，预览使用原生窗口。PowerShell 可直接运行 `.\zig-out\bin\yassp.exe balloon zig-out\examples\watersurface 0 --text '你好' -o hello.png`。
 - 如果汉字或假名显示成方框，先安装覆盖相应字符的字体，再用 `--font` 指定字体族名，例如已安装的 `Noto Sans CJK SC`。`--font-height` 指定像素高度，不是磅数。
 
@@ -107,6 +107,6 @@ K=zig-out/examples/kitsune/shell/master
 
 这里比较的是开头保存的图。换成自己的 SSP 参考 PNG 时，先对齐底图、角色、透明度、文字、状态和裁剪范围；建议先不传文字，只比底图，再逐项加入文字和配件。比图退出码与 `render` 相同：`0` 相同（两边都完全透明的像素忽略 RGB），`2` 不同，`1` 命令出错。字体文件、替代字体、字宽和抗锯齿都会影响像素，甚至改变折行位置；**不保证跨平台或与 SSP 逐像素一致**。
 
-v0.1.0 对照的是资源选取、排版和指定状态下的一帧。`boot`、`request`、`run` 得到的脚本不会自动送来画气球。预览不执行 SakuraScript，不接受输入框编辑，不派发选择、链接或按钮事件，也不按时间推进对话。请把想看的状态直接写在命令行里。
+本页的 `balloon` 命令对照的是资源选取、排版和指定状态下的一帧。它与 `boot`、`request` 等诊断命令独立，不执行 SakuraScript，也不能点击选项。要让真实 Ghost 驱动气球、接收输入和派发选择或锚点事件，请用[无参数桌面启动](usage.md#准备桌面角色)或 `yassp --ghost 包目录 --balloon 气球目录`。
 
 规格参考：UKADOC [气球目录与文件命名](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md)、[气球 descript.txt 各项定义](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/descript-txt/index.md)、[逐图覆盖规则与例外](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/balloonsoption/caption_override.md)。

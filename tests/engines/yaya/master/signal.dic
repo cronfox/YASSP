@@ -1,6 +1,7 @@
 OnBoot
 {
-    '\0\s[0]YASSP-boot\e'
+    loopTarget = 'OnLoop'
+    '\0\s[0]YASSP-boot\![raise,OnLoopStage,go,,Ping42]\e'
 }
 
 OnClose
@@ -23,6 +24,8 @@ request
     if _lines[0] == 'GET SHIORI/3.0' {
         _id = ''
         _ref = ''
+        _ref1 = 'missing'
+        _ref2 = ''
         foreach _lines; _line {
             if _line == '' { break }
             _field = SPLIT(_line, ': ', 2)
@@ -32,9 +35,21 @@ request
             elseif _field[0] == 'Reference0' {
                 _ref = _field[1]
             }
+            elseif _field[0] == 'Reference1' {
+                _ref1 = _field[1]
+            }
+            elseif _field[0] == 'Reference2' {
+                _ref2 = _field[1]
+            }
         }
         if _id == 'OnBoot' {
             _value = OnBoot
+        }
+        elseif _id == 'OnLoopStage' && _ref == 'go' && _ref1 == '' && _ref2 == 'Ping42' {
+            _value = '\![raise,' + loopTarget + _ref2 + ']\e'
+        }
+        elseif _id == 'OnLoopPing42' {
+            _value = '\-'
         }
         elseif _id == 'OnClose' {
             _value = OnClose

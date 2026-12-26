@@ -1,10 +1,113 @@
 # YASSP v0.1.0 上手指南
 
-只看立绘，用 `render` 或 `preview`。要把文字放进气球，用 [`balloon`](balloon.md)。这三条命令不启动 Ghost。要看引擎如何回答事件，用 `boot`、`request` 或 `run`。**YASSP 只解析 SakuraScript，不执行脚本**：回复里的 `Value`、`Script` 不会驱动表情和对话气球。目前没有 NAR 安装器或在线更新器。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
+**双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
+
+## 准备桌面角色
+
+可用[本地 NAR 安装](#安装-nar)，也可以手动解包。按优先级选取**唯一**数据根目录，不会合并不同目录中的包，也不会搜索启动时的工作目录：
+
+1. 环境变量 `YASSP_HOME` 非空时直接使用该绝对路径，不再追加 `YASSP`。相对路径报 `InvalidDataRoot`。
+2. 可执行文件旁有普通文件 `.portable` 时，使用可执行文件所在目录。它可以是空文件。
+3. 安装模式：Linux 使用 `$XDG_DATA_HOME/YASSP`，变量为空或不是绝对路径时用 `$HOME/.local/share/YASSP`。Windows 使用 `%APPDATA%\YASSP`。macOS 目录约定为 `~/Library/Application Support/YASSP`，尚无 macOS 桌面后端。
+
+```text
+YASSP/
+  ghost/
+    my-ghost/
+      ghost/master/descript.txt
+      ghost/master/              引擎与辞书
+      shell/master/              立绘
+  balloon/
+    my-balloon/descript.txt
+    my-balloon/balloons0.png
+```
+
+没有安装 Balloon 时使用内置的简易文字气球。没有可用的 Ghost 时显示包路径提示，不自动联网安装。可执行文件不必放在数据目录中。每个数据目录有独立的实例锁 `.yassp.lock` 和启动记录 `.yassp-state`；锁由系统释放，不要删除锁文件来解决重复启动。重复启动请求唤起原实例，不会重载 Ghost。无参数启动优先选上次成功运行且仍在本目录登记的 Ghost，再按目录名尝试其他包。
+
+启动引擎前会在 `ghost/master` 下准备 `profile/` 存档目录，已有内容不清空。该目录属于这个 Ghost，不是整个 YASSP 的数据根。单行输入框保留同一个气球中的问题和选项，支持脚本以 `\![close,inputbox,ID]` 关闭指定输入框。
+
+```sh
+# 直接指定一个包。--trace 在标准错误显示 SHIORI 方法和事件 ID。
+zig-out/bin/yassp --ghost /path/to/ghost --balloon /path/to/balloon --trace
+# 独立配置，以下目录下直接放 ghost/ 和 balloon/
+YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
+```
+
+`--ghost` 之后可以跟多个目录或已安装包的名称。双击角色触发 `OnMouseDoubleClick`，常见 Ghost 会在气球里给出自己的菜单。右键先交给 Ghost；没有脚本处理时，宿主菜单提供缩放、对话、换装、切换或呼叫其他 Ghost、关闭等操作。伙伴菜单较短。方向键和回车选择，Esc 关闭菜单。`Ctrl+W` 关闭当前 Ghost，`Ctrl+Q` 全部退出。点击选项或锚点可继续对话；点击等待中的气球继续 `\x`，输入框按回车提交或 Esc 取消。不要把静态 `preview` 的快捷键当成角色按键。
+
+常驻模式自动发送初始化、启动、时钟和关闭事件。`OnFirstBoot` 返回 204 时转到 `OnBoot`；`\![raise,OnExample,A,,C]` 产生三个按位置编号的参数，非空新回复替换当前脚本。`embed` 在当前位置插入回复，`notify` 忽略普通 `Value`。事件指令按播放时刻执行，不会预先执行 `\e` 后的内容。秒、分钟事件在说话或等待选择时以 `NOTIFY` 发送。`--headless` 不创建窗口，仍运行同一事件循环。
+
+## 本体设置
+
+**右键主角 → 设置…**，或在角色窗口按 `Ctrl+,`。即使 Ghost 接管右键，快捷键仍可用。设置是主进程管理的独立窗口，不占用角色的气球。再次打开会唤起同一个窗口。不同数据根目录各自保存设置。
+
+- **常规**：在“界面语言”下拉框中选择语言，或点击“导入语言文件…”（`Ctrl+O`）。关闭“使用 Ghost 指定的菜单标题和显示方式”会恢复宿主菜单，包括隐藏的外壳和换装项，不影响 Ghost 的鼠标事件。
+- **播放通知**：音乐、视频与浏览器分开设置，详情见[播放通知](#播放通知)。
+- **应用**（`Ctrl+Enter`）立即生效并保持窗口打开；**确定**保存并关闭；**取消**、Esc 或标题栏关闭只丢弃尚未应用的修改。可用方向键切换左栏，用 Tab 移动焦点，空格勾选。保存位置是数据根下的 `.yassp-settings.json`。Linux 用当前用户私有权限写入，不接受其他用户拥有或组内、其他用户可写的设置文件。
+
+## 界面语言
+
+内置[简体中文](../i18n/zh-CN.lang)、[日本語](../i18n/ja.lang)和 [English](../i18n/en.lang)。默认跟随系统：Linux 依次参考 `LC_ALL`、`LC_MESSAGES`、`LANG`，Windows 读取用户界面语言。未匹配时使用英语。
+
+修改现有翻译时，在数据根目录创建 `i18n/zh-CN.lang`，只写要覆盖的键。例如：
+
+```ini
+# 使用 UTF-8 保存
+settings_title=YASSP - 我的设置
+menu_settings=本体设置(&N)…
+playback=媒体通知
+```
+
+添加语言时，将 UTF-8 文件命名为 `fr.lang` 这样的语言代码，填写 `name=Français` 及翻译。代码限 1–31 个英文字母、数字、`-` 或 `_`。选择**导入语言文件…**后，YASSP 将有效文件复制到当前数据根的 `i18n/`，并在下拉框中选中它。点击**应用**或**确定**后，界面和运行中的 Ghost 切换语言，无需重启。Linux 也可将文件拖到设置窗口。
+
+- 取消文件选择不做任何改动。导入成功后取消设置不会切换语言，但已复制的文件会保留，之后仍可选。
+- 若数据目录已有同代码文件，内容相同则直接复用，内容不同则拒绝覆盖（包括仅大小写不同的文件名）。要修改已安装的翻译，请直接编辑后重启。
+
+同一语言逐项覆盖：**数据根的 `i18n/` → 可执行文件旁的 `i18n/` → 内置翻译**。便携模式下前两处可为同一目录。自定义语言的缺项沿用英语；找不到原已选语言时退到英语。不从当前工作目录读翻译。
+
+- 每行 `键=值`，只按第一个 `=` 切分，忽略两侧空白。支持 UTF-8 BOM、CRLF 和以 `#`、`;` 开头的整行注释，后一个有效值优先。菜单中的 `&` 指定快捷键，`&&` 显示字面量 `&`。不执行脚本或格式表达式。
+- 最多发现 64 个自定义语言，单文件上限 256 KiB。忽略链接、未知键、空值、非法 UTF-8、控制字符和超过 4096 字节的单项。安装包自带的条款正文、Ghost 台词和协议标识不做翻译。
+- 语言包能改变界面提示和按钮文字，只安装可信的翻译。手工编辑后应退出并重启本体。选用中日文时需要相应字体。
+
+## 播放通知
+
+在**本体设置 → 播放通知**中分别勾选音乐、视频与浏览器播放通知。两个开关默认都关，应用后作用于同一数据目录中运行的所有 Ghost。
+
+- `yassp --media` 本次打开两项，`yassp --no-media` 本次关闭两项；`--headless` 也适用。命令行本身不改保存值。第二次启动只激活现有实例，不能用它修改运行中实例的设置。
+- Linux 通过会话 D-Bus 的 [MPRIS](https://specifications.freedesktop.org/mpris-spec/latest/Player_Interface.html) 读取播放状态，需要 `libsystemd.so.0` 提供的 sd-bus。Windows 10 1809 及以上使用 [GSMTC](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager)。播放器须向系统发布元数据；没有可用接口时不发事件，其他功能不依赖该接口。
+- **隐私**：开启后，所有运行中的 Ghost 都能收到对应类别的标题、艺人、播放器标识及可用的专辑等信息。浏览器中的音乐也按视频处理；分类依赖系统类型和可识别的应用名。两项都关闭时不启动监听。YASSP 不控制播放、不下载封面，设置文件不保存曲目信息；第三方 Ghost 可能自行记录收到的内容。
+- 音乐先发 `OnMusicPlayEx`，返回 `204` 时再发 `OnMusicPlay`；视频和可识别浏览器只发 `OnVideoPlayEx`。外部 SSTP 的 `GIVE Song` 是另一条事件通道，不受本设置控制。
+
+## 安装 NAR
+
+[NAR](https://ukatech.shillest.net/ukadoc-spec/manual/install.md) 是带有 [install.txt](https://ukatech.shillest.net/ukadoc-spec/descript/install/install-txt/index.md) 的 ZIP 包。请只装可信来源的包，尤其是 Ghost、插件与补丁。**安装不会自动运行新引擎**。启动本体或从右键菜单切换到它才会执行代码。
+
+```sh
+git submodule update --init --recursive -- vendor
+zig build
+Y=./zig-out/bin/yassp
+"$Y" --install /path/to/ghost.nar
+"$Y" /path/to/balloon.nar
+"$Y" --install /path/to/extra-shell.nar --ghost my-ghost
+"$Y"
+```
+
+Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，或把文件拖到可执行文件上。桌面运行时，也可把包拖到角色，或在主角右键菜单选择安装（Linux 文件选择器需要桌面门户）。另一进程的 `--install` 会交给正在管理该目录的实例，成功后刷新菜单。`--ghost` 在安装命令中指定接收追加内容的目标，不启动角色。**重装 Ghost 或安装补充包前请先关闭目标 Ghost**，以免引擎继续把存档写入旧目录。只更换 Shell 或 Balloon 无需先关闭。
+
+若包内有 `terms.txt` 或 `terms.md`，桌面安装会在写入前以纯文本显示条款，默认取消。`--install` 不弹窗：先输出条款与 `--accept-terms` 后需要的摘要，返回 `TermsRequired`，不写入包。阅读并同意后，用 `yassp --install --accept-terms 摘要 文件.nar` 安装这一个包；条款变动需重新确认。摘要标识显示的条款，不验证作者身份或包的来源。
+
+- 支持本地 `.nar` / `.zip` 的未加密存储、DEFLATE 和 ZIP-LZMA（方法 14，有或无结束标记）条目。接受单一包装目录及同级 `.nar_icon`。解包检查路径、文件类型、展开大小和 CRC；拒绝外部路径、链接或重名冲突，不从 URL 自动下载。
+- 可安装 Ghost、Balloon、Shell、补充包、插件、新闻模块、语言和日历资源，含 `type,package` 多包与随附气球。能安装资源不代表所有附属功能都已实现。`accept` 按 `sakura.name` 或 `install.accept` 匹配；无 `accept` 的补充包请明确指定目标。补充包默认合并到目标 Ghost 根目录，`directory,ghost/master` 则合并到该 Ghost 的 `ghost/master` 下。
+- 默认把新内容合并进旧目录。`refresh,1` 会移除未列入保留范围的旧文件；`refreshundeletemask` 指定的文件名与既有 `profile` 内容会保留。替换前的目录留在数据根下的 `.yassp-backups`。恢复前先关闭相应 Ghost，检查备份和存档，再手动恢复。备份会占用磁盘空间。
+- 每个归档独立处理，先解到同一数据目录中的临时位置，准备好全部对象后再发布。单个归档内的多对象发布失败时尝试回滚；不要把此机制当作断电恢复或同其他写入程序之间的事务。
 
 ## 构建与获取示例
 
-使用 Zig 0.17.1，在仓库根目录执行。除 PowerShell 段落外，示例用 Linux 的 shell，按顺序在同一终端操作。
+使用 Zig 0.17.1，在仓库根目录执行。首次构建前运行 `git submodule update --init --recursive -- vendor` 获取固定的源码。除 PowerShell 段落外，示例用 Linux 的 shell，按顺序在同一终端操作。
+
+- [Zig 包清单](../build.zig.zon)将 `vendor/encoding` 声明为本地路径依赖；[构建脚本](../build.zig)通过 `b.dependency` 按目标导入 [baskingspot/encoding](https://github.com/baskingspot/encoding)。首次构建时 Zig 获取上游锁定的 `utf` 和 `arch`，可先用 `zig build --fetch` 缓存。各平台共用纯 Zig 转码，不需要另装 `iconv`。采用 WHATWG 字符映射，保留 Ghost 常用别名、严格报错与往返检查，避免把日元符误作脚本反斜杠。厂商私用字不保证双向映射。
+- `vendor/7zip` 使用上游[公共领域 LZMA SDK](https://www.7-zip.org/sdk.html)，只编译解码器，不需要另装 `7z` 命令。Linux 的 GTK 3.24、PangoCairo 和可选的 sd-bus、OpenGL 驱动由系统提供；无界面操作不要求启动 GTK。
+- 只看离线规格时可另运行 `git submodule update --init docs/ref/ukadoc-spec`。该子模块不参与构建。
 
 ```sh
 zig build
@@ -33,9 +136,25 @@ K=zig-out/examples/kitsune/shell/master
 "$Y" render "$K" 0 --unbind 100 --compare kitsune.png -o no-ears.png
 ```
 
-Linux 只有 `preview` 需要 SDL 3 运行库和相应的图形环境，可用 `SDL_VIDEO_DRIVER=wayland` 或 `SDL_VIDEO_DRIVER=x11` 选择后端；Windows 使用原生分层窗口。拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
+Linux 的常驻桌面和 `preview` 使用系统 GTK 3.24（`libgtk-3.so.0`），可用 `GDK_BACKEND=wayland` 或 `GDK_BACKEND=x11` 选择后端；Windows 使用原生分层窗口与 USER32 控件。设置、菜单、文件选择、Wine 前缀选择和安装条款均由工具包显示，不绘入角色画布。静态预览中，拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
 
-两条命令共用以下选择参数，输出的都是静态画面，不按时钟播放 SERIKO，不触发随机动作，也不解码 APNG 动画。
+### 位图渲染与 GPU
+
+常驻窗口可以用 OpenGL 4.3 计算着色器缩放 Shell 和 Balloon、按显示顺序合成透明图层。角色命中、气球链接与穿透使用同一份像素结果。PNG 解码、SERIKO、文字排版、字形栅格化及静态图片导出仍在 CPU 上完成。Linux 需支持无窗口 EGL，Windows 使用 WGL。
+
+- `YASSP_RENDERER=auto`：按画面大小决定是否启用，避免小图来回传输的开销。
+- `YASSP_RENDERER=cpu`：不加载图形计算后端，适合比较显示差异。
+- `YASSP_RENDERER=gpu`：小图也尝试使用 GPU。驱动不支持、初始化或计算失败时回到 CPU。`zig build test-gpu` 是单独的像素对照命令，需要可用的 OpenGL 4.3 驱动，不在默认单测中运行。
+
+### Shell Extension（草案）
+
+[草案头文件](../draft/shell_extension.h)只约定外部渲染器如何接收角色、表面、换装和动画状态，交还带原点的 RGBA 帧、下一帧时间及命中区域。它不是 UKADOC 标准，也不是稳定 ABI。Live2D、Inochi2D 等模型解析和动画均由独立第三方扩展负责，不由 YASSP 实现。
+
+默认不编译、不测试该接口，也不扫描或加载扩展。仅当显式执行 `zig build -Dshell-extension=true` 时，才会在 `zig-out/include/yassp/draft/` 导出 C 头文件和 Zig 接口声明，用于讨论和独立开发。按此方式构建也不会启用模型播放。
+
+### render 与 preview 的选择参数
+
+两条命令输出的都是静态画面，不按时钟播放 SERIKO，不触发随机动作，也不解码 APNG 动画。
 
 | 参数 | 效果 |
 | --- | --- |
@@ -60,6 +179,10 @@ printf 'file,shell/master/a.png\001d41d8cd98f00b204e9800998ecf8427e\001size=0\r\
 `parse-script` 列出原文、命令、变量和参数，偏移按解码后的 UTF-8 字节计算。`parse-message` 接受 SHIORI/2.x、SHIORI/3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0，保留重复头和空值，非 UTF-8 字节以 `{"hex":"..."}` 表示。`parse-link` 不打开链接；`parse-updates` 可直接读 `updates2.dau` 或 `updates.txt`，不下载文件。`parse-fmo` 见下文。
 
 ### 旧版 SHIORI
+
+常驻模式默认使用 SHIORI/3.0。已知是旧引擎时，可在 `ghost/master/descript.txt` 中指定 `shiori.version,2.2`（或实际 2.x 版本），编码默认 Shift_JIS，可另写 `shiori.encoding,UTF-8`。这与下面的原始报文检查是两条路径。
+
+实验性 1.x **不在默认构建中**。`zig build -Dshiori1=true` 额外生成独立的 `yassp-shiori1-i386.exe`，目标始终为 Windows i386。它只适用于符合[旧接口说明](https://usada.sakura.vg/contents/shiori.html)的多导出 DLL，不是把 3.0 报文改成 1.0。要试用，将该程序和 `shiori.dll` 一起放进 `ghost/master`，在 `descript.txt` 写 `shiori,yassp-shiori1-i386.exe` 和 `shiori.transport,shiori-exe`，本体侧保持 3.0 UTF-8。引擎侧使用 CP932。默认不调用签名有歧义的 `getresponse`；仅确认 ABI 后才在同目录 `shiori1.ini` 写 `getresponse=pointer` 或 `getresponse=value`。未知签名不要尝试。只以自写测试 DLL 验证，不代表早期缺少 `unload` 等历史版本可用。
 
 ```sh
 printf 'GET Sentence SHIORI/2.2\r\nEvent: OnBoot\r\nCharset: Shift_JIS\r\n\r\n' | "$Y" parse-message
@@ -94,7 +217,7 @@ printf 'GET Headline HEADLINE/2.0\r\n\r\n' | "$Y" module headline "$M/libfixture
 - `module TYPE PATH [FILE|-]` 单独调用库，类型为 `shiori`、`saori`、`plugin` 或 `headline`，请求必须匹配协议。指定具体库文件就调用该文件，不自动换引擎。
 - `GHOST` 是包含 `ghost/master/descript.txt` 和 `shell/` 的包根目录，默认使用 `shell/master/`。`boot GHOST...` 逐个输出原始 `OnBoot` 回复后关闭；`request GHOST [FILE|-]` 先启动，再只输出追加请求的回复。上述示例可从 `Value` 区分 `Fixture boot` 与 `Fixture event`。`snapshot GHOST ID -o PNG` 在 Ghost 进程中渲染指定 surface，不是对话截图。
 - Linux 先按描述文件的 `shiori,相对路径` 选定实际文件；省略时从已知库名中挑选。按内容识别格式，不凭扩展名猜引擎。兼容的 ELF 直接走原生 Wrapper。若 Ghost 选中的是 PE，且版本资源可识别为 YAYA、Satori 或 KAWARI，才考虑同目录、架构校验匹配的 `libaya5.so`、`libsatori.so` 或 `libshiori.so`，不会在系统中全局寻找替代引擎。
-- 未识别或没有合适原生库时，原 PE 仍按其架构处理。Linux 运行 Windows x86 DLL 需 `zig build wine`，在 `PATH` 中提供 `wine`，使用单独的 `WINEPREFIX` 并让 `Z:` 映射到 `/`；只有 i386 助手在 Wine 下运行。Windows 构建已附带 `yassp-wrapper-i386.exe`，请与主程序放在一起。两种环境都要能运行 x86 程序并提供 DLL 所需的依赖。
+- 未识别或没有合适原生库时，原 PE 仍按其架构处理。Linux 运行 Windows x86 DLL 需 `zig build wine`，并在 `PATH` 中提供 `wine`；只有 i386 助手在 Wine 下运行。Windows 构建已附带 `yassp-wrapper-i386.exe`，请与主程序放在一起。两种环境都要能运行 x86 程序并提供 DLL 所需的依赖。
 
 `python3 tests/engine_smoke.py "$Y"` 测试六种 Windows SHIORI；Linux 先运行 `zig build wine` 并配置独立的 Wine 前缀。用 `--engine minato` 可只跑其中一种。测试用项目原创词典验证引擎，另用湊官方发布包中的模板 Ghost 检查启动、菜单事件及立绘快照。普通第三方 Ghost 不进入公共 CI。
 
@@ -106,12 +229,27 @@ python3 tests/engine_smoke.py "$Y" --engine satori --native /path/to/libsatori.s
 python3 tests/engine_smoke.py "$Y" --engine kawari --native /path/to/libshiori.so --with-dll
 ```
 
-## Socket SSTP 与 HTTP
+## Linux：Wine 前缀
 
-继续使用上面的临时包。在终端 A 启动监听，选项放在 Ghost 路径之前：
+仅加载 Windows x86 DLL 时才需要 Wine。原生 ELF、直接 stdio 引擎、NAR 安装和普通预览均不触发搜索。下列命令可主动查看候选，**不会启动 Wine、创建目录或加载 Ghost**：
 
 ```sh
-"$Y" run --port 9801 --limit 2 "$G"
+zig-out/bin/yassp wine-prefixes
+```
+
+- 设置了非空 `WINEPREFIX` 时，只使用指定的绝对路径。路径无效不会退回其他环境。已有前缀要有 `drive_c/windows`，且 `dosdevices/z:` 指向 `/`。通常检查可读的 `system.reg` 和 `user.reg`；首次启动时注册表尚未写盘，也可凭 Wine 的更新标记和已安装的 `ntdll.dll` 识别。新目录或空目录可由 Wine 初始化。
+- 自动搜索数据根下的 `wineprefix/`、`~/.wine-yassp`、`~/.wine`、XDG 数据目录下的 `wineprefixes/*` 和 `bottles/bottles/*`、`~/Games/*` 及其 `prefix/`。还读取 XDG 数据及配置目录下 `lutris/games` 中的常规 `game.prefix` 路径，并检查 Bottles、Lutris 的默认 Flatpak 位置。只识别字面路径，不执行配置中的命令，也不切换管理器自带的 Wine 版本。
+- 只有一个专用前缀（数据根下的 `wineprefix`、`~/.wine-yassp` 或 XDG 的 `wineprefixes/yassp`）时自动使用。找不到候选时，Wine 首次启动在数据根下初始化 `wineprefix/`，不默认创建 `~/.wine`。已有目录内容异常时请检查后再试。
+- 有多个候选，或只有一个通用、游戏前缀时，启动桌面角色前弹窗确认；方向键选择、回车确认、Esc 取消。本次启动内复用选择。无界面模式、短时诊断和未提前选择前缀的后台插件不弹窗，需根据列出的路径设置 `WINEPREFIX`。例如 `WINEPREFIX="$HOME/.wine-yassp" zig-out/bin/yassp --trace`。该设置只影响本次命令，不会修改系统配置。
+
+Wine 启动可能修改所选环境的注册表和文件。优先使用独立前缀，不要把游戏或日常办公环境当作测试沙箱。
+
+## Socket SSTP 与 HTTP
+
+桌面模式默认监听回环端口 9801；可用 `--sstp-listen none` 关闭 TCP。要独立测试服务，请在终端 A 使用单独的数据目录和上面的临时包：
+
+```sh
+YASSP_HOME="$G/profile" "$Y" --headless --sstp-listen 9801 --limit 2 --ghost "$G"
 ```
 
 在仓库根目录另开终端 B，分别通过原生 SSTP 和 HTTP 各发一次：
@@ -122,11 +260,11 @@ packet | ./zig-out/bin/yassp send 9801 -
 packet | curl --noproxy '*' -H 'Content-Type: text/plain' --data-binary @- http://127.0.0.1:9801/api/sstp/v1
 ```
 
-默认只监听 `127.0.0.1:9801`。`run` 可接多个包；`ReceiverGhostName` 匹配主角名，不指定目标时默认发给第一个。`send PORT [FILE|-]` 也接受完整 HTTP 报文。HTTP 使用 `POST /api/sstp/v1`，正文是一条 SSTP 报文，需有正确的 `Content-Length`；HTTP 200 不代表内层 SSTP 成功。转发给 SHIORI 的外部事件不会因自填请求头取得本地权限。`--limit 2` 按 TCP 连接计数，不按长连接内的请求数计数；省略则持续监听。
+`ReceiverGhostName` 匹配主角名，不指定目标时默认发给第一个。`send PORT [FILE|-]` 也接受完整 HTTP 报文。HTTP 使用 `POST /api/sstp/v1`，正文是一条 SSTP 报文，需有正确的 `Content-Length`；HTTP 200 不代表内层 SSTP 成功。转发给 SHIORI 的外部事件不会因自填请求头取得本地权限。`--limit 2` 按 TCP 连接计数，不按长连接内的请求数计数；只用于无界面测试，省略则持续监听。
 
 ### Windows：DirectSSTP 和 FMO
 
-Windows 可用 `--direct` **替代** `--port`。准备好示例 Shell 后，在 PowerShell 中构建并组装同类测试包：
+Windows 桌面同时启用 DirectSSTP 和 FMO；无界面模式用 `--direct` 只测 DirectSSTP。准备好示例 Shell 后，在 PowerShell 中构建并组装同类测试包：
 
 ```powershell
 zig build install fixtures
@@ -135,7 +273,8 @@ $m = New-Item -ItemType Directory -Force -Path "$g\ghost\master"
 Copy-Item -Recurse zig-out\examples\kitsune\shell $g
 Copy-Item zig-out\fixtures\fixture-i386.dll $m.FullName
 @('charset,UTF-8','type,ghost','name,Demo','sakura.name,YasspDemo','name.allowoverride,0','shiori,fixture-i386.dll') | Set-Content -Encoding ascii "$m\descript.txt"
-.\zig-out\bin\yassp.exe run --direct --limit 1 $g
+$env:YASSP_HOME = Join-Path $g 'profile'
+.\zig-out\bin\yassp.exe --headless --direct --limit 1 --ghost $g
 ```
 
 在同一桌面的另一个 PowerShell 中按 FMO 注册的主角名发送，也可把名字替换为目标 HWND：

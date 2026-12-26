@@ -68,8 +68,9 @@ def exercise(command, fixture, root):
         (first, "OnFixture", UNAVAILABLE),
         (second, "OnFixture", EVENT),
     )
-    args = [*command, "run", "--direct", "--limit", str(len(cases)), *packages]
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL) as server:
+    args = [*command, "--headless", "--direct", "--limit", str(len(cases)), "--ghost", *packages]
+    env = dict(os.environ, YASSP_HOME=windows_path(root / "profile"))
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, env=env) as server:
         try:
             deadline = time.monotonic() + TIMEOUT
             for i, (target, action, expected) in enumerate(cases):

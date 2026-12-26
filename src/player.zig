@@ -1,0 +1,1076 @@
+const std = @import("std");
+const t = @import("live_types.zig");
+const sakura = @import("sakura.zig");
+const Allocator = std.mem.Allocator;
+const Bytes = t.Bytes;
+const directives = @import("directives.zig");
+
+const max_scopes = 16;
+const max_input = 256 * 1024;
+const max_text = 64 * 1024;
+const normal_speed = 40;
+const default_choice_ms = 30_000;
+const default_balloon_ms = 15_000;
+
+fn is(a: Bytes, b: Bytes) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn arg(args: []const Bytes, index: usize) Bytes {
+    return if (index < args.len) args[index] else "";
+}
+
+fn boolean(value: Bytes) ?bool {
+    if (is(value, "true") or is(value, "1")) return true;
+    if (is(value, "false") or is(value, "0")) return false;
+    return null;
+}
+
+fn duration(value: Bytes, default: u64, old: ?u64) ?u64 {
+    if (value.len == 0) return default;
+    const ms = std.fmt.parseInt(i64, value, 10) catch return old;
+    return if (ms > 0) @intCast(ms) else null;
+}
+
+fn speed(value: Bytes, current: u64) u64 {
+    if (value.len == 0 or is(value, "default")) return normal_speed;
+    if (std.mem.endsWith(u8, value, "ms"))
+        return @min(10_000, std.fmt.parseInt(u64, value[0 .. value.len - 2], 10) catch return current);
+    if (std.mem.endsWith(u8, value, "%")) {
+        const percent = std.fmt.parseInt(u64, value[0 .. value.len - 1], 10) catch return current;
+        return @min(10_000, percent) * normal_speed / 100;
+    }
+    const scale = std.fmt.parseFloat(f32, value) catch return current;
+    return if (scale >= 0 and scale <= 100) @intFromFloat(@round(scale * normal_speed)) else current;
+}
+
+fn color(args: []const Bytes) ?u32 {
+    if (args.len >= 3) {
+        var rgb: u32 = 0;
+        for (args[0..3]) |v| rgb = (rgb << 8) | (std.fmt.parseInt(u8, v, 10) catch return null);
+        return rgb;
+    }
+    const value = arg(args, 0);
+    if (std.mem.startsWith(u8, value, "#")) {
+        if (value.len == 7) return std.fmt.parseInt(u24, value[1..], 16) catch null;
+        if (value.len != 4) return null;
+        var rgb: u32 = 0;
+        for (value[1..]) |c| rgb = (rgb << 8) | @as(u32, std.fmt.charToDigit(c, 16) catch return null) * 17;
+        return rgb;
+    }
+    const named = std.StaticStringMap(u32).initComptime(.{
+        .{ "black", 0x000000 },  .{ "white", 0xffffff },   .{ "red", 0xff0000 },  .{ "green", 0x008000 },
+        .{ "blue", 0x0000ff },   .{ "yellow", 0xffff00 },  .{ "gray", 0x808080 }, .{ "silver", 0xc0c0c0 },
+        .{ "purple", 0x800080 }, .{ "fuchsia", 0xff00ff }, .{ "lime", 0x00ff00 }, .{ "aqua", 0x00ffff },
+        .{ "maroon", 0x800000 }, .{ "olive", 0x808000 },   .{ "navy", 0x000080 }, .{ "teal", 0x008080 },
+    });
+    return named.get(value);
+}
+
+// Each program owns its token arena. Balloon state never borrows from these
+// arenas: returning from an embed can release the entire program immediately.
+const Program = struct {
+    arena: std.heap.ArenaAllocator,
+    source: Bytes,
+    tokens: []const sakura.Token,
+    pc: usize = 0,
+    byte: usize = 0,
+
+    fn init(gpa: Allocator, source: Bytes) !Program {
+        if (source.len > max_input) return error.ScriptLimit;
+        if (!std.unicode.utf8ValidateSlice(source)) return error.InvalidUtf8;
+        const owned = try gpa.dupe(u8, source);
+        errdefer gpa.free(owned);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const tokens = try sakura.parse(arena.allocator(), owned);
+        return .{ .arena = arena, .source = owned, .tokens = tokens };
+    }
+};
+
+const Scope = struct {
+    id: u32,
+    pose: i32,
+    balloon: i32 = 0,
+    marker: bool = false,
+    text: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(t.Span) = .empty,
+    links: std.ArrayList(t.Link) = .empty,
+    starts: std.ArrayList(usize) = .empty,
+    metadata: std.heap.ArenaAllocator,
+    style: t.Style = .{},
+    active: ?u32 = null,
+
+    fn init(gpa: Allocator, id: u32, pose: i32) Scope {
+        return .{ .id = id, .pose = pose, .metadata = .init(gpa) };
+    }
+
+    fn deinit(s: *Scope, gpa: Allocator) void {
+        s.metadata.deinit();
+        s.text.deinit(gpa);
+        s.spans.deinit(gpa);
+        s.links.deinit(gpa);
+        s.starts.deinit(gpa);
+    }
+
+    fn visible(s: *const Scope) bool {
+        return s.balloon >= 0 and (s.text.items.len != 0 or s.marker);
+    }
+
+    fn clear(s: *Scope) void {
+        s.text.clearRetainingCapacity();
+        s.spans.clearRetainingCapacity();
+        s.links.clearRetainingCapacity();
+        s.starts.clearRetainingCapacity();
+        s.marker = false;
+        s.active = null;
+        s.style = .{};
+        _ = s.metadata.reset(.free_all);
+    }
+
+    fn clearText(s: *Scope, gpa: Allocator) !void {
+        // \c erases the current balloon; unlike a page break it isn't a font reset.
+        var style = s.style;
+        var fresh = std.heap.ArenaAllocator.init(gpa);
+        errdefer fresh.deinit();
+        if (style.name) |name| style.name = try fresh.allocator().dupe(u8, name);
+        s.clear();
+        s.metadata = fresh;
+        s.style = style;
+    }
+
+    fn skip(text: Bytes, units: usize, lines: bool) usize {
+        var pos: usize = 0;
+        for (0..units) |_| {
+            if (lines) {
+                while (pos < text.len and text[pos] == '\n') pos += 1;
+                pos = (std.mem.findScalarPos(u8, text, pos, '\n') orelse return text.len) + 1;
+            } else {
+                if (pos == text.len) break;
+                pos += std.unicode.utf8ByteSequenceLength(text[pos]) catch unreachable;
+            }
+        }
+        return pos;
+    }
+
+    fn back(text: Bytes, units: usize, lines: bool) usize {
+        var pos = text.len;
+        for (0..units) |_| {
+            if (pos == 0) break;
+            if (lines) {
+                while (pos > 0 and text[pos - 1] == '\n') pos -= 1;
+                while (pos > 0 and text[pos - 1] != '\n') pos -= 1;
+            } else {
+                pos -= 1;
+                while (pos > 0 and text[pos] & 0xc0 == 0x80) pos -= 1;
+            }
+        }
+        return pos;
+    }
+
+    fn shifted(pos: usize, from: usize, to: usize) usize {
+        return pos - (@min(pos, to) -| from);
+    }
+
+    fn erase(s: *Scope, gpa: Allocator, args: []const Bytes) !bool {
+        if (args.len == 0) {
+            const changed = s.visible();
+            try s.clearText(gpa);
+            return changed;
+        }
+        const count = std.fmt.parseInt(usize, arg(args, 1), 10) catch return false;
+        const text = s.text.items;
+        const lines = is(args[0], "line");
+        const from = if (args.len >= 3)
+            skip(text, std.fmt.parseInt(usize, args[2], 10) catch return false, lines)
+        else
+            back(text, count, lines);
+        const to = if (args.len >= 3) from + skip(text[from..], count, lines) else text.len;
+        if (from == to) return false;
+        if (from == 0 and to == text.len) {
+            try s.clearText(gpa);
+            return s.balloon >= 0;
+        }
+        std.mem.copyForwards(u8, text[from..], text[to..]);
+        s.text.shrinkRetainingCapacity(text.len - (to - from));
+
+        // Links and spans are both in display order. Compact each once,
+        // reindexing labels from their new byte offsets as we go.
+        var n: usize = 0;
+        for (s.links.items, s.starts.items, 0..) |item, offset, i| {
+            const left = shifted(offset, from, to);
+            const right = shifted(offset + item.label.len, from, to);
+            if (s.active != null and s.active.? == i) s.active = @intCast(n) else if (left == right) continue;
+            s.starts.items[n] = left;
+            s.links.items[n] = item;
+            s.links.items[n].label = s.text.items[left..right];
+            n += 1;
+        }
+        s.links.shrinkRetainingCapacity(n);
+        s.starts.shrinkRetainingCapacity(n);
+        var label: usize = 0;
+        n = 0;
+        for (s.spans.items) |old| {
+            var span = old;
+            span.start = shifted(old.start, from, to);
+            span.end = shifted(old.end, from, to);
+            if (span.start == span.end) continue;
+            if (span.label != null) {
+                while (label + 1 < s.starts.items.len and s.starts.items[label + 1] <= span.start) label += 1;
+                span.label = @intCast(label);
+            }
+            s.spans.items[n] = span;
+            n += 1;
+        }
+        s.spans.shrinkRetainingCapacity(n);
+        return s.balloon >= 0;
+    }
+
+    fn font(s: *Scope, args: []const Bytes) !void {
+        const key = args[0];
+        const value = arg(args, 1);
+        if (is(key, "default")) {
+            s.style = .{};
+        } else if (is(key, "name")) {
+            if (is(value, "default") or value.len == 0) {
+                s.style.name = null;
+            } else if (!is(s.style.name orelse "", value)) {
+                if (s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+                s.style.name = try s.metadata.allocator().dupe(u8, value);
+            }
+        } else if (is(key, "height")) {
+            if (is(value, "default")) {
+                s.style.height = null;
+            } else {
+                const n = std.fmt.parseInt(i32, value, 10) catch return;
+                const base: i32 = if (value[0] == '+' or value[0] == '-') s.style.height orelse 12 else 0;
+                s.style.height = @intCast(std.math.clamp(base +| n, 1, 512));
+            }
+        } else if (is(key, "color")) {
+            s.style.color = color(args[1..]);
+        } else {
+            inline for (.{ "bold", "italic", "underline", "strike" }) |attribute| {
+                if (is(key, attribute)) @field(s.style, attribute) = boolean(value);
+            }
+        }
+    }
+
+    fn endLink(s: *Scope) void {
+        if (s.active) |index| {
+            if (s.links.items[index].label.len == 0) {
+                _ = s.links.pop();
+                _ = s.starts.pop();
+            }
+            s.active = null;
+        }
+    }
+
+    fn beginLink(s: *Scope, gpa: Allocator, target: t.Link) !void {
+        s.endLink();
+        if (s.links.items.len >= 4096 or s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+        try s.links.ensureUnusedCapacity(gpa, 1);
+        try s.starts.ensureUnusedCapacity(gpa, 1);
+        const arena = s.metadata.allocator();
+        var owned = target;
+        owned.id = try arena.dupe(u8, target.id);
+        const refs = try arena.alloc(Bytes, target.refs.len);
+        for (refs, target.refs) |*copy, ref| copy.* = try arena.dupe(u8, ref);
+        owned.refs = refs;
+        s.active = @intCast(s.links.items.len);
+        s.links.appendAssumeCapacity(owned);
+        s.starts.appendAssumeCapacity(s.text.items.len);
+    }
+
+    fn shownLinks(s: *const Scope) []const t.Link {
+        const items = s.links.items;
+        return if (items.len > 0 and items[items.len - 1].label.len == 0) items[0 .. items.len - 1] else items;
+    }
+
+    fn append(s: *Scope, gpa: Allocator, bytes: Bytes) !void {
+        if (bytes.len > max_text - s.text.items.len) return error.ScriptLimit;
+        const start = s.text.items.len;
+        const end = start + bytes.len;
+        const rich = s.active != null or !std.meta.eql(s.style, t.Style{});
+        const last = s.spans.getLastOrNull();
+        const merge = rich and last != null and last.?.end == start and
+            last.?.label == s.active and std.meta.eql(last.?.style, s.style);
+        if (rich and !merge) {
+            if (s.spans.items.len >= 8192) return error.ScriptLimit;
+            try s.spans.ensureUnusedCapacity(gpa, 1);
+        }
+        const capacity = s.text.capacity;
+        try s.text.appendSlice(gpa, bytes);
+        if (capacity != s.text.capacity) {
+            for (s.links.items, s.starts.items) |*target, offset| {
+                target.label = s.text.items[offset..][0..target.label.len];
+            }
+        }
+        if (s.active) |index| s.links.items[index].label = s.text.items[s.starts.items[index]..];
+        if (merge) {
+            s.spans.items[s.spans.items.len - 1].end = end;
+        } else if (rich) {
+            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = s.active, .style = s.style });
+        }
+    }
+};
+
+pub const Player = struct {
+    gpa: Allocator,
+    defaults: [2]i32,
+    scopes: [max_scopes]Scope = undefined,
+    count: usize = 0,
+    current: usize = 0,
+    sync: u16 = 0,
+    programs: [16]Program = undefined,
+    depth: usize = 0,
+    due: u64 = 0,
+    epoch: u64 = 0,
+    glyph_ms: u64 = normal_speed,
+    quick: bool = false,
+    noclear: bool = false,
+    external: bool = false,
+
+    revision: u64 = 0,
+    busy: bool = false,
+    waiting: bool = false,
+    critical: bool = false,
+    no_break: bool = false,
+    choice_timeout: ?u64 = default_choice_ms,
+    balloon_timeout: ?u64 = default_balloon_ms,
+    source: Bytes = "",
+
+    pub fn init(gpa: Allocator, primary: u32, partner: ?u32) Player {
+        const pair: [2]i32 = .{ std.math.cast(i32, primary) orelse -1, if (partner) |id| std.math.cast(i32, id) orelse -1 else -1 };
+        var p: Player = .{ .gpa = gpa, .defaults = pair, .count = if (partner == null) 1 else 2 };
+        for (0..p.count) |i| p.scopes[i] = Scope.init(gpa, @intCast(i), pair[i]);
+        return p;
+    }
+
+    pub fn deinit(p: *Player) void {
+        p.stop();
+        p.gpa.free(p.source);
+        for (p.scopes[0..p.count]) |*s| s.deinit(p.gpa);
+        p.* = undefined;
+    }
+
+    fn index(p: *const Player, scope: u32) ?usize {
+        for (p.scopes[0..p.count], 0..) |s, i| if (s.id == scope) return i;
+        return null;
+    }
+
+    fn defaultPose(p: *const Player, scope: u32) i32 {
+        return if (scope < 2) p.defaults[scope] else -1;
+    }
+
+    fn slot(p: *Player, scope: u32) !usize {
+        if (p.index(scope)) |i| return i;
+        if (p.count == max_scopes) return error.ScriptLimit;
+        const i = p.count;
+        p.scopes[i] = Scope.init(p.gpa, scope, p.defaultPose(scope));
+        p.count += 1;
+        return i;
+    }
+
+    pub fn ensureScope(p: *Player, scope: u32) !void {
+        _ = try p.slot(scope);
+    }
+
+    pub fn surface(p: *const Player, scope: u32) ?i32 {
+        return p.scopes[p.index(scope) orelse return null].pose;
+    }
+
+    pub fn surfaces(p: *const Player) [2]i32 {
+        return .{ p.scopes[0].pose, p.surface(1) orelse -1 };
+    }
+
+    pub fn setSurface(p: *Player, scope: u32, id: i32) !void {
+        const s = &p.scopes[try p.slot(scope)];
+        if (s.pose != id) {
+            s.pose = id;
+            p.revision +%= 1;
+        }
+    }
+
+    pub fn setBalloon(p: *Player, scope: u32, id: i32) !void {
+        if (id < -1) return;
+        const i = try p.slot(scope);
+        const s = &p.scopes[i];
+        if (s.balloon == id) return;
+        if (s.text.items.len != 0 or s.marker or (p.waiting and i == p.current)) p.revision +%= 1;
+        s.balloon = id;
+    }
+
+    pub fn actors(p: *Player, arena: Allocator) ![]t.Actor {
+        const result = try arena.alloc(t.Actor, p.count);
+        for (result, p.scopes[0..p.count], 0..) |*item, *s, i| {
+            item.* = .{
+                .scope = s.id,
+                .surface = s.pose,
+                .balloon = s.balloon,
+                .marker = s.marker,
+                .wait = p.waiting and i == p.current,
+                .text = s.text.items,
+                .spans = s.spans.items,
+                .links = s.shownLinks(),
+            };
+        }
+        return result;
+    }
+
+    pub fn link(p: *const Player, scope: u32, n: u32) ?t.Link {
+        const s = &p.scopes[p.index(scope) orelse return null];
+        const items = s.shownLinks();
+        return if (s.visible() and n < items.len) items[n] else null;
+    }
+
+    pub fn choices(p: *const Player) bool {
+        for (p.scopes[0..p.count]) |*s| {
+            if (!s.visible()) continue;
+            for (s.shownLinks()) |l| if (!l.anchor) return true;
+        }
+        return false;
+    }
+
+    pub fn status(p: *const Player, arena: Allocator) !Bytes {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(arena);
+        if (p.busy) try out.appendSlice(arena, "talking,");
+        if (p.critical) try out.appendSlice(arena, "timecritical,");
+        if (p.no_break) try out.appendSlice(arena, "nouserbreak,");
+        if (p.choices()) try out.appendSlice(arena, "choosing,");
+        var first = true;
+        for (p.scopes[0..p.count], 0..) |*s, i| {
+            if (!s.visible() and !(s.balloon >= 0 and p.waiting and p.current == i)) continue;
+            try out.appendSlice(arena, if (first) "balloon(" else "/");
+            try out.print(arena, "{d}={d}", .{ s.id, s.balloon & ~@as(i32, 1) });
+            first = false;
+        }
+        if (!first) try out.append(arena, ')') else _ = out.pop();
+        return out.toOwnedSlice(arena);
+    }
+
+    fn pop(p: *Player) void {
+        p.depth -= 1;
+        const top = &p.programs[p.depth];
+        top.arena.deinit();
+        // Retain the original source for the timeout event, not the token arena.
+        if (p.depth > 0) p.gpa.free(top.source);
+    }
+
+    pub fn stop(p: *Player) void {
+        while (p.depth > 0) p.pop();
+        if (p.waiting and p.scopes[p.current].balloon >= 0) p.revision +%= 1;
+        for (p.scopes[0..p.count]) |*s| {
+            s.endLink();
+            s.style = .{};
+        }
+        p.busy = false;
+        p.waiting = false;
+        p.critical = false;
+        p.no_break = false;
+        p.quick = false;
+        p.sync = 0;
+        p.current = 0;
+        p.glyph_ms = normal_speed;
+    }
+
+    fn resetPage(p: *Player) void {
+        for (p.scopes[0..p.count]) |*s| {
+            if (s.visible()) p.revision +%= 1;
+            s.clear();
+        }
+        p.current = 0;
+    }
+
+    pub fn clear(p: *Player) void {
+        p.stop();
+        p.resetPage();
+        p.gpa.free(p.source);
+        p.source = "";
+    }
+
+    pub fn start(p: *Player, script: Bytes, external: bool, now: u64) !void {
+        // The replacement may itself be a script: target in the old balloon.
+        const program = try Program.init(p.gpa, script);
+        p.stop();
+        p.gpa.free(p.source);
+        if (program.tokens.len == 0 or !is(program.tokens[0].name, "C")) {
+            p.resetPage();
+            for (p.scopes[0..p.count]) |*s| s.balloon = 0;
+        }
+        p.programs[0] = program;
+        p.depth = 1;
+        p.source = program.source;
+        p.busy = true;
+        p.external = external;
+        p.due = now;
+        p.epoch = now;
+        p.choice_timeout = default_choice_ms;
+        p.balloon_timeout = default_balloon_ms;
+    }
+
+    pub fn embed(p: *Player, script: Bytes, external: bool, restart: bool) !void {
+        if (!p.busy or script.len == 0) return;
+        if (!restart) {
+            if (p.depth == p.programs.len) return error.ScriptLimit;
+            var remaining: usize = max_input;
+            for (p.programs[0..p.depth]) |program| remaining -= program.source.len;
+            if (script.len > remaining) return error.ScriptLimit;
+        }
+        const program = try Program.init(p.gpa, script);
+        if (restart) {
+            while (p.depth > 0) p.pop();
+            p.gpa.free(p.source);
+            p.source = program.source;
+        }
+        p.external = p.external or external;
+        p.programs[p.depth] = program;
+        p.depth += 1;
+    }
+
+    pub fn advance(p: *Player, now: u64) void {
+        if (!p.waiting) return;
+        if (p.scopes[p.current].balloon >= 0) p.revision +%= 1;
+        p.waiting = false;
+        if (!p.noclear) p.resetPage();
+        p.due = now;
+        p.epoch = now;
+    }
+
+    fn write(p: *Player, bytes: Bytes) !void {
+        if (bytes.len == 0) return;
+        for (p.scopes[0..p.count], 0..) |*s, i| {
+            if (!p.target(i)) continue;
+            try s.append(p.gpa, bytes);
+            if (s.visible()) p.revision +%= 1;
+        }
+    }
+
+    fn target(p: *const Player, i: usize) bool {
+        return if (p.sync == 0) i == p.current else p.sync & (@as(u16, 1) << @intCast(i)) != 0;
+    }
+
+    fn synchronize(p: *Player, args: []const Bytes) !void {
+        if (args.len == 0 and p.sync != 0) {
+            p.sync = 0;
+            return;
+        }
+        var mask: u16 = 0;
+        const ids: []const Bytes = if (args.len == 0) &.{ "0", "1" } else args;
+        for (ids) |value| {
+            const id = std.fmt.parseInt(u32, value, 10) catch continue;
+            mask |= @as(u16, 1) << @intCast(try p.slot(id));
+        }
+        p.sync = mask;
+    }
+
+    fn links(p: *Player, token: *const sakura.Token) !void {
+        const args = token.args;
+        const single = token.name[0] == 'q';
+        for (p.scopes[0..p.count], 0..) |*s, i| {
+            if (!p.target(i)) continue;
+            if (args.len == 0) {
+                s.endLink();
+                continue;
+            }
+            const id = if (single and !token.legacy_choice) args[1] else args[0];
+            try s.beginLink(p.gpa, .{
+                .label = "",
+                .id = id,
+                .refs = args[if (single) @as(usize, 2) else 1..],
+                .anchor = is(token.name, "_a"),
+                .legacy = token.legacy_choice,
+                .external = p.external,
+            });
+            if (single) {
+                const label = args[@intFromBool(token.legacy_choice)];
+                if (label.len != 0) {
+                    try s.append(p.gpa, label);
+                    if (s.visible()) p.revision +%= 1;
+                }
+                s.endLink();
+            }
+        }
+        if (token.legacy_choice) try p.write("\n");
+    }
+
+    fn command(p: *Player, token: *const sakura.Token) !?t.Effect {
+        const s = &p.scopes[p.current];
+        const name = token.name;
+        const args = token.args;
+        const first = arg(args, 0);
+        if (is(name, "0") or is(name, "h")) {
+            p.current = 0;
+        } else if (is(name, "1") or is(name, "u")) {
+            p.current = try p.slot(1);
+        } else if (is(name, "p")) {
+            p.current = try p.slot(std.fmt.parseInt(u32, first, 10) catch return null);
+        } else if (is(name, "s")) {
+            if (first.len == 0) return null;
+            const id = if (is(first, "default") or is(first, "reset")) p.defaultPose(s.id) else std.fmt.parseInt(i32, first, 10) catch {
+                if (p.external) return null;
+                return .{ .control = .{ .kind = .surface, .scope = s.id, .value = first, .args = args } };
+            };
+            if (id < -1 or s.pose == id) return null;
+            try p.setSurface(s.id, id);
+            return .{ .control = .{ .kind = .surface, .scope = s.id, .number = @bitCast(id), .args = args } };
+        } else if (is(name, "b")) {
+            const id = if (is(first, "default") or is(first, "reset")) 0 else std.fmt.parseInt(i32, first, 10) catch return null;
+            try p.setBalloon(s.id, id);
+        } else if (is(name, "n")) {
+            try p.write("\n");
+        } else if (is(name, "c")) {
+            if (try s.erase(p.gpa, args)) p.revision +%= 1;
+        } else if (is(name, "f")) {
+            try s.font(args);
+        } else if (is(name, "_q")) {
+            p.quick = !p.quick;
+        } else if (is(name, "_s")) {
+            try p.synchronize(args);
+        } else if (is(name, "w") or is(name, "_w")) {
+            const ms = std.fmt.parseInt(u64, first, 10) catch return null;
+            p.due +|= if (is(name, "w")) ms *| 50 else ms;
+        } else if (is(name, "__w")) {
+            if (is(first, "animation") and !p.external) {
+                return animation(s.id, args, arg(args, 1));
+            } else if (is(first, "clear")) {
+                p.epoch = p.due;
+            } else {
+                const ms = std.fmt.parseInt(u64, first, 10) catch return null;
+                p.due = @max(p.due, p.epoch +| ms);
+            }
+        } else if (is(name, "x")) {
+            p.waiting = true;
+            p.noclear = is(first, "noclear");
+            if (s.balloon >= 0) p.revision +%= 1;
+        } else if (is(name, "t")) {
+            p.critical = true;
+        } else if (name[0] == 'q' or is(name, "__q") or is(name, "_a")) {
+            try p.links(token);
+        } else if (is(name, "*")) {
+            p.choice_timeout = null;
+        } else if (is(name, "e") or is(name, "z")) {
+            p.stop();
+            return .finished;
+        } else if (is(name, "!")) {
+            return p.bang(args);
+        } else if (is(name, "a")) {
+            return .{ .directive = .{ .kind = .raise, .id = "OnAITalk", .external = p.external } };
+        } else if (is(name, "_u")) {
+            const cp = std.fmt.parseInt(u21, first, 0) catch return null;
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch return null;
+            try p.write(buf[0..n]);
+        } else if (!p.external) {
+            if (is(name, "-")) {
+                p.stop();
+                return .close;
+            }
+            if (is(name, "i")) return animation(s.id, args, first);
+            if (is(name, "__c") or is(name, "__t")) return .{ .control = .{
+                .kind = if (is(name, "__c")) .communicate else .teach,
+                .scope = s.id,
+            } };
+        }
+        return null;
+    }
+
+    fn bang(p: *Player, args: []const Bytes) !?t.Effect {
+        if (try directives.parse(args, p.external)) |d| return .{ .directive = d };
+        const s = &p.scopes[p.current];
+        const verb = args[0];
+        const subject = arg(args, 1);
+        const value = arg(args, 2);
+        if (is(verb, "quicksection")) {
+            p.quick = boolean(subject) orelse p.quick;
+        } else if (is(verb, "*") or (is(verb, "set") and is(subject, "balloonmarker"))) {
+            const mark = is(verb, "*") or value.len != 0;
+            if (s.marker != mark and s.balloon >= 0) p.revision +%= 1;
+            s.marker = mark;
+        } else if (is(verb, "set") and is(subject, "choicetimeout")) {
+            p.choice_timeout = duration(value, default_choice_ms, p.choice_timeout);
+        } else if (is(verb, "set") and is(subject, "balloontimeout")) {
+            p.balloon_timeout = duration(value, default_balloon_ms, p.balloon_timeout);
+        } else if (is(verb, "set") and is(subject, "balloonwait")) {
+            p.glyph_ms = speed(value, p.glyph_ms);
+        } else if (!p.external) {
+            if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
+                return animation(s.id, args, value);
+            if (is(subject, "nouserbreakmode") and (is(verb, "enter") or is(verb, "leave"))) {
+                p.no_break = is(verb, "enter");
+            } else if (control(args, s.id)) |c| return .{ .control = c };
+        }
+        return null;
+    }
+
+    /// Run until an effect, a clock barrier or a page wait. A large script
+    /// without any waits still yields periodically to the resident event loop.
+    pub fn step(p: *Player, now: u64) !?t.Effect {
+        errdefer p.stop();
+        var budget: usize = 2048;
+        while (p.busy and !p.waiting and p.due <= now and budget > 0) : (budget -= 1) {
+            const program = &p.programs[p.depth - 1];
+            if (program.pc == program.tokens.len) {
+                if (p.depth > 1) {
+                    p.pop();
+                    continue;
+                }
+                p.stop();
+                return .finished;
+            }
+            const token = &program.tokens[program.pc];
+            if (token.kind == .text) {
+                const cursor = program.byte;
+                if (p.quick or p.glyph_ms == 0) {
+                    program.byte = token.text.len;
+                } else {
+                    while (program.byte < token.text.len and p.due <= now) {
+                        program.byte += std.unicode.utf8ByteSequenceLength(token.text[program.byte]) catch unreachable;
+                        p.due +|= p.glyph_ms;
+                    }
+                }
+                try p.write(token.text[cursor..program.byte]);
+                if (program.byte < token.text.len) break;
+                program.byte = 0;
+            }
+            program.pc += 1;
+            if (token.kind == .command) {
+                if (try p.command(token)) |effect| return effect;
+            }
+        }
+        return null;
+    }
+};
+
+fn animation(scope: u32, args: []const Bytes, value: Bytes) ?t.Effect {
+    const id = std.fmt.parseInt(u32, value, 10) catch return null;
+    return .{ .control = .{ .kind = .animation, .scope = scope, .number = id, .value = value, .args = args } };
+}
+
+fn control(args: []const Bytes, scope: u32) ?t.Control {
+    const verb = args[0];
+    const subject = arg(args, 1);
+    const value = arg(args, 2);
+    var c: t.Control = .{ .kind = .none, .args = args, .scope = scope, .value = value };
+    if ((is(verb, "bind") or is(verb, "bind-noevent")) and args.len >= 3) {
+        c.kind = .bind;
+        c.value = subject;
+        c.number = std.fmt.parseInt(u32, arg(args, 3), 10) catch 0;
+    } else if (is(verb, "change") and value.len != 0) {
+        if (is(subject, "shell")) c.kind = .shell;
+        if (is(subject, "balloon")) c.kind = .balloon;
+        if (is(subject, "ghost")) c.kind = .switch_ghost;
+    } else if (is(verb, "call") and is(subject, "ghost") and value.len != 0) {
+        c.kind = .call_ghost;
+    } else if (is(verb, "close") and is(subject, "inputbox")) {
+        c.kind = .close_input;
+    } else if (is(verb, "open")) {
+        if (is(subject, "communicatebox")) c.kind = .communicate;
+        if (is(subject, "teachbox")) c.kind = .teach;
+        if (is(subject, "inputbox") or is(subject, "passwordinput")) c.kind = .input;
+        if (is(subject, "configurationdialog")) c.kind = .settings;
+        if (is(subject, "ghostexplorer") or is(subject, "shellexplorer") or
+            is(subject, "balloonexplorer") or is(subject, "dressupexplorer"))
+        {
+            c.kind = .menu;
+            c.value = subject;
+        }
+    } else if (is(subject, "property") and args.len >= 4 and value.len != 0) {
+        if (is(verb, "get")) c.kind = .get_property;
+        if (is(verb, "set")) c.kind = .set_property;
+    } else if (is(verb, "set")) {
+        if (is(subject, "otherghosttalk")) c.kind = .other_talk;
+        if (is(subject, "othersurfacechange")) c.kind = .other_surface;
+        if (is(subject, "scaling")) {
+            c.kind = .shell_scale;
+            c.number = std.fmt.parseInt(u32, value, 10) catch return null;
+        }
+    } else if (is(subject, "passivemode") and (is(verb, "enter") or is(verb, "leave"))) {
+        c.kind = .passive;
+        c.number = @intFromBool(is(verb, "enter"));
+    } else if ((is(verb, "reset") and is(subject, "position")) or (is(verb, "execute") and is(subject, "resetwindowpos"))) {
+        c.kind = .reset;
+    } else if (is(verb, "reload") or is(verb, "reloadsurface")) {
+        c.kind = .reload;
+        c.value = subject;
+    }
+    return if (c.kind != .none) c else null;
+}
+
+const testing = std.testing;
+
+fn present(value: anytype) !@typeInfo(@TypeOf(value)).optional.child {
+    try testing.expect(value != null);
+    return value.?;
+}
+
+fn expectStep(p: *Player, now: u64, comptime tag: std.meta.Tag(t.Effect)) !@FieldType(t.Effect, @tagName(tag)) {
+    const effect = try present(try p.step(now));
+    try testing.expectEqual(tag, std.meta.activeTag(effect));
+    return @field(effect, @tagName(tag));
+}
+
+fn actor(p: *Player, scope: u32) !t.Actor {
+    const list = try p.actors(testing.allocator);
+    defer testing.allocator.free(list);
+    for (list) |item| if (item.scope == scope) return item;
+    return error.MissingActor;
+}
+
+test "player paces whole UTF-8 characters and stops at raise before the suffix" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    var input = "桜子\\w2\\![raise,Tick,,\"x,y\",]next".*;
+    try p.start(&input, false, 1000);
+    @memset(&input, 0);
+    try testing.expect(try p.step(1000) == null);
+    try testing.expectEqualStrings("桜", (try actor(&p, 0)).text);
+    const first = p.revision;
+    try testing.expect(try p.step(1039) == null);
+    try testing.expectEqual(first, p.revision);
+    try testing.expect(try p.step(1179) == null);
+    try testing.expectEqualStrings("桜子", (try actor(&p, 0)).text);
+    const d = try expectStep(&p, 1180, .directive);
+    try testing.expectEqual(.raise, d.kind);
+    try testing.expectEqualStrings("Tick", d.id);
+    try testing.expectEqual(3, d.refs.len);
+    try testing.expectEqualStrings("", d.refs[0]);
+    try testing.expectEqualStrings("x,y", d.refs[1]);
+    try testing.expectEqualStrings("", d.refs[2]);
+    try testing.expectEqualStrings("桜子", (try actor(&p, 0)).text);
+    try expectStep(&p, 2000, .finished);
+    try testing.expectEqualStrings("桜子next", (try actor(&p, 0)).text);
+    try testing.expect(try p.step(2000) == null);
+}
+
+test "player embeds inline, inherits the clock and font, and an embedded end cuts off every suffix" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\_q\\u\\f[name,Example]A\\_w[15]\\![embed,More]D\\![embed,End]\\![raise,Wrong]", false, 10);
+    try testing.expect(try p.step(24) == null);
+    try testing.expectEqual(.embed, (try expectStep(&p, 25, .directive)).kind);
+    try p.embed("\\__w[30]BC", false, false);
+    try testing.expect(try p.step(39) == null);
+    try testing.expectEqualStrings("End", (try expectStep(&p, 40, .directive)).id);
+    try p.embed("E\\e\\![raise,AlsoWrong]", false, false);
+    try expectStep(&p, 40, .finished);
+    const a = try actor(&p, 1);
+    try testing.expectEqualStrings("ABCDE", a.text);
+    try testing.expectEqual(1, a.spans.len);
+    try testing.expectEqualStrings("Example", try present(a.spans[0].style.name));
+    try testing.expect(try p.step(50) == null);
+}
+
+test "player keeps styled choices, anchor targets and legacy ordering across page wait" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start(
+        \\\_q\t\![enter,nouserbreakmode]\1\b2\_a[topic,,arg]日\_a\__q[OnX,,b]A\f[bold,1]\f[color,#123456]\f[height,28]本\__q\x[noclear]\q["a][b",Modern]\q[Legacy][Old]\*\zIgnored
+    , false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expect(p.critical and p.no_break and p.busy and p.waiting and p.choices());
+    const status = try p.status(testing.allocator);
+    defer testing.allocator.free(status);
+    for ([_]Bytes{ "talking", "timecritical", "nouserbreak", "choosing", "balloon(1=2)" }) |field| {
+        try testing.expect(std.mem.find(u8, status, field) != null);
+    }
+    const a = try actor(&p, 1);
+    try testing.expect(a.wait);
+    try testing.expectEqualStrings("日A本", a.text);
+    try testing.expectEqual(3, a.spans.len);
+    try testing.expectEqual(2, a.links.len);
+    try testing.expect(a.links[0].anchor);
+    try testing.expectEqualStrings("日", a.links[0].label);
+    try testing.expectEqualStrings("A本", (try present(p.link(1, 1))).label);
+    try testing.expectEqual(2, a.links[1].refs.len);
+    try testing.expectEqualStrings("", a.links[1].refs[0]);
+    try testing.expectEqualStrings("b", a.links[1].refs[1]);
+    try testing.expectEqual(1, a.spans[1].label);
+    try testing.expectEqual(1, a.spans[2].label);
+    try testing.expectEqual(4, a.spans[2].start);
+    try testing.expectEqual(7, a.spans[2].end);
+    try testing.expectEqual(true, a.spans[2].style.bold);
+    try testing.expectEqual(0x123456, a.spans[2].style.color);
+    try testing.expectEqual(28, a.spans[2].style.height);
+    p.advance(5000);
+    try expectStep(&p, 5000, .finished);
+    try testing.expect(!p.critical and !p.no_break and !p.busy and !p.waiting);
+    try testing.expectEqualStrings("日A本a][bOld\n", (try actor(&p, 1)).text);
+    const modern = try present(p.link(1, 2));
+    const old = try present(p.link(1, 3));
+    try testing.expectEqualStrings("Modern", modern.id);
+    try testing.expect(!modern.legacy);
+    try testing.expectEqualStrings("Legacy", old.id);
+    try testing.expect(old.legacy);
+    try testing.expect(p.choice_timeout == null);
+    try testing.expect(p.link(1, 4) == null);
+    try testing.expect(p.link(2, 0) == null);
+}
+
+test "player resets the page epoch and current scope, but not quick mode" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\_q\\_s[1,2]Both\\_s\\p2\\q[Yes,OnYes]\\x\\__w[10]Now", false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("Both", (try actor(&p, 1)).text);
+    try testing.expectEqualStrings("BothYes", (try actor(&p, 2)).text);
+    p.advance(3000);
+    try testing.expect(!p.choices());
+    try testing.expect(try p.step(3009) == null);
+    try testing.expectEqualStrings("", (try actor(&p, 2)).text);
+    try expectStep(&p, 3010, .finished);
+    try testing.expectEqualStrings("Now", (try actor(&p, 0)).text);
+}
+
+test "player replaces interrupted scripts, treats literal tags as text, and keeps anchors out of choosing" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_q\\t\\q[old,OnOld]\\x\\![raise,Wrong]", false, 10);
+    try testing.expect(try p.step(10) == null);
+    try p.start("\\_q\\_!\\![raise,Inert]\\_!\\_a[help]Help\\_a\\![*]\\![set,balloontimeout,0]\\e", false, 11);
+    try expectStep(&p, 11, .finished);
+    try testing.expect(!p.choices() and !p.critical and !p.waiting);
+    try testing.expect(p.balloon_timeout == null);
+    const a = try actor(&p, 0);
+    try testing.expectEqualStrings("\\![raise,Inert]Help", a.text);
+    try testing.expectEqual(1, a.links.len);
+    try testing.expect(a.marker and a.links[0].anchor);
+    try p.start("\\C\\_q!", false, 12);
+    try expectStep(&p, 12, .finished);
+    try testing.expectEqualStrings("\\![raise,Inert]Help!", (try actor(&p, 0)).text);
+    try testing.expectEqualStrings("help", (try present(p.link(0, 0))).id);
+    p.clear();
+    try testing.expectEqualStrings("", (try actor(&p, 0)).text);
+    try testing.expect(p.link(0, 0) == null);
+}
+
+test "player hiding a balloon disables its existing choices until shown again" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\1\\q[Yes,OnYes]\\e", false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expect(p.choices());
+    const before = p.revision;
+    try p.setBalloon(1, -1);
+    try testing.expect(p.revision != before);
+    try testing.expect(!p.choices());
+    try testing.expect(p.link(1, 0) == null);
+    try p.setBalloon(1, 2);
+    try testing.expectEqualStrings("OnYes", (try present(p.link(1, 0))).id);
+    try testing.expectEqual(2, (try actor(&p, 1)).balloon);
+}
+
+test "player yields surface transitions and scoped controls in execution order" {
+    var p = Player.init(testing.allocator, 4, 10);
+    defer p.deinit();
+    try p.start("\\1\\s[-1]\\s[-1]\\s[default]\\s[smile]\\i[5]\\![bind,hat,blue,1]\\![open,inputbox,Ask,2000]\\-", false, 10);
+    const hide = try expectStep(&p, 10, .control);
+    try testing.expectEqual(.surface, hide.kind);
+    try testing.expectEqual(1, hide.scope);
+    try testing.expectEqual(-1, p.surfaces()[1]);
+    try testing.expectEqual(10, (try expectStep(&p, 10, .control)).number);
+    try testing.expectEqualStrings("smile", (try expectStep(&p, 10, .control)).value);
+    try p.setSurface(1, 14);
+    try testing.expectEqual(14, p.surface(1));
+    const play = try expectStep(&p, 10, .control);
+    try testing.expectEqual(.animation, play.kind);
+    try testing.expectEqual(5, play.number);
+    const bind = try expectStep(&p, 10, .control);
+    try testing.expectEqual(.bind, bind.kind);
+    try testing.expectEqualStrings("blue", arg(bind.args, 2));
+    const input = try expectStep(&p, 10, .control);
+    try testing.expectEqual(.input, input.kind);
+    try testing.expectEqualStrings("Ask", input.value);
+    try expectStep(&p, 10, .close);
+    try testing.expect(!p.busy);
+}
+
+test "player preserves password input type so prompts can mask the answer" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\![open,passwordinput,OnPassword,5000]", false, 0);
+    const input = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.input, input.kind);
+    try testing.expectEqualStrings("passwordinput", arg(input.args, 1));
+    try testing.expectEqualStrings("OnPassword", input.value);
+}
+
+test "player preserves animation play, wait and stop, but skips invalid IDs" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\1\\i[3,wait]\\__w[animation,3]\\![anim,stop,3]\\![anim,stop,bad]\\e", false, 0);
+    for ([_]Bytes{ "3", "animation", "anim" }) |first| {
+        const c = try expectStep(&p, 0, .control);
+        try testing.expectEqual(.animation, c.kind);
+        try testing.expectEqual(3, c.number);
+        try testing.expectEqualStrings("3", c.value);
+        try testing.expectEqualStrings(first, arg(c.args, 0));
+        try testing.expectEqual(1, c.scope);
+    }
+    try expectStep(&p, 0, .finished);
+}
+
+test "player keeps UTF-8 spans and labels aligned through text edits" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_qX\\q[削除,A]\\__q[B]甲乙\\f[bold,1]丙\\__q\\c[char,3,1]終\\nLast\\c[line,1]", false, 0);
+    try expectStep(&p, 0, .finished);
+    const a = try actor(&p, 0);
+    try testing.expectEqualStrings("X乙丙終\n", a.text);
+    try testing.expectEqual(1, a.links.len);
+    try testing.expectEqualStrings("B", a.links[0].id);
+    try testing.expectEqualStrings("乙丙", a.links[0].label);
+    try testing.expect(a.spans.len >= 2);
+    try testing.expectEqual(0, a.spans[0].label);
+    try testing.expectEqual(0, a.spans[1].label);
+    try testing.expectEqual(4, a.spans[1].start);
+    try testing.expectEqual(7, a.spans[1].end);
+    try testing.expect(p.link(0, 1) == null);
+}
+
+test "player embedrestart preserves state and never upgrades an external result or its links" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_q\\f[name,Sample]A\\![embed,First]\\![raise,Old]", false, 0);
+    try testing.expectEqual(.embed, (try expectStep(&p, 0, .directive)).kind);
+    try p.embed("\\q[Go,OnGo]\\![embedrestart,Next]", true, false);
+    try testing.expect((try expectStep(&p, 0, .directive)).external);
+    try p.embed("\\![change,ghost,Unsafe]\\![open,inputbox,Bad]\\-B\\![raise,Last]", false, true);
+    const last = try expectStep(&p, 0, .directive);
+    try testing.expect(last.external);
+    try testing.expectEqualStrings("Last", last.id);
+    try expectStep(&p, 0, .finished);
+    const a = try actor(&p, 0);
+    try testing.expectEqualStrings("AGoB", a.text);
+    try testing.expectEqual(3, a.spans.len);
+    try testing.expectEqualStrings("Sample", try present(a.spans[2].style.name));
+    try testing.expect((try present(p.link(0, 0))).external);
+}
+
+test "player bounds depth and input, but clearing restarts can run without exhausting either" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const loop = "\\c\\q[Again,ID]\\![embedrestart,Next]";
+    try p.start(loop, false, 0);
+    for (0..128) |_| {
+        try testing.expectEqual(.embedrestart, (try expectStep(&p, 0, .directive)).kind);
+        try p.embed(loop, false, true);
+    }
+    try testing.expectEqual(.embedrestart, (try expectStep(&p, 0, .directive)).kind);
+    try testing.expectEqualStrings("Again", (try actor(&p, 0)).text);
+    const more = "\\![embed,More]";
+    try p.embed(more, false, true);
+    for (0..100) |_| {
+        try testing.expectEqual(.embed, (try expectStep(&p, 0, .directive)).kind);
+        p.embed(more, false, false) catch |err| {
+            try testing.expectEqual(error.ScriptLimit, err);
+            break;
+        };
+    } else return error.UnboundedDepth;
+    const huge = try testing.allocator.alloc(u8, 1024 * 1024);
+    defer testing.allocator.free(huge);
+    @memset(huge, 'a');
+    try testing.expectError(error.ScriptLimit, p.start(huge, false, 0));
+    p.stop();
+    try testing.expect(try p.step(10) == null);
+}

@@ -1,20 +1,79 @@
 # YASSP
 
-**v0.1.0 试用版** · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [与 SSP 的功能对照及验证范围](docs/compatibility.md)
+**v0.1.0 试用版** · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
 
 本版用于验证立绘、气球、协议和引擎互操作，不要求覆盖 SSP 全部功能。
-后续 Baseware 的核心功能范围待试用反馈后确定。
+后续 Baseware 的核心功能范围待试用反馈后确定。[下一版 Taromati2 互操作性规格](docs/taromati2.md)单独列出私有环境的验收条件。
 
 Yet Another SakuraScript Player — a Zig implementation of Ukagaka baseware,
 targeting [SSP](https://ssp.shillest.net/) compatibility. This is not a full
-SSP replacement yet. It renders Shells, selected SERIKO frames and static
-Balloons, inspects protocol messages, and hosts SHIORI/3 engines.
-**SakuraScript is parsed, not executed.** Balloon text is provided directly;
-there is no dialogue player, NAR installer or network updater.
+SSP replacement. The resident desktop plays SakuraScript from SHIORI,
+updates Shells and Balloons, and routes timers, keyboard, clicks, choices
+and script-raised events back to the same engine. The inspection and
+single-frame commands remain separate. Local NAR installation is supported;
+network updates are not.
+
+## Start the desktop
+
+Initialize submodules, install a trusted local NAR, then launch normally:
+
+```sh
+git submodule update --init --recursive -- vendor
+zig build
+zig-out/bin/yassp --install /path/to/ghost.nar
+zig-out/bin/yassp
+```
+
+Alternatively, place an unpacked Ghost at `ghost/<name>/` in the data directory.
+The package contains `ghost/master/descript.txt`, its engine and dictionary,
+and `shell/master/`. Balloon packs go in `balloon/<name>/`. Double-click
+`yassp` or `yassp.exe` **without arguments**. The last successfully started
+installed Ghost is preferred. A second launch activates the existing instance.
+
+| Priority | Data directory |
+| --- | --- |
+| 1 | `YASSP_HOME` (an absolute directory, no extra suffix) |
+| 2 | Directory containing the executable if it contains a `.portable` file |
+| 3 | Linux: `$XDG_DATA_HOME/YASSP` or `~/.local/share/YASSP`; Windows: `%APPDATA%\YASSP`; macOS path convention: `~/Library/Application Support/YASSP` |
+
+Drop a `.nar` or `.zip` on the character, use the right-click installer, or
+pass the archive as a file argument. Installation alone does not execute
+the new Ghost. `--install extra.nar --ghost NAME` targets an installed
+Ghost for a Shell or supplement. See the [installation guide](docs/usage.md#安装-nar)
+for package validation, backup and refresh behavior.
+
+The working directory never selects installed code. Right-click for the
+host menu unless the Ghost handles the click. Double-click for the Ghost's
+own response. Ctrl+W closes this Ghost; Ctrl+Q closes all. Windows and
+Linux have desktop backends; macOS does not.
+
+Right-click the main character → **Settings**, or press `Ctrl+,`. The main
+process owns one modeless window for the whole profile. Under **General**, use
+the language dropdown or **Import language file…** (`Ctrl+O`), then Apply.
+You can also control Ghost-defined menus and opt in to music or video/browser
+metadata. Both playback options are off by default. `--media` and `--no-media`
+override both for this launch. See [external `.lang` files](docs/usage.md#界面语言)
+and [platform support and privacy](docs/usage.md#播放通知).
+
+```sh
+zig build
+zig-out/bin/yassp --ghost /path/to/ghost --balloon /path/to/balloon --trace
+```
+
+An installed library isn't required with an explicit Ghost path. No
+Balloon pack is required for the built-in plain text fallback. Starting
+a Ghost runs code with your user permissions, not inside a sandbox.
 
 ## Build and view a Shell
 
-Use Zig 0.17.1. From the checkout:
+Use Zig 0.17.1 and initialize `vendor/` as above. Zig's package manager
+imports [encoding](https://github.com/baskingspot/encoding) from `vendor/encoding`
+for pure Zig character conversion. `zig build --fetch` caches its pinned `utf`
+and `arch` dependencies for offline builds. License notices are installed under
+`share/licenses/yassp/`. Only the public-domain
+[LZMA decoder](https://www.7-zip.org/sdk.html) is compiled from `vendor/7zip`;
+no external `7z` command is required. The optional UKADOC reference is separate:
+`git submodule update --init docs/ref/ukadoc-spec`. From the checkout:
 
 ```sh
 zig build
@@ -30,14 +89,23 @@ Python 3.9+ helper and smoke tests fetch a pinned GitHub archive per pack
 on first use, extract only allowlisted resources and verify each file against
 the [Shell](tests/examples.json) or [Balloon](tests/balloons.json) SHA-256 list. Try
 Kitsune `1` for another expression or `10` for the rabbit. Drag the figure, use `+`,
-`-` or the wheel to zoom, `0` to reset and Escape to exit. On Linux only
-`preview` needs SDL 3 at runtime and the selected X11 or Wayland libraries.
-Set `SDL_VIDEO_DRIVER=x11` or `SDL_VIDEO_DRIVER=wayland` to select a driver.
-Windows uses a native layered window.
+`-` or the wheel to zoom, `0` to reset and Escape to exit. On Linux both the
+resident desktop and `preview` use the system [GTK 3.24](https://docs.gtk.org/gtk3/)
+runtime. Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
+Windows uses USER32 controls and a layered window. Both platforms use native
+menus and dialogs; only the Shell and Balloon are painted as bitmaps.
 Linux Balloon text requires PangoCairo and installed fonts; Windows uses GDI.
 `balloon DIR ID --preview` displays the same static image as PNG export.
 See the [Balloon guide](docs/balloon.md) for choices, input boxes, markers,
 scrolling, actor-specific artwork and placement beside a Shell.
+
+The resident compositor can use OpenGL 4.3 compute for scaling and
+source-over composition. `YASSP_RENDERER=cpu` forces the portable path;
+`YASSP_RENDERER=gpu` requests GPU processing even for small frames.
+`zig build test-gpu` explicitly checks driver output against the CPU renderer.
+Static PNG exports do not depend on OpenGL. The [Shell Extension draft](draft/shell_extension.h)
+is an opt-in provider interface only, unrelated to GPU support. No model
+runtime, extension loader or extension tests are included in the standard build.
 
 `render SHELL_DIR ID` reads unpacked PNG/PNA, `descript.txt` and sorted
 `surfaces*.txt`. Select `--scope N` (default 0) for costume defaults,
@@ -76,7 +144,7 @@ a separate working copy when testing engines that write saves.
 yassp boot path/to/ghost
 yassp request path/to/ghost shiori-request.txt
 yassp snapshot path/to/ghost 0 -o initial.png
-yassp run --port 9801 path/to/ghost another/ghost
+yassp --headless --sstp-listen 9801 --ghost path/to/ghost another/ghost
 yassp send 9801 request.sstp
 yassp module headline path/to/module request.headline
 ```
@@ -88,28 +156,35 @@ roles. Windows AMD64 and ARM64 builds also install
 `yassp-wrapper-i386.exe` beside it for existing x86 DLLs. An i386 execution
 environment and the engine's own dependencies are still required.
 
-Point `boot`, `request`, `snapshot` or `run` at the directory containing
+Point `boot`, `request`, `snapshot` or `--ghost` at the directory containing
 `ghost/master/descript.txt` and `shell/master/`. `boot` prints the raw
 `OnBoot` reply for each Ghost and shuts down. `request` sends an additional
 raw, CRLF-terminated message. `module` calls an isolated `shiori`, `saori`,
 `plugin` or `headline` library directly through its Wrapper.
 
 On Linux, `zig build wine` installs the native host and the Windows i386
-helper. For an x86 DLL only the helper runs under `wine` from `PATH`. Use
-a dedicated `WINEPREFIX` with a `Z:` mapping to `/`. Native shared objects
-do not need Wine. A native build without `wine` does not install the helper.
+helper. For an x86 DLL only the helper runs under `wine` from `PATH`.
+`yassp wine-prefixes` lists usable prefixes, including Bottles and Lutris.
+Set `WINEPREFIX` to select one explicitly. Otherwise the desktop prompts
+before using a shared prefix or choosing between candidates. With none,
+Wine initializes `wineprefix/` inside the YASSP data directory. A `Z:`
+mapping to `/` is required. See [Wine setup](docs/usage.md#linuxwine-前缀).
+Native shared objects do not need Wine. A native build without `wine` does
+not install the helper.
 When resolving a Ghost's SHIORI, YASSP inspects the actual file named in
 `descript.txt`, not just its extension. A recognized Windows YAYA, Satori
 or KAWARI version resource allows a matching native library in the same
 directory (`libaya5.so`, `libsatori.so` or `libshiori.so`, respectively).
 `module` with an explicit file calls that file, without substitution.
 
-`run` serves loopback Socket SSTP and SSTP over HTTP (`POST /api/sstp/v1`).
-On Windows, use `run --direct GHOST...` instead for DirectSSTP with FMO and
-`direct NAME_OR_HWND FILE` to send. `--limit N` ends after N TCP connections
-or Direct requests. Linux DirectSSTP is deliberately not implemented.
-External requests do not acquire local privileges by supplying a header.
-Not every SSP command or service is available; scripts never run as commands.
+The desktop serves loopback Socket SSTP and HTTP (`POST /api/sstp/v1`)
+by default, plus DirectSSTP/FMO on Windows. `--sstp-listen none` disables
+TCP. `--headless` uses the same SHIORI loop without windows; Windows
+`--headless --direct` selects DirectSSTP only. `--limit N` ends unattended
+sessions after N TCP connections or Direct requests. Use `direct NAME_OR_HWND
+FILE` to send on Windows. No Linux DirectSSTP. External requests cannot
+acquire local privileges by supplying a header. Script playback does not
+execute arbitrary OS commands.
 
 ### Direct STDIO engines
 
@@ -127,8 +202,9 @@ with a matching INI can also select the executable. [SHIOLINK](https://narazaka.
 synchronizes with an echoed `*S:` token; [SHIORI-EXE](https://emily.shillest.net/specwiki/?SSP/%E4%BB%95%E6%A7%98%E5%A6%84%E6%83%B3%E3%83%A1%E3%83%A2/SHIORI-EXE)
 uses the experimental `function:byte-count` format. Both carry raw
 [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) or 3.0 records,
-not private YASSP IPC. Lifecycle and SSTP-generated events remain 3.0.
-No protocol downgrade is inferred, and no draft 3.999/4 transport is assumed.
+not private YASSP IPC. For legacy resident sessions set `shiori.version,2.2`
+(or the appropriate 2.x version) explicitly in the Ghost descriptor. No
+protocol downgrade is guessed, and no draft 3.999/4 transport is assumed.
 
 ## Verification
 
@@ -139,6 +215,9 @@ zig build fuzz-test --fuzz=1000
 zig build install fixtures
 python3 tests/host_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
 python3 tests/stdio_smoke.py zig-out/bin/yassp
+python3 tests/loop_smoke.py zig-out/bin/yassp
+python3 tests/fetch_examples.py watersurface
+python3 tests/nar_smoke.py zig-out/bin/yassp
 python3 tests/balloon_smoke.py zig-out/bin/yassp
 zig build wine
 python3 tests/engine_smoke.py zig-out/bin/yassp
@@ -171,8 +250,8 @@ and GUI checks. Cross-compilation is not desktop verification.
 
 | Desktop | GUI smoke and input testing | Additional desktop checks |
 | --- | --- | --- |
-| Linux / Wayland | Native SDL Wayland, headless labwc | Input region, compositor drag, focus, fractional scaling and multi-output moves |
-| Linux / X11 | SDL X11 on Xvfb | Shape input, alpha with compositor, drag, focus and mixed DPI |
+| Linux / Wayland | GDK Wayland, headless labwc | Input region, compositor drag, focus, fractional scaling and multi-output moves |
+| Linux / X11 | GDK X11 on Xvfb | Shape input, alpha with compositor, drag, focus and mixed DPI |
 | Windows | Win32 layered window; Wine is a separate environment | Per-monitor DPI, transparent holes, drag, focus and z-order |
 | macOS | Not implemented | Native window and input behavior require independent validation |
 
@@ -180,7 +259,8 @@ XWayland is an X11 path, not evidence of native Wayland support. Run
 `tests/gui_smoke.py` and `tests/pointer_smoke.py` **only on a disposable
 desktop**. They inject keys and clicks and take screenshots. A real window
 behind preview must receive clicks in a transparent hole, but not through
-the opaque body, both before and after zoom. See CI for setup.
+the opaque body, both before and after zoom. The independent Linux input
+witness, not YASSP, uses SDL 3. See CI for setup.
 
 ## Shell credits
 
