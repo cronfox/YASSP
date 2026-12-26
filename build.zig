@@ -34,6 +34,12 @@ pub fn build(b: *Build) void {
         },
     });
     platform(core, target);
+    const release = b.addOptions();
+    const version = @import("build.zig.zon").version;
+    const semver = std.SemanticVersion.parse(version) catch @panic("invalid YASSP version");
+    release.addOption([]const u8, "version", version);
+    release.addOption([]const u8, "number", b.fmt("{d}", .{semver.major * 10000 + semver.minor * 100 + semver.patch}));
+    core.addOptions("release", release);
     inline for (.{ "en.lang", "zh-CN.lang", "ja.lang" }) |name| {
         const source = "i18n/" ++ name;
         core.addAnonymousImport(name, .{ .root_source_file = b.path(source) });

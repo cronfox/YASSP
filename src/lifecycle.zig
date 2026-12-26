@@ -1,4 +1,5 @@
 const std = @import("std");
+const release = @import("release");
 const t = @import("live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
@@ -17,7 +18,7 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         try notify(a, d, "capability", &.{
             "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify",
         });
-        try notify(a, d, "basewareversion", &.{ "0.1.0", "YASSP", "100" });
+        try notify(a, d, "basewareversion", &.{ release.version, "YASSP", release.number });
         if (info.hwnd != 0) {
             // All shells and balloons share the same native composite window.
             const handles = if (info.kero.len == 0)
@@ -199,7 +200,7 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "name" },
         .{ .id = "OnInitialize", .notify = true, .refs = &.{"reload"} },
         .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify" } },
-        .{ .id = "basewareversion", .notify = true, .refs = &.{ "0.1.0", "YASSP", "100" } },
+        .{ .id = "basewareversion", .notify = true, .refs = &.{ "0.2.0", "YASSP", "200" } },
         .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01456", "456\x01456" } },
         .{ .id = "uniqueid", .notify = true, .refs = &.{"test-id"} },
         .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },

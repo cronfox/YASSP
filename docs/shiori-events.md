@@ -15,7 +15,7 @@
 ## 如何读表
 
 - **SSP**：“是”表示 UKADOC 标注支持；数字沿用原表的版本说明。`Ref` 指 `Reference` 参数。标注 SSP 的 324 项包括两项已废止的日历投稿事件；`OnSSTPBlacklisting` 仅标注 Materia。“旧版”表示旧接口，不表示已废止。
-- **其他本体**：逐项列出有标记的 Materia、CROW、Ninix。未列出或“—”仅表示没有标记。**核心**要求这三者和 SSP 都有标记，按 ID 求交，不要求各实现的所有参数相同，也不代表 v0.1.0 必做。例如 `OnBoot` 是核心，但 `Reference6`、`Reference7` 只标注 Materia 和 SSP。
+- **其他本体**：逐项列出有标记的 Materia、CROW、Ninix。未列出或“—”仅表示没有标记。**核心**要求这三者和 SSP 都有标记，按 ID 求交，不要求各实现的所有参数相同，也不代表本版必做。例如 `OnBoot` 是核心，但 `Reference6`、`Reference7` 只标注 Materia 和 SSP。
 - **YASSP**：“支持”指常驻会话能在对应场景触发主要行为；“部分”指已触发，但条件、参数或平台有限；“仅转发”指只实现了来自其他协议的专用映射；“未实现”指没有对应事件源。普通 `raise`、手工 `request`、原样转发外部 ID 或仅能解析命令均不计入。“实现边界”中的“—”表示没有额外说明。
 - **范围**：按 [UKADOC project](https://github.com/ukatech/ukadoc-spec/tree/0e2b9c21e44d641d9b6483c37d2e0fb72f291307) 的[事件目录](https://github.com/ukatech/ukadoc-spec/tree/0e2b9c21e44d641d9b6483c37d2e0fb72f291307/list/shiori-event)整理并翻译（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。事件 ID 链接至在线说明；仓库的 `docs/ref/ukadoc-spec` 子模块固定在 `0e2b9c21e44d`。原表包含 SHIORI/3.0 与 SSP 扩展事件；不含另列的资源 ID 和外部事件。YASSP 一栏依据本仓库实现，不是对每种本体逐一做过实机测试。
 
@@ -483,7 +483,7 @@
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
-| [`basewareversion`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#basewareversion) | 通知基座版本、名称和详细版本号 | 是 | CROW、Ninix | 否 | 支持 | 启动时依次发送 `0.1.0`、`YASSP`、`100` |
+| [`basewareversion`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#basewareversion) | 通知基座版本、名称和详细版本号 | 是 | CROW、Ninix | 否 | 支持 | 启动时依次发送 `0.2.0`、`YASSP`、`200` |
 | [`hwnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#hwnd) | 按角色通知外壳和气泡的窗口句柄 | 是 | Materia | 否 | 部分 | 仅 Windows 图形界面取得句柄后发送；主角、搭档和气泡共用一个窗口，不列出更多角色 |
 | [`uniqueid`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#uniqueid) | 通知运行中 Ghost 的唯一标识 | 是 | Materia | 否 | 支持 | 每次启动生成随机 ID；通知该 ID 不代表支持 Owned SSTP |
 | [`capability`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#capability) | 逐项通知支持的 SHIORI 扩展头 | 是 | — | 否 | 支持 | 声明请求头 `SenderType`、`SecurityLevel`、`Status`、`BaseID` 和响应头 `ValueNotify` |

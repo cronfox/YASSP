@@ -1,4 +1,5 @@
 const std = @import("std");
+const release = @import("release");
 const protocol = @import("protocol.zig");
 const Request = @import("shiori_reply.zig").Request;
 const messages = @import("messages.zig");
@@ -359,8 +360,8 @@ fn identity(value: Bytes) !Bytes {
 
 // EXECUTE is a closed set of read-only queries, never a generic host command.
 fn query(arena: Allocator, targets: []const Target, selected: ?Target, name: Bytes, local: bool) !Reply {
-    if (is(name, "GetVersion")) return .{ .status = 200, .body = "YASSP 0.1.0" };
-    if (is(name, "GetShortVersion")) return .{ .status = 200, .body = "0.1.0" };
+    if (is(name, "GetVersion")) return .{ .status = 200, .body = "YASSP " ++ release.version };
+    if (is(name, "GetShortVersion")) return .{ .status = 200, .body = release.version };
     if (is(name, "GetFMO")) return fmo(arena, targets, local);
     const full = is(name, "GetGhostNameList");
     if (full or is(name, "GetNames")) {
