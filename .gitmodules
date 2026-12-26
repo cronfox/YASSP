@@ -1,0 +1,9 @@
+[submodule "vendor/7zip"]
+	path = vendor/7zip
+	url = https://github.com/ip7z/7zip.git
+[submodule "docs/ref/ukadoc-spec"]
+	path = docs/ref/ukadoc-spec
+	url = https://github.com/ukatech/ukadoc-spec.git
+[submodule "vendor/encoding"]
+	path = vendor/encoding
+	url = https://github.com/baskingspot/encoding.git
