@@ -1,0 +1,9 @@
+{
+  "url": "https://github.com/mizuki-yura/minato/releases/download/v0.6.0/minato-0.6.0.zip",
+  "sha256": "8dadd49ecf9cda148075b0d9c90b812f31b68407979ab6d3647d439bbb777551",
+  "template": "minato-0.6.0/minato_template.nar",
+  "files": {
+    "minato-0.6.0/minato.dll": "minato.dll"
+  },
+  "source": "https://github.com/mizuki-yura/minato/tree/6df4fcdacad2cb4449e4ddd1a8ed2f9d46cef08d"
+}

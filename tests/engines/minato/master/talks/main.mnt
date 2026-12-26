@@ -1,0 +1,11 @@
+OnBoot => {
+    Kitsune: YASSP-boot
+}
+
+OnTest => {
+    Kitsune: YASSP-${reference["0"]}
+}
+
+OnClose => {
+    Kitsune: \-
+}

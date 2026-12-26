@@ -1,0 +1,201 @@
+name: CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux-gnu
+            format: '^ELF 64-bit .*x86-64'
+          - target: aarch64-linux-gnu
+            format: '^ELF 64-bit .*aarch64'
+          - target: x86_64-windows-gnu
+            format: '^PE32[+] .*x86-64'
+          - target: aarch64-windows-gnu
+            format: '^PE32[+] .*(aarch64|arm64)'
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &zig
+        name: Install Zig 0.17.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
+          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c -
+          tar -xJf zig.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Cross-compile and verify executable architectures
+        env:
+          TARGET: ${{ matrix.target }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          zig build -Dtarget="$TARGET"
+          host=zig-out/bin/yassp
+          if [[ "$TARGET" == *-windows-gnu ]]; then
+            host+=.exe
+            file -b zig-out/bin/yassp-wrapper-i386.exe | grep -Ei '^PE32 .*Intel (i386|80386)'
+          fi
+          file -b "$host" | grep -Ei "$FORMAT"
+
+  test:
+    name: Unit and library input fuzzing
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *zig
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsdl3-0 libpangocairo-1.0-0 fonts-noto-cjk
+      - run: zig build test fuzz-test
+      - run: zig build fuzz -- 10000 12345
+      - run: zig build fuzz-test --fuzz=1000
+      - name: Host, DLL isolation and direct STDIO interoperability
+        run: |
+          zig build install fixtures
+          python3 tests/host_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
+          python3 tests/stdio_smoke.py zig-out/bin/yassp
+      - name: Balloon artwork, Pango text and Shell composition
+        run: python3 tests/balloon_smoke.py zig-out/bin/yassp
+
+  posix:
+    name: Linux SHIORI/3 (${{ matrix.engine }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: yaya
+            repository: YAYA-shiori/yaya-shiori
+            revision: b3234ace484380b510dcc39eb5d444038cd641b4 # Tc608-12
+            library: libaya5.so
+          - engine: satori
+            repository: ukatech/satoriya-shiori
+            revision: 78ffa3bdf2441c88f831d11e55294d2a50d42c7a # Mc206-9
+            library: satoriya/satori/libsatori.so
+          - engine: kawari
+            repository: ukatech/kawari
+            revision: 239b987d31f2b4041f29c72ec0eb178f32d91648 # v9.3.4
+            library: build/mach/linux/libshiori.so
+    env:
+      ENGINE: ${{ matrix.engine }}
+      LIBRARY: ${{ matrix.library }}
+    steps:
+      - *checkout
+      - *zig
+      - run: zig build
+      - name: Check out the engine and its pinned dependencies
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.revision }}
+          submodules: recursive
+          path: zig-out/upstream
+          persist-credentials: false
+      - name: Compile the upstream Linux library
+        working-directory: zig-out/upstream
+        run: |
+          case "$ENGINE" in
+            yaya) make -f makefile.linux -j3 libaya5.so ;;
+            satori) make -C satoriya/satori -f makefile.linux -j3 libsatori.so ;;
+            kawari) make -C build/src -f gcc.mak MACH_TYPE=linux CXX=g++ UPX= -j3 ../mach/linux/libshiori.so ;;
+          esac
+      - name: Test native discovery and renamed Windows SHIORI with no Wine in PATH
+        run: python3 tests/engine_smoke.py zig-out/bin/yassp --engine "$ENGINE" --native "zig-out/upstream/$LIBRARY" --with-dll
+
+  engines:
+    name: SHIORI/3 with original dictionaries
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - name: Install Zig 0.17.1
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $archive = 'zig-x86_64-windows-0.17.1'
+          Invoke-WebRequest "https://ziglang.org/download/0.17.1/$archive.zip" -OutFile zig.zip
+          if ((Get-FileHash zig.zip).Hash -ne 'b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e') {
+            throw 'Zig archive digest mismatch'
+          }
+          Expand-Archive zig.zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\$archive" >> $env:GITHUB_PATH
+      - name: Test the six engines and Minato's official template only
+        shell: pwsh
+        run: |
+          zig build install fixtures -Dtarget=x86_64-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/engine_smoke.py zig-out/bin/yassp.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/windows_smoke.py zig-out/bin/yassp.exe zig-out/fixtures/fixture-i386.dll
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/balloon_smoke.py zig-out/bin/yassp.exe
+      - name: Layered window click-through on the disposable runner desktop
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        env:
+          YASSP_TEST_DISPLAY: '1'
+        run: |
+          zig build-exe tests/windows_pointer.zig -target x86_64-windows-gnu -lc -luser32 -lgdi32 -femit-bin=zig-out/windows-pointer.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/pointer_smoke.py zig-out/bin/yassp.exe windows --probe zig-out/windows-pointer.exe
+
+  gui:
+    name: GUI smoke and fuzz (${{ matrix.backend }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [x11, wayland]
+    env:
+      YASSP_TEST_DISPLAY: '1'
+      SDL_RENDER_DRIVER: software
+    steps:
+      - *checkout
+      - *zig
+      - run: zig build
+      - name: Install SDL3 and display tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
+            xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk
+      - name: X11 on bare Xvfb
+        if: matrix.backend == 'x11'
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' sh -ec '
+            python3 tests/gui_smoke.py zig-out/bin/yassp x11 --iterations 60 --seed 12345
+            python3 tests/pointer_smoke.py zig-out/bin/yassp x11
+          '
+      - name: Native Wayland on headless labwc
+        if: matrix.backend == 'wayland'
+        env:
+          WLR_BACKENDS: headless
+          WLR_HEADLESS_OUTPUTS: '1'
+          WLR_RENDERER: pixman
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_RUNTIME_DIR
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          # labwc sets WAYLAND_DISPLAY for its session but does not forward its exit code.
+          labwc -C "$XDG_RUNTIME_DIR" -S "sh -ec '
+            python3 tests/gui_smoke.py zig-out/bin/yassp wayland --iterations 60 --seed 12345
+            python3 tests/pointer_smoke.py zig-out/bin/yassp wayland
+            touch $XDG_RUNTIME_DIR/passed
+          '"
+          test -f "$XDG_RUNTIME_DIR/passed"

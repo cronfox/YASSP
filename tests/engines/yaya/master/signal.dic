@@ -1,0 +1,53 @@
+OnBoot
+{
+    '\0\s[0]YASSP-boot\e'
+}
+
+OnClose
+{
+    '\0YASSP-close\-'
+}
+
+OnTest
+{
+    _text = REPLACE(_argv[0], '\', '\\')
+    _text = REPLACE(_text, '%', '\%')
+    '\0YASSP-' + _text + '\e'
+}
+
+request
+{
+    _crlf = CHR(13, 10)
+    _lines = SPLIT(_argv[0], _crlf)
+    _value = ''
+    if _lines[0] == 'GET SHIORI/3.0' {
+        _id = ''
+        _ref = ''
+        foreach _lines; _line {
+            if _line == '' { break }
+            _field = SPLIT(_line, ': ', 2)
+            if _field[0] == 'ID' {
+                _id = _field[1]
+            }
+            elseif _field[0] == 'Reference0' {
+                _ref = _field[1]
+            }
+        }
+        if _id == 'OnBoot' {
+            _value = OnBoot
+        }
+        elseif _id == 'OnClose' {
+            _value = OnClose
+        }
+        elseif _id == 'OnTest' {
+            _value = OnTest(_ref)
+        }
+    }
+    _headers = _crlf + 'Charset: UTF-8' + _crlf + 'Sender: YAYA' + _crlf
+    if _value == '' {
+        'SHIORI/3.0 204 No Content' + _headers + _crlf
+    }
+    else {
+        'SHIORI/3.0 200 OK' + _headers + 'Value: ' + _value + _crlf + _crlf
+    }
+}

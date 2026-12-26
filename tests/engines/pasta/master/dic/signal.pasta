@@ -1,0 +1,8 @@
+*OnBoot
+    Beacon:\s[0]YASSP-boot
+
+*OnTest
+    Beacon:YASSP-$r0
+
+*OnClose
+    Beacon:YASSP-close\-

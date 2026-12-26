@@ -1,0 +1,8 @@
+{
+  "url": "https://github.com/YAYA-shiori/yaya-shiori/releases/download/Tc574-11/yaya.zip",
+  "sha256": "b0cc9be5d7ffd6c3a0c425ab6c0e297aa4e5f8b7ce5dcdb8f38e2f76b101445f",
+  "files": {
+    "yaya.dll": "yaya.dll"
+  },
+  "source": "https://github.com/YAYA-shiori/yaya-shiori/tree/23aadc559d75e44399ba38067863552b88782fe0"
+}

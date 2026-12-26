@@ -1,0 +1,8 @@
+{
+  "url": "https://github.com/ukatech/satoriya-shiori/releases/download/Mc206-9/satori.zip",
+  "sha256": "469ae75c64306f73027fa9f5fdf1c98e204da2bdc6dffc770b41f8f9ee4236d0",
+  "files": {
+    "satori.dll": "satori.dll"
+  },
+  "source": "https://github.com/ukatech/satoriya-shiori/tree/78ffa3bdf2441c88f831d11e55294d2a50d42c7a"
+}

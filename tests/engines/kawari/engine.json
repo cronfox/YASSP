@@ -1,0 +1,8 @@
+{
+  "url": "https://github.com/ukatech/kawari/releases/download/v9.3.4/kawari-9.3.4.zip",
+  "sha256": "bac4aea7948f11d03f5e005773dc9733a5b9f0d7c9bf9109839f2a7c4ac66123",
+  "files": {
+    "shiori.dll": "shiori.dll"
+  },
+  "source": "https://github.com/ukatech/kawari/tree/239b987d31f2b4041f29c72ec0eb178f32d91648"
+}

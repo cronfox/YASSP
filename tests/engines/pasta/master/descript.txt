@@ -1,0 +1,10 @@
+charset,UTF-8
+type,ghost
+name,YASSP Pasta
+sakura.name,Beacon
+kero.name,Pulse
+craftman,YASSP
+craftmanw,YASSP
+shiori,pasta.dll
+shiori.version,3.0
+shiori.encoding,UTF-8

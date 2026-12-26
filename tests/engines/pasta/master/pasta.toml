@@ -1,0 +1,5 @@
+[actor.Beacon]
+spot = 0
+
+[actor.Pulse]
+spot = 1

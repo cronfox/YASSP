@@ -1,0 +1,8 @@
+{
+  "url": "https://github.com/ekicyou/pasta/releases/download/v0.7.5/pasta.dll.zip",
+  "sha256": "3f0dd36fabb129bb01b06caeb1466e2122c3562685f2ad4ad0713f283a5f5749",
+  "files": {
+    "pasta.dll": "pasta.dll"
+  },
+  "source": "https://github.com/ekicyou/pasta/tree/2f95f2e8d88536164d3fa215a23091f9cdf2bc48"
+}

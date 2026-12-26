@@ -1,0 +1,8 @@
+＊OnBoot
+：YASSP-boot
+
+＊OnTest
+：YASSP-（Ｒ０）
+
+＊OnClose
+：YASSP-close

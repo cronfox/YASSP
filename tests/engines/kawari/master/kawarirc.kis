@@ -1,0 +1,5 @@
+System.Callback.OnGET : ${YASSP.${System.Request.ID}}
+
+YASSP.OnFirstBoot, YASSP.OnBoot : \0YASSP-boot\e
+YASSP.OnTest : \0YASSP-${System.Request.Reference0}\e
+YASSP.OnClose : \-

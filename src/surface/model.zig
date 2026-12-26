@@ -1,0 +1,81 @@
+const std = @import("std");
+const Bytes = []const u8;
+
+pub const Pixel = extern struct { r: u8, g: u8, b: u8, a: u8 };
+pub const Bitmap = struct {
+    width: u32,
+    height: u32,
+    pixels: []Pixel,
+    pub fn at(self: Bitmap, x: u32, y: u32) *Pixel {
+        return &self.pixels[@as(usize, y) * self.width + x];
+    }
+    pub fn init(allocator: std.mem.Allocator, w: u32, h: u32) !Bitmap {
+        if (w == 0 or h == 0 or w > 32768 or h > 32768 or @as(u64, w) * h > 64 * 1024 * 1024) return error.InvalidImageSize;
+        return .{ .width = w, .height = h, .pixels = try allocator.alloc(Pixel, @as(usize, w) * h) };
+    }
+};
+pub const Alpha = enum { key, self, full };
+pub const File = struct { name: Bytes, text: Bytes };
+pub const Clip = struct { left: i32, top: i32, right: i32, bottom: i32 };
+pub const Scale = struct { x: Bytes, y: Bytes };
+pub const Element = struct {
+    id: u32,
+    method: Bytes,
+    file: Bytes,
+    x: i32 = 0,
+    y: i32 = 0,
+    alpha: u8 = 255,
+    clip: ?Clip = null,
+    scale: ?Scale = null,
+    source: ?Bytes = null,
+};
+pub const Pattern = struct {
+    id: u32,
+    method: Bytes,
+    target: Bytes,
+    x: i32 = 0,
+    y: i32 = 0,
+    alpha: u8 = 255,
+    wait_min_ms: u32 = 0,
+    wait_max_ms: u32 = 0,
+    scale: ?Scale = null,
+};
+pub const Animation = struct {
+    id: u32,
+    interval: Bytes,
+    name: ?Bytes = null,
+    background: bool = false,
+    ascend: ?bool = null,
+    patterns: []const Pattern = &.{},
+};
+pub const BalloonOffset = struct {
+    pub const Direction = enum { any, left, right, center, bottom };
+    pub const Value = error{InvalidBalloonOffset}!i32;
+
+    scope: ?u32,
+    axis: enum { x, y },
+    direction: Direction,
+    // Report bad metadata only if this coordinate is used for placement.
+    value: Value,
+};
+pub const Surface = struct {
+    id: u32,
+    name: ?Bytes = null,
+    elements: []const Element = &.{},
+    animations: []const Animation = &.{},
+    balloon_offsets: []const BalloonOffset = &.{},
+    ascend: bool = false,
+};
+pub const Shell = struct {
+    surfaces: std.AutoHashMapUnmanaged(u32, Surface) = .empty,
+    names: std.StringHashMapUnmanaged(u32) = .empty,
+};
+pub const Frame = struct { animation: u32, pattern: u32 };
+pub const Selection = struct {
+    frames: []const Frame = &.{},
+    binds: []const u32 = &.{},
+    unbinds: []const u32 = &.{},
+    scope: u32 = 0,
+    defaults: bool = true,
+};
+pub const Canvas = struct { bitmap: Bitmap, x: i32 = 0, y: i32 = 0 };

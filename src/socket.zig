@@ -1,0 +1,844 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const testing = std.testing;
+const wire = @import("protocol.zig");
+const ghost_request_s = @import("timeouts.zig").ghost_request_s;
+const mem = std.mem;
+const eql = std.ascii.eqlIgnoreCase;
+const Tcp = if (@import("builtin").os.tag == .windows) WinTcp else IoTcp;
+const max_header = 1024 * 1024;
+const max_frame = 16 * 1024 * 1024;
+const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(5), .clock = .awake };
+const Deadline = Io.Clock.Timestamp;
+
+/// Separate connections invoke handle concurrently. Shared state must be
+/// thread-safe; reply bytes must live through the per-message arena's lifetime.
+pub const Handler = struct {
+    context: *anyopaque,
+    handle: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
+};
+
+/// Only an explicit call opens a listener. The allocator and handler must
+/// support concurrent clients; requests on one connection stay ordered.
+pub fn serve(io: Io, allocator: Allocator, port: u16, max_connections: ?usize, handler: Handler) !void {
+    if (max_connections == 0) return;
+    var listener = try Tcp.listen(io, port);
+    defer listener.close(io);
+    try serveOn(io, allocator, &listener, max_connections, handler);
+}
+
+fn serveOn(io: Io, allocator: Allocator, listener: *Tcp, limit: ?usize, handler: Handler) !void {
+    var state: Server = .{ .io = io, .allocator = allocator, .handler = handler };
+    var clients: Io.Group = .init;
+    defer clients.cancel(io);
+    var remaining = limit;
+    while (remaining != 0) {
+        try state.slots.wait(io);
+        const stream = listener.accept(io) catch |err| switch (err) {
+            error.ConnectionAborted => {
+                state.slots.post(io);
+                continue;
+            },
+            else => return err,
+        };
+        errdefer stream.close(io);
+        try clients.concurrent(io, Server.client, .{ &state, stream });
+        if (remaining) |*n| n.* -= 1;
+    }
+    try clients.await(io);
+}
+
+const Server = struct {
+    io: Io,
+    allocator: Allocator,
+    handler: Handler,
+    slots: Io.Semaphore = .{ .permits = 16 },
+
+    fn client(s: *Server, stream: Tcp) Io.Cancelable!void {
+        defer s.slots.post(s.io);
+        defer stream.close(s.io);
+        var reader: Reader = .{};
+        defer reader.deinit(s.allocator);
+        while (true) {
+            const frame = reader.next(s.io, stream, s.allocator, .request) catch |err| {
+                // A failed connection must not stop the listener.
+                const status: Bytes = switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.TooLarge => "413 Payload Too Large",
+                    error.LengthRequired => "411 Length Required",
+                    error.BadRequest => "400 Bad Request",
+                    error.UnsupportedVersion => "505 Version Not Supported",
+                    error.NotFound => "404 Not Found",
+                    error.UnsupportedMedia => "415 Unsupported Media Type",
+                    error.ExpectationFailed => "417 Expectation Failed",
+                    else => return,
+                };
+                var buf: [128]u8 = undefined;
+                const proto: Bytes = if (isHttp(reader.buf.items)) "HTTP/1.1" else "SSTP/1.4";
+                const response = std.fmt.bufPrint(&buf, "{s} {s}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", .{ proto, status }) catch unreachable;
+                writeAll(s.io, stream, response) catch return;
+                return;
+            };
+            var arena = std.heap.ArenaAllocator.init(s.allocator);
+            defer arena.deinit();
+            const reply = s.respond(arena.allocator(), frame) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => "SSTP/1.4 500 Internal Server Error\r\nConnection: close\r\n\r\n",
+            };
+            if (reply.len > max_frame) return;
+            if (frame.head.http) {
+                var buf: [224]u8 = undefined;
+                const mode: Bytes = if (frame.head.keep) "keep-alive" else "close";
+                const origin = frame.origin();
+                const allowed = localOrigin(origin);
+                const header = std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: {s}\r\nVary: Origin{s}{s}\r\n\r\n", .{
+                    reply.len, mode, if (allowed) "\r\nAccess-Control-Allow-Origin: " else "", if (allowed) origin else "",
+                }) catch unreachable;
+                writeAll(s.io, stream, header) catch return;
+            }
+            writeAll(s.io, stream, reply) catch return;
+            if (!frame.head.keep) return;
+            if (!frame.head.http) {
+                const end = mem.find(u8, reply, "\r\n\r\n") orelse return;
+                const response = Head.parse(reply[0 .. end + 4], .native_response) catch return;
+                if (!response.keep or (response.length orelse 0) != reply.len - end - 4) return;
+            }
+        }
+    }
+
+    fn respond(s: *Server, arena: Allocator, frame: Frame) !Bytes {
+        const request = if (frame.head.http) unwrap(arena, frame) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedVersion => return "SSTP/1.4 505 Version Not Supported\r\n\r\n",
+            else => return "SSTP/1.4 400 Bad Request\r\n\r\n",
+        } else frame.bytes;
+        return s.handler.handle(s.handler.context, arena, request);
+    }
+};
+
+// Only canonical browser origins. No credentials, paths, subdomains, opaque
+// origins, or DNS resolution. CORS is read permission, not SSTP authority.
+fn localOrigin(origin: Bytes) bool {
+    const authority = if (mem.startsWith(u8, origin, "http://"))
+        origin[7..]
+    else if (mem.startsWith(u8, origin, "https://"))
+        origin[8..]
+    else
+        return false;
+    for ([_]Bytes{ "localhost", "127.0.0.1", "[::1]" }) |host| {
+        if (!mem.startsWith(u8, authority, host)) continue;
+        const tail = authority[host.len..];
+        if (tail.len == 0) return true;
+        if (tail.len < 2 or tail.len > 6 or tail[0] != ':' or tail[1] == '0') return false;
+        for (tail[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+        _ = std.fmt.parseUnsigned(u16, tail[1..], 10) catch return false;
+        return true;
+    }
+    return false;
+}
+
+/// The HTTP envelope, not any headers inside it, defines origin and persistence.
+/// No transport grants local authority to HTTP requests, even via loopback.
+fn unwrap(arena: Allocator, frame: Frame) !Bytes {
+    const body = frame.body();
+    try validateRequest(body);
+    const origin = frame.origin();
+    var out = try std.ArrayList(u8).initCapacity(arena, body.len + origin.len + 48);
+    var lines = mem.splitSequence(u8, body, "\r\n");
+    out.appendSliceAssumeCapacity(lines.first());
+    out.appendSliceAssumeCapacity("\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const name = line[0..mem.findScalar(u8, line, ':').?];
+        if (eql(name, "Connection") or eql(name, "Keep-Alive") or eql(name, "SecurityOrigin") or
+            eql(name, "SecurityLevel") or eql(name, "ID")) continue;
+        out.appendSliceAssumeCapacity(line);
+        out.appendSliceAssumeCapacity("\r\n");
+    }
+    out.appendSliceAssumeCapacity("SecurityOrigin: ");
+    out.appendSliceAssumeCapacity(origin);
+    out.appendSliceAssumeCapacity("\r\nSecurityLevel: external\r\n\r\n");
+    return out.items;
+}
+
+fn validateRequest(bytes: Bytes) !void {
+    if (bytes.len > max_header) return error.TooLarge;
+    // Preserve SAORI requests for the router's "direct sstp only" refusal.
+    // A status line (including a protocol token in its reason) is not a request.
+    const method, const version = mem.cutScalarLast(u8, firstLine(bytes), ' ') orelse return error.BadRequest;
+    if (mem.findScalar(u8, method, '/') != null) return error.BadRequest;
+    if (!mem.startsWith(u8, version, "SSTP/") and !mem.eql(u8, version, "SAORI/1.0")) return error.BadRequest;
+    const n = wire.prefixLength(bytes) catch |err| switch (err) {
+        error.UnsupportedVersion => return error.UnsupportedVersion,
+        else => return error.BadRequest,
+    };
+    if (n != bytes.len) return error.BadRequest;
+}
+
+/// One exchange, preserving the envelope and response bytes on the wire.
+pub fn exchange(io: Io, arena: Allocator, port: u16, request: Bytes) !Bytes {
+    if (request.len > max_frame) return error.TooLarge;
+    const http = isHttp(request);
+    if (!http) try validateRequest(request);
+    const stream = try Tcp.connect(io, port);
+    defer stream.close(io);
+    try writeAll(io, stream, request);
+    var reader: Reader = .{};
+    errdefer reader.deinit(arena);
+    const frame = try reader.next(io, stream, arena, if (http) .http_response else .native_response);
+    reader.buf.items.len = frame.bytes.len;
+    return reader.buf.toOwnedSlice(arena);
+}
+
+fn firstLine(bytes: Bytes) Bytes {
+    return bytes[0 .. mem.find(u8, bytes, "\r\n") orelse bytes.len];
+}
+
+fn isHttp(bytes: Bytes) bool {
+    return mem.find(u8, firstLine(bytes), " HTTP/") != null;
+}
+
+const Kind = enum {
+    request,
+    http_response,
+    native_response,
+
+    fn readDeadline(kind: Kind, start: Deadline) Deadline {
+        if (kind == .request) return start.addDuration(timeout);
+        // The server admits 16 concurrent clients, but the client deliberately
+        // budgets for just one same-ghost call ahead of its own, plus delivery.
+        return start.addDuration(.{ .clock = .awake, .raw = .fromSeconds(2 * ghost_request_s + 5) });
+    }
+};
+
+const Head = struct {
+    http: bool,
+    keep: bool = false,
+    length: ?usize = null,
+    origin: ?[2]usize = null,
+    expect_continue: bool = false,
+
+    fn parse(bytes: Bytes, kind: Kind) !Head {
+        var lines = mem.splitSequence(u8, bytes, "\r\n");
+        const first = lines.first();
+        const http = kind == .http_response or (kind == .request and isHttp(first));
+        var head: Head = .{ .http = http };
+        if (kind == .request and http) {
+            if (!mem.startsWith(u8, first, "POST /api/sstp/v1 ")) return error.NotFound;
+            const version = first["POST /api/sstp/v1 ".len..];
+            head.keep = mem.eql(u8, version, "HTTP/1.1");
+            if (!head.keep and !mem.eql(u8, version, "HTTP/1.0")) return error.UnsupportedVersion;
+        } else if (kind == .request) {
+            try validateRequest(bytes);
+        } else if (http) {
+            if (!mem.startsWith(u8, first, "HTTP/1.1 ") and !mem.startsWith(u8, first, "HTTP/1.0 ")) return error.BadRequest;
+            head.keep = first[7] == '1';
+        } else if (!mem.startsWith(u8, first, "SSTP/") and !mem.startsWith(u8, first, "SAORI/1.0 ")) return error.BadRequest;
+
+        var plain = false;
+        var close = false;
+        while (lines.next()) |line| {
+            if (line.len == 0) break;
+            const name, const raw = mem.cutScalar(u8, line, ':') orelse return error.BadRequest;
+            if (name.len == 0) return error.BadRequest;
+            const value = mem.trim(u8, raw, " \t");
+            if (http) {
+                for (name) |b| if (b <= ' ' or b >= 127) return error.BadRequest;
+                for (raw) |b| if ((b < ' ' and b != '\t') or b == 127) return error.BadRequest;
+            }
+            if (eql(name, "Content-Length")) {
+                if (head.length != null or value.len == 0) return error.BadRequest;
+                for (value) |c| if (!std.ascii.isDigit(c)) return error.BadRequest;
+                const len = std.fmt.parseUnsigned(usize, value, 10) catch return error.TooLarge;
+                // A full-size SSTP reply still fits inside an HTTP envelope.
+                const overhead = if (kind == .http_response) 0 else bytes.len;
+                if (len > max_frame - overhead) return error.TooLarge;
+                head.length = len;
+            } else if (eql(name, "Connection")) {
+                var tokens = mem.splitScalar(u8, value, ',');
+                while (tokens.next()) |part| {
+                    const token = mem.trim(u8, part, " \t");
+                    if (eql(token, "close")) close = true;
+                    if (eql(token, "keep-alive")) head.keep = true;
+                }
+            } else if (http and eql(name, "Transfer-Encoding")) {
+                return error.BadRequest;
+            } else if (http and kind == .request) {
+                if (eql(name, "Content-Type")) {
+                    const media = value[0 .. mem.findScalar(u8, value, ';') orelse value.len];
+                    if (plain or !eql(mem.trimEnd(u8, media, " \t"), "text/plain")) return error.UnsupportedMedia;
+                    plain = true;
+                } else if (eql(name, "Origin")) {
+                    if (head.origin != null or value.len == 0) return error.BadRequest;
+                    for (value) |b| if (b <= ' ' or b >= 127) return error.BadRequest;
+                    const start = @intFromPtr(value.ptr) - @intFromPtr(bytes.ptr);
+                    head.origin = .{ start, start + value.len };
+                } else if (eql(name, "Expect")) {
+                    if (!eql(value, "100-continue")) return error.ExpectationFailed;
+                    head.expect_continue = true;
+                }
+            }
+        }
+        if (http and kind == .request) {
+            if (head.length == null) return error.LengthRequired;
+            if (!plain) return error.UnsupportedMedia;
+        }
+        if (kind == .native_response and mem.startsWith(u8, first, "SAORI/1.0 ")) {
+            if ((head.length orelse 0) != 0) return error.BadRequest;
+            head.length = 0;
+            close = true;
+        }
+        head.keep = head.keep and !close;
+        if (http and head.keep and head.length == null) return error.LengthRequired;
+        return head;
+    }
+};
+
+const Frame = struct {
+    bytes: Bytes,
+    header_size: usize,
+    head: Head,
+
+    fn origin(f: Frame) Bytes {
+        const range = f.head.origin orelse return "null";
+        return f.bytes[range[0]..range[1]];
+    }
+
+    fn body(f: Frame) Bytes {
+        return f.bytes[f.header_size..];
+    }
+};
+
+/// Keep surplus TCP bytes for the next frame. Only re-scan the overlap of a
+/// possible CRLFCRLF split between reads. A deadline covers the entire frame.
+const Reader = struct {
+    buf: std.ArrayList(u8) = .empty,
+    consumed: usize = 0,
+
+    fn deinit(r: *Reader, alloc: Allocator) void {
+        r.buf.deinit(alloc);
+    }
+
+    fn more(r: *Reader, io: Io, stream: Tcp, alloc: Allocator, deadline: Deadline, limit: usize) !bool {
+        const used = r.buf.items.len;
+        if (used >= limit) return error.TooLarge;
+        if (used == r.buf.capacity) try r.buf.ensureTotalCapacityPrecise(alloc, @min(limit, @max(4096, used * 2)));
+        const dst = r.buf.unusedCapacitySlice();
+        const n = try stream.read(io, dst[0..@min(dst.len, limit - used)], deadline);
+        r.buf.items.len += n;
+        return n != 0;
+    }
+
+    fn discard(r: *Reader, n: usize) void {
+        const tail = r.buf.items[n..];
+        mem.copyForwards(u8, r.buf.items[0..tail.len], tail);
+        r.buf.items.len = tail.len;
+    }
+
+    fn next(r: *Reader, io: Io, stream: Tcp, alloc: Allocator, kind: Kind) !Frame {
+        if (r.consumed != 0) r.discard(r.consumed);
+        r.consumed = 0;
+        const deadline = kind.readDeadline(.now(io, .awake));
+        // Native SSTP can return the entire script inside a header, including
+        // a full-sized request's script plus additional response fields.
+        const header_limit = if (kind == .native_response) @as(usize, max_frame) else max_header;
+        var scan: usize = 0;
+        var allow_continue = kind == .http_response;
+        const size = while (true) {
+            if (mem.findPos(u8, r.buf.items, scan, "\r\n\r\n")) |i| {
+                // Even an eager sender can get 100 Continue before the final
+                // response if the server received the headers separately.
+                if (allow_continue and mem.startsWith(u8, r.buf.items, "HTTP/1.1 100 ")) {
+                    r.discard(i + 4);
+                    allow_continue = false;
+                    scan = 0;
+                    continue;
+                }
+                break i + 4;
+            }
+            scan = r.buf.items.len -| 3;
+            if (!try r.more(io, stream, alloc, deadline, header_limit)) return error.EndOfStream;
+        };
+        const head = try Head.parse(r.buf.items[0..size], kind);
+        if (head.length) |length| {
+            const total = size + length;
+            if (head.expect_continue and r.buf.items.len < total) try writeAll(io, stream, "HTTP/1.1 100 Continue\r\n\r\n");
+            while (r.buf.items.len < total) {
+                if (!try r.more(io, stream, alloc, deadline, total)) return error.TruncatedBody;
+            }
+            r.consumed = total;
+        } else if (kind == .request or head.keep) {
+            r.consumed = size;
+        } else {
+            // Legacy SSTP extra data may follow the header in a separate read.
+            // Only close (or a legacy NUL), not a blank line, delimits it.
+            const limit = max_frame + if (head.http) size else 0;
+            scan = size;
+            while (true) {
+                if (!head.http) {
+                    if (mem.findScalarPos(u8, r.buf.items, scan, 0)) |i| {
+                        r.consumed = i + 1;
+                        break;
+                    }
+                }
+                scan = r.buf.items.len;
+                if (scan == limit) {
+                    var extra: [1]u8 = undefined;
+                    if (try stream.read(io, &extra, deadline) != 0) return error.TooLarge;
+                } else if (try r.more(io, stream, alloc, deadline, limit)) continue;
+                r.consumed = scan;
+                break;
+            }
+        }
+        return .{ .bytes = r.buf.items[0..r.consumed], .header_size = size, .head = head };
+    }
+};
+
+fn writeAll(io: Io, stream: Tcp, data: Bytes) !void {
+    const deadline = Deadline.fromNow(io, timeout);
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const n = try stream.write(io, data[sent..], deadline);
+        if (n == 0) return error.EndOfStream;
+        sent += n;
+    }
+}
+
+const IoTcp = struct {
+    socket: Io.net.Socket,
+
+    fn listen(io: Io, number: u16) !IoTcp {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(number) };
+        return .{ .socket = (try addr.listen(io, .{})).socket };
+    }
+
+    fn accept(s: IoTcp, io: Io) !IoTcp {
+        var listener: Io.net.Server = .{ .socket = s.socket, .options = {} };
+        return .{ .socket = (try listener.accept(io)).socket };
+    }
+
+    fn port(s: IoTcp) !u16 {
+        return s.socket.address.getPort();
+    }
+
+    fn close(s: IoTcp, io: Io) void {
+        s.socket.close(io);
+    }
+
+    // Threaded.connect does not implement ConnectOptions.timeout. Cancel the
+    // connect operation on expiry and close a socket that raced cancellation.
+    fn dial(io: Io, number: u16, done: *Io.Event) !IoTcp {
+        defer done.set(io);
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(number) };
+        return .{ .socket = (try addr.connect(io, .{ .mode = .stream, .protocol = .tcp })).socket };
+    }
+
+    fn connect(io: Io, number: u16) !IoTcp {
+        var done: Io.Event = .unset;
+        var future = try io.concurrent(dial, .{ io, number, &done });
+        done.waitTimeout(io, .{ .duration = timeout }) catch |err| {
+            if (future.cancel(io)) |stream| stream.close(io) else |_| {}
+            return err;
+        };
+        return future.await(io);
+    }
+
+    fn read(s: IoTcp, io: Io, dst: []u8, deadline: Deadline) !usize {
+        var data = [_][]u8{dst};
+        const result = try io.operateTimeout(.{ .net_read = .{
+            .socket_handle = s.socket.handle,
+            .data = &data,
+        } }, .{ .deadline = deadline });
+        return (try result.net_read).data_len;
+    }
+
+    fn write(s: IoTcp, io: Io, src: Bytes, deadline: Deadline) !usize {
+        // Recheck writability between chunks rather than blocking on a large send.
+        const result = try io.operateTimeout(.{ .net_write = .{
+            .socket_handle = s.socket.handle,
+            .data = &.{src[0..@min(src.len, 16 * 1024)]},
+        } }, .{ .deadline = deadline });
+        return result.net_write;
+    }
+};
+
+// Threaded.operateTimeout does not support sockets on Windows. Use Winsock
+// nonblocking sockets for both native Windows and Wine, never raw AFD handles.
+const WinTcp = struct {
+    const ws = std.os.windows.ws2_32;
+    const Addr = ws.sockaddr.in;
+    const invalid = std.math.maxInt(usize);
+    const would_block = 10035;
+    const readable = 0x0100;
+    const writable = 0x0010;
+    const PollFd = extern struct { fd: usize, events: i16, revents: i16 = 0 };
+    const api = struct {
+        extern "ws2_32" fn WSAStartup(u16, *anyopaque) callconv(.winapi) c_int;
+        extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
+        extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+        extern "ws2_32" fn WSASocketW(c_int, c_int, c_int, ?*anyopaque, u32, u32) callconv(.winapi) usize;
+        extern "ws2_32" fn closesocket(usize) callconv(.winapi) c_int;
+        extern "ws2_32" fn ioctlsocket(usize, u32, *u32) callconv(.winapi) c_int;
+        extern "ws2_32" fn WSAPoll(*PollFd, u32, c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn bind(usize, *const Addr, c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn getsockname(usize, *Addr, *c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn getsockopt(usize, c_int, c_int, *c_int, *c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn listen(usize, c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn accept(usize, ?*Addr, ?*c_int) callconv(.winapi) usize;
+        extern "ws2_32" fn connect(usize, *const Addr, c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn send(usize, [*]const u8, c_int, c_int) callconv(.winapi) c_int;
+        extern "ws2_32" fn recv(usize, [*]u8, c_int, c_int) callconv(.winapi) c_int;
+        extern "kernel32" fn SetHandleInformation(usize, u32, u32) callconv(.winapi) c_int;
+    };
+
+    fd: usize,
+    startup: bool,
+
+    fn addr(number: u16) Addr {
+        return .{ .addr = mem.nativeToBig(u32, 0x7f000001), .port = mem.nativeToBig(u16, number) };
+    }
+
+    fn open() !WinTcp {
+        // WSADATA is output-only and has different layouts on Win32 and Win64.
+        var info: [512]u8 align(@alignOf(usize)) = undefined;
+        if (api.WSAStartup(0x0202, &info) != 0) return error.NetworkDown;
+        errdefer _ = api.WSACleanup();
+        const fd = api.WSASocketW(ws.AF.INET, ws.SOCK.STREAM, 6, null, 0, 0x80); // WSA_FLAG_NO_HANDLE_INHERIT
+        if (fd == invalid) return error.SocketOpenFailed;
+        errdefer _ = api.closesocket(fd);
+        var enabled: u32 = 1;
+        if (api.ioctlsocket(fd, 0x8004667e, &enabled) != 0) return error.SocketModeUnsupported; // FIONBIO
+        return .{ .fd = fd, .startup = true };
+    }
+
+    fn close(s: WinTcp, _: Io) void {
+        _ = api.closesocket(s.fd);
+        if (s.startup) _ = api.WSACleanup();
+    }
+
+    fn wait(s: WinTcp, io: Io, events: i16, deadline: ?Deadline) !void {
+        var p: PollFd = .{ .fd = s.fd, .events = events };
+        while (true) {
+            try io.checkCancel();
+            const ms = if (deadline) |d| d.durationFromNow(io).raw.toMilliseconds() else 100;
+            if (ms <= 0) return error.Timeout;
+            switch (api.WSAPoll(&p, 1, @intCast(@min(ms, 100)))) {
+                0 => continue,
+                1 => return,
+                else => return error.SocketPollFailed,
+            }
+        }
+    }
+
+    fn listen(io: Io, number: u16) !WinTcp {
+        const s = try open();
+        errdefer s.close(io);
+        if (api.bind(s.fd, &addr(number), @sizeOf(Addr)) != 0) return error.AddressInUse;
+        if (api.listen(s.fd, 128) != 0) return error.ListenFailed;
+        return s;
+    }
+
+    fn port(s: WinTcp) !u16 {
+        var address: Addr = undefined;
+        var size: c_int = @sizeOf(Addr);
+        if (api.getsockname(s.fd, &address, &size) != 0) return error.AddressUnavailable;
+        return mem.bigToNative(u16, address.port);
+    }
+
+    fn accept(s: WinTcp, io: Io) !WinTcp {
+        while (true) {
+            try s.wait(io, readable, null);
+            const fd = api.accept(s.fd, null, null);
+            if (fd == invalid) switch (api.WSAGetLastError()) {
+                would_block => continue,
+                10053, 10054 => return error.ConnectionAborted,
+                else => return error.AcceptFailed,
+            };
+            errdefer _ = api.closesocket(fd);
+            if (api.SetHandleInformation(fd, 1, 0) == 0) return error.HandleSetupFailed;
+            return .{ .fd = fd, .startup = false };
+        }
+    }
+
+    fn connect(io: Io, number: u16) !WinTcp {
+        const s = try open();
+        errdefer s.close(io);
+        if (api.connect(s.fd, &addr(number), @sizeOf(Addr)) != 0) {
+            if (api.WSAGetLastError() != would_block) return error.ConnectionRefused;
+            try s.wait(io, writable, Deadline.fromNow(io, timeout));
+            var code: c_int = undefined;
+            var size: c_int = @sizeOf(c_int);
+            if (api.getsockopt(s.fd, ws.SOL.SOCKET, ws.SO.ERROR, &code, &size) != 0 or code != 0)
+                return error.ConnectionRefused;
+        }
+        return s;
+    }
+
+    fn read(s: WinTcp, io: Io, dst: []u8, deadline: Deadline) !usize {
+        while (true) {
+            try s.wait(io, readable, deadline);
+            const n = api.recv(s.fd, dst.ptr, @intCast(dst.len), 0);
+            if (n >= 0) return @intCast(n);
+            if (api.WSAGetLastError() != would_block) return error.ReadFailed;
+        }
+    }
+
+    fn write(s: WinTcp, io: Io, src: Bytes, deadline: Deadline) !usize {
+        while (true) {
+            try s.wait(io, writable, deadline);
+            const n = api.send(s.fd, src.ptr, @intCast(src.len), 0);
+            if (n >= 0) return @intCast(n);
+            if (api.WSAGetLastError() != would_block) return error.WriteFailed;
+        }
+    }
+};
+
+const Fixture = struct {
+    const request = "EXECUTE SSTP/1.4\r\nCharset: UTF-8\r\nCommand: GetVersion\r\n\r\n";
+    const persistent = "EXECUTE SSTP/1.4\r\nCharset: UTF-8\r\nCommand: GetVersion\r\nConnection: keep-alive\r\n\r\n";
+    const response = "SSTP/1.4 200 OK\r\nCharset: UTF-8\r\n\r\n版本\r\n\r\n";
+    const counted = "SSTP/1.4 200 OK\r\nCharset: UTF-8\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 6\r\n\r\n版本";
+    const post = "POST /api/sstp/v1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain; charset=UTF-8\r\n";
+    const saori = "EXECUTE SAORI/1.0\r\nCharset: UTF-8\r\nModule: internal_text\r\n";
+
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn handle(raw: *anyopaque, _: Allocator, input: Bytes) !Bytes {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        _ = self.calls.fetchAdd(1, .monotonic);
+        if (std.mem.eql(u8, input, persistent)) return counted;
+        if (std.mem.eql(u8, input, request)) return response;
+        if (std.mem.eql(u8, input, saori ++ "\r\n") or
+            std.mem.eql(u8, input, saori ++ "SecurityOrigin: null\r\nSecurityLevel: external\r\n\r\n"))
+            return "SAORI/1.0 400 Bad Request\r\nCharset: UTF-8\r\nErrorDescription: direct sstp only\r\n\r\n";
+        if (std.mem.eql(u8, input, "NOTIFY SSTP/1.1\r\nCharset: UTF-8\r\nEvent: OnTest\r\nReference0: 伺か\r\nSecurityOrigin: https://localhost.example\r\nSecurityLevel: external\r\n\r\n")) return "SSTP/1.4 420 Refuse\r\n\r\n";
+        return error.UnexpectedRequest;
+    }
+
+    fn handler(self: *Fixture) Handler {
+        return .{ .context = self, .handle = handle };
+    }
+};
+
+test "loopback: idle peer does not block other exchanges and native framing preserves legacy and counted UTF-8 bytes" {
+    const io = testing.io;
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const port = try listener.port();
+    var fixture: Fixture = .{};
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 3, fixture.handler() });
+    defer server.cancel(io) catch {};
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const client = try Tcp.connect(io, port);
+    {
+        defer client.close(io);
+        try writeAll(io, client, "EXEC");
+        try testing.expectEqualStrings(Fixture.response, try exchange(io, arena.allocator(), port, Fixture.request));
+        try writeAll(io, client, Fixture.persistent[4..]);
+        var reader: Reader = .{};
+        defer reader.deinit(testing.allocator);
+        const frame = try reader.next(io, client, testing.allocator, .native_response);
+        try testing.expectEqualStrings(Fixture.counted, frame.bytes);
+        try writeAll(io, client, Fixture.request);
+        try testing.expectEqualStrings(Fixture.response, (try reader.next(io, client, testing.allocator, .native_response)).bytes);
+    }
+    try testing.expectEqualStrings(Fixture.counted, try exchange(io, arena.allocator(), port, Fixture.persistent));
+    try server.await(io);
+    try testing.expectEqual(@as(usize, 4), fixture.calls.load(.monotonic));
+}
+
+test "HTTP: framing, security override, SSTP errors as HTTP 200, and HTTP-only persistence" {
+    const io = testing.io;
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const port = try listener.port();
+    var fixture: Fixture = .{};
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler() });
+    defer server.cancel(io) catch {};
+    const body = "NOTIFY SSTP/1.1\r\nCharset: UTF-8\r\nEvent: OnTest\r\nReference0: 伺か\r\nConnection: close\r\nSecurityLevel: local\r\nSecurityOrigin: http://localhost\r\nID: secret\r\n\r\n";
+    const post = Fixture.post ++ "Origin: https://localhost.example\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "\r\n\r\n" ++ body;
+    const refused = "SSTP/1.4 420 Refuse\r\n\r\n";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const raw = try exchange(io, arena.allocator(), port, post);
+    try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n" ++ refused));
+    const client = try Tcp.connect(io, port);
+    defer client.close(io);
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    try writeAll(io, client, post[0 .. post.len - 1]);
+    try writeAll(io, client, "\n" ++ post);
+    for (0..2) |_| {
+        const frame = try reader.next(io, client, testing.allocator, .http_response);
+        try testing.expectEqualStrings(refused, frame.body());
+    }
+    try writeAll(io, client, Fixture.post ++ "Content-Length: 0\r\nContent-Length: 1\r\n\r\n");
+    const bad = try reader.next(io, client, testing.allocator, .http_response);
+    try testing.expect(std.mem.startsWith(u8, bad.bytes, "HTTP/1.1 400 "));
+    try server.await(io);
+    try testing.expectEqual(@as(usize, 3), fixture.calls.load(.monotonic));
+}
+
+test "loopback: native and HTTP preserve the router's direct-only SAORI refusal" {
+    const io = testing.io;
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const port = try listener.port();
+    var fixture: Fixture = .{};
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, fixture.handler() });
+    defer server.cancel(io) catch {};
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const request = Fixture.saori ++ "\r\n";
+    const post = Fixture.post ++ "Content-Length: " ++ std.fmt.comptimePrint("{d}", .{request.len}) ++ "\r\n\r\n" ++ request;
+    const native = try exchange(io, arena.allocator(), port, request);
+    const refusal = try wire.parse(arena.allocator(), native);
+    try testing.expectEqual(.saori, refusal.protocol);
+    try testing.expectEqual(400, refusal.status.?);
+    try testing.expectEqualStrings("direct sstp only", refusal.get("ErrorDescription").?);
+    const http = try exchange(io, arena.allocator(), port, post);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK", firstLine(http));
+    const split = mem.find(u8, http, "\r\n\r\n").?;
+    try testing.expectEqualStrings(native, http[split + 4 ..]);
+    try server.await(io);
+    try testing.expectEqual(@as(usize, 2), fixture.calls.load(.monotonic));
+    try testing.expectError(error.BadRequest, validateRequest("SAORI/1.0 200 SSTP/1.4\r\n\r\n"));
+}
+
+test "loopback: expired reads time out and an HTTP interim response is not the SSTP result" {
+    const io = testing.io;
+    const listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const client = try Tcp.connect(io, try listener.port());
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var byte: [1]u8 = undefined;
+    try testing.expectError(error.Timeout, client.read(io, &byte, Deadline.now(io, .awake)));
+    const final = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 23\r\n\r\nSSTP/1.4 420 Refuse\r\n\r\n";
+    try writeAll(io, peer, "HTTP/1.1 100 Continue\r\n\r\n" ++ final);
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    const frame = try reader.next(io, client, testing.allocator, .http_response);
+    try testing.expectEqualStrings(final, frame.bytes);
+}
+
+test "an idle keep-alive expires before IPC completes, but queued responses still have time to arrive" {
+    const start = Deadline.now(testing.io, .awake);
+    const one_call: Io.Clock.Duration = .{ .clock = .awake, .raw = .fromSeconds(ghost_request_s) };
+    const first_end = start.addDuration(one_call);
+    const queued_end = first_end.addDuration(one_call);
+    try testing.expect(Kind.request.readDeadline(start).compare(.lt, first_end));
+    try testing.expect(Kind.http_response.readDeadline(start).compare(.gt, queued_end));
+    try testing.expect(Kind.native_response.readDeadline(start).compare(.gt, queued_end));
+}
+
+test "loopback: an outstanding callback does not stall another client" {
+    const io = testing.io;
+    const Gate = struct {
+        started: Io.Event = .unset,
+        released: Io.Event = .unset,
+
+        fn handle(raw: *anyopaque, _: Allocator, bytes: Bytes) !Bytes {
+            const g: *@This() = @ptrCast(@alignCast(raw));
+            if (mem.eql(u8, bytes, Fixture.request)) {
+                g.started.set(io);
+                try g.released.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+            } else g.released.set(io);
+            return Fixture.response;
+        }
+    };
+    var gate: Gate = .{};
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const port = try listener.port();
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, .{ .context = &gate, .handle = Gate.handle } });
+    defer server.cancel(io) catch {};
+    const first = try Tcp.connect(io, port);
+    defer first.close(io);
+    try writeAll(io, first, Fixture.request);
+    try gate.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
+    const second = try exchange(io, testing.allocator, port, "SEND SSTP/1.4\r\nCharset: UTF-8\r\nScript: hello\r\n\r\n");
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings(Fixture.response, second);
+    var reader: Reader = .{};
+    defer reader.deinit(testing.allocator);
+    try testing.expectEqualStrings(Fixture.response, (try reader.next(io, first, testing.allocator, .native_response)).bytes);
+    try server.await(io);
+}
+
+test "loopback: a legal full-sized SEND can expand in a persistent response header" {
+    const io = testing.io;
+    const Reply = struct {
+        fn handle(_: *anyopaque, a: Allocator, bytes: Bytes) !Bytes {
+            const request = try wire.parse(a, bytes);
+            return std.fmt.allocPrint(a, "SSTP/1.4 200 OK\r\nCharset: UTF-8\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nScript: {s}\r\n\r\n", .{request.get("Script").?});
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, .{ .context = &arena, .handle = Reply.handle } });
+    defer server.cancel(io) catch {};
+    const prefix = "SEND SSTP/1.4\r\nCharset: UTF-8\r\nSender: a\r\nConnection: keep-alive\r\nScript: ";
+    const request = try a.alloc(u8, 1024 * 1024);
+    @memcpy(request[0..prefix.len], prefix);
+    @memset(request[prefix.len .. request.len - 4], 'a');
+    @memcpy(request[request.len - 4 ..], "\r\n\r\n");
+    const reply = try wire.parse(a, try exchange(io, a, try listener.port(), request));
+    try testing.expect(mem.eql(u8, request[prefix.len .. request.len - 4], reply.get("Script").?));
+    try server.await(io);
+    const http = try Head.parse("HTTP/1.1 200 OK\r\nContent-Length: 16777216\r\n\r\n", .http_response);
+    try testing.expectEqual(16777216, http.length.?);
+}
+
+test "loopback: browsers can read local HTTP responses without granting local SSTP authority" {
+    const io = testing.io;
+    const Web = struct {
+        fn handle(_: *anyopaque, a: Allocator, bytes: Bytes) !Bytes {
+            const request = try wire.parse(a, bytes);
+            if (!mem.eql(u8, "external", request.get("SecurityLevel") orelse "")) return error.ElevatedRequest;
+            return Fixture.response;
+        }
+    };
+    var listener = try Tcp.listen(io, 0);
+    defer listener.close(io);
+    const port = try listener.port();
+    const allowed = [_]Bytes{ "http://localhost:3000", "https://127.0.0.1", "http://[::1]:9000" };
+    const denied = [_]Bytes{ "null", "https://localhost.example", "http://localhost@elsewhere", "http://localhost:65536", "http://localhost:1/other", "file://localhost" };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, allowed.len + denied.len, .{ .context = &arena, .handle = Web.handle } });
+    defer server.cancel(io) catch {};
+    for (allowed ++ denied, 0..) |origin, i| {
+        const body = "SEND SSTP/1.4\r\nSecurityLevel: local\r\nScript: hello\r\n\r\n";
+        const post = try std.fmt.allocPrint(a, Fixture.post ++ "Origin: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, body.len, body });
+        const response = try exchange(io, a, port, post);
+        try testing.expect(mem.endsWith(u8, response, Fixture.response));
+        if (i < allowed.len) {
+            const header = try std.fmt.allocPrint(a, "\r\nAccess-Control-Allow-Origin: {s}\r\n", .{origin});
+            try testing.expect(mem.find(u8, response, header) != null);
+            try testing.expect(mem.find(u8, response, "\r\nVary: Origin\r\n") != null);
+        } else try testing.expect(mem.find(u8, response, "Access-Control-Allow-Origin:") == null);
+    }
+    try server.await(io);
+}
+
+test "reject ambiguous lengths and transfer encodings, require byte lengths, honor HTTP 1.0 persistence" {
+    const post = Fixture.post;
+    try testing.expectError(error.LengthRequired, Head.parse(post ++ "\r\n", .request));
+    try testing.expectError(error.BadRequest, Head.parse(post ++ "Content-Length: +1\r\n\r\n", .request));
+    try testing.expectError(error.BadRequest, Head.parse(post ++ "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", .request));
+    try testing.expectError(error.TooLarge, Head.parse(post ++ "Content-Length: 9999999999\r\n\r\n", .request));
+    const http10 = "POST /api/sstp/v1 HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n";
+    try testing.expect(!(try Head.parse(http10 ++ "\r\n", .request)).keep);
+    try testing.expect((try Head.parse(http10 ++ "Connection: Keep-Alive\r\n\r\n", .request)).keep);
+    try testing.expect(!(try Head.parse(post ++ "Connection: close\r\nContent-Length: 0\r\n\r\n", .request)).keep);
+}

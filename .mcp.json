@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ukadoc": {
+      "type": "http",
+      "url": "https://ssp.shillest.net/ukadoc/mcp"
+    }
+  }
+}

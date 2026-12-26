@@ -1,0 +1,132 @@
+//! Declared Balloon state only. All text is literal UTF-8, never SakuraScript.
+const std = @import("std");
+pub const Bytes = []const u8;
+
+pub const Fields = struct {
+    base: std.StringHashMapUnmanaged(Bytes) = .empty,
+    local: std.StringHashMapUnmanaged(Bytes) = .empty,
+
+    pub fn get(self: *const Fields, key: Bytes) ?Bytes {
+        return self.local.get(key) orelse self.base.get(key);
+    }
+};
+
+pub const Point = struct { x: i32, y: i32 };
+pub const Rect = struct {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+
+    pub fn width(self: Rect) i32 {
+        return @max(0, self.right - self.left);
+    }
+
+    pub fn height(self: Rect) i32 {
+        return @max(0, self.bottom - self.top);
+    }
+};
+
+pub const Position = enum { side, top, bottom };
+pub const Geometry = struct {
+    valid: Rect,
+    origin: Point,
+    wrap: i32,
+    vertical: bool,
+    arrow: [2]Point,
+    wait: Point,
+    online: Point,
+    sstp: Point,
+    sender: Point,
+    sender_end: i32,
+    number: Point,
+    box: Rect,
+    offset: Point,
+    position: Position,
+};
+
+pub const Color = struct { r: u8 = 0, g: u8 = 0, b: u8 = 0 };
+pub const Font = struct {
+    name: Bytes = "ＭＳ ゴシック",
+    height: u16 = 12,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    outline: bool = false,
+    color: Color = .{},
+    shadow: ?Color = null,
+    shadow_style: enum { offset, outline } = .offset,
+};
+
+pub const Decoration = struct {
+    font: Font = .{},
+    pen: Color = .{},
+    brush: Color = .{},
+    square: bool = false,
+    underline: bool = false,
+    blend: Bytes = "none",
+};
+
+pub const Styles = struct {
+    body: Font = .{},
+    disabled: Font = .{},
+    sender: Font = .{},
+    number: Font = .{},
+    box: Font = .{},
+    box_background: Color = .{ .r = 255, .g = 255, .b = 255 },
+    placeholder: Color = .{},
+    choice: Decoration = .{},
+    selected: Decoration = .{},
+    anchor: Decoration = .{},
+    hovered: Decoration = .{},
+    visited: Decoration = .{},
+};
+
+/// Coverage bytes in top-to-bottom row order. The pen is the logical top-left.
+pub const Mask = struct {
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    stride: usize,
+    x: i32 = 0,
+    y: i32 = 0,
+};
+
+pub const Part = enum { arrow_up, arrow_down, marker, online, sstp, wait, ok_up, ok_down, cancel_up, cancel_down, mode_up, mode_down };
+pub const Label = struct {
+    text: Bytes,
+    kind: enum { choice, anchor, visited } = .choice,
+};
+pub const Options = struct {
+    scope: u32 = 0,
+    input: bool = false,
+    text: Bytes = "",
+    labels: []const Label = &.{},
+    selected: ?u32 = null,
+    disabled: bool = false,
+    placeholder: bool = false,
+    marker: bool = false,
+    wait: bool = false,
+    online: ?u32 = null,
+    sender: ?Bytes = null,
+    number: ?Bytes = null,
+    scroll: u32 = 0,
+    up: bool = false,
+    down: bool = false,
+    font: ?Bytes = null,
+    font_height: ?u16 = null,
+    pressed: ?enum { ok, cancel, mode } = null,
+};
+
+pub const Run = struct {
+    text: Bytes,
+    bounds: Rect,
+    label: ?u32 = null,
+};
+pub const Page = struct {
+    runs: []const Run = &.{},
+    lines: u32 = 0,
+    first: u32 = 0,
+    visible: u32 = 0,
+};

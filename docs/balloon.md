@@ -1,0 +1,112 @@
+# YASSP v0.1.0 气球（Balloon）渲染指南
+
+`yassp balloon` 从解包后的气球目录读取底图、配置和配件，排入你给的文字，生成一张透明背景的 PNG，或在桌面上预览。可以只画气球，也可以把它和一位角色的立绘放在同一张图里。**画面是静态的，不用启动 Ghost。**
+
+## 先画一张
+
+以下命令在仓库根目录、同一个 Linux 终端中执行。构建需要 Zig 0.17.1，下载示例需要 Python 3.9+。已有程序和素材时，直接把 `Y` 和 `B` 换成自己的路径即可。
+
+```sh
+zig build
+Y=./zig-out/bin/yassp
+python3 tests/fetch_examples.py watersurface
+B=zig-out/examples/watersurface
+"$Y" balloon "$B" 0 --text '你好，今天去哪里？' -o hello.png
+```
+
+- **Linux**：文字渲染在运行时加载 PangoCairo（`libpangocairo-1.0.so.0`），使用系统字体。写 PNG 和比图不需要图形桌面；`--preview` 另需 SDL 3 运行库和 Wayland 或 X11 环境。
+- **Windows**：文字使用 GDI 和系统字体，预览使用原生窗口。PowerShell 可直接运行 `.\zig-out\bin\yassp.exe balloon zig-out\examples\watersurface 0 --text '你好' -o hello.png`。
+- 如果汉字或假名显示成方框，先安装覆盖相应字符的字体，再用 `--font` 指定字体族名，例如已安装的 `Noto Sans CJK SC`。`--font-height` 指定像素高度，不是磅数。
+
+可下载的四套气球均由 ponapalt（SSP BUGTRAQ）以 CC0-1.0 发布。用表中名称替换下载命令的 `watersurface`，目录也改为 `zig-out/examples/名称`。脚本按[素材清单](../tests/balloons.json)中的固定提交和 SHA-256 获取并校验文件；各包附有 `LICENSE` 和 `readme.txt`。
+
+| 名称 | 气球包 | 适合查看 |
+| --- | --- | --- |
+| `watersurface` | /balloon/for/watersurface/v2 | 第三位角色专用底图、等待标记、在线状态帧 |
+| `tooth` | Balloon for Tooth and Nail | 搭档底图的逐图配色 |
+| `staysee` | Balloon for Staysee Syncfield | 主角与搭档使用不同底图，搭档缺图时回退 |
+| `rain` | Sleety Rain | 两对主角底图与五种输入框 |
+
+## 选对目录、角色和编号
+
+```text
+yassp balloon DIR ID [选项] -o FILE
+yassp balloon DIR ID [选项] --compare FILE [-o FILE]
+yassp balloon DIR ID [选项] --preview
+```
+
+`DIR` 是直接放着 `descript.txt` 和 `balloons0.png` 等资源的目录，不是 NAR、Ghost 根目录或 `shell/master`。普通气球的 **`ID` 是 PNG 文件名末尾的实际编号**，不是一对底图的序号，也不是角色的 surface 编号。通常 `0` 在角色左侧，`1` 在右侧，`2`、`3` 是另一对。偶数、奇数分别选图，不会把一张图自动翻转成另一张。具体尺寸和可用编号由素材决定。
+
+`--scope N` 选说话的角色。以 `ID=1` 为例，按下表从左到右取第一张存在的底图，回退时保留编号：
+
+| 角色 | 查找顺序 |
+| --- | --- |
+| `0` 主角（默认） | `balloons1.png` |
+| `1` 搭档 | `balloonk1.png` → `balloons1.png` |
+| `2` 第三位 | `balloonp2def1.png` → `balloonk1.png` → `balloons1.png` |
+
+更大的 `N` 将 `p2def` 换成 `pNdef`。例如下面两条都选第三位角色，第一套有专用底图，第二套会使用搭档的 `balloonk0.png`：
+
+```sh
+"$Y" balloon "$B" 0 --scope 2 --text '轮到我了。' -o third.png
+python3 tests/fetch_examples.py tooth
+"$Y" balloon zig-out/examples/tooth 0 --scope 2 --text '轮到我了。' -o partner.png
+```
+
+**逐图配置跟随实际选中的底图。** 在 PNG 文件主名后加 `s.txt`，如 `balloonk0.png` 对应 `balloonk0s.txt`。上例第二条因此使用搭档的配色。可覆盖的项目按「默认值 → `descript.txt` → 逐图配置」逐项读取；只改 `origin.y` 不会清掉 `origin.x`。不同编号的逐图配置不会互相继承。包信息、`use_self_alpha`、`use_input_alpha` 等全局设置应写在 `descript.txt`。箭头等配件的 `*.filename` 另有查找顺序，优先逐图指定或角色专用名，再找通用资源。
+
+## 排文字、选项和状态图
+
+正文默认为空。`--text TEXT` 和 `--text-file FILE` 二选一，`--text-file -` 从标准输入读。文字参数合计上限为 64 KiB，按 UTF-8 字节计。要分行，传入真正的换行符；`\n`、`\q[...]` 等 SakuraScript 指令只会作为普通字符显示。
+
+```sh
+"$Y" balloon "$B" 2 --text '要去哪里？' \
+  --choice '海边' --choice '山里' --anchor '地图' --visited '上次的路线' \
+  --select 1 --wait -o menu.png
+
+printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十四 十五 十六 |
+  "$Y" balloon "$B" 0 --text-file - --scroll 2 --up --down -o page.png
+
+"$Y" balloon "$B" 0 --text '收到消息。' --sender 'Demo' --number '1' \
+  --online 3 -o message.png
+```
+
+| 参数 | 画面效果 |
+| --- | --- |
+| `--choice TEXT`、`--anchor TEXT`、`--visited TEXT` | 在正文后另起行追加选项、锚点、已访问锚点。三者均可重复，保留命令行顺序。 |
+| `--select N` | 在上述所有条目中从 `0` 开始计数，显示选中或悬停样式。正文不计入，换行不改变编号。示例中 `1` 是「山里」。 |
+| `--font FONT`、`--font-height N`、`--disabled` | 覆盖字体名、字高或显示禁用状态的文字样式。 |
+| `--scroll N` | 从排版后的第 `N` 行开始显示，首行为 `0`；竖排时按列计。超出末页时停在末页。 |
+| `--up`、`--down`、`--wait`、`--marker` | 指定上箭头、下箭头、等待点击图标、正文标记。箭头和滚动位置可分别设置。 |
+| `--online FRAME` | 选择在线状态图的单帧，如 `3` 对应通用资源 `online3.png`，不会自动播放。 |
+| `--sender TEXT`、`--number TEXT` | 绘制 SSTP 发送者信息、编号文字，不会发送网络请求。 |
+
+正文按底图的 `origin`、`validrect` 和 `wordwrappoint` 确定起点、裁剪区域和折行位置。例如 `watersurface` 的 `wordwrappoint.x,-32` 表示在距右边缘 32 像素处折行。竖排按字符自上而下、从右向左排列，不等同于完整的日文竖排字形处理。状态图的有无和位置也由素材决定；例如 `watersurface` 的下箭头和等待图标在同一位置，宜分开查看。
+
+## 输入框与合成立绘
+
+加 `--input` 后，`ID` 改指 `ballooncID.png`，不再表示左右。`0` 至 `5` 依次是 Send、Communicate、Teach、Input、Address Bar、Textarea。只有 `5` 缺图时回退到说话角色的普通 `0` 号底图。输入区用 `communicatebox.*` 布局，横排显示。`--placeholder` 将给出的文字按提示文字样式显示；`--pressed ok`、`--pressed cancel` 或 `--pressed mode` 选择按下的按钮图。这些输入状态须配合 `--input`，按钮外观取决于包内资源。
+
+```sh
+"$Y" balloon "$B" 3 --input --placeholder --text '请输入名字' -o input.png
+python3 tests/fetch_examples.py kitsune
+K=zig-out/examples/kitsune/shell/master
+"$Y" balloon "$B" 0 --shell "$K" --surface 0 --text '你好！' -o scene.png
+"$Y" balloon "$B" 1 --shell "$K" --surface 10 --scope 1 --text '我在这里。' --preview
+```
+
+`--shell DIR` 把一张静态立绘和气球合成到同一画布，既可输出 PNG，也可预览。`--surface ID` 仅与 `--shell` 一起用，默认 `0`；`--scope` 同时选择立绘的默认换装和气球角色，不会帮你改 surface 编号。位置还受 Shell 的对齐方式、立绘偏移和气球的 `windowposition` 影响。预览显示的是这张合成图，不是两个独立的交互窗口。只看立绘、手动换装或选帧见[上手指南](usage.md)。
+
+## 读结果、与 SSP 比图
+
+至少选一种输出：`-o` 写带透明通道的 RGBA PNG；`--compare` 对照已有 PNG，可同时用 `-o` 保存当前结果；`--preview` 单独使用。终端摘要中的 `balloon` 是请求的编号，`asset` 是实际底图名，`lines`、`first`、`visible` 分别是排版总行数、首个可见行的索引和可见行数，`size`、`origin` 是输出画布的尺寸与原点。
+
+```sh
+"$Y" balloon "$B" 0 --text '你好，今天去哪里？' --compare hello.png -o current.png
+```
+
+这里比较的是开头保存的图。换成自己的 SSP 参考 PNG 时，先对齐底图、角色、透明度、文字、状态和裁剪范围；建议先不传文字，只比底图，再逐项加入文字和配件。比图退出码与 `render` 相同：`0` 相同（两边都完全透明的像素忽略 RGB），`2` 不同，`1` 命令出错。字体文件、替代字体、字宽和抗锯齿都会影响像素，甚至改变折行位置；**不保证跨平台或与 SSP 逐像素一致**。
+
+v0.1.0 对照的是资源选取、排版和指定状态下的一帧。`boot`、`request`、`run` 得到的脚本不会自动送来画气球。预览不执行 SakuraScript，不接受输入框编辑，不派发选择、链接或按钮事件，也不按时间推进对话。请把想看的状态直接写在命令行里。
+
+规格参考：UKADOC [气球目录与文件命名](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md)、[气球 descript.txt 各项定义](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/descript-txt/index.md)、[逐图覆盖规则与例外](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/balloonsoption/caption_override.md)。

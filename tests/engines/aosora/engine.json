@@ -1,0 +1,8 @@
+{
+  "url": "https://github.com/kanadelab/aosora-shiori/releases/download/1.0.13/aosora.dll",
+  "sha256": "8960406c3fc43c3accd0c79971cff4e66aa90aba02b1764a1d09d3308adbb30c",
+  "files": {
+    "aosora.dll": "aosora.dll"
+  },
+  "source": "https://github.com/kanadelab/aosora-shiori/tree/8ca1d6c7a2f5532344766f87468d6b5df6f41504"
+}

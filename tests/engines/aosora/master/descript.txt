@@ -1,0 +1,6 @@
+charset,UTF-8
+type,ghost
+name,YASSP Aosora
+sakura.name,Kitsune
+kero.name,Rabbit
+shiori,aosora.dll
