@@ -20,18 +20,18 @@ fn run() !void {
     const preview = FindWindowW(wide("YASSP.Surface"), null);
     if (preview == 0) return error.MissingPreview;
 
-    // SS_NOTIFY makes the STATIC class accept mouse input instead of passing
-    // it through. Keep this popup directly behind the preview, even on click.
+    // WindowFromPoint can skip STATIC text controls. Use a native clickable
+    // witness that does not activate when a press reaches it through a hole.
     const no_activate = 0x08000000;
     const popup = 0x80000000;
-    const notify = 0x100;
-    const underlay = CreateWindowExW(no_activate, wide("STATIC"), null, popup | notify, 0, 0, 0, 0, 0, null, null, null);
+    const underlay = CreateWindowExW(no_activate, wide("BUTTON"), null, popup, 0, 0, 0, 0, 0, null, null, null);
     if (underlay == 0) return error.MissingUnderlay;
     defer _ = DestroyWindow(underlay);
 
-    // Keep the preview above the receiver while Wine maps the X11 windows.
+    // Order synchronously: the preview pumps messages on a different thread.
+    // An asynchronous raise could run after positioning the witness.
     const topmost = std.math.maxInt(usize);
-    const reorder = 0x4013; // SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+    const reorder = 0x0013; // SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
     if (SetWindowPos(preview, topmost, 0, 0, 0, 0, reorder) == 0) return error.PositionFailed;
     defer _ = SetWindowPos(preview, topmost - 1, 0, 0, 0, 0, reorder); // HWND_NOTOPMOST
     try exercise(preview, underlay, 240, 160, 70, 120, 80);
@@ -51,22 +51,32 @@ fn exercise(preview: usize, underlay: usize, width: i32, height: i32, solid: i32
     }
     if (SetWindowPos(underlay, preview, rect.left, rect.top, width, height, 0x0050) == 0) // SWP_NOACTIVATE | SWP_SHOWWINDOW
         return error.PositionFailed;
-    while (GetWindow(underlay, 3) != preview) { // GW_HWNDPREV
-        if (GetTickCount64() >= deadline) return error.StackNotReady;
+    // Hidden or non-overlapping windows can sit between the two HWNDs in
+    // global Z order. Only the actual targets at these two points matter.
+    const body = Point{ .x = rect.left + solid, .y = rect.top + y };
+    const gap = Point{ .x = rect.left + hole, .y = rect.top + y };
+    while (WindowFromPoint(body) != preview or WindowFromPoint(gap) != underlay) {
+        if (GetTickCount64() >= deadline) {
+            std.debug.print("Windows pointer: {d}x{d} body={x} expected={x}, hole={x} expected={x}\n", .{
+                width, height, WindowFromPoint(body), preview, WindowFromPoint(gap), underlay,
+            });
+            return error.StackNotReady;
+        }
         Sleep(10);
     }
     std.debug.print("Windows pointer: {d}x{d}\n", .{ width, height });
-    try click(preview, underlay, rect, solid, y, false);
-    try click(preview, underlay, rect, hole, y, true);
+    try click(preview, underlay, rect, body, gap, false);
+    try click(preview, underlay, rect, body, gap, true);
 }
 
-fn click(preview: usize, underlay: usize, rect: Rect, x: i32, y: i32, through: bool) !void {
-    errdefer std.debug.print("  expected ({d},{d}) -> {s}\n", .{ x, y, if (through) "underlay" else "preview" });
+fn click(preview: usize, underlay: usize, rect: Rect, body: Point, gap: Point, through: bool) !void {
+    const point = if (through) gap else body;
+    errdefer std.debug.print("  expected ({d},{d}) -> {s}\n", .{ point.x, point.y, if (through) "underlay" else "preview" });
     const thread = GetWindowThreadProcessId(preview, null);
     if (thread == 0) return error.PreviewExited;
     var cursor: Point = undefined;
-    if (SetCursorPos(rect.left + x, rect.top + y) == 0 or GetCursorPos(&cursor) == 0 or
-        cursor.x != rect.left + x or cursor.y != rect.top + y) return error.WrongCursorPosition;
+    if (SetCursorPos(point.x, point.y) == 0 or GetCursorPos(&cursor) == 0 or
+        !std.meta.eql(point, cursor)) return error.WrongCursorPosition;
 
     const down = 0x0002;
     const up = 0x0004;
@@ -78,7 +88,7 @@ fn click(preview: usize, underlay: usize, rect: Rect, x: i32, y: i32, through: b
         var current: Rect = undefined;
         if (IsWindowVisible(preview) == 0 or IsWindowVisible(underlay) == 0) return error.HiddenWindow;
         if (GetWindowRect(preview, &current) == 0 or !std.meta.eql(current, rect)) return error.PreviewMoved;
-        if (GetWindow(underlay, 3) != preview) return error.LostWindowStack;
+        if (WindowFromPoint(body) != preview or WindowFromPoint(gap) != underlay) return error.LostWindowStack;
         var msg: Message = undefined;
         if (PeekMessageW(&msg, 0, 0, 0, 1) != 0) { // PM_REMOVE
             _ = DispatchMessageW(&msg);
@@ -142,7 +152,7 @@ extern "user32" fn DestroyWindow(usize) callconv(.winapi) i32;
 extern "user32" fn GetWindowRect(usize, *Rect) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn IsWindowVisible(usize) callconv(.winapi) i32;
-extern "user32" fn GetWindow(usize, u32) callconv(.winapi) usize;
+extern "user32" fn WindowFromPoint(Point) callconv(.winapi) usize;
 extern "user32" fn GetWindowThreadProcessId(usize, ?*u32) callconv(.winapi) u32;
 extern "user32" fn GetGUIThreadInfo(u32, *GuiThreadInfo) callconv(.winapi) i32;
 extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
