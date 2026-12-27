@@ -220,6 +220,115 @@ test "temporary Ghost first boot records the visit but only keeping its instance
     try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
 }
 
+test "temporary Ghost reload and failed switch preserve restart history until Keep or a new call" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    inline for (.{ "a", "b" }) |folder| {
+        try tmp.dir.createDirPath(io, folder ++ "/ghost/master");
+        try tmp.dir.createDirPath(io, folder ++ "/shell/master");
+        try tmp.dir.writeFile(io, .{ .sub_path = folder ++ "/ghost/master/descript.txt", .data = "name,Twin\nshiori.transport,shiori-exe\nshiori.cache,1\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = folder ++ "/ghost/master/shiori.exe", .data = "" });
+    }
+    const original = try tmp.dir.realPathFileAlloc(io, "a", a);
+    const temporary = try tmp.dir.realPathFileAlloc(io, "b", a);
+    const missing = try std.fs.path.join(a, &.{ base, "missing" });
+    const packs = [_]t.Pack{
+        .{ .name = "Twin", .path = original },
+        .{ .name = "Twin", .path = temporary },
+        .{ .name = "Missing", .path = missing },
+    };
+    const Resident = struct {
+        fn start(inst: *Instance, allocator: Allocator, scratch: Allocator, _: Bytes, config: *const relay.Config) !void {
+            var bridge: relay.Bridge = .{
+                .io = inst.io,
+                .gpa = allocator,
+                .jobs = .empty,
+                .config = try relay.decode(relay.Config, scratch, try relay.encode(scratch, config.*)),
+            };
+            defer bridge.deinit();
+            var stage = try @import("stage.zig").Stage.init(&bridge, &inst.g);
+            defer stage.deinit();
+            if (stage.info.reload) try std.testing.expect(stage.info.origin == null);
+            try std.testing.expectEqual(inst.temporary, stage.temporary);
+            inst.username = null;
+            // Only the process boundary is synthetic: acknowledge the bounded
+            // switch and peer notices, draining the input through shutdown.
+            inst.client = try ipc.Client.spawnGhost(inst.io, allocator, &.{
+                "/bin/sh", "-c",
+                \\printf 'YSP1\001\000\000\000\000'
+                \\for i in 1 2 3 4 5 6 7 8; do printf 'YSP1\003\000\000\000\000'; done
+                \\cat >/dev/null
+            });
+        }
+    };
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var app: App = .{
+        .io = io,
+        .gpa = gpa,
+        .exe = "",
+        .base = base,
+        .env = &env,
+        .opts = .{ .headless = true },
+        .guard = undefined,
+        .inbox = undefined,
+        .catalog = .init(gpa),
+        .inventory = .{ .ghosts = &packs },
+        .selected = null,
+        .saved = .{},
+        .settings = .{},
+        .lifetime = a,
+        .manager = try .init(io, gpa, base, ""),
+        .bin = .{ .next = std.math.maxInt(u64) },
+        .start_resident = Resident.start,
+    };
+    defer app.catalog.deinit();
+    defer app.manager.deinit();
+    defer app.purgeCache();
+    defer app.activity.deinit(gpa);
+    defer while (app.count != 0) app.remove(app.count - 1);
+    var net = Network.init(io, gpa, null, true, .off, null);
+    defer net.shutdown();
+
+    try library.remember(io, a, base, original);
+    const call: App.Launch = .{ .caller = @splat('a'), .temporary = true, .origin = .{ .kind = .call, .sakura = "A", .name = "Twin", .path = original } };
+    try app.open(packs[1], call);
+    for ([_]relay.Notice{
+        .{ .kind = .reload },
+        .{ .kind = .switch_ghost, .target = temporary },
+        .{ .kind = .switch_ghost, .target = missing },
+        .{ .kind = .switch_ghost, .target = missing },
+    }, 0..) |request, index| {
+        const before = app.instances[0].id;
+        _ = try app.message(&net, a, 0, request);
+        try std.testing.expect(app.instances[0].closing);
+        _ = try app.message(&net, a, 0, .{ .kind = if (index == 3) .cache_suspended else .stopped });
+        const reopened = app.residentAt(temporary) orelse return error.MissingResident;
+        try std.testing.expectEqual(index == 3, is(&before, &reopened.id));
+        try std.testing.expectEqualStrings(original, (try library.last(io, a, base)).?);
+        try std.testing.expect(reopened.temporary);
+    }
+    _ = try app.message(&net, a, 0, .{ .kind = .kept_temporary });
+    try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
+    try app.publish(&net, app.instances[0]);
+    app.remove(0);
+
+    try app.open(packs[1], call);
+    _ = try app.message(&net, a, 0, .{ .kind = .switch_ghost, .target = original });
+    _ = try app.message(&net, a, 0, .{ .kind = .cache_suspended });
+    try std.testing.expectEqualStrings(original, (try library.last(io, a, base)).?);
+    _ = try app.message(&net, a, 0, .{ .kind = .call_ghost, .target = temporary });
+    try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
+    try std.testing.expect(!app.residentAt(temporary).?.temporary);
+}
+
 test "temporary Ghost supervisor accepts only explicit installed paths without touching namesakes or live instances" {
     const packs = [_]t.Pack{
         .{ .name = "Same", .path = "/one" },
@@ -452,7 +561,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
     defer app.activity.deinit(gpa);
     defer while (app.count != 0) app.remove(app.count - 1);
     try app.readCatalog(.{ .ghost = true });
-    try app.open(app.inventory.ghosts[0], null, null, false);
+    try app.open(app.inventory.ghosts[0], .{});
     const cached = app.instances[0];
     const original = cached.id;
     cached.closing = true;
@@ -464,7 +573,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
         .unchanged => {
             try app.refresh(a, .{ .items = &.{} });
             const other = try std.fs.path.join(a, &.{ base, "absent" });
-            try std.testing.expectError(error.FileNotFound, app.open(.{ .name = "Absent", .path = other }, null, null, false));
+            try std.testing.expectError(error.FileNotFound, app.open(.{ .name = "Absent", .path = other }, .{}));
         },
         .changed => {
             try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,C" ++ config });
@@ -478,7 +587,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
         },
         .missing => {
             try tmp.dir.deleteFile(io, backend);
-            try std.testing.expectError(error.FileNotFound, app.open(app.inventory.ghosts[0], null, null, false));
+            try std.testing.expectError(error.FileNotFound, app.open(app.inventory.ghosts[0], .{}));
             try std.testing.expect(app.cached == null and app.count == 0);
             try std.testing.expectEqual(1, app.activity.view().ghost[0].boots);
             return;
@@ -488,7 +597,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
             try tmp.dir.writeFile(io, .{ .sub_path = backend, .data = "" });
         },
     }
-    try app.open(app.inventory.ghosts[0], null, .{ .kind = .change, .name = "Previous", .sakura = "B", .path = "/previous" }, false);
+    try app.open(app.inventory.ghosts[0], .{ .origin = .{ .kind = .change, .name = "Previous", .sakura = "B", .path = "/previous" } });
     try std.testing.expectEqual(1, app.count);
     try std.testing.expect(app.cached == null);
     try std.testing.expectEqualStrings("fresh", app.instances[0].client.ready);
@@ -1166,10 +1275,18 @@ const App = struct {
         return if (ui == void or self.opts.headless) null else Tray.open(self.io, self.gpa, &inst.g);
     }
 
-    fn restore(self: *App, a: Allocator, cached: *Instance, caller: ?model.Id, origin: ?t.GhostOrigin) !bool {
+    const Launch = struct {
+        caller: ?model.Id = null,
+        origin: ?t.GhostOrigin = null,
+        vanished: ?t.Vanished = null,
+        reload: bool = false,
+        temporary: bool = false,
+    };
+
+    fn restore(self: *App, a: Allocator, cached: *Instance, options: Launch) !bool {
         self.cached = null;
         const started = relay.time(self.io);
-        cached.send(a, .{ .kind = .cache_restore, .origin = origin, .activity = self.activity.view(), .manager_proxy = self.manager.proxyState() }) catch |err| {
+        cached.send(a, .{ .kind = .cache_restore, .origin = options.origin, .temporary = options.temporary, .activity = self.activity.view(), .manager_proxy = self.manager.proxyState() }) catch |err| {
             cached.destroy(self.gpa) catch |shutdown_err| std.log.warn("cached Ghost teardown: {t}", .{shutdown_err});
             // A dead parked engine is a cache miss, not a failed switch.
             // Fall through to normal checked startup for the requested pack.
@@ -1181,8 +1298,8 @@ const App = struct {
         cached.closing = false;
         cached.tray = self.openTray(cached);
         cached.playback = .{};
-        cached.caller = caller;
-        cached.temporary = if (origin) |sender| sender.temporary else false;
+        cached.caller = options.caller;
+        cached.temporary = options.temporary;
         cached.prompt = .none;
         cached.windows_count = 0;
         cached.geometry_pending = self.count != 0;
@@ -1262,11 +1379,7 @@ const App = struct {
         return library.match(self.inventory.ghosts, msg.target);
     }
 
-    fn open(self: *App, pack: t.Pack, caller: ?model.Id, origin: ?t.GhostOrigin, reload: bool) !void {
-        return self.openWithVanish(pack, caller, origin, reload, null);
-    }
-
-    fn openWithVanish(self: *App, pack: t.Pack, caller: ?model.Id, origin: ?t.GhostOrigin, reload: bool, vanished: ?t.Vanished) !void {
+    fn open(self: *App, pack: t.Pack, options: Launch) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -1288,8 +1401,8 @@ const App = struct {
         const cache_enabled = ghost.cacheEnabled(&g);
         const backend = if (cache_enabled) BackendGeneration.capture(self.io, g.dll) else null;
         if (parked) |cached| {
-            if (vanished == null and cached.matchesLaunch(&g, owner, backend)) {
-                if (try self.restore(a, cached, caller, origin)) return;
+            if (options.vanished == null and cached.matchesLaunch(&g, owner, backend)) {
+                if (try self.restore(a, cached, options)) return;
             } else self.purgeCache();
         }
         const inst = try self.gpa.create(Instance);
@@ -1312,8 +1425,8 @@ const App = struct {
         inst.asset_queue = .{};
         inst.desktop_after = 0;
         inst.replacement = null;
-        inst.caller = caller;
-        inst.temporary = if (origin) |sender| sender.temporary else false;
+        inst.caller = options.caller;
+        inst.temporary = options.temporary;
         inst.ticket = null;
         inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
         inst.names = null;
@@ -1377,20 +1490,21 @@ const App = struct {
             .balloon = balloon,
             .shells = shells,
             .first = first,
-            .vanish_count = if (first and vanished == null) library.vanishCount(self.io, a, self.base, g.name) catch |err| blk: {
+            .vanish_count = if (first and options.vanished == null) library.vanishCount(self.io, a, self.base, g.name) catch |err| blk: {
                 std.log.warn("vanish history: {t}", .{err});
                 break :blk 0;
             } else 0,
-            .vanished = vanished,
+            .vanished = options.vanished,
             .legacy = g.legacy != null,
             .others = try self.peers(a, null),
             .active = try self.activeGhosts(a, null),
             .updates = self.manager.store.data.results,
             .metadata = inst.metadata,
-            .origin = origin,
+            .origin = options.origin,
             .halted = halted,
-            .reload = reload,
+            .reload = options.reload,
         } };
+        config.temporary = options.temporary;
         config.preferences_unavailable = prefs.unavailable;
         const bin_now = relay.time(self.io);
         if (bin_now >= self.bin.next) _ = self.bin.refresh(self.io, bin_now);
@@ -1409,7 +1523,7 @@ const App = struct {
         self.manager.dirty = true;
         if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
         library.recordLaunch(self.io, a, self.base, g.root, inst.temporary) catch |err| std.log.warn("launch history: {t}", .{err});
-        self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, balloon, reload, started) catch |err| std.log.warn("usage: {t}", .{err});
+        self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, balloon, options.reload, started) catch |err| std.log.warn("usage: {t}", .{err});
         // A cancelled launch, failed worker or merely requested download must
         // not consume the next successful boot's version transition.
         if (!is(choices.baseware_version, upgrade.current))
@@ -2320,7 +2434,7 @@ const App = struct {
             if (library.samePath(dest.path, peer.g.root)) return error.PackageInUse;
             if (peer.replacement) |next| if (library.samePath(next.path, dest.path)) return error.PackageInUse;
         }
-        try self.openWithVanish(.{ .name = "", .path = dest.path }, null, null, false, ticket.old);
+        try self.open(.{ .name = "", .path = dest.path }, .{ .vanished = ticket.old });
         const replacement = self.instances[self.count - 1];
         if (attached) self.manager.owner = replacement.id;
         // Stage may have fallen back from an unreadable remembered Shell.
@@ -2817,7 +2931,11 @@ const App = struct {
                     };
                     if (msg.recent) |key| _ = try self.recentGhost(a, next.path, key) orelse return false;
                     const before = self.count;
-                    self.open(next, inst.id, .{ .kind = .call, .temporary = msg.temporary, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script }, false) catch |err| {
+                    self.open(next, .{
+                        .caller = inst.id,
+                        .temporary = msg.temporary,
+                        .origin = .{ .kind = .call, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script },
+                    }) catch |err| {
                         std.log.warn("cannot call {s}: {t}", .{ next.name, err });
                         return false;
                     };
@@ -2874,6 +2992,9 @@ const App = struct {
                     if (msg.kind == .failed and !self.quitting) self.explorerError(a, error.GhostStopped);
                 }
                 const next = inst.replacement;
+                // A reload or rollback continues this launch, but has no
+                // caller and must not replay OnGhostCalled or OnGhostChanged.
+                const reopen = Launch{ .reload = true, .temporary = inst.temporary };
                 var prev: ?t.GhostOrigin = null;
                 var reload = false;
                 var path: Bytes = "";
@@ -2927,16 +3048,23 @@ const App = struct {
                     self.cached = inst;
                 };
                 if (path.len != 0) {
-                    self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
-                        std.log.err("change Ghost: {t}", .{err});
+                    self.open(.{ .name = "", .path = path }, if (reload) reopen else .{ .origin = prev }) catch |err| {
                         if (keep) {
                             self.purgeCache();
                             self.cached = inst;
                             keep = false;
                         }
-                        if (prev) |old| self.open(.{ .name = "", .path = old.path }, null, null, true) catch {
+                        if (prev) |old| {
+                            if (self.open(.{ .name = "", .path = old.path }, reopen)) |_| {
+                                std.log.warn("change Ghost: {t}; restored previous Ghost", .{err});
+                            } else |rollback| {
+                                std.log.err("change Ghost: {t}; restore previous Ghost: {t}", .{ err, rollback });
+                                self.failed = true;
+                            }
+                        } else {
+                            std.log.err("reload Ghost: {t}", .{err});
                             self.failed = true;
-                        } else self.failed = true;
+                        }
                     };
                     if (attached) for (self.instances[0..self.count]) |peer| {
                         if (library.samePath(path, peer.g.root)) {
@@ -3208,7 +3336,7 @@ const App = struct {
             .start => |paths| {
                 for (paths) |path| {
                     const pack = remembered(self.inventory.ghosts, path) orelse return error.StaleSelection;
-                    self.open(pack, null, null, false) catch |err| self.explorerError(a, err);
+                    self.open(pack, .{}) catch |err| self.explorerError(a, err);
                 }
                 if (self.count == 0) return error.NoGhostStarted;
             },
@@ -4319,7 +4447,7 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     app.instances[0] = &residents[1];
     app.count = 1;
     _ = try app.message(&net, a, 0, .{ .kind = .manager_proxy, .manager_proxy = false });
-    try testing.expect(try app.restore(a, switching, null, null));
+    try testing.expect(try app.restore(a, switching, .{}));
     defer switching.closeTray();
     const restored = try ipc.receive(io, a, inbox) orelse return error.MissingCacheRestore;
     const restore = try relay.decode(relay.Notice, a, restored.payload);
@@ -4961,7 +5089,7 @@ test "desktop actions start eligible when App opens a fresh Ghost, even on a reu
     };
     defer app.manager.deinit();
     defer app.catalog.deinit();
-    for (0..2) |_| try std.testing.expectError(error.ChildInitializationFailed, app.open(.{ .name = "Test", .path = root }, null, null, false));
+    for (0..2) |_| try std.testing.expectError(error.ChildInitializationFailed, app.open(.{ .name = "Test", .path = root }, .{}));
 }
 
 test "tray menu pulses deliver completed modal clicks across replacement and stop on exit before selection" {
@@ -5617,7 +5745,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         // Only a currently installed, enumerated package is eligible on double-click.
         if (last) |path| for (ghosts) |pack| {
             if (!is(path, pack.path)) continue;
-            app.open(pack, null, null, false) catch |err| {
+            app.open(pack, .{}) catch |err| {
                 if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) return 0;
                 std.log.warn("{s}: {t}", .{ pack.name, err });
             };
@@ -5625,14 +5753,14 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         };
         if (app.count == 0) if (App.remembered(ghosts, app.manager.store.data.ghost)) |pack| {
             if (last == null or !library.samePath(last.?, pack.path))
-                app.open(pack, null, null, false) catch |err| {
+                app.open(pack, .{}) catch |err| {
                     if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) return 0;
                     std.log.warn("{s}: {t}", .{ pack.name, err });
                 };
         };
         if (app.count == 0) for (ghosts) |pack| {
             if (last != null and is(last.?, pack.path)) continue;
-            app.open(pack, null, null, false) catch |err| {
+            app.open(pack, .{}) catch |err| {
                 if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) return 0;
                 std.log.warn("{s}: {t}", .{ pack.name, err });
                 continue;
@@ -5641,7 +5769,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         };
     } else for (opts.roots) |selector| {
         const pack = try library.resolve(io, a, base, ghosts, selector);
-        app.open(pack, null, null, false) catch |err| {
+        app.open(pack, .{}) catch |err| {
             if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) {
                 if (app.count == 0) return 0;
                 break;

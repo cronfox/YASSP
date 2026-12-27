@@ -29,6 +29,7 @@ pub const Config = struct {
     personal: personal.Personal = .{},
     preferences_unavailable: bool = false,
     manager_proxy: ?bool = null,
+    temporary: bool = false,
     deferred_languages: []const @import("i18n.zig").Code = &.{},
     language_snapshot: ?@import("i18n.zig").Snapshot = null,
     reserved_packages: []const Bytes = &.{},

@@ -13807,7 +13807,7 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqual(-1, hidden.scene.actors[0].surface);
     try std.testing.expectEqual(-1, hidden.scene.actors[0].balloon);
     try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .frame = .{ .kind = .script, .payload = "remote" } }));
-    const restore: relay.Notice = .{ .kind = .cache_restore, .manager_proxy = false, .activity = .{ .ghost = &.{
+    const restore: relay.Notice = .{ .kind = .cache_restore, .temporary = true, .manager_proxy = false, .activity = .{ .ghost = &.{
         .{ .pack = .{ .name = "Other", .path = "/other" }, .boots = 1 },
         .{ .pack = .{ .name = "Test", .path = fixture.ghost.root }, .boots = 3 },
     } } };
@@ -13824,6 +13824,7 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     var restored = fixture.bridge.take() orelse return error.MissingMenu;
     defer restored.memory.deinit();
     try std.testing.expect(restored.popup.?.manager_proxy == false);
+    try std.testing.expect(restored.popup.?.temporary);
     try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
 }
 
@@ -16731,7 +16732,7 @@ const Session = struct {
                 self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
                 self.stage.player.reading.enabled = self.synthesis != null;
-                self.stage.temporary = if (msg.origin) |sender| sender.temporary else false;
+                self.stage.temporary = msg.temporary;
                 self.temporary_pending = false;
                 self.temporary_since = null;
                 self.close_by = null;

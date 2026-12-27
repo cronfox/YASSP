@@ -559,7 +559,6 @@ pub const Effect = union(enum) { directive: Directive, control: Control, sync_wa
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const GhostOrigin = struct {
     kind: enum { call, change },
-    temporary: bool = false,
     sakura: Bytes,
     name: Bytes,
     path: Bytes,
