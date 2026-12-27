@@ -197,6 +197,7 @@ pub const Stage = struct {
     g: *const Ghost,
     info: t.Identity,
     catalog: Arena,
+    last_installed: @import("appearance.zig").Installed,
     dress_pool: Arena,
     dress: std.ArrayList(Dress) = .empty,
     outfit: Outfit,
@@ -254,6 +255,7 @@ pub const Stage = struct {
             .display_revision = settings.display_revision,
             .info = info,
             .catalog = .init(bridge.gpa),
+            .last_installed = bridge.config.last_installed,
             .dress_pool = .init(bridge.gpa),
             .outfit = outfit,
             .player = player,
@@ -299,7 +301,7 @@ pub const Stage = struct {
         self.dress_pool.deinit();
     }
 
-    pub fn refresh(self: *Stage) !void {
+    pub fn refresh(self: *Stage, installed: @import("nar/types.zig").Result) !void {
         var next = Arena.init(self.bridge.gpa);
         errdefer next.deinit();
         const a = next.allocator();
@@ -311,6 +313,7 @@ pub const Stage = struct {
         info.shells = try library.list(io, a, self.g.root, .shell);
         info.shell = library.match(info.shells, info.shell.path) orelse try copyPack(a, info.shell);
         info.balloon = library.match(info.balloons, info.balloon.path) orelse try copyPack(a, info.balloon);
+        self.last_installed = try self.last_installed.updated(a, installed);
         self.catalog.deinit();
         self.catalog = next;
         self.info = info;

@@ -136,6 +136,7 @@ pub const Actor = struct {
     unbinds: []const u32 = &.{},
     frames: []const sm.Frame = &.{},
     balloon_position: BalloonPosition = .{},
+    scaling: @import("scaling.zig").Axes = .{},
     // UI-only automatic side preference, separate from script alignment.
     balloon_right: ?bool = null,
     alpha: u8 = 255,

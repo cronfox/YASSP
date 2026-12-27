@@ -230,6 +230,7 @@ const App = struct {
     guard: Guard,
     inbox: mail.Inbox,
     catalog: Arena,
+    last_installed: @import("appearance.zig").Installed = .{},
     ghosts: []const t.Pack,
     balloons: []const t.Pack,
     selected: ?t.Pack,
@@ -312,7 +313,7 @@ const App = struct {
             if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
                 inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        const config = relay.Config{ .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
@@ -418,6 +419,7 @@ const App = struct {
         errdefer fresh.deinit();
         const ghosts = try library.list(self.io, fresh.allocator(), self.base, .ghost);
         const balloons = try library.list(self.io, fresh.allocator(), self.base, .balloon);
+        self.last_installed = try self.last_installed.updated(fresh.allocator(), result);
         self.catalog.deinit();
         self.catalog = fresh;
         self.ghosts = ghosts;

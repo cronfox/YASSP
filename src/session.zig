@@ -21,6 +21,8 @@ const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const lang = @import("i18n.zig");
 const Stage = @import("stage.zig").Stage;
+const appearance = @import("appearance.zig");
+const scaling = @import("scaling.zig");
 const window_move = @import("window_move.zig");
 const Plugins = @import("plugin_events.zig").Plugins;
 const Properties = @import("runtime_properties.zig").Properties;
@@ -122,10 +124,12 @@ test "session dispatches changed display defaults per field and defers dialogue 
         .bridge = &bridge,
         .channel = undefined,
         .client = .{ .charset = g.charset, .context = &bridge, .call = struct {
-            fn unexpected(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
-                return error.UnexpectedShioriRequest;
+            fn scaling(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+                if (std.mem.find(u8, frame, "ID: OnShellScaling\r\n") == null and
+                    std.mem.find(u8, frame, "ID: OnBalloonScaling\r\n") == null) return error.UnexpectedShioriRequest;
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
             }
-        }.unexpected },
+        }.scaling },
         .stage = try Stage.init(&bridge, &g),
         .peers = .init(gpa),
         .observer = .init(gpa),
@@ -342,6 +346,7 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{1}, actor.binds);
     _ = try session.control(a, .{ .kind = .bind, .scope = 1, .args = &.{ "bind", "Hat", "Blue", "1" } });
+    _ = try session.control(a, .{ .kind = .shell, .value = "Night" });
     _ = try session.control(a, .{ .kind = .shell, .value = "Day" });
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{1}, actor.binds);
@@ -1202,6 +1207,327 @@ test "system dialogs send CP932 paths losslessly or cancel without invoking the 
     try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "ID: OnSystemDialogCancel\r\nReference0: save\r\nReference1: OnPicked\r\n\r\n") != null);
 }
 
+const AppearancePeer = struct {
+    const Turn = struct {
+        id: Bytes,
+        refs: []const Bytes = &.{},
+        notify: bool = false,
+        reply: Bytes = "",
+    };
+    turns: []const Turn,
+
+    fn attach(self: *@This(), session: *Session) void {
+        session.client.context = self;
+        session.client.call = exchange;
+    }
+
+    fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const msg = try @import("protocol.zig").parse(a, frame);
+        const id = msg.get("ID") orelse return error.MissingEvent;
+        const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+        if (is(id, "OnTranslate")) return empty;
+        if (self.turns.len == 0) return error.UnexpectedShioriRequest;
+        const turn = self.turns[0];
+        try std.testing.expectEqualStrings(turn.id, id);
+        try std.testing.expectEqualStrings(if (turn.notify) "NOTIFY" else "GET", msg.method.?);
+        for (turn.refs, 0..) |value, i| {
+            try std.testing.expectEqualStrings(value, msg.get(try a.print("Reference{d}", .{i})) orelse return error.MissingReference);
+        }
+        try std.testing.expect(msg.get(try a.print("Reference{d}", .{turn.refs.len})) == null);
+        self.turns = self.turns[1..];
+        return if (turn.reply.len == 0) empty else a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{turn.reply});
+    }
+};
+
+test "appearance scaling composes script axes with settings, animates per scope and persists only manual choices" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnShellScaling", .refs = &.{ "125", "100", "125", "100" } },
+        .{ .id = "OnBalloonScaling", .refs = &.{ "80", "100", "80", "100" } },
+        .{ .id = "OnShellScaling", .refs = &.{ "-62.5", "125", "250", "125" } },
+        .{ .id = "OnShellScaling", .refs = &.{ "62.5", "125", "62.5", "125" } },
+        .{ .id = "OnShellScaling", .refs = &.{ "-75", "-62.5", "300", "250" } },
+        .{ .id = "OnBalloonScaling", .refs = &.{ "90", "80", "90", "80" } },
+    } };
+    peer.attach(s);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 125 });
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 125 });
+    try s.userControl(a, .{ .kind = .balloon_scale, .number = 80 });
+    try stage.start("\\![set,scaling,-50,200]\\![set,scaling,-50,200]\\p[42]\\![set,scaling,50,50,100]", false, 0);
+    try s.advance(0);
+    try s.advance(50);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var mid = f.bridge.take() orelse return error.MissingFrame;
+    defer mid.memory.deinit();
+    try std.testing.expectEqual(125, mid.scene.shell_scale);
+    try std.testing.expectEqual(80, mid.scene.balloon_scale);
+    try std.testing.expectEqual(42, mid.scene.actors[mid.scene.actors.len - 1].scope);
+    try std.testing.expectEqual(7500, mid.scene.actors[mid.scene.actors.len - 1].scaling.x);
+    try s.advance(100);
+    try stage.start("\\![set,scaling,25]", true, 101);
+    try s.advance(101);
+    var settings = f.bridge.config.settings;
+    settings.language = lang.currentCode();
+    settings.shell_scale = 150;
+    settings.balloon_scale = 90;
+    try s.applySettings(a, .{ .settings = settings, .changed = .{ .shell_scale = true, .balloon_scale = true } });
+    try stage.publish(&s.properties, null, 0, &.{});
+    var end = f.bridge.take() orelse return error.MissingFrame;
+    defer end.memory.deinit();
+    try std.testing.expectEqual(150, end.scene.shell_scale);
+    try std.testing.expectEqual(-5000, end.scene.actors[0].scaling.x);
+    try std.testing.expectEqual(20000, end.scene.actors[0].scaling.y);
+    try std.testing.expectEqual(5000, end.scene.actors[end.scene.actors.len - 1].scaling.y);
+    var notices = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    try std.testing.expectEqual(125, (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.shell_scale);
+    try std.testing.expectEqual(80, (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.balloon_scale);
+    try std.testing.expect(notices.next() == null);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance uniform scale survives talk replacement and waits only for explicit timed changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnShellScaling", .refs = &.{ "50", "100", "50", "100" } },
+        .{ .id = "OnShellScaling", .refs = &.{ "100", "50", "200", "50" } },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\![set,scaling,50]\\![set,scaling,100,bad]", false, 0);
+    try s.advance(0);
+    try s.stage.start("\\![set,scaling,100,200,--time=100,--wait]ready", false, 100);
+    try s.advance(100);
+    try s.advance(150);
+    const mid = (try s.stage.player.actors(a))[0];
+    try std.testing.expectEqualStrings("", mid.text);
+    try std.testing.expectEqual(7500, mid.scaling.x);
+    try std.testing.expectEqual(12500, mid.scaling.y);
+    try s.advance(200);
+    const end = (try s.stage.player.actors(a))[0];
+    try std.testing.expectEqualStrings("ready", end.text);
+    try std.testing.expectEqual(20000, end.scaling.y);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance menu reset delegates once while script reset is direct and silence falls back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnResetWindowPos", .reply = "\\![execute,resetwindowpos]" },
+        .{ .id = "OnResetWindowPos" },
+    } };
+    peer.attach(s);
+    try s.userControl(a, .{ .kind = .reset });
+    try std.testing.expect(!s.stage.reset);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.reset and !s.stage.reset_balloons);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+    s.stage.reset = false;
+    try s.userControl(a, .{ .kind = .reset });
+    try std.testing.expect(s.stage.reset and !s.stage.reset_balloons);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance language announcement cannot speak at startup but a live change can" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const code = lang.currentCode();
+    const fields = &[_]Bytes{ lang.text(.name), code.slice(), lang.currentDirectory(), "" };
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnLanguageChange", .notify = true, .refs = fields, .reply = "ignored" },
+        .{ .id = "OnLanguageChange", .refs = fields, .reply = "changed" },
+    } };
+    peer.attach(s);
+    try s.languageChanged(a, true);
+    try std.testing.expect(!s.stage.player.busy);
+    try s.languageChanged(a, false);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("changed", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance user shell switch waits for the old shell to finish speaking before persisting" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    try tmp.dir.createDirPath(std.testing.io, "shell/night");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    const night = try tmp.dir.realPathFileAlloc(std.testing.io, "shell/night", a);
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnShellChanging", .refs = &.{ "Night", "Day", night }, .reply = "wait\\_w[500]\\xBefore\\xAfter" },
+        .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night } },
+        .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
+    } };
+    peer.attach(s);
+    _ = try f.run(a, .{ .kind = .shell, .path = night });
+    const now = s.stage.player.due;
+    try s.advance(now);
+    try std.testing.expectEqualStrings("Day", s.stage.info.shell.name);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+    try s.advance(now + 500);
+    const enter: relay.Gesture = .{ .input = .{ .kind = .key, .vk = 13 }, .generation = s.stage.generation };
+    try s.gesture(a, enter);
+    try s.advance(s.stage.player.due);
+    try s.gesture(a, enter); // Stale key from the first page.
+    try std.testing.expect(s.stage.player.waiting);
+    try std.testing.expectEqualStrings("Before", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("Day", s.stage.info.shell.name);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = s.stage.generation });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings(night, s.stage.info.shell.path);
+    try std.testing.expectEqualStrings(night, (try explorerEdit(a, &f.bridge)).shell);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance checked menu choices save transient shell and balloon without reloading or notifying again" {
+    const personal = @import("settings/personal.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const base = f.bridge.config.base;
+    try personal.remember(io, a, base, f.ghost.root, .{ .shell = f.ghost.shell }, .{});
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    try s.stage.refresh(.{ .items = &.{} });
+    try s.stage.start("\\![change,shell,Night]\\![change,balloon,Cloud]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try f.bridge.poll(a))).kind);
+    const revision = s.stage.shell_revision;
+    var peer = AppearancePeer{ .turns = &.{} };
+    peer.attach(s);
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell, .value = night } });
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon, .value = cloud } });
+    try std.testing.expectEqual(revision, s.stage.shell_revision);
+    var messages = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    while (messages.next()) |line| {
+        const msg = try relay.decode(relay.Notice, a, line);
+        try std.testing.expectEqual(.personal, msg.kind);
+        try personal.remember(io, a, base, f.ghost.root, msg.personal.?, msg.display_revision.?);
+    }
+    const saved = try personal.load(io, a, base, f.ghost.root, .{});
+    try std.testing.expectEqualStrings(night, saved.shell);
+    try std.testing.expectEqualStrings(cloud, saved.balloon);
+}
+
+test "appearance bind reports actual changed parts in order before the complete outfit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    s.stage.outfit.wardrobe = try @import("wardrobe.zig").Wardrobe.init(a,
+        \\sakura.bindgroup2.name,Hat,Blue,blue.png
+        \\sakura.bindgroup1.name,Hat,Red
+    );
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnDressupChanged", .refs = &.{ "0", "Red", "1", "Hat", "script" } },
+        .{ .id = "OnNotifyDressupInfo", .refs = &.{ "0\x01Hat\x01Blue\x01\x010\x01blue.png", "0\x01Hat\x01Red\x01\x011\x01" } },
+        .{ .id = "OnDressupChanged", .notify = true, .refs = &.{ "0", "Red", "0", "Hat", "user" } },
+        .{ .id = "OnDressupChanged", .refs = &.{ "0", "Blue", "1", "Hat", "user" } },
+        .{ .id = "OnNotifyDressupInfo", .refs = &.{ "0\x01Hat\x01Blue\x01\x011\x01blue.png", "0\x01Hat\x01Red\x01\x010\x01" } },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\![bind,Hat,Red,1]\\![bind,Hat,Red,1]", false, 0);
+    try s.advance(0);
+    try s.userControl(a, .{ .kind = .dress, .number = 2 });
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance shell change honors options, cancellation and installed-only selectors" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    try s.notice(a, .{ .kind = .refresh, .result = .{ .items = &.{
+        .{ .kind = .shell, .name = "Night", .path = night, .replaced = false },
+        .{ .kind = .balloon, .name = "Cloud", .path = cloud, .replaced = false },
+    } } });
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnShellChanging", .refs = &.{ "Night", "Day", night }, .reply = "wait\\_w[500]" },
+        .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night } },
+        .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
+        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "Cloud", cloud } },
+        .{ .id = "OnBalloonChange", .refs = &.{ "Cloud", cloud } },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\![change,shell,random,--option=raise-event]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("Day", s.stage.info.shell.name);
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 1 }, .hit = .{ .part = .balloon }, .generation = s.stage.generation });
+    try s.stage.start("\\![change,shell,missing]\\![change,shell,lastinstalled]\\![change,shell,Night]\\![change,balloon,lastinstalled]\\![change,balloon,Cloud]", false, 1);
+    try s.advance(1);
+    try std.testing.expectEqualStrings(night, s.stage.info.shell.path);
+    try std.testing.expectEqualStrings(cloud, s.stage.info.balloon.path);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1376,7 +1702,7 @@ test "resident Explorer reservations cover boot, popup and script choices until 
     const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
     const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
     fixture.bridge.config.reserved_packages = &.{night};
-    try session.stage.refresh();
+    try session.stage.refresh(.{ .items = &.{} });
     try session.startup();
     try std.testing.expect(!try session.control(a, .{ .kind = .shell, .value = "Night" }));
     try std.testing.expectEqualStrings(fixture.ghost.shell, session.stage.info.shell.path);
@@ -1678,6 +2004,8 @@ const Session = struct {
     observer: Arena,
     reserved_packages: []const Bytes = &.{},
     reservation_memory: ?Arena = null,
+    pending_shell: ?struct { path: Bytes, generation: u64, user: bool, cause: u8 } = null,
+    scaling_due: ?u64 = null,
     talk: ?t.Event = null,
     headlines: ?struct {
         memory: Arena,
@@ -1712,6 +2040,7 @@ const Session = struct {
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
+        self.cancelShell();
         self.cancelHeadlines();
         self.releasePackages();
         self.timers.deinit(self.gpa);
@@ -1901,7 +2230,10 @@ const Session = struct {
     }
 
     fn finishTalk(self: *Session, a: Allocator, interrupted: bool) !void {
-        if (interrupted) self.cancelHeadlines();
+        if (interrupted) {
+            self.cancelHeadlines();
+            self.cancelShell();
+        }
         var event = self.talk orelse return;
         defer {
             self.talk = null;
@@ -2061,14 +2393,141 @@ const Session = struct {
         if (!self.bridge.config.headless) self.bridge.explorer_changed.store(true, .release);
     }
 
+    fn cancelShell(self: *Session) void {
+        if (self.pending_shell) |pending| self.gpa.free(pending.path);
+        self.pending_shell = null;
+    }
+
+    fn applyShell(self: *Session, a: Allocator, pack: t.Pack, user: bool) !void {
+        try self.stage.changeShell(a, pack, relay.time(self.io));
+        self.stage.dirty = true;
+        self.explorerChanged();
+        if (user) try self.persist(a, .{ .shell = pack.path });
+        try lifecycle.changed(a, self.dispatcher(), self.stage.info);
+    }
+
+    fn switchAppearance(self: *Session, a: Allocator, c: t.Control, user: bool) !bool {
+        const info = &self.stage.info;
+        const shell = c.kind == .shell;
+        const packs = if (shell) info.shells else info.balloons;
+        const current = if (shell) info.shell.path else info.balloon.path;
+        const last = if (shell) self.stage.last_installed.shell else self.stage.last_installed.balloon;
+        const pack = appearance.select(self.io, packs, c.value, current, last, self.reserved_packages) orelse return false;
+        if (self.reserved(pack.path)) return false;
+        if (library.samePath(pack.path, current)) {
+            // A checked menu entry can be a transient script choice. Save
+            // the user's selection without reloading or replaying callbacks.
+            if (!user) return false;
+            if (shell) self.cancelShell();
+            try self.persist(a, if (shell) .{ .shell = pack.path } else .{ .balloon = pack.path });
+            return true;
+        }
+        if (!shell) {
+            self.explorerChanged();
+            info.balloon = pack;
+            self.stage.dirty = true;
+            if (user) try self.persist(a, .{ .balloon = pack.path });
+            _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
+            _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
+            return true;
+        }
+        self.cancelShell();
+        var raise = user;
+        if (c.args.len > 3) {
+            var options = sakura.Options{ .remaining = c.args[3..] };
+            while (options.next()) |opt| {
+                if (is(opt.name, "option") and is(opt.value orelse "", "raise-event")) raise = true;
+            }
+        }
+        if (raise) {
+            const answer = try self.send(a, .{ .id = "OnShellChanging", .refs = &.{ pack.name, info.shell.name, pack.path } });
+            if (speaks(answer)) {
+                // Playback is interruptible. Catalog refreshes may replace
+                // every borrowed Pack before the last line has been shown.
+                self.pending_shell = .{ .path = try self.gpa.dupe(u8, pack.path), .generation = self.stage.generation, .user = user, .cause = self.cause };
+                return true;
+            }
+        }
+        try self.applyShell(a, pack, user);
+        return true;
+    }
+
+    fn finishShell(self: *Session, a: Allocator) !void {
+        const pending = self.pending_shell orelse return;
+        self.pending_shell = null;
+        defer self.gpa.free(pending.path);
+        if (pending.generation != self.stage.generation or self.close_by != null or self.reserved(pending.path)) return;
+        const info = &self.stage.info;
+        const pack = library.match(info.shells, pending.path) orelse return;
+        if (library.samePath(pack.path, info.shell.path)) return;
+        self.cause = pending.cause;
+        defer self.cause = 0;
+        try self.applyShell(a, pack, pending.user);
+    }
+
+    fn scaleEvent(self: *Session, a: Allocator, id: Bytes, before: scaling.Axes, after: scaling.Axes) !void {
+        if (std.meta.eql(before, after)) return;
+        var buf: [4][16]u8 = undefined;
+        _ = try self.send(a, .{ .id = id, .refs = &.{
+            scaling.Axes.text(&buf[0], after.x, ""), scaling.Axes.text(&buf[1], before.x, ""),
+            scaling.Axes.text(&buf[2], after.y, ""), scaling.Axes.text(&buf[3], before.y, ""),
+        } });
+    }
+
+    fn displayChanged(self: *Session, a: Allocator, old: relay.Display) !void {
+        const new = self.stage.display;
+        const relative = self.stage.player.scopes[0].scaling.current;
+        try self.scaleEvent(a, "OnShellScaling", relative.effective(old.shell_scale), relative.effective(new.shell_scale));
+        try self.scaleEvent(a, "OnBalloonScaling", .uniform(old.balloon_scale), .uniform(new.balloon_scale));
+    }
+
+    fn tickScaling(self: *Session, now: u64) void {
+        const player = &self.stage.player;
+        self.scaling_due = null;
+        for (player.scopes[0..player.count]) |*scope| {
+            const transition = &scope.scaling;
+            const previous = transition.current;
+            if (std.meta.eql(previous, transition.goal)) continue;
+            transition.tick(now);
+            if (!std.meta.eql(previous, transition.current)) self.stage.dirty = true;
+            if (transition.end > now) self.scaling_due = @min(self.scaling_due orelse (now +| 16), transition.end);
+        }
+    }
+
+    fn scriptScale(self: *Session, a: Allocator, args: []const Bytes, now: u64) !void {
+        const request = scaling.Request.parse(args) orelse return;
+        const player = &self.stage.player;
+        const transition = &player.scopes[player.current].scaling;
+        if (self.scaling_due != null) self.tickScaling(now);
+        const before = transition.current;
+        const same = std.meta.eql(transition.goal, request.scale);
+        if (!same or (request.ms == 0 and !std.meta.eql(before, request.scale))) {
+            transition.set(request, now);
+            if (request.ms != 0) self.tickScaling(now);
+            self.stage.dirty = true;
+        }
+        if (request.wait) player.due = @max(player.due, transition.end);
+        if (!same) {
+            const base = self.stage.display.shell_scale;
+            try self.scaleEvent(a, "OnShellScaling", before.effective(base), request.scale.effective(base));
+        }
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
+        if (cmd.kind == .shell or cmd.kind == .balloon) {
+            _ = try self.switchAppearance(a, cmd, true);
+            return;
+        }
+        if (cmd.kind == .reset and cmd.value.len == 0) {
+            if (speaks(try self.send(a, .{ .id = "OnResetWindowPos" }))) return;
+            _ = try self.control(a, .{ .kind = .reset, .value = "shell" });
+            return self.persist(a, .reset_shell_positions);
+        }
         if (!try self.control(a, cmd)) return;
         const stage = &self.stage;
         const change: Change = switch (cmd.kind) {
-            .shell => .{ .shell = stage.info.shell.path },
-            .balloon => .{ .balloon = stage.info.balloon.path },
             .topmost => .{ .topmost = stage.display.topmost },
             .shell_scale => .{ .shell_scale = @intCast(stage.display.shell_scale) },
             .balloon_scale => .{ .balloon_scale = @intCast(stage.display.balloon_scale) },
@@ -2086,9 +2545,14 @@ const Session = struct {
                 try stage.rememberDress(choice.dress);
                 break :blk choice;
             },
-            .reset => if (cmd.value.len == 0) .reset_positions else return,
+            .reset => if (is(cmd.value, "all")) .reset_positions else return,
             else => return,
         };
+        try self.persist(a, change);
+    }
+
+    fn persist(self: *Session, a: Allocator, change: Change) !void {
+        const stage = &self.stage;
         try self.bridge.signal(a, .{
             .kind = .personal,
             .personal = change,
@@ -2155,25 +2619,10 @@ const Session = struct {
                     self.explorerChanged();
                     stage.outfit.dimensions.clearRetainingCapacity();
                     try stage.applyBinds(a, c.scope, now);
-                    for (try stage.outfit.wardrobe.notifications(a, c.scope)) |ev| _ = try self.fire(a, ev, .replace, self.depth + 1);
+                    for (try stage.outfit.wardrobe.notifications(a, c.scope)) |ev| _ = try self.send(a, ev);
                 }
             },
-            .shell => {
-                const pack = library.match(stage.info.shells, c.value) orelse return false;
-                if (self.reserved(pack.path)) return false;
-                _ = try self.send(a, .{ .id = "OnShellChanging", .refs = &.{ pack.name, pack.path } });
-                try stage.changeShell(a, pack, now);
-                self.explorerChanged();
-                try lifecycle.changed(a, self.dispatcher(), stage.info);
-            },
-            .balloon => {
-                const pack = library.match(stage.info.balloons, c.value) orelse return false;
-                if (self.reserved(pack.path)) return false;
-                if (!is(stage.info.balloon.path, pack.path)) self.explorerChanged();
-                stage.info.balloon = pack;
-                _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
-                _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
-            },
+            .shell, .balloon => return self.switchAppearance(a, c, false),
             .reset => {
                 if (!is(c.value, "shell")) stage.reset_balloons = true;
                 if (!is(c.value, "balloon")) {
@@ -2182,8 +2631,15 @@ const Session = struct {
                 }
             },
             .topmost => stage.display.topmost = !stage.display.topmost,
-            .shell_scale => stage.display.shell_scale = std.math.clamp(c.number, 25, 400),
-            .balloon_scale => stage.display.balloon_scale = std.math.clamp(c.number, 25, 400),
+            .shell_scale, .balloon_scale => {
+                const old = stage.display;
+                const percent = if (c.kind == .shell_scale) &stage.display.shell_scale else &stage.display.balloon_scale;
+                const next = std.math.clamp(c.number, 25, 400);
+                if (percent.* == next) return false;
+                percent.* = next;
+                stage.dirty = true;
+                try self.displayChanged(a, old);
+            },
             .hide_balloon => try self.interrupt(a),
             .communicate, .input, .teach => {
                 try stage.prompt.open(self.gpa, c, now);
@@ -2258,7 +2714,12 @@ const Session = struct {
 
     fn turnPage(self: *Session, now: u64) void {
         self.hover = null;
+        // A page turn invalidates old gestures but continues the same talk.
+        const previous = self.stage.generation;
         self.stage.generation +%= 1;
+        if (self.pending_shell) |*pending| {
+            if (pending.generation == previous) pending.generation = self.stage.generation;
+        }
         self.stage.player.advance(now);
     }
 
@@ -2289,7 +2750,7 @@ const Session = struct {
             },
             .key => {
                 if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
-                if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset });
+                if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset, .value = "all" });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
                     if (g.generation == self.stage.generation) self.turnPage(now);
                     return;
@@ -2422,7 +2883,9 @@ const Session = struct {
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
         self.plugins.developer = settings.developer;
         if (self.close_by != null) return;
+        const before = self.stage.display;
         self.stage.applySettings(&update);
+        try self.displayChanged(a, before);
         if (update.reload_language) try lang.refresh(self.io, self.lifetime, self.bridge.config.base, settings.language);
         if (!lang.needsApply(settings.language)) return;
         lang.apply(settings.language);
@@ -2456,17 +2919,19 @@ const Session = struct {
                 if (self.close_by != null) return;
                 const settings = msg.settings orelse return error.InvalidSettings;
                 const overrides = msg.overrides orelse return error.InvalidSettings;
+                const before = self.stage.display;
                 self.stage.applyGhostOptions(&settings, overrides, msg.display_epoch orelse return error.InvalidSettings);
                 // This synchronous request separates older menu actions from
                 // newer ones. The pipe reader needs the same pins when it
                 // coalesces global updates ahead of the gesture queue.
                 self.bridge.mutex.lockUncancelable(self.io);
-                defer self.bridge.mutex.unlock(self.io);
                 self.bridge.display_pins = self.stage.pinned;
+                self.bridge.mutex.unlock(self.io);
+                try self.displayChanged(a, before);
             },
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
-                try self.stage.refresh();
+                try self.stage.refresh(installed);
                 for (installed.items) |item| {
                     if (item.kind != .shell or !library.samePath(item.path, self.stage.info.shell.path)) continue;
                     try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
@@ -2642,7 +3107,7 @@ const Session = struct {
                 if (self.reserved(cmd.path)) return error.PackageInUse;
                 // A package can be moved between displaying a row and acting
                 // on it. Never allow the name/folder fallback used by scripts.
-                try stage.refresh();
+                try stage.refresh(.{ .items = &.{} });
                 const packs = if (cmd.kind == .shell) stage.info.shells else stage.info.balloons;
                 const pack = library.match(packs, cmd.path) orelse return error.StaleSelection;
                 if (!is(pack.path, cmd.path)) return error.StaleSelection;
@@ -2767,6 +3232,7 @@ const Session = struct {
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
         if (try stage.outfit.motion.tick(self.gpa, now)) stage.dirty = true;
+        if (self.scaling_due) |due| if (now >= due) self.tickScaling(now);
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         for (0..64) |_| {
@@ -2778,6 +3244,8 @@ const Session = struct {
             switch (effect orelse break) {
                 .finished => {
                     try self.finishTalk(a, false);
+                    try self.finishShell(a);
+                    if (stage.player.busy) continue;
                     const duration = if (stage.player.choices()) stage.player.choice_timeout else stage.player.balloon_timeout;
                     self.timeout_at = if (duration) |ms| now +| ms else null;
                     // Leave instant text visible, but resume by the expiry
@@ -2793,7 +3261,9 @@ const Session = struct {
                 .control => |c| {
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
-                    if (c.kind != .explorer or !stage.player.external) _ = try self.control(a, c);
+                    if (c.kind == .shell_scale) {
+                        try self.scriptScale(a, c.args[2..], now);
+                    } else if (c.kind != .explorer or !stage.player.external) _ = try self.control(a, c);
                 },
             }
         }
@@ -2806,7 +3276,7 @@ const Session = struct {
         if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping()) next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
-        for ([_]?u64{ self.stage.outfit.motion.next(), self.close_by }) |at| if (at) |due| {
+        for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
         if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at }) |at| if (at) |due| {

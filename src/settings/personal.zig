@@ -137,6 +137,7 @@ pub const Change = union(enum) {
     balloon_scale: u16,
     position: Position, // null fields are unchanged
     reset_positions,
+    reset_shell_positions,
     dress: Dress, // explicit user choice, not dependencies
 };
 
@@ -185,6 +186,11 @@ test "per-Ghost choices survive restart without replacing defaults or other scop
     try testing.expectEqual(null, (try load(io, a, base, "two", revision)).shell_scale);
     try testing.expect(!current(.{ .shell_scale = 125 }, .{}, revision));
     try testing.expect(current(.{ .topmost = true }, .{}, revision));
+    try remember(io, a, base, "one", .reset_shell_positions, revision);
+    const shell_reset = try load(io, a, base, "one", revision);
+    try testing.expectEqual(1, shell_reset.positions.len);
+    try testing.expectEqual(null, shell_reset.positions[0].anchor);
+    try testing.expectEqual(15, shell_reset.positions[0].drag.?.y);
     try remember(io, a, base, "one", .reset_positions, revision);
     const reset = try load(io, a, base, "one", revision);
     try testing.expectEqual(null, reset.shell_scale);
@@ -494,6 +500,13 @@ fn update(a: Allocator, choices: *Personal, change: Change) !void {
     switch (change) {
         inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale => |value, tag| @field(choices, @tagName(tag)) = value,
         .reset_positions => choices.positions = &.{},
+        .reset_shell_positions => {
+            var kept: std.ArrayList(Position) = .empty;
+            for (choices.positions) |position| {
+                if (position.drag) |drag| try kept.append(a, .{ .scope = position.scope, .drag = drag });
+            }
+            choices.positions = kept.items;
+        },
         .position => |value| {
             const old = choices.positions;
             const idx = for (old, 0..) |part, i| {

@@ -14,6 +14,7 @@ const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 
 pub const Config = struct {
+    last_installed: @import("appearance.zig").Installed = .{},
     settings: Settings = .{},
     personal: personal.Personal = .{},
     deferred_languages: []const @import("i18n.zig").Code = &.{},

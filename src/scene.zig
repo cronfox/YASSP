@@ -6,6 +6,7 @@ const sm = @import("surface/model.zig");
 const desktopAlignment = @import("surface/defaults.zig").desktopAlignment;
 const image = @import("surface/image.zig");
 const Engine = @import("gpu.zig").Engine;
+const Axes = @import("scaling.zig").Axes;
 const balloon = @import("balloon.zig");
 const positioning = @import("balloon/positioning.zig");
 const Allocator = std.mem.Allocator;
@@ -46,12 +47,15 @@ const Target = struct {
 // canvas bounds; the Balloon's targets use its unscaled page coordinates.
 const HitMap = struct {
     metadata: *const shell.Metadata = &.{},
+    flip_x: bool = false,
+    flip_y: bool = false,
     balloon_width: u32 = 0,
     balloon_height: u32 = 0,
     targets: []const Target = &.{},
 
-    fn axis(value: i32, logical: u32, displayed: u32, origin: i32) i32 {
-        const coordinate = @divFloor(@as(i64, value) * logical, displayed) + origin;
+    fn axis(value: i32, logical: u32, displayed: u32, origin: i32, flip: bool) i32 {
+        const pixel: i64 = if (flip) @as(i64, displayed) - 1 - value else value;
+        const coordinate = @divFloor(pixel * logical, displayed) + origin;
         return @intCast(std.math.clamp(coordinate, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
@@ -60,12 +64,12 @@ const HitMap = struct {
         const meta = self.metadata;
         return switch (frame.id.part) {
             .shell => .{
-                .x = axis(p.x, meta.width, bitmap.width, meta.left),
-                .y = axis(p.y, meta.height, bitmap.height, meta.top),
+                .x = axis(p.x, meta.width, bitmap.width, meta.left, self.flip_x),
+                .y = axis(p.y, meta.height, bitmap.height, meta.top, self.flip_y),
             },
             .balloon => .{
-                .x = axis(p.x, self.balloon_width, bitmap.width, 0),
-                .y = axis(p.y, self.balloon_height, bitmap.height, 0),
+                .x = axis(p.x, self.balloon_width, bitmap.width, 0, false),
+                .y = axis(p.y, self.balloon_height, bitmap.height, 0, false),
             },
         };
     }
@@ -123,22 +127,41 @@ fn displayScale(bitmap: sm.Bitmap, requested: u32) u32 {
     return @min(requested, 4096 * 100 / extent);
 }
 
-fn displayElement(buf: *[4]u8, percent: u32, alpha: u8) sm.Element {
-    const value = std.fmt.bufPrint(buf, "{d}%", .{percent}) catch unreachable;
+fn fit(bitmap: sm.Bitmap, scale: Axes) Axes {
+    // Preserve native-size behavior for large art at uniform display zoom.
+    if (scale.x == scale.y and scale.x > 0 and @mod(scale.x, 100) == 0)
+        return Axes.uniform(displayScale(bitmap, @intCast(@divExact(scale.x, 100))));
+    // Limit both axes together so a very large request keeps its aspect.
+    const extent = @max(@as(i64, bitmap.width) * @abs(scale.x), @as(i64, bitmap.height) * @abs(scale.y));
+    const limit = 4096 * 10000;
+    if (extent <= limit) return scale;
+    return .{ .x = fitAxis(scale.x, extent), .y = fitAxis(scale.y, extent) };
+}
+
+fn fitAxis(value: i32, extent: i64) i32 {
+    const result = @divTrunc(@as(i64, value) * 4096 * 10000, extent);
+    return if (result != 0) @intCast(result) else std.math.sign(value);
+}
+
+fn displayElement(buf: *[2][16]u8, scale: Axes, alpha: u8) sm.Element {
     return .{
         .id = 0,
         .method = "overlay",
         .file = "",
-        .scale = if (percent == 100) null else .{ .x = value, .y = value },
+        .scale = if (std.meta.eql(scale, Axes{})) null else .{
+            .x = Axes.text(&buf[0], scale.x, "%"),
+            .y = Axes.text(&buf[1], scale.y, "%"),
+        },
         .alpha = alpha,
     };
 }
 
-fn transform(engine: *Engine, gpa: Allocator, a: Allocator, bitmap: sm.Bitmap, percent: u32, alpha: u8) !sm.Bitmap {
-    if (percent == 100 and alpha == 255) return bitmap;
-    var buf: [4]u8 = undefined;
-    const element = displayElement(&buf, percent, alpha);
-    if (engine.mode != .cpu and percent != 100) {
+fn transform(engine: *Engine, gpa: Allocator, a: Allocator, bitmap: sm.Bitmap, scale: Axes, alpha: u8) !sm.Bitmap {
+    if (std.meta.eql(scale, Axes{}) and alpha == 255) return bitmap;
+    var buf: [2][16]u8 = undefined;
+    const element = displayElement(&buf, scale, alpha);
+    // The GPU resampler doesn't reflect source coordinates.
+    if (engine.mode != .cpu and element.scale != null and scale.x > 0 and scale.y > 0) {
         const size = try image.dimensions(bitmap, element);
         if (engine.wantsScale(bitmap, size)) {
             const output = try sm.Bitmap.init(a, size.width, size.height);
@@ -160,7 +183,7 @@ const Picture = struct {
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
     shell_alignment: ?t.DesktopAlignment,
-    variant: ?struct { scale: u32, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
+    variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
 
     fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -194,19 +217,19 @@ const Picture = struct {
         self.pool.deinit();
     }
 
-    fn display(self: *Picture, gpa: Allocator, renderer: *Renderer, requested: u32, alpha: u8) !sm.Canvas {
-        const percent = displayScale(self.canvas.bitmap, requested);
-        if (self.variant == null or self.variant.?.scale != percent or self.variant.?.alpha != alpha) {
+    fn display(self: *Picture, gpa: Allocator, renderer: *Renderer, requested: Axes, alpha: u8) !sm.Canvas {
+        const scale = fit(self.canvas.bitmap, requested);
+        if (self.variant == null or !std.meta.eql(self.variant.?.scale, scale) or self.variant.?.alpha != alpha) {
             self.releaseVariant(gpa);
             // Do not initialize the optional's payload until its pixels exist.
-            const bitmap = try transform(&renderer.engine, gpa, gpa, self.canvas.bitmap, percent, alpha);
+            const bitmap = try transform(&renderer.engine, gpa, gpa, self.canvas.bitmap, scale, alpha);
             renderer.bitmap_id += 1;
-            self.variant = .{ .scale = percent, .alpha = alpha, .bitmap = bitmap, .id = renderer.bitmap_id };
+            self.variant = .{ .scale = scale, .alpha = alpha, .bitmap = bitmap, .id = renderer.bitmap_id };
         }
         return .{
             .bitmap = self.variant.?.bitmap,
-            .x = try scaled(self.canvas.x, percent),
-            .y = try scaled(self.canvas.y, percent),
+            .x = std.math.cast(i32, @divTrunc(@as(i64, self.canvas.x) * @abs(scale.x), 10000)) orelse return error.InvalidImageSize,
+            .y = std.math.cast(i32, @divTrunc(@as(i64, self.canvas.y) * @abs(scale.y), 10000)) orelse return error.InvalidImageSize,
         };
     }
 };
@@ -400,8 +423,8 @@ fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: pos
     var bitmap: sm.Bitmap = .{ .width = other.width, .height = other.height, .pixels = &.{} };
     const percent = displayScale(bitmap, scale);
     if (percent != 100) {
-        var buf: [4]u8 = undefined;
-        const size = try image.dimensions(bitmap, displayElement(&buf, percent, 255));
+        var buf: [2][16]u8 = undefined;
+        const size = try image.dimensions(bitmap, displayElement(&buf, Axes.uniform(percent), 255));
         bitmap.width = size.width;
         bitmap.height = size.height;
     }
@@ -525,16 +548,20 @@ pub const Renderer = struct {
             else
                 desktopAlignment(descriptor orelse "", actor.scope, .shell);
             body.desktop_alignment = shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
-            const visible = actor.surface >= 0 and slot.picture != null;
+            const scale = actor.scaling.effective(shell_scale);
+            const collapsed = scale.x == 0 or scale.y == 0;
+            const visible = actor.surface >= 0 and slot.picture != null and !collapsed;
             if (!visible and bubble == null) continue;
 
             // A hidden Shell can still supply the placement geometry of its Balloon.
             const character: sm.Canvas = if (slot.picture) |*picture|
-                try picture.display(gpa, self, shell_scale, actor.alpha)
+                try picture.display(gpa, self, if (collapsed) .{} else scale, actor.alpha)
             else
                 .{ .bitmap = .{ .width = 0, .height = 0, .pixels = &.{} } };
             const meta = if (slot.picture) |*picture| picture.metadata else &shell.Metadata{};
             map.metadata = meta;
+            map.flip_x = scale.x < 0;
+            map.flip_y = scale.y < 0;
             body.origin = .{ .x = character.x, .y = character.y };
             if (visible) {
                 body.bitmap = character.bitmap;
@@ -550,7 +577,7 @@ pub const Renderer = struct {
                 size.lines = b.page.lines;
                 size.visible = b.page.visible;
                 const percent = displayScale(b.canvas.bitmap, balloon_scale);
-                const bitmap = try transform(&self.engine, gpa, arena, b.canvas.bitmap, percent, 255);
+                const bitmap = try transform(&self.engine, gpa, arena, b.canvas.bitmap, Axes.uniform(percent), 255);
                 var geo = b.geometry;
                 geo.offset = try scaledOffset(geo.offset, percent);
                 const placement = try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, character, bitmap, geo);
@@ -761,6 +788,35 @@ test "scene paints image-only choices from the Ghost master and hits the top lay
     try testing.expectEqual(1, view.hit(id, .{ .x = 83, .y = 65 }).label);
     try testing.expectEqual(2, view.hit(id, .{ .x = 84, .y = 60 }).label);
     try testing.expectEqual(null, view.hit(id, .{ .x = 75, .y = 66 }).label);
+}
+
+test "appearance mirrors rendered pixels and hit coordinates on independent relative axes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const bitmap = try sm.Bitmap.init(a, 4, 2);
+    @memset(bitmap.pixels, blue);
+    bitmap.at(3, 0).* = red;
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = try image.encode(a, bitmap) });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var actors = [_]t.Actor{.{ .scaling = .{ .x = -5000, .y = 15000 } }};
+    const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full", .shell_scale = 200 };
+    const view = try renderer.draw(io, testing.allocator, a, scene);
+    const scaled_bitmap = view.frames[0].bitmap.?;
+    try testing.expectEqual(4, scaled_bitmap.width);
+    try testing.expectEqual(6, scaled_bitmap.height);
+    try testing.expectEqual(red, scaled_bitmap.at(0, 0).*);
+    try testing.expectEqual(t.Point{ .x = 3, .y = 0 }, view.hit(.{}, .{}).point);
+    actors[0].scaling = .{ .x = 5000, .y = -15000 };
+    const flipped = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(red, flipped.frames[0].bitmap.?.at(3, 5).*);
+    try testing.expectEqual(t.Point{ .x = 3, .y = 0 }, flipped.hit(.{}, .{ .x = 3, .y = 5 }).point);
+    try testing.expectEqual(t.Point{ .x = -1, .y = 2 }, flipped.local(.{}, .{ .x = -1, .y = -1 }).?);
 }
 
 test "scene routes local hits to the requested scaled window and only visible inline text" {

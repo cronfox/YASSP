@@ -205,6 +205,7 @@ const Scope = struct {
     pose: i32,
     balloon: i32 = 0,
     balloon_position: t.BalloonPosition = .{},
+    scaling: @import("scaling.zig").Transition = .{},
     marker: bool = false,
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
@@ -567,6 +568,7 @@ pub const Player = struct {
                 .surface = s.pose,
                 .balloon = s.balloon,
                 .balloon_position = s.balloon_position,
+                .scaling = s.scaling.current,
                 .marker = s.marker,
                 .wait = p.waiting and i == p.current,
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
@@ -986,10 +988,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "set")) {
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
-        if (is(subject, "scaling")) {
-            c.kind = .shell_scale;
-            c.number = std.fmt.parseInt(u32, value, 10) catch return null;
-        }
+        if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;
     } else if (is(subject, "passivemode") and (is(verb, "enter") or is(verb, "leave"))) {
         c.kind = .passive;
         c.number = @intFromBool(is(verb, "enter"));
