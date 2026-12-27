@@ -828,7 +828,12 @@ test "runtime properties round trip actual package descriptors and keep identica
         "currentghost.update_result",         "currentghost.update_time",
     } }, v, peer.dispatcher())).?;
     for ([_]?Bytes{ "Second", "Second", "Second", "https://author/", "https://update/", "First", "Peer", null, try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "face.ico" }), try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "Thumbnail.PNG" }), "Moon", "Cloud", "0", "updated", "1700000001" }, result.refs) |expected, actual| {
-        if (expected) |want| try testing.expectEqualStrings(want, actual orelse return error.MissingValue) else try testing.expectEqual(null, actual);
+        if (expected) |want| {
+            const value = actual orelse return error.MissingValue;
+            if (std.fs.path.isAbsolute(want)) {
+                try testing.expect(library.samePath(want, value));
+            } else try testing.expectEqualStrings(want, value);
+        } else try testing.expectEqual(null, actual);
     }
     for ([_]Bytes{ "activeghostlist.index(1).ext.profile.key", "ghostlist.index(0).ext.profile.key", "ghostlist(Pair).ext.profile.key", "currentghost.shelllist(Same).menu", "currentghost.shelllist.current.menu" }) |field|
         _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = &.{ "set", "property", field, "hidden" } }, v, peer.dispatcher());
