@@ -653,6 +653,7 @@ pub const Desktop = struct {
             .ghosts = data.ghosts,
             .shells = data.shells,
             .balloons = data.balloons,
+            .recent = data.recent,
             .dress = data.dress,
             .mail = data.mail,
             .resources = data.resources,

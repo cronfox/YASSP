@@ -432,7 +432,7 @@ pub const Stage = struct {
             info.kero = updated.kero;
             info.selfname2 = updated.selfname2;
             info.metadata = if (library.match(info.installed, updated.root) == null)
-                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, updated.balloon_descriptor)
+                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, updated.balloon_descriptor, updated.package_uuid)
             else
                 null;
             const target = if (fresh) |*outfit| outfit else &self.outfit;
@@ -817,6 +817,7 @@ pub const Stage = struct {
                 }
                 data.ghosts = try library.copyList(a, self.info.installed);
                 data.balloons = try library.copyList(a, self.info.balloons);
+                data.recent = try Menu.Recent.init(self.bridge.io, a, self.bridge.config.base, properties.activity.view(), self.info);
                 data.shells = shells.items;
                 var dress: std.ArrayList(Menu.Dress) = .empty;
                 const owner = Menu.dressScope(resources, scope);

@@ -310,6 +310,76 @@ test "resident reload reopens the requested Ghost when the cached backend discon
     try std.testing.expectEqualStrings(root, app.instances[0].g.root);
 }
 
+test "recent menu authorization stops on cancellation, owner loss and disabled or replaced plugins" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Bytes{ "headline/news", "plugin/tool" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/news/descript.txt", .data = "name,News\ntype,rss\nurl,https://example.org/\nfeed,https://example.org/feed\n" });
+    const original = "name,Tool\nid,T1\nfilename,old.so\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/tool/descript.txt", .data = original });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/tool/old.so", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/tool/new.so", .data = "new" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const view = try library.inventory(io, a, base);
+    const owner: model.Id = @splat('1');
+    const Consent = struct {
+        accept: bool = false,
+        alive: bool = true,
+        details: Bytes = "",
+        replace: ?Io.Dir = null,
+
+        pub fn confirm(self: *@This(), arena_alloc: Allocator, _: lang.Key, details: Bytes) !bool {
+            self.details = try arena_alloc.dupe(u8, details);
+            if (self.replace) |dir| try dir.writeFile(std.testing.io, .{
+                .sub_path = "plugin/tool/descript.txt",
+                .data = "name,Tool\nid,T1\nfilename,new.so\n",
+            });
+            return self.accept;
+        }
+
+        fn active(self: *@This()) bool {
+            return self.alive;
+        }
+    };
+    var consent: Consent = .{};
+    var manager = try explorer.Manager.init(io, std.testing.allocator, base, "");
+    defer manager.deinit();
+    var recent = try RecentRequest.init(std.testing.allocator, owner, true, view.headlines[0].path, t.RecentKey.capture(io, view.headlines[0]).?);
+    defer recent.memory.deinit();
+    try std.testing.expect(try recent.authorize(a, &manager, "Owner", null, &consent) == null);
+    try std.testing.expectEqualStrings("https://example.org/feed", consent.details);
+    try std.testing.expect(manager.job == null);
+    consent.accept = true;
+    consent.alive = false;
+    try std.testing.expect(try recent.authorize(a, &manager, "Owner", null, &consent) == null);
+    try std.testing.expect(manager.job == null);
+
+    const path = view.plugins[0].path;
+    var plugin = try RecentRequest.init(std.testing.allocator, owner, false, path, t.RecentKey.capture(io, view.plugins[0]).?);
+    defer plugin.memory.deinit();
+    consent = .{ .accept = true, .replace = tmp.dir };
+    try std.testing.expect(try plugin.authorize(a, &manager, "Owner", null, &consent) == null);
+    try std.testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "plugin/tool/old.so", a), consent.details);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/tool/descript.txt", .data = original });
+    consent = .{ .accept = true };
+    const cmd = (try plugin.authorize(a, &manager, "Owner", null, &consent)).?;
+    try std.testing.expectEqual(.plugin, cmd.kind);
+    try std.testing.expectEqualStrings(path, cmd.path);
+    try std.testing.expectEqualStrings(consent.details, cmd.plugin_image.?.dll);
+    try management.setPlugin(io, a, base, path, false, false);
+    consent.details = "";
+    try std.testing.expect(try plugin.authorize(a, &manager, "Owner", null, &consent) == null);
+    try std.testing.expectEqualStrings("", consent.details);
+    try management.setPlugin(io, a, base, path, true, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/tool/descript.txt", .data = "name,Tool\nid,T2\nfilename,old.so\n" });
+    try std.testing.expect(try plugin.authorize(a, &manager, "Owner", null, &consent) == null);
+    try std.testing.expectEqualStrings("", consent.details);
+}
+
 test "offline voice supervisor drops a pending authorization when its resident disappears" {
     var app: App = undefined;
     app.opts = .{};
@@ -430,6 +500,8 @@ test "property metadata survives an absolute launch, peer transfer and path-only
             const pack = if (i == 0) try library.resolve(io, scratch, &.{}, root) else t.Pack{ .name = "", .path = root };
             const g = try ghost.load(io, scratch, pack.path);
             info.metadata = try launchMetadata(io, a, scratch, &.{}, pack, &g);
+            try std.testing.expect(g.package_uuid != null);
+            try std.testing.expectEqual(g.package_uuid, info.metadata.?.package_uuid);
             const active = t.ActiveGhost{ .name = g.name, .path = g.root, .sakura = g.sakura, .metadata = info.metadata };
             const bytes = try relay.encode(scratch, active);
             try std.testing.expect(std.mem.find(u8, bytes, "private") == null);
@@ -456,8 +528,52 @@ fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const
     if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
     // Reloads and switch rollbacks retain only the authorized path. Reuse the
     // loader's already-decoded descriptor rather than reopening the package.
-    return library.ghostMetadata(io, owner, scratch, g.root, g.balloon_descriptor);
+    return library.ghostMetadata(io, owner, scratch, g.root, g.balloon_descriptor, g.package_uuid);
 }
+
+/// A menu may be dismissed and its originating IPC frame released before
+/// the outer UI pump can safely ask for consent.
+const RecentRequest = struct {
+    memory: Arena,
+    owner: model.Id,
+    sensor: bool,
+    path: Bytes,
+    key: t.RecentKey,
+
+    fn init(gpa: Allocator, owner: model.Id, sensor: bool, path: Bytes, key: t.RecentKey) !RecentRequest {
+        var memory = Arena.init(gpa);
+        errdefer memory.deinit();
+        const a = memory.allocator();
+        const target = try a.dupe(u8, path);
+        const identity = try key.copy(a);
+        return .{ .memory = memory, .owner = owner, .sensor = sensor, .path = target, .key = identity };
+    }
+
+    fn authorize(self: *const RecentRequest, a: Allocator, manager: *explorer.Manager, owner_name: Bytes, wine_prefix: ?Bytes, consent: anytype) !?management.Command {
+        if (manager.job != null) return error.PackageBusy;
+        if (!self.sensor) {
+            const command = try explorer.confirmPlugin(manager.io, a, manager.base, self.path, self.key, consent);
+            return if (consent.active()) command else null;
+        }
+        const catalog = @import("explorer/catalog.zig");
+        const entry = for (try catalog.list(manager.io, a, manager.base, .headline, "")) |entry| {
+            if (is(entry.pack.path, self.path)) break entry;
+        } else return null;
+        if (entry.inode != self.key.inode or !is(entry.pack.name, self.key.name)) return null;
+        const row = model.Row{ .entry = entry, .key = self.path };
+        const job = try jobs.Job.prepare(manager.io, manager.gpa, manager.base, manager.exe, self.owner, owner_name, .headline, &.{&row});
+        defer if (manager.job != job) job.destroy();
+        const sensor = try explorer.confirmHeadline(a, job, wine_prefix, consent) orelse return null;
+        if (!consent.active() or manager.job != null) return null;
+        try row.verify(manager.io, a);
+        const events = try headline.begin(a, sensor);
+        job.action = .{ .headline = sensor };
+        try job.start();
+        manager.job = job;
+        manager.dirty = true;
+        return .{ .kind = .headline, .events = events };
+    }
+};
 
 const Instance = struct {
     arena: Arena,
@@ -474,6 +590,8 @@ const Instance = struct {
     ticket: ?vanish.Ticket = null,
     names: ?Arena = null,
     cache_enabled: bool = false,
+    replacement_key: ?t.RecentKey = null,
+    recent: ?RecentRequest = null,
     playback: media.History,
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
@@ -501,9 +619,19 @@ const Instance = struct {
         return self.call(a, .signal, try relay.encode(a, msg));
     }
 
+    fn matchesRecent(self: *const Instance, key: t.RecentKey) bool {
+        const bound = self.installed orelse return false;
+        return bound.inode == key.inode and is(self.g.name, key.name) and std.meta.eql(self.g.package_uuid, key.package_uuid);
+    }
+
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
         self.replacement = null;
+        if (self.replacement_key) |key| {
+            gpa.free(key.name);
+            gpa.free(key.id);
+        }
+        self.replacement_key = null;
     }
 
     fn destroy(self: *Instance, gpa: Allocator) !void {
@@ -514,6 +642,7 @@ const Instance = struct {
         self.ai_graph.close();
         self.closeInspector();
         if (self.dialog_dir) |path| gpa.free(path);
+        if (self.recent) |*pending| pending.memory.deinit();
         if (self.names) |*names| names.deinit();
         self.cancelVanish();
         try self.client.shutdown(self.io);
@@ -843,6 +972,8 @@ const App = struct {
         inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
         inst.names = null;
         inst.cache_enabled = ghost.cacheEnabled(&inst.g);
+        inst.replacement_key = null;
+        inst.recent = null;
         inst.closing = false;
         inst.disconnected = false;
         inst.ai_graph = .{};
@@ -930,6 +1061,16 @@ const App = struct {
         if (path.len == 0) return null;
         for (packs) |pack| if (library.samePath(pack.path, path)) return pack;
         return null;
+    }
+
+    fn recentGhost(self: *App, a: Allocator, path: Bytes, key: t.RecentKey) !?t.Pack {
+        const pack = remembered(try library.list(self.io, a, self.base, .ghost), path) orelse return null;
+        if (!key.matches(self.io, pack)) return null;
+        if (self.residentAt(path)) |live| if (!live.matchesRecent(key)) return null;
+        if (self.cached) |cached| {
+            if (library.samePath(cached.g.root, path) and !cached.matchesRecent(key)) self.purgeCache();
+        }
+        return pack;
     }
 
     fn remove(self: *App, i: usize) void {
@@ -1795,6 +1936,10 @@ const App = struct {
             .inspector_changed => if (inst.inspector) |*window| {
                 _ = window.refresh(a, inst, -1) catch |err| std.log.warn("SHIORI: {t}", .{err});
             },
+            .recent_plugin, .recent_headline => {
+                if (inst.closing or inst.disconnected or self.opts.headless or self.quitting or inst.recent != null) return false;
+                inst.recent = try RecentRequest.init(self.gpa, inst.id, msg.kind == .recent_headline, msg.target, msg.recent orelse return false);
+            },
             .open_voice_synthesis, .open_voice_recognition, .voice_unavailable => {
                 if (!inst.closing and !self.opts.headless and !self.quitting) self.voice.request(inst.id, msg);
             },
@@ -1842,6 +1987,7 @@ const App = struct {
                 const names = msg.others;
                 if (inst.closing or self.quitting or names.len != 4) return false;
                 if (msg.cache_enabled) |enabled| inst.cache_enabled = enabled;
+                inst.g.package_uuid = msg.package_uuid;
                 if (msg.descriptors) |selection| self.readCatalog(selection) catch |err| std.log.warn("descriptors: {t}", .{err});
                 const same_names = is(inst.g.name, names[0]) and is(inst.g.sakura, names[1]) and is(inst.g.kero, names[2]) and is(inst.g.descriptor_sakura, names[3]);
                 const same_metadata = if (inst.metadata) |meta| msg.metadata != null and meta.same(msg.metadata.?.*) else msg.metadata == null;
@@ -1928,7 +2074,10 @@ const App = struct {
                 var pending = msg.waitsForPeer();
                 defer if (pending and !inst.closing)
                     inst.send(a, .{ .kind = .peer_declined }) catch |err| std.log.warn("resume Ghost: {t}", .{err});
-                const next = self.destination(inst, msg) orelse return false;
+                const next = if (msg.recent) |key|
+                    try self.recentGhost(a, msg.target, key) orelse return false
+                else
+                    self.destination(inst, msg) orelse return false;
                 if (self.manager.reserved(next.path)) return false;
                 if (self.residentAt(next.path)) |live| {
                     if (live != inst or msg.kind == .call_ghost) {
@@ -1947,6 +2096,7 @@ const App = struct {
                         std.log.warn("OnGhostCalling: {t}", .{err});
                         return false;
                     };
+                    if (msg.recent) |key| _ = try self.recentGhost(a, next.path, key) orelse return false;
                     const before = self.count;
                     self.open(next, inst.id, .{ .kind = .call, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script }, false) catch |err| {
                         std.log.warn("cannot call {s}: {t}", .{ next.name, err });
@@ -1963,12 +2113,14 @@ const App = struct {
                 request.cache_enabled = request.kind == .switch_ghost and inst.ticket == null and inst.cache_enabled and
                     self.manager.job == null and self.reserved_packages.len == 0;
                 const path = try self.gpa.dupe(u8, next.path);
+                errdefer self.gpa.free(path);
+                inst.replacement_key = if (msg.recent) |key| try key.copy(self.gpa) else null;
+                inst.replacement = .{ .name = "", .path = path };
                 inst.send(a, request) catch |err| {
-                    self.gpa.free(path);
+                    inst.clearReplacement(self.gpa);
                     std.log.warn("change Ghost: {t}", .{err});
                     return false;
                 };
-                inst.replacement = .{ .name = "", .path = path };
                 inst.closing = true;
             },
             .stopped, .failed, .cache_suspended => {
@@ -2006,7 +2158,15 @@ const App = struct {
                 var reload = false;
                 var path: Bytes = "";
                 if (next) |replacement| {
-                    reload = library.samePath(replacement.path, inst.g.root);
+                    // The close speech can span several pages. If that exact
+                    // installation disappeared, restore the former Ghost.
+                    const stale = if (inst.replacement_key) |key|
+                        (self.recentGhost(a, replacement.path, key) catch null) == null
+                    else
+                        false;
+                    reload = stale or library.samePath(replacement.path, inst.g.root);
+                    if (!stale or !library.samePath(replacement.path, inst.g.root))
+                        path = try a.dupe(u8, if (stale) inst.g.root else replacement.path);
                     if (!reload) prev = .{
                         .kind = .change,
                         .sakura = try a.dupe(u8, inst.g.sakura),
@@ -2015,18 +2175,19 @@ const App = struct {
                         .script = msg.script,
                         .shell = msg.shell,
                     };
-                    path = try a.dupe(u8, replacement.path);
                 } else if (!self.quitting and self.count > 1) {
                     const event = try ghost_peers.closed(a, inst.g.sakura, inst.g.name, msg);
                     ghost_peers.announce(a, self.instances[0..self.count], inst.id, null, event) catch |err| std.log.warn("Ghost close notification: {t}", .{err});
                 }
-                var keep = msg.kind == .cache_suspended and next != null and inst.ticket == null and !self.quitting and
+                var keep = msg.kind == .cache_suspended and path.len != 0 and !reload and inst.ticket == null and !self.quitting and
                     self.reserved_packages.len == 0 and self.manager.job == null;
                 if (keep) {
                     inst.address_bar = null;
                     inst.ai_graph.close();
                     inst.closeInspector();
                     inst.terms_pending = false;
+                    if (inst.recent) |*recent| recent.memory.deinit();
+                    inst.recent = null;
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
                 } else self.remove(i);
@@ -2035,7 +2196,7 @@ const App = struct {
                     self.purgeCache();
                     self.cached = inst;
                 };
-                if (next != null) {
+                if (path.len != 0) {
                     self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
                         std.log.err("change Ghost: {t}", .{err});
                         if (keep) {
@@ -2658,6 +2819,57 @@ const App = struct {
         }
     }
 
+    const RecentConsent = struct {
+        modal: *Modal,
+
+        fn active(self: RecentConsent) bool {
+            const app = self.modal.app;
+            return self.modal.failure == null and !app.quitting and app.residentIndex(self.modal.prompt_owner) != null;
+        }
+
+        pub fn confirm(self: RecentConsent, a: Allocator, key: lang.Key, details: Bytes) !bool {
+            if (!self.active()) return false;
+            const wx = @import("ui/wx.zig");
+            const api = try wx.get();
+            const labels = wx.c.YasspWxTerms{
+                .title = "YASSP",
+                .heading = lang.text(key).ptr,
+                .decline = lang.text(.cancel).ptr,
+                .accept = lang.text(.ok).ptr,
+                .missing_title = "YASSP",
+                .missing = lang.text(.ex_unavailable).ptr,
+            };
+            if (is(lang.text(.cancel), lang.text(.ok))) return false;
+            if (api.ghost_terms.?(&labels, details.ptr, details.len, .{ .context = self.modal, .stop = Modal.stop }) != 1 or !self.active()) return false;
+            const app = self.modal.app;
+            const owner = app.instances[app.residentIndex(self.modal.prompt_owner) orelse return false];
+            return (try owner.manage(a, .{ .kind = .query_dialogue_mode })).len == 0;
+        }
+    };
+
+    fn pumpRecent(self: *App, net: *Network, a: Allocator) !void {
+        for (self.instances[0..self.count]) |inst| {
+            var request = inst.recent orelse continue;
+            inst.recent = null;
+            defer request.memory.deinit();
+            var modal = Modal{ .app = self, .net = net, .prompt_owner = request.owner };
+            const consent = RecentConsent{ .modal = &modal };
+            if (!consent.active()) return;
+            self.beginPrompt();
+            const result = request.authorize(a, &self.manager, inst.g.name, inst.wine_prefix, consent);
+            self.endPrompt();
+            if (modal.failure) |err| return err;
+            const cmd = (result catch |err| {
+                self.explorerError(a, err);
+                return;
+            }) orelse return;
+            // service() inside the modal may have retired the original owner.
+            const index = self.residentIndex(request.owner) orelse return;
+            _ = self.instances[index].manage(a, cmd) catch |err| return self.explorerError(a, err);
+            return;
+        }
+    }
+
     fn pumpVoice(self: *App, net: *Network, a: Allocator) !void {
         if (ui == void or self.opts.headless) return;
         if (self.voice.job) |job| {
@@ -2698,6 +2910,8 @@ const App = struct {
         if (ui != void and self.settings_window == null and self.ghost_window == null and !self.manager.visible()) ui.wx.idle();
         self.readers.reap();
         try self.pumpTerms(net, a);
+        if (self.quitting or self.count == 0) return;
+        if (!self.opts.headless) try self.pumpRecent(net, a);
         if (self.quitting or self.count == 0) return;
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
@@ -2969,6 +3183,98 @@ test "calendar post cannot follow the Explorer owner or a replacement resident" 
     try std.testing.expectError(error.StaleSelection, app.applyExplorer(&net, a, effect));
     var contents = tmp.dir.iterate();
     try std.testing.expect(try contents.next(io) == null);
+}
+
+test "recent menu rejects a same-name Ghost with a changed package UUID during close speech" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const file = "ghost/a/ghost/master/descript.txt";
+    const name = "name,Pair\nsakura.name,A\n";
+    try tmp.dir.createDirPath(io, "ghost/a/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = name ++ "uuid_base,first\n" });
+    var app: App = undefined;
+    app.io = io;
+    app.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    app.count = 0;
+    app.cached = null;
+    const catalog = try library.list(io, a, app.base, .ghost);
+    const pack = catalog[0];
+    const key = try t.RecentKey.capture(io, pack).?.copy(a);
+    try std.testing.expect(try app.recentGhost(a, pack.path, key) != null);
+    const delayed = try relay.decode(t.RecentKey, a, try relay.encode(a, key));
+    var live: Instance = undefined;
+    live.g.root = pack.path;
+    live.g.name = pack.name;
+    live.g.package_uuid = null;
+    live.installed = .{ .path = pack.path, .inode = key.inode };
+    app.instances[0] = &live;
+    app.count = 1;
+    try std.testing.expect(try app.recentGhost(a, pack.path, delayed) == null);
+    live.g.package_uuid = key.package_uuid;
+    try std.testing.expect(try app.recentGhost(a, pack.path, delayed) != null);
+    app.count = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = name ++ "uuid_base,second\n" });
+    try std.testing.expect(try app.recentGhost(a, pack.path, delayed) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = name });
+    try std.testing.expect(try app.recentGhost(a, pack.path, delayed) == null);
+}
+
+test "recent menu Ghost targets never fall back to a namesake after removal or replacement" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const descriptor = "name,Pair\nsakura.name,A\n";
+    for ([_]Bytes{ "ghost/a/ghost/master", "ghost/b/ghost/master" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "descript.txt" }), .data = descriptor });
+    }
+    var app: App = undefined;
+    app.io = io;
+    app.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    app.count = 0;
+    app.cached = null;
+    const path = try tmp.dir.realPathFileAlloc(io, "ghost/b", a);
+    const key = t.RecentKey.capture(io, .{ .name = "Pair", .path = path }).?;
+    const original = try app.recentGhost(a, path, key) orelse return error.MissingGhost;
+    try std.testing.expectEqualStrings(path, original.path);
+    try tmp.dir.rename("ghost/b", tmp.dir, "other", io);
+    try std.testing.expect(try app.recentGhost(a, path, key) == null);
+    try tmp.dir.rename("ghost/a", tmp.dir, "ghost/b", io);
+    try std.testing.expect(try app.recentGhost(a, path, key) == null);
+}
+
+test "recent menu never authorizes for a replacement in the same resident slot" {
+    const a = std.testing.allocator;
+    var inst: Instance = undefined;
+    inst.id = @splat('A');
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.recent = null;
+    var app: App = undefined;
+    app.gpa = a;
+    app.opts = .{};
+    app.quitting = false;
+    app.instances[0] = &inst;
+    app.count = 1;
+    var net: Network = undefined;
+    var id = "P1".*;
+    const open: relay.Notice = .{ .kind = .recent_plugin, .target = "/plugin", .recent = .{ .id = &id, .name = "Tool", .inode = 20 } };
+    _ = try app.message(&net, a, 0, open);
+    id[1] = '2';
+    try std.testing.expectEqualStrings("P1", inst.recent.?.key.id);
+    inst.id = @splat('B');
+    try app.pumpRecent(&net, a);
+    try std.testing.expect(inst.recent == null);
+    app.opts.headless = true;
+    _ = try app.message(&net, a, 0, open);
+    try std.testing.expect(inst.recent == null);
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

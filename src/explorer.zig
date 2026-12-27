@@ -108,6 +108,24 @@ fn confirmNetwork(a: Allocator, job: *jobs.Job, action: Action, selected: Select
     return handled.len == 0;
 }
 
+pub fn confirmPlugin(io: Io, a: Allocator, base: Bytes, root: Bytes, key: t.RecentKey, view: anytype) !?live.Command {
+    const plugin = @import("plugin_events.zig");
+    const image = try plugin.menuImage(io, a, base, root, key) orelse return null;
+    if (!try view.confirm(a, .ex_confirm_plugin, image.dll)) return null;
+    const current = try plugin.menuImage(io, a, base, root, key) orelse return null;
+    if (!image.same(current)) return null;
+    return .{ .kind = .plugin, .path = root, .plugin_image = image };
+}
+
+/// The consent details and worker share one immutable sensor snapshot. The
+/// owner may disappear during either modal, so copy the prefix beforehand.
+pub fn confirmHeadline(a: Allocator, job: *jobs.Job, wine_prefix: ?Bytes, view: anytype) !?headline.Sensor {
+    const sensing = @import("explorer/headline/request.zig");
+    const sensor = try sensing.snapshot(job, wine_prefix);
+    if (!try sensing.authorize(sensor, a, view)) return null;
+    return sensor;
+}
+
 fn selection(a: Allocator, event: c.YasspExplorerEvent, generation: u64, rows: []const Row, startup: bool) !Selection {
     if (event.generation != generation or event.count == 0 or event.count > rows.len) return error.StaleSelection;
     if (event.count > 1) switch (event.action) {
@@ -525,8 +543,9 @@ pub const Manager = struct {
             },
             .language => return .{ .language = row.locale.? },
             .plugin => {
-                if (!try self.view.?.confirm(a, .ex_confirm_plugin, path)) return null;
-                return .{ .control = .{ .kind = .plugin, .path = path } };
+                const key = t.RecentKey{ .name = row.entry.pack.name, .id = row.entry.id, .inode = row.entry.inode };
+                const command = try confirmPlugin(self.io, a, self.base, path, key, self.view.?) orelse return null;
+                return .{ .control = command };
             },
             .calendar_skin => {
                 var draft = self.store.data;
@@ -623,9 +642,7 @@ pub const Manager = struct {
                     self.dirty = true;
                     return if (job.owner != null) .{ .schedule_begin = begin } else .none;
                 }
-                const sensing = @import("explorer/headline/request.zig");
-                const sensor = try sensing.snapshot(job, self.wine_prefix);
-                if (!try sensing.authorize(sensor, a, view)) return null;
+                const sensor = try confirmHeadline(a, job, self.wine_prefix, view) orelse return null;
                 effect = .{ .control = .{ .kind = .headline, .events = try headline.begin(a, sensor) } };
                 break :blk .{ .headline = sensor };
             },

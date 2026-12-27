@@ -439,6 +439,13 @@ fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descripto
     const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
     const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
     result.name = try displayName(a, ghost.name orelse return error.MissingGhostName);
+    result.package_uuid = @import("ghost_uuid.zig").compute(.{
+        .name = result.name,
+        .metainfo = ghost.metainfo,
+        .githubrepo = ghost.githubrepo,
+        .homeurl = ghost.homeurl,
+        .uuid_base = ghost.uuid_base,
+    });
     result.descriptor_sakura = if (ghost.@"sakura.name") |value| try displayName(a, value) else result.name;
     result.sakura = if (override and skin.@"sakura.name" != null) try displayName(a, skin.@"sakura.name".?) else result.descriptor_sakura;
     result.kero = try displayName(a, (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
@@ -508,13 +515,6 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
         .load_charset = link.load_charset,
     };
     try applyDisplay(arena, &result, ghost, skin);
-    result.package_uuid = @import("ghost_uuid.zig").compute(.{
-        .name = result.name,
-        .metainfo = ghost.metainfo,
-        .githubrepo = ghost.githubrepo,
-        .homeurl = ghost.homeurl,
-        .uuid_base = ghost.uuid_base,
-    });
     return result;
 }
 

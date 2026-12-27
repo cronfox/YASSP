@@ -4,10 +4,27 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
+/// The executable the user approved, not just the package containing it.
+pub const PluginImage = struct {
+    dll: Bytes,
+    stamp: struct {
+        directory: u64,
+        descriptor: [32]u8,
+        inode: u64,
+        size: u64,
+        mtime_ns: i128,
+    },
+
+    pub fn same(self: PluginImage, other: PluginImage) bool {
+        return std.mem.eql(u8, self.dll, other.dll) and std.meta.eql(self.stamp, other.stamp);
+    }
+};
+
 pub const Command = struct {
     kind: enum { query, reserve, shell, balloon, dress, plugin, unload_plugin, headline, update_query, query_dialogue_mode },
     paths: []const Bytes = &.{},
     path: Bytes = "",
+    plugin_image: ?PluginImage = null,
     shell: Bytes = "",
     revision: u64 = 0,
     scope: u32 = 0,

@@ -2,7 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const Bytes = []const u8;
 
-const Metadata = struct {
+pub const Metadata = struct {
     name: Bytes,
     metainfo: ?Bytes = null,
     githubrepo: ?Bytes = null,

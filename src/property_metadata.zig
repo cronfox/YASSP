@@ -8,6 +8,7 @@ const Bytes = []const u8;
 const eq = std.ascii.eqlIgnoreCase;
 
 pub const Metadata = struct {
+    package_uuid: ?[24]u8 = null,
     craftmanw: ?Bytes = null,
     craftmanurl: ?Bytes = null,
     homeurl: ?Bytes = null,
@@ -16,7 +17,7 @@ pub const Metadata = struct {
     hidden: bool = false,
 
     pub fn same(self: Metadata, other: Metadata) bool {
-        if (self.hidden != other.hidden) return false;
+        if (self.hidden != other.hidden or !std.meta.eql(self.package_uuid, other.package_uuid)) return false;
         inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |key| {
             if (!std.mem.eql(u8, @field(self, key) orelse "", @field(other, key) orelse "")) return false;
         }
@@ -25,7 +26,7 @@ pub const Metadata = struct {
 
     pub fn copy(self: Metadata, a: Allocator) !*const Metadata {
         const result = try a.create(Metadata);
-        result.* = .{ .hidden = self.hidden };
+        result.* = .{ .hidden = self.hidden, .package_uuid = self.package_uuid };
         inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |field| {
             if (@field(self, field)) |value| @field(result, field) = try a.dupe(u8, value);
         }
@@ -74,7 +75,7 @@ pub const Descriptor = struct {
                 if (name[0] != '/' and name[0] != '\\') data.icon = try asset(io, temp, root, try std.mem.concat(temp, u8, &.{ "ghost/master/", name }));
             }
         }
-        if (data.craftmanw == null and data.craftmanurl == null and data.homeurl == null and data.thumbnail == null and data.icon == null and !data.hidden) return null;
+        if (data.package_uuid == null and data.craftmanw == null and data.craftmanurl == null and data.homeurl == null and data.thumbnail == null and data.icon == null and !data.hidden) return null;
         return try data.copy(a);
     }
 };

@@ -466,9 +466,44 @@ pub const TalkOptions = struct {
     compatible_mode: bool = false,
 };
 
+/// A menu path is only a selector. Bind a recent choice to the installation
+/// that supplied the label, including its descriptor ID when one exists.
+pub const RecentKey = struct {
+    name: Bytes,
+    id: Bytes,
+    inode: u64,
+    package_uuid: ?[24]u8 = null,
+
+    pub fn capture(io: std.Io, pack: Pack) ?RecentKey {
+        const stat = std.Io.Dir.cwd().statFile(io, pack.path, .{ .follow_symlinks = false }) catch return null;
+        if (stat.kind != .directory) return null;
+        return .{
+            .name = pack.name,
+            .id = pack.plugin_id,
+            .inode = @bitCast(stat.inode),
+            .package_uuid = if (pack.metadata) |data| data.package_uuid else null,
+        };
+    }
+
+    pub fn matches(self: RecentKey, io: std.Io, pack: Pack) bool {
+        if (!std.mem.eql(u8, self.name, pack.name) or !std.mem.eql(u8, self.id, pack.plugin_id)) return false;
+        const current = capture(io, pack) orelse return false;
+        return self.inode == current.inode and std.meta.eql(self.package_uuid, current.package_uuid);
+    }
+
+    pub fn copy(self: RecentKey, arena: Allocator) !RecentKey {
+        var result = self;
+        result.name = try arena.dupe(u8, self.name);
+        errdefer arena.free(result.name);
+        result.id = try arena.dupe(u8, self.id);
+        return result;
+    }
+};
+
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin },
+    recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,
     menu_scope: ?u32 = null,

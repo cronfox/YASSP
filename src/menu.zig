@@ -7,6 +7,56 @@ const Kind = @FieldType(t.Control, "kind");
 const site_list = @import("menu/sites.zig");
 const Bytes = t.Bytes;
 const eq = std.mem.eql;
+const history = @import("history.zig");
+const library = @import("library.zig");
+
+/// Snapshot only installed entries. Never open a history path as a directory
+/// or substitute a similarly named package when a stale row disappears.
+pub const Recent = struct {
+    ghost: []const Entry = &.{},
+    balloon: []const Entry = &.{},
+    headline: []const Entry = &.{},
+    plugin: []const Entry = &.{},
+
+    const Entry = struct { path: t.Bytes, key: t.RecentKey, label: t.Bytes };
+
+    pub fn init(io: std.Io, a: std.mem.Allocator, base: t.Bytes, used: history.View, info: t.Identity) !Recent {
+        return .{
+            .ghost = try select(io, a, base, used.ghost, info.installed, false),
+            .balloon = try select(io, a, base, used.balloon, info.balloons, false),
+            .headline = try select(io, a, base, used.headline, info.headlines, false),
+            .plugin = try select(io, a, base, used.plugin, info.plugins, true),
+        };
+    }
+
+    fn select(io: std.Io, a: std.mem.Allocator, base: t.Bytes, used: []const history.Entry, packs: []const t.Pack, plugin: bool) ![]const Entry {
+        if (packs.len == 0 or used.len == 0) return &.{};
+        var entries: std.ArrayList(Entry) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(a);
+        var names: std.StringHashMapUnmanaged(bool) = .empty;
+        defer names.deinit(a);
+        for (used) |row| {
+            if (!std.fs.path.isAbsolute(row.pack.path)) continue;
+            const pack = library.match(packs, row.pack.path) orelse continue;
+            if (plugin and !std.mem.eql(u8, pack.plugin_id, row.id)) continue;
+            if ((try seen.getOrPut(a, pack.path)).found_existing) continue;
+            const key = t.RecentKey.capture(io, pack) orelse continue;
+            if (plugin) {
+                const permission = @import("explorer/live.zig").pluginSettings(io, a, base, pack.path) catch continue;
+                if (!permission.enabled) continue;
+            }
+            const name = try names.getOrPut(a, pack.name);
+            name.value_ptr.* = name.found_existing;
+            const owned = try key.copy(a);
+            try entries.append(a, .{ .path = try a.dupe(u8, pack.path), .key = owned, .label = owned.name });
+        }
+        for (entries.items) |*entry| {
+            if (names.get(entry.label).?) entry.label = try a.print("{s} ({s})", .{ entry.label, entry.path });
+        }
+        return entries.items;
+    }
+};
 
 pub const Dress = @import("wardrobe.zig").Entry;
 pub const Options = struct {
@@ -17,6 +67,7 @@ pub const Options = struct {
     ghosts: []const t.Pack,
     shells: []const t.Pack,
     balloons: []const t.Pack,
+    recent: Recent = .{},
     dress: []const Dress,
     mail: @import("biff.zig").Aliases = .{},
     resources: []const t.Resource,
@@ -45,6 +96,7 @@ const Item = struct {
     legacy_caption: Bytes = "",
     opt_in: bool = false,
     brief: bool = false,
+    recent: ?history.Kind = null,
     children: []const Item = &.{},
 };
 
@@ -87,6 +139,13 @@ const items = [_]Item{
     .{ .kind = .shell, .id = button("shellrootbutton"), .label = .menu_shell, .group = .packages },
     .{ .kind = .dress, .id = button("dressuprootbutton"), .label = .menu_dress, .group = .packages, .brief = true },
     .{ .kind = .balloon, .id = button("balloonrootbutton"), .label = .menu_balloon, .group = .packages },
+    .{ .id = button("historyrootbutton"), .label = .menu_recent, .group = .packages, .children = &.{
+        .{ .kind = .switch_ghost, .recent = .ghost, .id = button("ghosthistorybutton"), .label = .menu_switch },
+        .{ .kind = .call_ghost, .recent = .ghost, .id = button("callghosthistorybutton"), .label = .menu_call },
+        .{ .kind = .balloon, .recent = .balloon, .id = button("balloonhistorybutton"), .label = .menu_balloon },
+        .{ .kind = .recent_headline, .recent = .headline, .id = button("headlinesensehistorybutton"), .label = .ex_headline },
+        .{ .kind = .recent_plugin, .recent = .plugin, .id = button("pluginhistorybutton"), .label = .ex_plugin },
+    } },
     .{ .kind = .vanish_ghost, .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
     .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
@@ -231,6 +290,14 @@ pub const List = struct {
     sites: ?*const site_list.Entries = null,
     kind: Kind = .none,
     dress_scope: u32 = 0,
+    recent: []const Recent.Entry = &.{},
+
+    fn historyList(o: *const Options, kind: Kind, category: history.Kind) List {
+        const entries = switch (category) {
+            inline else => |tag| @field(o.recent, @tagName(tag)),
+        };
+        return .{ .o = o, .kind = kind, .len = entries.len, .recent = entries };
+    }
 
     fn choices(o: *const Options, kind: Kind, storage: *Rows) ?List {
         const len = switch (kind) {
@@ -253,6 +320,17 @@ pub const List = struct {
         if (i < self.rows.len) return self.rows[i];
         const o = self.o;
         var action = t.Control{ .kind = self.kind, .scope = o.scope };
+        if (self.recent.len != 0) {
+            const entry = self.recent[i];
+            action.value = entry.path;
+            action.recent = entry.key;
+            const checked = switch (self.kind) {
+                .switch_ghost, .call_ghost => library.samePath(entry.path, o.ghost.path),
+                .balloon => library.samePath(entry.path, o.balloon.path),
+                else => false,
+            };
+            return .{ .label = entry.label, .action = action, .checked = checked, .enabled = !checked or self.kind != .call_ghost };
+        }
         switch (self.kind) {
             .check_biff => {
                 action.number = o.mail.serial;
@@ -299,7 +377,7 @@ pub const List = struct {
 
     fn available(self: List) bool {
         if (self.kind == .call_ghost) {
-            for (self.o.ghosts) |pack| if (!std.mem.eql(u8, pack.path, self.o.ghost.path)) return true;
+            for (0..self.len) |i| if (self.at(i).enabled) return true;
             return false;
         }
         return self.len != 0;
@@ -387,7 +465,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
                 sub.len += o.mail.names.len;
             }
             break :blk sub;
-        } else List.choices(o, item.kind, storage);
+        } else if (item.recent) |category| List.historyList(o, item.kind, category) else List.choices(o, item.kind, storage);
         if (submenu) |sub| if (sub.len == 0) continue;
         buffer[len] = .{
             .label = label,
@@ -601,6 +679,76 @@ test "legacy dialogue switches honor separate captions, visibility and check mar
     const filtered = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
     try std.testing.expect(byLabel(filtered, "Older Ghost") == null);
     try std.testing.expect(byLabel(filtered, "Self-timed") != null);
+}
+
+test "recent menu retains MRU paths, distinguishes namesakes and respects independent history resources" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]t.Bytes{ "one", "two", "news", "bubble", "plugin", "disabled" }) |dir| try tmp.dir.createDirPath(io, dir);
+    const first = t.Pack{ .name = "A&B", .path = try tmp.dir.realPathFileAlloc(io, "one", a) };
+    const second = t.Pack{ .name = "A&B", .path = try tmp.dir.realPathFileAlloc(io, "two", a) };
+    const news = t.Pack{ .name = "News", .path = try tmp.dir.realPathFileAlloc(io, "news", a) };
+    const bubble = t.Pack{ .name = "Bubble", .path = try tmp.dir.realPathFileAlloc(io, "bubble", a) };
+    const plugin = t.Pack{ .name = "Tool", .path = try tmp.dir.realPathFileAlloc(io, "plugin", a), .plugin_id = "new" };
+    const disabled = t.Pack{ .name = "Tool", .path = try tmp.dir.realPathFileAlloc(io, "disabled", a) };
+    try @import("explorer/live.zig").setPlugin(io, a, base, disabled.path, false, false);
+    const info = t.Identity{
+        .name = first.name,
+        .sakura = "A",
+        .id = "test",
+        .shell = first,
+        .balloon = bubble,
+        .installed = &.{ first, second },
+        .balloons = &.{bubble},
+        .headlines = &.{news},
+        .plugins = &.{ disabled, plugin },
+    };
+    var o = test_options;
+    o.ghost = first;
+    o.balloon = bubble;
+    o.resources = &.{
+        .{ .id = "historyrootbutton.caption", .value = "Recents" },
+        .{ .id = "ghosthistorybutton.caption", .value = "Switch" },
+        .{ .id = "callghosthistorybutton.caption", .value = "Call" },
+        .{ .id = "balloonhistorybutton.caption", .value = "Bubbles" },
+        .{ .id = "headlinesensehistorybutton.caption", .value = "Read" },
+        .{ .id = "pluginhistorybutton.caption", .value = "Run" },
+        .{ .id = "ghostrootbutton.visible", .value = "0" },
+    };
+    o.recent = try Recent.init(io, a, base, .{
+        .ghost = &.{ .{ .pack = second }, .{ .pack = .{ .name = "A&B", .path = base } }, .{ .pack = first }, .{ .pack = second } },
+        .balloon = &.{.{ .pack = bubble }},
+        .headline = &.{.{ .pack = news }},
+        .plugin = &.{ .{ .pack = disabled }, .{ .pack = plugin, .id = "old" } },
+    }, info);
+    var rows: Rows = undefined;
+    const main = rootList(&rows, &o);
+    try std.testing.expect(find(main, .switch_ghost) == null);
+    const recent = (byLabel(main, "Recents") orelse return error.MissingHistory).submenu.?;
+    const switches = byLabel(recent, "Switch").?.submenu.?;
+    try std.testing.expectEqual(2, switches.len);
+    try std.testing.expectEqualStrings(second.path, switches.at(0).action.value);
+    try std.testing.expectEqualStrings(first.path, switches.at(1).action.value);
+    try std.testing.expect(!switches.at(0).mnemonic and !std.mem.eql(u8, switches.at(0).label, switches.at(1).label));
+    try std.testing.expect(switches.at(1).checked and switches.at(1).enabled);
+    const calls = byLabel(recent, "Call").?.submenu.?;
+    try std.testing.expect(calls.at(0).enabled and !calls.at(1).enabled);
+    try std.testing.expectEqual(.call_ghost, calls.at(0).action.kind);
+    try std.testing.expect(byLabel(recent, "Bubbles").?.submenu.?.at(0).checked);
+    try std.testing.expectEqualStrings(news.path, byLabel(recent, "Read").?.submenu.?.at(0).action.value);
+    try std.testing.expect(byLabel(recent, "Run") == null);
+    o.recent = try Recent.init(io, a, base, .{ .plugin = &.{.{ .pack = plugin, .id = "new" }} }, info);
+    const tools = byLabel(rootList(&rows, &o), "Recents").?.submenu.?;
+    try std.testing.expectEqualStrings("new", byLabel(tools, "Run").?.submenu.?.at(0).action.recent.?.id);
+    for ([_]t.Bytes{ "pluginhistorybutton.visible", "historyrootbutton.visible" }) |id| {
+        o.resources = &.{ .{ .id = "historyrootbutton.caption", .value = "Recents" }, .{ .id = id, .value = "0" } };
+        try std.testing.expect(byLabel(rootList(&rows, &o), "Recents") == null);
+    }
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

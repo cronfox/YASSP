@@ -9379,6 +9379,97 @@ test "desktop lifecycle preserves both screensaver events on a CP932 SHIORI 2.3 
     try std.testing.expect(recorder.ended);
 }
 
+test "recent menu Ghost UUID survives an inventory refresh and invalidates an old call" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const file = "ghost/other/ghost/master/descript.txt";
+    try tmp.dir.createDirPath(io, "ghost/other/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,Pair\nuuid_base,original\n" });
+    const inventory = try library.inventory(io, a, fixture.ghost.root);
+    const snapshot = try relay.decode(t.Inventory, a, try relay.encode(a, inventory));
+    try s.stage.refresh(&snapshot, .{ .items = &.{} });
+    _ = try s.properties.activity.use(s.gpa, .ghost, .{ .pack = inventory.ghosts[0] });
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var frame = fixture.bridge.take() orelse return error.MissingPopup;
+    defer frame.memory.deinit();
+    const entry = frame.recent.ghost[0];
+    const cmd = t.Control{ .kind = .call_ghost, .value = entry.path, .recent = entry.key };
+    try s.userControl(a, cmd);
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.call_ghost, notice.kind);
+    try std.testing.expect(notice.recent.?.package_uuid != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,Pair\nuuid_base,replacement\n" });
+    try s.userControl(a, cmd);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "recent menu selection survives snapshot retirement but not package removal or a changed plugin ID" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    var slots: [4]relay.Job = undefined;
+    bridge.jobs = .initBuffer(&slots);
+    for ([_]Bytes{ "balloon/cloud", "plugin/a", "headline/a" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/a/descript.txt", .data = "name,Clock\nid,C1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/a/descript.txt", .data = "name,News\n" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    const clock = try tmp.dir.realPathFileAlloc(io, "plugin/a", a);
+    const log = &s.properties.activity;
+    _ = try log.use(s.gpa, .balloon, .{ .pack = s.stage.info.balloons[0] });
+    _ = try log.use(s.gpa, .plugin, .{ .pack = s.stage.info.plugins[0], .id = "C1" });
+    _ = try log.use(s.gpa, .headline, .{ .pack = s.stage.info.headlines[0] });
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var frame = bridge.take() orelse return error.MissingPopup;
+    try s.stage.refresh(null, .{ .items = &.{} });
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    const selected = frame.recent.plugin[0];
+    const plugin = t.Control{ .kind = .recent_plugin, .value = selected.path, .recent = selected.key };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, plugin));
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = plugin });
+    const balloon = frame.recent.balloon[0];
+    const choose = t.Control{ .kind = .balloon, .value = cloud, .recent = try balloon.key.copy(a) };
+    const sensor = frame.recent.headline[0];
+    const read = t.Control{ .kind = .recent_headline, .value = try a.dupe(u8, sensor.path), .recent = try sensor.key.copy(a) };
+    frame.memory.deinit();
+    try drainGestures(a, s);
+    const request = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expectEqual(.recent_plugin, request.kind);
+    try std.testing.expectEqualStrings("C1", request.recent.?.id);
+    try std.testing.expectEqualStrings(clock, request.target);
+    try std.testing.expectEqual(0, s.plugins.instances.count());
+    try s.userControl(a, read);
+    try std.testing.expectEqual(.recent_headline, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/a/descript.txt", .data = "name,Clock\nid,C2\n" });
+    try s.userControl(a, .{ .kind = .recent_plugin, .value = clock, .recent = request.recent });
+    try tmp.dir.deleteFile(io, "headline/a/descript.txt");
+    try s.userControl(a, read);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.userControl(a, choose);
+    try std.testing.expectEqualStrings(cloud, s.stage.info.balloon.path);
+    _ = try bridge.poll(a);
+    try tmp.dir.deleteFile(io, "balloon/cloud/descript.txt");
+    try s.userControl(a, choose);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
+
 test "resident Explorer reservations cover boot, popup and script choices until replaced or released" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -10236,7 +10327,7 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     try session.stage.start("\\![load,shiori]\\![load,shiori]\\![notify,OnTest]", false, 2);
     try session.advance(2);
     try std.testing.expectEqual(pid, channel.backend.?.direct.child.id.?);
-    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Changed\nsakura.seriko.defaultsurface,31\nshiori,other.exe\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Changed\nuuid_base,reloaded\nsakura.seriko.defaultsurface,31\nshiori,other.exe\n" });
     // An active optional filter has become unreadable since its first load.
     session.translators.clients[0] = try ipc.Client.spawn(io, std.testing.allocator, &.{
         "/bin/sh", "-c",
@@ -10244,11 +10335,20 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
         \\IFS= read -r stop
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "makoto.dll", .data = "broken" });
+    _ = try session.properties.activity.use(session.gpa, .ghost, .{ .pack = .{ .name = "Other", .path = fixture.ghost.root } });
     try session.stage.start("\\![reload,ghost]obsolete", false, 3);
     try session.advance(3);
     try std.testing.expectEqual(pid, channel.backend.?.direct.child.id.?);
     try std.testing.expect(!session.translators.active());
     try std.testing.expectEqualStrings("Changed", session.stage.info.name);
+    try std.testing.expectEqualStrings("Other", try translate.expand(a, "%property[history.ghost.index(0).name]", try session.variables(a, false, null)));
+    var messages = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (messages.next()) |message| {
+        const notice = try relay.decode(relay.Notice, a, message);
+        if (notice.kind != .descriptors_changed) continue;
+        try std.testing.expectEqual(@import("ghost_uuid.zig").compute(.{ .name = "Changed", .uuid_base = "reloaded" }), notice.package_uuid);
+        break;
+    } else return error.MissingDescriptorNotice;
     try std.testing.expectEqual(31, session.stage.player.surfaces()[0]);
     try std.testing.expectEqualStrings("", (try session.stage.player.actors(a))[0].text);
     try std.testing.expectEqualStrings(fixture.ghost.dll, session.stage.g.dll);
@@ -10642,6 +10742,7 @@ const Session = struct {
             .descriptors = selection,
             .others = &.{ stage.info.name, stage.info.sakura, stage.info.kero, stage.g.descriptor_sakura },
             .cache_enabled = @import("ghost.zig").cacheEnabled(stage.g),
+            .package_uuid = stage.g.package_uuid,
             .metadata = stage.info.metadata,
         });
         if (command == .ghost) {
@@ -10650,7 +10751,12 @@ const Session = struct {
             self.cancelInstallation();
             self.placed_scopes = 0;
             self.timers.deinit(self.gpa);
+            // A script reload resets engine-local settings, not profile history.
+            const activity = self.properties.activity;
+            self.properties.activity = .{};
             self.properties.deinit(self.gpa);
+            self.properties.activity = activity;
+            self.cancelVoiceReply();
             stage.prompt.deinit(self.gpa);
             self.timeout_at = null;
             self.restore_at = null;
@@ -11444,6 +11550,7 @@ const Session = struct {
             .target = cmd.value,
             .scope = cmd.scope,
             .menu_scope = cmd.menu_scope,
+            .recent = cmd.recent,
             .trigger = if (manual) .manual else if (raise) .automatic else .script,
             .script = if (!manual and !raise) self.publicScript() else "",
         };
@@ -11472,11 +11579,58 @@ const Session = struct {
         }
     }
 
+    fn recentControl(self: *Session, a: Allocator, cmd: t.Control, key: t.RecentKey) !void {
+        if (self.bridge.config.headless or self.close_by != null or self.done or !std.fs.path.isAbsolute(cmd.value) or self.reserved(cmd.value)) return;
+        const activity = self.properties.activity.view();
+        const rows = switch (cmd.kind) {
+            .switch_ghost, .call_ghost => activity.ghost,
+            .balloon => activity.balloon,
+            .recent_headline => activity.headline,
+            .recent_plugin => activity.plugin,
+            else => return,
+        };
+        for (rows) |row| {
+            if (library.samePath(row.pack.path, cmd.value) and is(row.id, key.id)) break;
+        } else return;
+        if (cmd.kind == .call_ghost and library.samePath(self.stage.g.root, cmd.value)) return;
+
+        // Only a gesture can reach here. Refresh before looking up the exact
+        // path: a displayed menu may outlive both its frame and its catalog.
+        try self.stage.refresh(null, .{ .items = &.{} });
+        const info = &self.stage.info;
+        const packs = switch (cmd.kind) {
+            .switch_ghost, .call_ghost => info.installed,
+            .balloon => info.balloons,
+            .recent_headline => info.headlines,
+            .recent_plugin => info.plugins,
+            else => unreachable,
+        };
+        const pack = library.match(packs, cmd.value) orelse return;
+        if (!key.matches(self.io, pack)) return;
+        if (cmd.kind == .switch_ghost or cmd.kind == .call_ghost) return self.requestGhost(a, cmd, true);
+        if (cmd.kind == .balloon) {
+            _ = try self.switchAppearance(a, cmd, true);
+            return;
+        }
+        if (cmd.kind == .recent_plugin and !(try explorer.pluginSettings(self.io, a, self.bridge.config.base, pack.path)).enabled) return;
+        try self.bridge.signal(a, .{
+            .kind = switch (cmd.kind) {
+                .recent_headline => .recent_headline,
+                .recent_plugin => .recent_plugin,
+                else => unreachable,
+            },
+            .target = pack.path,
+            .recent = key,
+            .scope = cmd.scope,
+        });
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
         // A native menu can outlive both the page and the mode it opened in.
         if (!self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
+        if (cmd.recent) |key| return self.recentControl(a, cmd, key);
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
         if (cmd.kind == .check_biff) {
             // A native selection is independent of the currently playing
@@ -11622,7 +11776,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -12914,7 +13068,7 @@ const Session = struct {
                 if (part.name.len == 0 or part.enabled != cmd.enabled) return error.StaleSelection;
                 try self.userControl(a, .{ .kind = .dress, .scope = cmd.scope, .number = cmd.id });
             },
-            .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path)) |script| {
+            .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path, cmd.plugin_image orelse return error.InvalidWorkerCommand)) |script| {
                 try self.pluginScript(a, script, 1);
             },
             .reserve, .unload_plugin, .query_dialogue_mode => unreachable,

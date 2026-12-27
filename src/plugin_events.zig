@@ -129,6 +129,37 @@ fn resolve(io: Io, a: Allocator, base: Bytes, selector: Selector) !?Module {
     return found;
 }
 
+// Include the descriptor even when the resolved filename did not change:
+// a new package may reuse both the directory and an existing binary.
+fn snapshot(io: Io, a: Allocator, module: Module) !live.PluginImage {
+    const dir = try Io.Dir.openDirAbsolute(io, module.root, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    const bytes = try @import("library.zig").descriptor(io, a, dir);
+    defer a.free(bytes);
+    var descriptor: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &descriptor, .{});
+    const stat = try Io.Dir.cwd().statFile(io, module.dll, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.UnsafePath;
+    return .{
+        .dll = module.dll,
+        .stamp = .{
+            .directory = @bitCast((try dir.stat(io)).inode),
+            .descriptor = descriptor,
+            .inode = @bitCast(stat.inode),
+            .size = stat.size,
+            .mtime_ns = stat.mtime.nanoseconds,
+        },
+    };
+}
+
+pub fn menuImage(io: Io, a: Allocator, base: Bytes, root: Bytes, key: t.RecentKey) !?live.PluginImage {
+    const module = try resolve(io, a, base, .{ .menu = root }) orelse return null;
+    if (!key.matches(io, .{ .path = module.root, .name = module.name, .plugin_id = module.id })) return null;
+    if (!(try live.pluginSettings(io, a, base, module.root)).enabled) return null;
+    const image = try snapshot(io, a, module);
+    return if (image.stamp.directory == key.inode) image else null;
+}
+
 fn menuDirective(a: Allocator, info: t.Identity, sender: Bytes) !t.Directive {
     var handles: std.ArrayList(u8) = .empty;
     var scope: u32 = 0;
@@ -201,23 +232,24 @@ fn forOrigin(info: t.Identity, target: Bytes) bool {
 const Instance = struct {
     client: ipc.Client,
     encoding: Bytes,
-    dll: Bytes,
+    image: live.PluginImage,
 
-    fn start(io: Io, gpa: Allocator, a: Allocator, exe: Bytes, dll: Bytes, wine: wrapper.Wine) !Instance {
-        var client = try wrapper.spawn(io, gpa, a, exe, "plugin", dll, wine);
+    fn start(io: Io, gpa: Allocator, a: Allocator, exe: Bytes, image: live.PluginImage, wine: wrapper.Wine) !Instance {
+        var client = try wrapper.spawn(io, gpa, a, exe, "plugin", image.dll, wine);
         errdefer client.close(io);
         const version = try client.call(io, a, .request, version_request);
         if (version.kind == .failure) return error.ChildRequestFailed;
         const label = try versionCharset(a, version.payload);
-        const owned = try gpa.dupe(u8, dll);
-        errdefer gpa.free(owned);
-        return .{ .client = client, .encoding = try gpa.dupe(u8, label), .dll = owned };
+        var owned = image;
+        owned.dll = try gpa.dupe(u8, image.dll);
+        errdefer gpa.free(owned.dll);
+        return .{ .client = client, .encoding = try gpa.dupe(u8, label), .image = owned };
     }
 
     fn close(self: *Instance, io: Io, gpa: Allocator) void {
         self.client.close(io);
         gpa.free(self.encoding);
-        gpa.free(self.dll);
+        gpa.free(self.image.dll);
     }
 };
 
@@ -250,14 +282,14 @@ pub const Plugins = struct {
         gpa.free(dead.key);
     }
 
-    fn instance(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, module: Module) !*Instance {
+    fn instance(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, module: Module, image: live.PluginImage) !*Instance {
         if (self.instances.getPtr(module.root)) |active| {
-            if (std.mem.eql(u8, active.dll, module.dll)) return active;
+            if (active.image.same(image)) return active;
             self.unload(io, gpa, module.root);
         }
         const key = try gpa.dupe(u8, module.root);
         errdefer gpa.free(key);
-        var active = try Instance.start(io, gpa, a, exe, module.dll, .{ .prefix = self.wine_prefix, .profile = base });
+        var active = try Instance.start(io, gpa, a, exe, image, .{ .prefix = self.wine_prefix, .profile = base });
         errdefer active.close(io, gpa);
         const entry = try self.instances.getOrPut(gpa, key);
         entry.value_ptr.* = active;
@@ -269,20 +301,20 @@ pub const Plugins = struct {
         const selector = d.target orelse return .done;
         const module = (resolve(io, a, base, .{ .script = selector }) catch |err| return callFailure(err, selector)) orelse
             return Result.failed("notfound", selector);
-        var result = try self.invoke(io, gpa, a, exe, base, info, module, d);
+        var result = try self.invoke(io, gpa, a, exe, base, info, module, d, null);
         if (result == .failure and !std.mem.eql(u8, module.sender, module.name)) result.failure.name = module.name;
         return result;
     }
 
-    pub fn menu(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, root: Bytes) !?Script {
+    pub fn menu(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, root: Bytes, approved: live.PluginImage) !?Script {
         const module = try resolve(io, a, base, .{ .menu = root }) orelse return error.PluginNotFound;
-        return switch (try self.invoke(io, gpa, a, exe, base, info, module, null)) {
+        return switch (try self.invoke(io, gpa, a, exe, base, info, module, null, approved)) {
             .script => |script| script,
             else => null,
         };
     }
 
-    fn invoke(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, module: Module, script: ?t.Directive) !Result {
+    fn invoke(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, module: Module, script: ?t.Directive, approved: ?live.PluginImage) !Result {
         const recipient = if (script != null) module.sender else null;
         const settings = live.pluginSettings(io, a, base, module.root) catch |err| return callFailure(err, recipient);
         if (!settings.enabled) {
@@ -290,6 +322,8 @@ pub const Plugins = struct {
             if (script == null) return error.PluginDisabled;
             return Result.failed("disabled", module.sender);
         }
+        const image = snapshot(io, a, module) catch |err| return callFailure(err, recipient);
+        if (approved) |expected| if (!image.same(expected)) return error.StaleSelection;
         var d = script orelse try menuDirective(a, info, module.sender);
         // Use the resolved plugin identity, not a selector (possibly random)
         // or a slice into the interrupted program, as the response sender.
@@ -299,7 +333,7 @@ pub const Plugins = struct {
             const action: Bytes = if (script == null) "OnMenuExec" else if (d.kind == .notify) "NOTIFY" else "GET";
             std.debug.print("PLUGIN {s} {s}\n", .{ path.basename(module.root), action });
         }
-        const active = self.instance(io, gpa, a, exe, base, module) catch |err| return callFailure(err, recipient);
+        const active = self.instance(io, gpa, a, exe, base, module, image) catch |err| return callFailure(err, recipient);
         const wire = request(a, info.name, d, active.encoding) catch |err| return callFailure(err, recipient);
         const reply = active.client.call(io, a, .request, wire) catch |err| {
             self.unload(io, gpa, module.root);
@@ -539,6 +573,63 @@ test "resident plugin: menu identifies current shell and sparse native HWNDs wit
     try testing.expectEqualStrings("/profile/ghost/one", get.get("Reference4").?);
 }
 
+test "recent menu plugin rejects descriptor and executable replacement between consent and dispatch" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const descriptor = "name,Tools\nid,stamps\nfilename,stamp.so\n";
+    try fixture(tmp.dir, "plugin/stamps", descriptor);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "not a module" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try tmp.dir.realPathFileAlloc(io, "plugin/stamps", a);
+    const key = t.RecentKey.capture(io, .{ .path = root, .name = "Tools", .plugin_id = "stamps" }).?;
+    const image = (try menuImage(io, a, base, root, key)).?;
+    var plugins: Plugins = .{};
+    defer plugins.deinit(io, testing.allocator);
+    try fixture(tmp.dir, "plugin/stamps", descriptor ++ "option,changed\n");
+    try testing.expectError(error.StaleSelection, plugins.menu(io, testing.allocator, a, "", base, caller, root, image));
+    try fixture(tmp.dir, "plugin/stamps", descriptor);
+    try tmp.dir.rename("plugin/stamps/stamp.so", tmp.dir, "previous.so", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "not a module" });
+    try testing.expectError(error.StaleSelection, plugins.menu(io, testing.allocator, a, "", base, caller, root, image));
+}
+
+test "recent menu plugin evicts a cached wrapper on reinstall at the same path and ID" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const descriptor = "name,Tools\nid,stamps\nfilename,stamp.so\n";
+    try fixture(tmp.dir, "plugin/stamps", descriptor);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "not a module" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try tmp.dir.realPathFileAlloc(io, "plugin/stamps", a);
+    var plugins: Plugins = .{};
+    defer plugins.deinit(io, gpa);
+    const pack = t.Pack{ .path = root, .name = "Tools", .plugin_id = "stamps" };
+    var image = (try menuImage(io, a, base, root, t.RecentKey.capture(io, pack).?)).?;
+    image.dll = try gpa.dupe(u8, image.dll);
+    // A retired client makes erroneous reuse observable without ever
+    // executing a plugin: sending to it would return ChildDisconnected.
+    try plugins.instances.put(gpa, try gpa.dupe(u8, root), .{
+        .image = image,
+        .encoding = try gpa.dupe(u8, "UTF-8"),
+        .client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = false, .closing = true },
+    });
+    try tmp.dir.rename("plugin/stamps", tmp.dir, "previous", io);
+    try fixture(tmp.dir, "plugin/stamps", descriptor);
+    try tmp.dir.rename("previous/stamp.so", tmp.dir, "plugin/stamps/stamp.so", io);
+    const replacement = (try menuImage(io, a, base, root, t.RecentKey.capture(io, pack).?)).?;
+    try testing.expectError(error.InvalidModule, plugins.menu(io, gpa, a, "", base, caller, root, replacement));
+    try testing.expectEqual(0, plugins.instances.count());
+}
+
 test "resident plugin: grouped menu selection is exact; disabling stops script calls and ambiguous names never run" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -555,17 +646,23 @@ test "resident plugin: grouped menu selection is exact; disabling stops script c
     var plugins: Plugins = .{};
     defer plugins.deinit(io, testing.allocator);
     try testing.expectEqualStrings("500", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
+    const stale = t.RecentKey.capture(io, .{ .name = "Tools", .path = selected, .plugin_id = "formerly" }).?;
+    try testing.expect(try menuImage(io, a, base, selected, stale) == null);
+    const key = t.RecentKey.capture(io, .{ .name = "Tools", .path = selected, .plugin_id = "stamps" }).?;
+    const image = (try menuImage(io, a, base, selected, key)).?;
     try live.setPlugin(io, a, base, selected, false, false);
     try testing.expectEqualStrings("disabled", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
-    try testing.expectError(error.PluginDisabled, plugins.menu(io, testing.allocator, a, "", base, caller, selected));
+    try testing.expectError(error.PluginDisabled, plugins.menu(io, testing.allocator, a, "", base, caller, selected, image));
     try fixture(tmp.dir, "plugin/stamps", descriptor);
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "other" });
     try testing.expectEqualStrings("notfound", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
-    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, "stamps"));
+    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, "stamps", image));
     const dll = try path.join(a, &.{ selected, "stamp.so" });
-    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, dll));
+    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, dll, image));
     const original = try tmp.dir.realPathFileAlloc(io, "plugin/stamps", a);
-    try testing.expectError(error.InvalidModule, plugins.menu(io, testing.allocator, a, "", base, caller, original));
+    const original_key = t.RecentKey.capture(io, .{ .name = "Tools", .path = original, .plugin_id = "stamps" }).?;
+    const other = (try menuImage(io, a, base, original, original_key)).?;
+    try testing.expectError(error.InvalidModule, plugins.menu(io, testing.allocator, a, "", base, caller, original, other));
 }
 
 test "resident plugin: select installed id, name or folder only; refuse external directives before loading" {

@@ -159,6 +159,8 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var sakura: ?Bytes = null;
     var kero: ?Bytes = null;
     var plugin_id: Bytes = "";
+    const uuid = @import("ghost_uuid.zig");
+    var identity = uuid.Metadata{ .name = "" };
     var metadata: @import("property_metadata.zig").Descriptor = .{};
     while (lines.next()) |line| {
         const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
@@ -168,6 +170,11 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidDescriptor;
         if (std.ascii.eqlIgnoreCase(field, "name")) name = value;
         metadata.field(field, value);
+        if (is_ghost) {
+            inline for (.{ "metainfo", "githubrepo", "homeurl", "uuid_base" }) |key_name| {
+                if (std.ascii.eqlIgnoreCase(field, key_name)) @field(identity, key_name) = value;
+            }
+        }
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "type") and !std.ascii.eqlIgnoreCase(value, "plugin"))
             return error.InvalidDescriptor;
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "id")) plugin_id = value;
@@ -185,6 +192,10 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         return error.InvalidDescriptor;
     if (plugin_id.len > 63) plugin_id = "";
     const title = if (name) |value| try display(a, value) else if (kind == .plugin) path.basename(root) else return error.InvalidDescriptor;
+    if (is_ghost) {
+        identity.name = title;
+        metadata.data.package_uuid = uuid.compute(identity);
+    }
     return .{
         .text = text,
         .pack = .{
@@ -379,13 +390,14 @@ pub fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
     return out;
 }
 
-pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, text: Bytes) !?*const @import("property_metadata.zig").Metadata {
+pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("property_metadata.zig").Metadata {
     var meta: @import("property_metadata.zig").Descriptor = .{};
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |line| {
         const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
         meta.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
     }
+    meta.data.package_uuid = package_uuid;
     return meta.finish(io, owner, scratch, root, true);
 }
 

@@ -18,6 +18,7 @@ const Actions = struct {
         // As in relay.Input.copy, menu commands have no SakuraScript tail.
         std.debug.assert(cmd.args.len == 0);
         if (cmd.value.len != 0) cmd.value = try arena.dupe(u8, cmd.value);
+        if (cmd.recent) |key| cmd.recent = try key.copy(arena);
         const source: thumbnail.Source = switch (cmd.kind) {
             .switch_ghost, .call_ghost => .{ .path = cmd.value, .ghost = true },
             .shell, .balloon => .{ .path = cmd.value },
@@ -259,9 +260,11 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(a);
     var path = "/ghost/A".*;
+    var plugin_id = "P1".*;
     const items = [_]menu.Row{
         .{ .label = "Active", .action = .{ .kind = .call_ghost }, .enabled = false },
         .{ .label = "A_B & C", .action = .{ .kind = .switch_ghost, .scope = 2, .value = &path } },
+        .{ .label = "Tool", .action = .{ .kind = .recent_plugin, .value = "/plugin", .recent = .{ .name = "Tool", .id = &plugin_id, .inode = 5 } } },
     };
     const group = [_]menu.Row{.{
         .label = "&Ghosts",
@@ -270,6 +273,8 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     }};
     try actions.flatten(arena.allocator(), a, &rows, .{ .o = undefined, .rows = &group, .len = group.len }, 0);
     path[7] = 'B';
+    plugin_id[1] = '2';
+    try std.testing.expectEqualStrings("P1", actions.lookup(rows.items[3].id).?.recent.?.id);
     const cmd = actions.lookup(rows.items[2].id) orelse return error.MissingCommand;
     try std.testing.expectEqual(.switch_ghost, cmd.kind);
     try std.testing.expectEqual(2, cmd.scope);

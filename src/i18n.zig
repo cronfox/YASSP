@@ -49,6 +49,7 @@ pub const Key = enum {
     menu_shell,
     menu_dress,
     menu_balloon,
+    menu_recent,
     menu_close,
     menu_quit,
     menu_leave_dialogue,

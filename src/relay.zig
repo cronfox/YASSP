@@ -40,8 +40,10 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin },
     address: ?AddressBar = null,
+    recent: ?t.RecentKey = null,
+    package_uuid: ?[24]u8 = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -194,6 +196,7 @@ pub const Input = struct {
         result.value.hit.region.name = try a.dupe(u8, gesture.hit.region.name);
         if (result.value.control) |*cmd| {
             cmd.value = try a.dupe(u8, cmd.value);
+            if (cmd.recent) |key| cmd.recent = try key.copy(a);
             // Native menu actions have no SakuraScript parameter tail.
             std.debug.assert(cmd.args.len == 0);
         }
@@ -284,6 +287,7 @@ pub const Snapshot = struct {
     topmost: bool = false,
     popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode, serial: u64 = 0, talk: t.TalkOptions = .{} } = null,
     resources: []const t.Resource = &.{},
+    recent: Menu.Recent = .{},
     shells: []const t.Pack = &.{},
     ghosts: []const t.Pack = &.{},
     balloons: []const t.Pack = &.{},
