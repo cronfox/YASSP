@@ -81,6 +81,31 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
     return shell;
 }
 
+/// Apply the same selector grammar as a surface block, restricted to the
+/// installed shell's IDs. An explicit empty selection never implies "all".
+pub fn exportIds(a: Allocator, shell: *const model.Shell, selector: Bytes) ![]u32 {
+    const all = eq(selector, "__system_surface_all__");
+    const defined = eq(selector, "__system_surface_defined__");
+    var ids: std.ArrayList(u32) = .empty;
+    var surfaces = shell.surfaces.valueIterator();
+    if (all or defined) {
+        while (surfaces.next()) |s| if (all or s.defined) {
+            try ids.append(a, s.id);
+        };
+    } else {
+        var index: Index = .{ .temp = a };
+        while (surfaces.next()) |s| try index.ids.put(a, s.id, &index.root);
+        const patch: Patch = .{ .body = "", .settings = .{}, .work = 0 };
+        try index.select(selector, true, &patch);
+        var it = index.ids.iterator();
+        while (it.next()) |entry| if (entry.value_ptr.*.patch != null) {
+            try ids.append(a, entry.key_ptr.*);
+        };
+    }
+    std.mem.sortUnstable(u32, ids.items, {}, std.sort.asc(u32));
+    return ids.items;
+}
+
 fn scopeOf(prefix: Bytes) ?u32 {
     const is = std.ascii.eqlIgnoreCase;
     if (is(prefix, "sakura")) return 0;

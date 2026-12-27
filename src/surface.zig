@@ -61,57 +61,91 @@ pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, selection: model.Se
 }
 
 pub fn renderWithOptions(io: Io, arena: Allocator, dir: Bytes, id: u32, selection: model.Selection, settings: Settings) !model.Canvas {
-    var loader = try Loader.open(io, arena, dir);
-    defer loader.close();
-    loader.alpha = alphaMode(settings.alpha orelse "0");
-    loader.paint_black = settings.paint_black;
-    const descriptor = try loader.textFile("descript.txt") orelse "";
-    var no_move = settings.no_move;
-    var bindings: Bindings = .{};
-    var lines = std.mem.tokenizeAny(u8, descriptor, "\r\n");
-    while (lines.next()) |line| {
-        const comma = std.mem.findScalar(u8, line, ',') orelse continue;
-        const key = std.mem.trim(u8, line[0..comma], " \t");
-        const value = std.mem.trim(u8, line[comma + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(key, "seriko.use_self_alpha")) {
-            loader.alpha = alphaMode(value);
-        } else if (std.ascii.eqlIgnoreCase(key, "seriko.paint_transparent_region_black")) {
-            if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false")) loader.paint_black = false;
-            if (std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true")) loader.paint_black = true;
-        } else if (std.ascii.eqlIgnoreCase(key, "disable.onmousemove") or std.ascii.eqlIgnoreCase(key, "don't need onmousemove")) {
-            no_move = std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true");
-        } else if (selection.defaults or selection.binds.len != 0) {
-            try bindings.read(arena, selection.scope, key, value);
-        }
-    }
-    const definitions = try loader.definitions(.render);
-    const dressed = try bindings.select(arena, selection);
-    const snapshot = if (selection.defaults) try startup.select(arena, &definitions, id, dressed) else dressed;
-    var layout: Layout = .{};
-    const canvas = try renderer.compose(arena, &definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
-        .output = settings.output,
-        .layout = if (settings.metadata != null) &layout else null,
-    });
-    errdefer if (settings.output) |output| output.free(canvas.bitmap.pixels);
-    if (settings.metadata) |out| {
-        try loader.loadMasks(layout.base);
-        for (layout.foreground.items) |group| try loader.loadMasks(group.regions);
-        for (layout.background.items) |group| try loader.loadMasks(group.regions);
-        out.* = .{
-            .descriptor = descriptor,
-            .surface = definitions.surfaces.get(id),
-            .layout = layout,
-            .scope = selection.scope,
-            .no_move = no_move,
-            .options = definitions.collision_options,
-            .left = canvas.x,
-            .top = canvas.y,
-            .width = canvas.bitmap.width,
-            .height = canvas.bitmap.height,
-        };
-    }
-    return canvas;
+    var batch = try Batch.open(io, arena, dir, selection, settings);
+    defer batch.close();
+    return batch.render(arena, id, if (selection.defaults) .startup else .snapshot);
 }
+
+/// One shell snapshot for a sequence of renders. Keep the directory index
+/// and definitions, but release decoded images and layer scratch per ID.
+pub const Batch = struct {
+    loader: Loader,
+    definitions: model.Shell,
+    dressed: model.Selection,
+    descriptor: Bytes,
+    settings: Settings,
+    no_move: bool,
+
+    pub fn open(io: Io, arena: Allocator, dir: Bytes, selection: model.Selection, settings: Settings) !Batch {
+        var loader = try Loader.open(io, arena, dir);
+        errdefer loader.close();
+        loader.alpha = alphaMode(settings.alpha orelse "0");
+        loader.paint_black = settings.paint_black;
+        const descriptor = try loader.textFile("descript.txt") orelse "";
+        var no_move = settings.no_move;
+        var bindings: Bindings = .{};
+        var lines = std.mem.tokenizeAny(u8, descriptor, "\r\n");
+        while (lines.next()) |line| {
+            const comma = std.mem.findScalar(u8, line, ',') orelse continue;
+            const key = std.mem.trim(u8, line[0..comma], " \t");
+            const value = std.mem.trim(u8, line[comma + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(key, "seriko.use_self_alpha")) {
+                loader.alpha = alphaMode(value);
+            } else if (std.ascii.eqlIgnoreCase(key, "seriko.paint_transparent_region_black")) {
+                if (std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false")) loader.paint_black = false;
+                if (std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true")) loader.paint_black = true;
+            } else if (std.ascii.eqlIgnoreCase(key, "disable.onmousemove") or std.ascii.eqlIgnoreCase(key, "don't need onmousemove")) {
+                no_move = std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true");
+            } else if (selection.defaults or selection.binds.len != 0) {
+                try bindings.read(arena, selection.scope, key, value);
+            }
+        }
+        const definitions = try loader.definitions(.render);
+        const dressed = try bindings.select(arena, selection);
+        return .{ .loader = loader, .definitions = definitions, .dressed = dressed, .descriptor = descriptor, .settings = settings, .no_move = no_move };
+    }
+
+    pub fn close(self: *Batch) void {
+        self.loader.close();
+    }
+
+    pub fn render(self: *Batch, arena: Allocator, id: u32, animation: enum { startup, snapshot }) !model.Canvas {
+        const settings = self.settings;
+        const definitions = &self.definitions;
+        var loader = self.loader;
+        loader.index_arena = loader.arena;
+        loader.arena = arena;
+        defer {
+            self.loader.entries_left = loader.entries_left;
+            self.loader.names_left = loader.names_left;
+        }
+        const snapshot = if (animation == .startup) try startup.select(arena, definitions, id, self.dressed) else self.dressed;
+        var layout: Layout = .{};
+        const canvas = try renderer.compose(arena, definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
+            .output = settings.output,
+            .layout = if (settings.metadata != null) &layout else null,
+        });
+        errdefer if (settings.output) |output| output.free(canvas.bitmap.pixels);
+        if (settings.metadata) |out| {
+            try loader.loadMasks(layout.base);
+            for (layout.foreground.items) |group| try loader.loadMasks(group.regions);
+            for (layout.background.items) |group| try loader.loadMasks(group.regions);
+            out.* = .{
+                .descriptor = self.descriptor,
+                .surface = definitions.surfaces.get(id),
+                .layout = layout,
+                .scope = self.dressed.scope,
+                .no_move = self.no_move,
+                .options = definitions.collision_options,
+                .left = canvas.x,
+                .top = canvas.y,
+                .width = canvas.bitmap.width,
+                .height = canvas.bitmap.height,
+            };
+        }
+        return canvas;
+    }
+};
 
 pub fn readDefinitions(io: Io, arena: Allocator, dir: Bytes) !model.Shell {
     var loader = try Loader.open(io, arena, dir);
@@ -206,6 +240,7 @@ pub const Loader = struct {
 
     io: Io,
     arena: Allocator,
+    index_arena: ?Allocator = null,
     root: Io.Dir,
     alpha: model.Alpha,
     paint_black: ?bool = null,
@@ -321,6 +356,7 @@ pub const Loader = struct {
     }
 
     fn scan(self: *Loader, dir: Io.Dir) ![]Entry {
+        const index = self.index_arena orelse self.arena;
         var entries: std.ArrayList(Entry) = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |item| {
@@ -329,9 +365,9 @@ pub const Loader = struct {
             self.names_left -= item.name.len;
             var scratch: [Io.Dir.max_name_bytes]u16 = undefined;
             const key = fold(item.name, &scratch) catch continue; // Non-WTF-8 POSIX filenames.
-            try entries.append(self.arena, .{
-                .name = try self.arena.dupe(u8, item.name),
-                .key = try self.arena.dupe(u16, key),
+            try entries.append(index, .{
+                .name = try index.dupe(u8, item.name),
+                .key = try index.dupe(u16, key),
                 .kind = item.kind,
             });
         }

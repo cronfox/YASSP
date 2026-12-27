@@ -90,6 +90,7 @@ pub const BalloonOffset = struct {
 };
 pub const Surface = struct {
     id: u32,
+    /// False for a numbered PNG without a matching surfaces.txt block.
     defined: bool = false,
     name: ?Bytes = null,
     elements: []const Element = &.{},

@@ -26,6 +26,7 @@ const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
 const vanish = @import("vanish.zig");
 const jobs = @import("explorer/jobs.zig");
+const asset_request = @import("explorer/asset_request.zig");
 const headline = @import("explorer/headline.zig");
 const sensing = @import("explorer/headline/request.zig");
 const lang = @import("i18n.zig");
@@ -286,6 +287,7 @@ test "resident reload reopens the requested Ghost when the cached backend discon
         .pins = .{},
         .display_epoch = .{},
         .dialog_dir = null,
+        .asset_queue = .{},
         .closing = true,
         .client = try ipc.Client.spawnGhost(io, gpa, &.{
             "/bin/sh", "-c",
@@ -459,6 +461,7 @@ const Instance = struct {
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
     geometry_pending: bool = false,
+    asset_queue: asset_request.Queue,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -474,6 +477,7 @@ const Instance = struct {
         defer gpa.destroy(self);
         defer self.arena.deinit();
         self.clearReplacement(gpa);
+        self.asset_queue.deinit(gpa);
         if (self.dialog_dir) |path| gpa.free(path);
         if (self.names) |*names| names.deinit();
         self.cancelVanish();
@@ -783,6 +787,7 @@ const App = struct {
         inst.dialog_dir = null;
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
+        inst.asset_queue = .{};
         inst.replacement = null;
         inst.caller = caller;
         inst.ticket = null;
@@ -879,6 +884,9 @@ const App = struct {
 
     fn removeChecked(self: *App, i: usize) !void {
         const inst = self.instances[i];
+        if (self.manager.job) |job| {
+            if (job.action == .dump and job.owner != null and is(&job.owner.?, &inst.id)) job.stop.store(true, .release);
+        }
         self.detach(i);
         try inst.destroy(self.gpa);
     }
@@ -1584,6 +1592,12 @@ const App = struct {
                     else => std.log.warn("HTTP consent delivery: {t}", .{err}),
                 };
             },
+            .asset_request => if (!inst.closing and !self.quitting) {
+                // Queue only: message() may be running inside a wx modal pulse.
+                if (self.opts.headless or !self.settings.developer) {
+                    try inst.send(a, .{ .kind = .asset_done, .scope = msg.scope });
+                } else try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
+            },
             .personal => if (msg.personal) |edit| {
                 const revision = self.settings.display_revision;
                 const pinned = switch (edit) {
@@ -2139,9 +2153,57 @@ const App = struct {
         // The modal pump may have stopped or replaced the requesting resident.
         const inst = self.instances[self.residentIndex(pending.owner) orelse return error.GhostStopped];
         _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.begin(a, sensor) });
-        try job.start(.{ .headline = sensor });
+        job.action = .{ .headline = sensor };
+        try job.start();
         self.manager.job = job;
         self.manager.dirty = true;
+    }
+
+    fn publication(self: *App, a: Allocator, job: *const jobs.Job, created: bool) !void {
+        const inst = self.instances[self.residentIndex(job.owner) orelse return];
+        for (try job.publicationEvents(a, created, inst.g.charset)) |event| {
+            try inst.send(a, .{ .kind = .event, .event = event, .depth = job.asset_depth });
+        }
+    }
+
+    fn creating(ctx: *anyopaque, a: Allocator, job: *const jobs.Job) !void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        if (!self.settings.developer or self.opts.headless or self.quitting) return error.AccessDenied;
+        try self.publication(a, job, false);
+    }
+
+    fn assetDone(self: *App, a: Allocator, owner: ?model.Id, slot: u32, result: Bytes) void {
+        const inst = self.instances[self.residentIndex(owner) orelse return];
+        inst.send(a, .{ .kind = .asset_done, .scope = slot, .target = result }) catch |err| std.log.warn("asset result: {t}", .{err});
+    }
+
+    fn pumpAssets(self: *App, net: *Network, a: Allocator) !void {
+        if (self.manager.job != null) return;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const item = inst.asset_queue.take() orelse continue;
+            defer self.gpa.free(item.payload);
+            const id = inst.id;
+            var started = false;
+            defer if (!started) self.assetDone(a, id, item.slot, "");
+            if (!self.settings.developer) return;
+            var modal = Modal{ .app = self, .net = net, .owner = id };
+            const candidate = try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop });
+            defer if (!started) {
+                if (candidate) |job| job.destroy();
+            };
+            if (modal.failure) |err| return err;
+            const job = candidate orelse return;
+            if (self.quitting or !self.settings.developer) return;
+            const current = self.instances[self.residentIndex(id) orelse return];
+            try current.send(a, .{ .kind = .asset_ready, .scope = item.slot });
+            try creating(self, a, job);
+            try job.start();
+            started = true;
+            self.manager.job = job;
+            self.manager.dirty = true;
+            return;
+        }
     }
 
     fn completed(self: *App, a: Allocator, job: *jobs.Job) !void {
@@ -2149,6 +2211,15 @@ const App = struct {
         self.manager.job = null;
         if (self.reserved_packages.len != 0) self.releasePackages(a);
         defer job.destroy();
+        if (job.action == .create) self.publication(a, job, true) catch |err| std.log.warn("publication event: {t}", .{err});
+        if (job.asset_slot) |slot| {
+            var buf: [24]u8 = undefined;
+            const result = if (job.action == .dump and job.failure == null)
+                std.fmt.bufPrint(&buf, "{d}", .{job.results[0].count}) catch unreachable
+            else
+                "";
+            self.assetDone(a, job.owner, slot, result);
+        }
         self.manager.finish(a, job) catch |err| self.explorerError(a, err);
         // Revoke the old credit before a synchronous sensor status can
         // wake the interpreter and resume an obsolete appointment.
@@ -2235,6 +2306,7 @@ const App = struct {
             .check_dialogue = checkDialogue,
             .reserve = reserve,
             .update_query = updateQuery,
+            .creating = creating,
         }) catch |err| {
             manager.dirty = true;
             if (err == error.DialogUnavailable) manager.close();
@@ -2296,6 +2368,8 @@ const App = struct {
         if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
+        if (!self.quitting and self.count != 0 and !self.opts.headless)
+            self.pumpAssets(net, a) catch |err| self.explorerError(a, err);
         if (!self.quitting and self.count != 0 and !self.opts.headless) try self.pumpDialog(net, a);
     }
 

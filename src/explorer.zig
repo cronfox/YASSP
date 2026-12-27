@@ -55,6 +55,7 @@ pub const Guard = struct {
     check_dialogue: *const fn (*anyopaque, Allocator) anyerror!void,
     reserve: *const fn (*anyopaque, Allocator, []const Bytes) anyerror!void,
     update_query: *const fn (*anyopaque, Allocator, model.Id, t.Event) anyerror!Bytes,
+    creating: *const fn (*anyopaque, Allocator, *const jobs.Job) anyerror!void,
 };
 
 fn paths(a: Allocator, selected: Selection) ![]const Bytes {
@@ -172,7 +173,7 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
         .author = "Author",
         .homeurl = "https://example.org/",
     } };
-    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .check = undefined, .check_dialogue = undefined, .reserve = undefined };
+    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .creating = undefined, .check = undefined, .check_dialogue = undefined, .reserve = undefined };
     const job = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .shell, &.{&row});
     defer job.destroy();
     try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
@@ -643,7 +644,9 @@ pub const Manager = struct {
             try guard.reserve(guard.context, a, roots);
         }
         errdefer if (needs_lease) guard.reserve(guard.context, a, &.{}) catch |err| std.log.warn("release packages: {t}", .{err});
-        try job.start(work);
+        job.action = work;
+        if (work == .create) try guard.creating(guard.context, a, job);
+        try job.start();
         self.job = job;
         self.dirty = true;
         return effect;
@@ -666,7 +669,8 @@ pub const Manager = struct {
                 const owner = if (self.schedules.show) self.schedules.owner else job.owner;
                 try self.showCalendar(owner, self.view != null or self.schedules.show);
             },
-            .create => |req| if (job.failure == null) {
+            .dump => {},
+            .create => |req| if (job.failure == null and job.asset_slot == null) {
                 if (self.view) |view| try view.text(a, lang.text(.ex_done), if (req.output.len == 0) job.packages[0].path else req.output);
             },
             .headline => {},

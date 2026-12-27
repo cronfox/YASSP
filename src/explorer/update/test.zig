@@ -99,7 +99,8 @@ const Fixture = struct {
         const job = try jobs.Job.prepare(io, testing.allocator, try f.tmp.dir.realPathFileAlloc(io, ".", a), "", @splat(1), &owner, kind, &.{&row});
         defer job.destroy();
         @memset(&owner, 'x');
-        try job.start(action);
+        job.action = action;
+        try job.start();
         defer job.join();
         var result: std.ArrayList(Event) = .empty;
         const start = relay.time(io);

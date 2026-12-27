@@ -1432,6 +1432,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .web_request;
     } else if (is(verb, "execute") and is(subject, "install")) {
         c.kind = .script_install;
+    } else if (is(verb, "execute") and (is(subject, "createnar") or is(subject, "createupdatedata") or is(subject, "dumpsurface"))) {
+        c.kind = .asset_export;
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";

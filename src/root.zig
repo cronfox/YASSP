@@ -85,6 +85,8 @@ test {
     _ = @import("explorer/publish.zig");
     _ = @import("explorer/update.zig");
     _ = @import("explorer/jobs.zig");
+    _ = @import("assets.zig");
+    _ = @import("explorer/asset_request.zig");
     _ = @import("menu/wx.zig");
     _ = @import("menu/skin.zig");
     _ = @import("ui/thumbnail.zig");

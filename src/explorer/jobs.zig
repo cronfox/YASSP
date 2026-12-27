@@ -29,6 +29,7 @@ pub const Action = union(enum) {
     check,
     update,
     create: struct { mode: publish.Mode, output: Bytes },
+    dump: @import("../assets.zig").Dump,
     headline: headline.Sensor,
     calendar: struct { url: Bytes, name: Bytes },
 };
@@ -52,6 +53,8 @@ pub const Job = struct {
     headline_result: ?headline.Result = null,
     headline_depth: u8 = 0,
     failure: ?anyerror = null,
+    asset_slot: ?u32 = null,
+    asset_depth: u8 = 0,
 
     pub fn prepare(io: Io, gpa: Allocator, base: Bytes, exe: Bytes, owner: ?model.Id, owner_name: Bytes, kind: n.Kind, rows: []const *const model.Row) !*Job {
         const job = try gpa.create(Job);
@@ -86,15 +89,43 @@ pub const Job = struct {
         return job;
     }
 
-    pub fn start(self: *Job, action: Action) !void {
-        self.action = action;
+    // Never substitute a lossy path that might refer to a different file.
+    // Preserve the field position and the actual publication destination.
+    fn publicationField(value: Bytes, encoding: Bytes) !Bytes {
+        if (std.mem.findAny(u8, value, "\x00\r\n") != null) return "";
+        @import("../charset.zig").check(value, encoding) catch |err| switch (err) {
+            error.UnrepresentableCharacter => return "",
+            else => return err,
+        };
+        return value;
+    }
+
+    /// Only actual NAR/updates2.dau publications have corresponding events.
+    /// A ZIP sidecar alone isn't a manifest pair. Never relay output paths
+    /// to other Ghosts through the talk observer.
+    pub fn publicationEvents(self: *const Job, a: Allocator, created: bool, encoding: Bytes) ![]const t.Event {
+        if (self.action != .create or self.failure != null) return &.{};
+        const req = self.action.create;
+        if (req.mode == .zip) return &.{};
+        const notices = try a.alloc(t.Event, if (req.mode == .both) 2 else 1);
+        if (req.mode != .nar) notices[0] = .{ .id = if (created) "OnUpdatedataCreated" else "OnUpdatedataCreating", .confidential = true };
+        if (req.mode != .manifests) notices[notices.len - 1] = .{
+            .id = if (created) "OnNarCreated" else "OnNarCreating",
+            .refs = try a.dupe(?Bytes, &.{ try publicationField(self.packages[0].name, encoding), try publicationField(req.output, encoding), self.kind.name() }),
+            .confidential = true,
+        };
+        return notices;
+    }
+
+    pub fn start(self: *Job) !void {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
     pub fn startCalendar(self: *Job, a: Allocator, name: Bytes, url: Bytes) !t.Event {
         const saved = try self.memory.allocator().dupe(u8, name);
         const begin = try calendarEvent(a, "OnSchedulesenseBegin", &.{saved});
-        try self.start(.{ .calendar = .{ .url = url, .name = saved } });
+        self.action = .{ .calendar = .{ .url = url, .name = saved } };
+        try self.start();
         return begin;
     }
 
@@ -138,6 +169,7 @@ pub const Job = struct {
                 try publish.create(self.io, a, p.path, self.kind, req.mode, req.output);
                 return 1;
             },
+            .dump => |req| return req.run(self.io, a, self.memory.child_allocator, p.path, &self.stop),
             .calendar => |sensor| return calendar.fetchAddress(self.io, a, self.base, p.path, sensor.url),
             .headline => |sensor| {
                 const result = try headline.readSensor(self.io, a, self.exe, sensor);
@@ -158,7 +190,10 @@ pub const Job = struct {
         for (self.packages, self.results) |p, *result| {
             // Requests are bounded and serialized. Stop between items, never
             // tear down a thread halfway through a package publication.
-            if (self.stop.load(.acquire)) break;
+            if (self.stop.load(.acquire)) {
+                self.failure = error.Canceled;
+                break;
+            }
             defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = if (self.action == .headline) self.memory.allocator() else scratch.allocator();
             var progress: events.Progress = .{
@@ -294,6 +329,82 @@ test "calendar sensor job reports the confirmed name, accepted count and downloa
         if (i == 3) try testing.expect(read == null) else try testing.expectEqualStrings("Trip", read.?.refs[1].?);
     }
     try fixture.await(io);
+}
+
+test "asset publication reports install identifiers and absolute outputs only after successful commit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "pack/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/ghost/master/descript.txt", .data = "charset,UTF-8\ntype,ghost\nname,Moon" });
+    const root = try tmp.dir.realPathFileAlloc(io, "pack", a);
+    const file = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "Moon.nar" });
+    const stat = try tmp.dir.statFile(io, "pack", .{});
+    const row: model.Row = .{ .key = root, .entry = .{ .pack = .{ .name = "Moon", .path = root }, .inode = @bitCast(stat.inode) } };
+    for (0..2) |i| {
+        const job = try Job.prepare(io, testing.allocator, root, "", null, "", .ghost, &.{&row});
+        defer job.destroy();
+        job.action = .{ .create = .{ .mode = .both, .output = file } };
+        const before = try job.publicationEvents(a, false, "UTF-8");
+        try testing.expectEqual(2, before.len);
+        try testing.expectEqualStrings("OnUpdatedataCreating", before[0].id);
+        try testing.expectEqual(0, before[0].refs.len);
+        try testing.expectEqualStrings("OnNarCreating", before[1].id);
+        try testing.expectEqualStrings("Moon", before[1].refs[0].?);
+        try testing.expectEqualStrings(file, before[1].refs[1].?);
+        try testing.expectEqualStrings("ghost", before[1].refs[2].?);
+        job.run();
+        const after = try job.publicationEvents(a, true, "UTF-8");
+        if (i == 0) {
+            try tmp.dir.access(io, "Moon.nar", .{});
+            try tmp.dir.access(io, "pack/ghost/master/updates2.dau", .{});
+            try testing.expectEqual(2, after.len);
+            try testing.expectEqualStrings("OnUpdatedataCreated", after[0].id);
+            try testing.expectEqualStrings("OnNarCreated", after[1].id);
+            try testing.expectEqualStrings(file, after[1].refs[1].?);
+            try testing.expect(after[1].confidential);
+        } else {
+            try testing.expectEqual(error.PathAlreadyExists, job.failure.?);
+            try testing.expectEqual(0, after.len);
+        }
+    }
+}
+
+test "asset publication keeps the selected Unicode NAR path when a legacy resident cannot represent it" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "pack/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/ghost/master/descript.txt", .data = "charset,UTF-8\ntype,ghost\nname,Moon" });
+    const root = try tmp.dir.realPathFileAlloc(io, "pack", a);
+    const output = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "Moon\u{10000}.nar" });
+    const stat = try tmp.dir.statFile(io, "pack", .{});
+    const row: model.Row = .{ .key = root, .entry = .{ .pack = .{ .name = "Moon", .path = root }, .inode = @bitCast(stat.inode) } };
+    const job = try Job.prepare(io, testing.allocator, root, "", null, "", .ghost, &.{&row});
+    defer job.destroy();
+    job.action = .{ .create = .{ .mode = .nar, .output = output } };
+    var sent: usize = 0;
+    var recipient: @import("../events.zig").Client = .{ .charset = "Shift_JIS", .legacy = "2.5", .context = &sent, .call = struct {
+        fn receive(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            try testing.expect(std.mem.find(u8, frame, if (count.* == 0) "Event: OnNarCreating\r\n" else "Event: OnNarCreated\r\n") != null);
+            try testing.expect(std.mem.find(u8, frame, "Reference0: Moon\r\nReference1: \r\nReference2: ghost\r\n") != null);
+            count.* += 1;
+            return "SHIORI/2.5 204 No Content\r\n\r\n";
+        }
+    }.receive };
+    for (try job.publicationEvents(a, false, recipient.charset)) |event| _ = try recipient.request(a, event);
+    job.run();
+    try tmp.dir.access(io, "Moon\u{10000}.nar", .{});
+    for (try job.publicationEvents(a, true, recipient.charset)) |event| _ = try recipient.request(a, event);
+    try testing.expectEqual(2, sent);
+    try testing.expectEqualStrings(output, (try job.publicationEvents(a, true, "UTF-8"))[0].refs[1].?);
 }
 
 test "Explorer reports mixed update success and failure in selection order" {

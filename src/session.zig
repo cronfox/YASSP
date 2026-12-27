@@ -8,6 +8,7 @@ const screen = @import("screen.zig");
 const explorer = @import("explorer/live.zig");
 const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
+const assets = @import("assets.zig");
 const Change = @import("settings/personal.zig").Change;
 const ipc = @import("ipc.zig");
 const Channel = @import("worker.zig").Channel;
@@ -1082,7 +1083,7 @@ const ExplorerTest = struct {
         const path = try dir.realPathFileAlloc(io, ".", a);
         try dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup4.name,Hat,Red\nchar42.bindgroup4.name,Cap,Green\n" });
         self.* = .{
-            .ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null },
+            .ghost = .{ .root = path, .master = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null },
             .bridge = .{
                 .io = io,
                 .gpa = gpa,
@@ -7470,6 +7471,156 @@ test "resident Explorer rejects stale dress rows and non-path shell selectors, i
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "asset export accepts only committed managed directory paths and never revives requests after a cache switch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.plugins.developer = true;
+    const root = fixture.ghost.root;
+    const gesture = drops.newGesture();
+    for ([_]t.Input{
+        .{ .kind = .drop, .text = root, .drop_kind = .text },
+        .{ .kind = .drop, .text = root, .drop_kind = .objects, .key = "::{virtual}" },
+        .{ .kind = .drop, .text = root, .drop_kind = .archives },
+        .{ .kind = .drop, .text = try std.mem.join(a, "\x01", &.{ root, root }) },
+        .{ .kind = .drop, .text = root, .drop_enter = true, .drop_id = gesture },
+    }) |input| {
+        try s.gesture(a, .{ .input = input });
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = root, .drop_id = gesture } });
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.asset_request, notice.kind);
+    try std.testing.expectEqualStrings(root, (try relay.decode(assets.Request, a, notice.target)).dropped);
+    try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Next", .sakura = "Next", .path = "/next" } });
+    try std.testing.expect(!s.parking);
+}
+
+test "asset commands need local developer mode and synchronous export waits only for its own confirmation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    const script = "\\![execute,createnar]\\![execute,createupdatedata]\\![execute,dumpsurface,pics,0,1]";
+    try stage.start(script, false, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    s.plugins.developer = true;
+    try stage.start(script, true, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try stage.start("\\![execute,dumpsurface,pics,42,\"0-4,!2\"]after", false, 0);
+    try s.advance(0);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    const req = try relay.decode(assets.Request, a, msg.target);
+    try std.testing.expectEqualStrings("0-4,!2", req.dump.selector);
+    try std.testing.expectEqual(42, req.dump.scope);
+    try std.testing.expect(stage.player.busy);
+    try std.testing.expectEqualStrings("", (try stage.player.actors(a))[0].text);
+    try s.notice(a, .{ .kind = .asset_done, .scope = msg.scope });
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualStrings("after", (try stage.player.actors(a))[0].text);
+    try stage.start("\\![execute,createnar]continued", false, 0);
+    try s.advance(0);
+    const nar_msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try stage.start("interrupted", false, 0);
+    try std.testing.expectError(error.StaleSelection, s.notice(a, .{ .kind = .asset_ready, .scope = nar_msg.scope }));
+    try s.advance(0);
+    try std.testing.expectEqualStrings("interrupted", (try stage.player.actors(a))[0].text);
+}
+
+test "asset async dump continues and owns the count callback after the original script is released" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.plugins.developer = true;
+    try s.stage.start("\\![execute,dumpsurface,pics,0,,,OnSaved,1]done", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("done", (try s.stage.player.actors(a))[0].text);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    const req = try relay.decode(assets.Request, a, msg.target);
+    try std.testing.expect(req.dump.zero);
+    try std.testing.expectEqualStrings("surface", req.dump.prefix);
+    var called = false;
+    s.client.context = &called;
+    s.client.call = struct {
+        fn receive(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.find(u8, frame, "ID: OnSaved\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference0: 0\r\n") != null);
+            const seen: *bool = @ptrCast(ctx);
+            seen.* = true;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.receive;
+    try s.notice(a, .{ .kind = .asset_ready, .scope = msg.scope });
+    try s.notice(a, .{ .kind = .asset_done, .scope = msg.scope, .target = "0" });
+    try std.testing.expect(called);
+}
+
+test "asset rejected dumps complete once with zero without releasing another request's slot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var failures: usize = 0;
+    s.client.context = &failures;
+    s.client.call = struct {
+        fn receive(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.find(u8, frame, "ID: OnSaved\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference0: 0\r\n") != null);
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.receive;
+    const save = "\\![execute,dumpsurface,pics,0,1,,OnSaved]";
+    try s.stage.start(save, true, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(0, failures);
+    try s.stage.start(save, false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(1, failures);
+    s.plugins.developer = true;
+    try s.stage.start("\\![execute,dumpsurface,../outside,0,1,,OnSaved]\\![execute,dumpsurface,pics,0,1,../file,OnSaved]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(3, failures);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const requests: [9][save.len]u8 = @splat(save.*);
+    try s.stage.start(std.mem.asBytes(&requests) ++ "continued", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(4, failures);
+    try std.testing.expectEqualStrings("continued", (try s.stage.player.actors(a))[0].text);
+    var submitted = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (submitted.next()) |line| {
+        const item = try relay.decode(relay.Notice, a, line);
+        try s.notice(a, .{ .kind = .asset_done, .scope = item.scope, .target = "0" });
+    }
+    try std.testing.expectEqual(12, failures);
+}
+
 fn explorerEdit(a: Allocator, bridge: *relay.Bridge) !Change {
     var packets = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
     try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingInvalidation)).kind);
@@ -8523,6 +8674,7 @@ const Session = struct {
     web: @import("web.zig").Manager = .{},
     web_root: ?u64 = null,
     web_caller: struct { depth: u8, confidential: bool } = undefined,
+    asset_requests: assets.PendingList = .{},
     peers: Arena,
     movement_peers: []const window_move.Peer = &.{},
     movement_memory: ?Arena = null,
@@ -8612,6 +8764,7 @@ const Session = struct {
         self.install_feedback.deinit(self.gpa);
         self.releasePackages();
         self.timers.deinit(self.gpa);
+        self.asset_requests.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
         self.translators.close(self.io);
         self.properties.deinit(self.gpa);
@@ -9607,6 +9760,18 @@ const Session = struct {
                 if (stage.player.external or stage.player.confidential or self.close_by != null or self.cause > max_depth) return false;
                 try self.bridge.signal(a, .{ .kind = .request_install, .others = c.args[2..], .scope = c.scope, .depth = self.cause });
             },
+            .asset_export => {
+                if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
+                self.asset_requests.execute(a, stage, c.args, self.depth + 1, self.plugins.developer) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    if (assets.dumpCallback(c.args)) |id| {
+                        // A replying event may replace the program owning c.args.
+                        try self.dumpComplete(a, try a.dupe(u8, id), "0", self.depth + 1);
+                    }
+                    return false;
+                };
+                return true;
+            },
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
@@ -10133,8 +10298,19 @@ const Session = struct {
                 const response = try self.send(a, try interaction.key(a, input, input.window.scope));
                 if (!speaks(response) and input.vk == 27 and can_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
             },
-            .drop => if (player.dialogue_mode == .normal)
-                try drops.dispatch(a, self.bridge, self.dispatcher(), input, self.client.charset, &self.pending_drop),
+            .drop => {
+                if (player.dialogue_mode != .normal) return;
+                if (self.plugins.developer and !self.bridge.config.headless and self.close_by == null and drops.singlePath(input) and
+                    (library.samePath(input.text, self.stage.g.root) or library.match(self.stage.info.installed, input.text) != null))
+                {
+                    if (self.pending_drop) |pending| {
+                        if (pending.entering and pending.commit == null) drops.cancel(&self.pending_drop);
+                    }
+                    try self.asset_requests.submit(a, self.bridge, .{ .dropped = input.text }, null, "", 0);
+                    return;
+                }
+                try drops.dispatch(a, self.bridge, self.dispatcher(), input, self.client.charset, &self.pending_drop);
+            },
             .move, .leave, .focus_lost => {
                 if (input.kind != .move or player.critical) {
                     self.pointer_at = null;
@@ -10355,6 +10531,10 @@ const Session = struct {
         if (!self.stage.info.legacy) try self.languageChanged(a, false);
     }
 
+    fn dumpComplete(self: *Session, a: Allocator, callback: Bytes, count: Bytes, depth: u8) !void {
+        _ = try self.fire(a, .{ .id = callback, .refs = &.{if (count.len == 0) "0" else count}, .confidential = true }, .replace, depth);
+    }
+
     fn notice(self: *Session, a: Allocator, msg: relay.Notice) !void {
         switch (msg.kind) {
             .activate => self.bridge.activate.set(self.io),
@@ -10362,6 +10542,22 @@ const Session = struct {
             .vanish_accepted, .vanish_declined => try self.decideVanish(a, msg),
             .other_ghost_vanished => if (self.close_by == null) {
                 try @import("vanish.zig").observe(a, self.dispatcher(), msg.vanished orelse return error.InvalidWorkerCommand, msg.target);
+            },
+            .asset_ready, .asset_done => {
+                if (msg.scope >= assets.max_pending) return error.InvalidWorkerCommand;
+                const slot = &self.asset_requests.slots[msg.scope];
+                const pending = slot.* orelse return error.StaleSelection;
+                if (msg.kind == .asset_ready) {
+                    if (self.close_by != null or !self.plugins.developer or self.bridge.config.headless or
+                        (pending.generation != null and (pending.generation != self.stage.generation or !self.stage.player.busy)))
+                        return error.StaleSelection;
+                    return;
+                }
+                slot.* = null;
+                defer self.gpa.free(pending.callback);
+                if (self.close_by != null) return;
+                if (pending.generation == self.stage.generation) self.stage.player.due = @max(self.stage.player.due, relay.time(self.io));
+                if (pending.callback.len != 0) try self.dumpComplete(a, pending.callback, msg.target, pending.depth);
             },
             .recover_shell => {
                 const stage = &self.stage;
@@ -10511,6 +10707,14 @@ const Session = struct {
         }
         self.switching = msg.kind == .switch_ghost;
         self.parking = self.switching and msg.cache_enabled == true and self.online();
+        // A parked resident cannot consume a supervisor completion. Retire
+        // it normally rather than reviving a stale confirmation or callback.
+        if (self.parking) for (self.asset_requests.slots) |slot| {
+            if (slot != null) {
+                self.parking = false;
+                break;
+            }
+        };
         errdefer {
             self.switching = false;
             self.parking = false;
@@ -10960,7 +11164,7 @@ const Session = struct {
             return;
         };
         for (0..64) |_| {
-            if (!stage.player.busy or self.done or self.awaiting_peer or self.webBlocked() or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
+            if (!stage.player.busy or self.done or self.awaiting_peer or self.webBlocked() or self.archives.blocked(stage.generation) or self.asset_requests.waiting(stage.generation) or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
@@ -11051,7 +11255,7 @@ const Session = struct {
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
         if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
-        if (player.busy and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
+        if (player.busy and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;

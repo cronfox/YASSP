@@ -45,6 +45,11 @@ fn web(text: Bytes) bool {
     return std.ascii.startsWithIgnoreCase(text, "https://") or std.ascii.startsWithIgnoreCase(text, "http://");
 }
 
+pub fn singlePath(input: t.Input) bool {
+    return input.drop_kind == .paths and !input.drop_enter and validList(input.text) and
+        std.mem.findScalar(u8, input.text, 1) == null and localPath(input.text, @import("builtin").os.tag == .windows);
+}
+
 fn localPath(path: Bytes, comptime windows: bool) bool {
     if (path.len >= std.Io.Dir.max_path_bytes) return false;
     if (!windows) return std.fs.path.isAbsolutePosix(path);
