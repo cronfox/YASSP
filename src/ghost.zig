@@ -16,6 +16,7 @@ pub const Ghost = struct {
     transport: Transport = .dll,
     argv: []const Bytes = &.{},
     name: Bytes,
+    package_uuid: ?[24]u8 = null,
     sakura: Bytes,
     selfname2: Bytes = "",
     kero: Bytes,
@@ -40,6 +41,10 @@ pub const Ghost = struct {
 // Keep only settings consumed here. Values borrow the decoded descriptor.
 const Descriptor = struct {
     name: ?Bytes = null,
+    metainfo: ?Bytes = null,
+    githubrepo: ?Bytes = null,
+    homeurl: ?Bytes = null,
+    uuid_base: ?Bytes = null,
     @"sakura.name": ?Bytes = null,
     @"sakura.name2": ?Bytes = null,
     @"kero.name": ?Bytes = null,
@@ -375,6 +380,13 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
         .transport = if (ini != null) .shiolink else transport,
         .argv = link.argv,
         .name = name,
+        .package_uuid = @import("ghost_uuid.zig").compute(.{
+            .name = name,
+            .metainfo = ghost.metainfo,
+            .githubrepo = ghost.githubrepo,
+            .homeurl = ghost.homeurl,
+            .uuid_base = ghost.uuid_base,
+        }),
         .sakura = if ((if (override) skin.@"sakura.name" else null) orelse ghost.@"sakura.name") |value|
             try displayName(arena, value)
         else
@@ -425,6 +437,27 @@ pub fn findModule(io: Io, arena: Allocator, kind: Bytes, root: Bytes) !Bytes {
     const desc = try Descriptor.read(io, arena, dir);
     const file = if (eql(kind, "plugin")) desc.filename else if (eql(desc.type orelse "headline", "rss")) null else desc.dllname;
     return child(io, arena, dir, file orelse return error.NoModule, .file);
+}
+
+test "ghost: only the Ghost descriptor's identity metadata determines its package UUID" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.exe", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/master/descript.txt", .data = "metainfo,https://example.org/shell/\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = "ghost/master/descript.txt";
+    const text = "name,Taromati2\nshiori.transport,shiori-exe\nuuid,ignored\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text });
+    try testing.expect((try load(io, a, root)).package_uuid == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = text ++ "githubrepo,https://github.com/Taromati2/Taromati2\n" });
+    const g = try load(io, a, root);
+    try testing.expectEqualStrings("R5dVNluBvKjtQqjP0dAuoA==", &g.package_uuid.?);
 }
 
 test "ghost: original SHIOLINK INI selects direct stdio, preserving quoted argv and CP932 text" {

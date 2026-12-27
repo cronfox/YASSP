@@ -360,6 +360,20 @@ zig-out/bin/yassp wine-prefixes
 
 Wine 启动可能修改所选环境的注册表和文件。优先使用独立前缀，不要把游戏或日常办公环境当作测试沙箱。
 
+### Wine 下的 Ghost 兼容补丁
+
+Linux 使用 Wine 运行 Ghost 的 SHIORI DLL 时，兼容补丁按以下条件匹配：
+
+1. `ghost/master/descript.txt` 的 `name` 精确匹配登记的 Ghost 全名，目前仅 `Taromati2`。目录名和主角名 `sakura.name` 不参与判断。
+2. 有独立身份信息时，还要匹配 [SSP 包 UUID](https://ukatech.shillest.net/ukadoc-spec/list/propertysystem/property-system/general-property/uuid.md)。按 `metainfo`、`githubrepo`、`homeurl`、名称的顺序选取来源，附加 `uuid_base` 后离线计算。Taromati2 当前的 UUID 是 `R5dVNluBvKjtQqjP0dAuoA==`，也识别仅有官方 `stable-mirror` 更新地址的版本。UUID 冲突时跳过；只有名称时不重复检查名称派生的 UUID。这个 UUID 与每次启动生成的 `uniqueid` 或 Ninix 端点 UUID 不同。
+3. `ghost/master/dic` 下的 `.dic` 文件中有唯一匹配的已知函数段。只计算函数段的 SHA-256，CRLF 和 LF 视为相同。更改函数之外的内容不影响识别。函数已变、缺失或多处命中时不应用。
+
+当前只修正 [Taromati2 的 `GHOST.INgit`](taromati2.md#wine-已知差异)：检查完盘符根目录即停止，保留对真实上级 `.git/config` 的检查。只读普通 `.dic` 文件，不跟随目录链接；超过扫描上限（32 层、4096 个条目、单文件 4 MiB、总计 32 MiB）也跳过。
+
+命中时输出 `Wine Ghost patch: GHOST.INgit`。宿主在 Ghost 包的**同级目录**创建仅本用户可访问的临时视图，因此父目录要可写，文件系统需支持符号链接。仅在引擎载入时读取临时修正的同名辞书。载入完成、首个事件发出之前，路径就切回原包，删除临时辞书。内存中的函数保留修正，存档与新建备份仍写到真实目录；正常卸载后移除临时链接。
+
+不改原始辞书、DLL、加载顺序或系统 Wine，不安装附加辞书。用 `YASSP_DISABLE_GHOST_PATCHES=1` 临时禁用。原生 Windows、原生 Linux 引擎、直接 `module` 调用和安装操作不经过这套补丁。
+
 ## Socket SSTP 与 HTTP
 
 桌面模式默认监听回环端口 9801；可用 `--sstp-listen none` 关闭 TCP。要独立测试服务，请在终端 A 使用单独的数据目录和上面的临时包：

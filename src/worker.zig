@@ -10,6 +10,8 @@ const stdio = @import("shiori_transport");
 const wire = @import("shiori_wire");
 const Request = @import("shiori/reply.zig").Request;
 const wrapper = @import("wrapper.zig");
+const patches = @import("ghost-special-patch/root.zig");
+const linux = @import("builtin").os.tag == .linux;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Io = std.Io;
@@ -147,7 +149,10 @@ fn prepareProfile(io: Io, a: Allocator, master: Io.Dir) !void {
 }
 
 pub const Backend = union(enum) {
-    dll: ipc.Client,
+    dll: struct {
+        client: ipc.Client,
+        view: if (linux) ?patches.View else void,
+    },
     direct: stdio.Client,
 
     pub fn spawn(io: Io, arena: Allocator, self_exe: Bytes, g: *const ghost.Ghost, wine_prefix: ?Bytes) !Backend {
@@ -157,7 +162,17 @@ pub const Backend = union(enum) {
         defer master.close(io);
         try prepareProfile(io, arena, master);
         switch (g.transport) {
-            .dll => return .{ .dll = try wrapper.spawn(io, arena, arena, self_exe, "shiori", g.dll, .{ .prefix = wine_prefix }) },
+            .dll => {
+                // Only package launches get a compatibility view. Direct
+                // module probes, native engines and plugins use the real path.
+                var view: ?patches.View = if (linux) try patches.prepare(io, arena, g) else null;
+                errdefer if (view) |*v| v.close(io);
+                const dll = if (view) |v| v.dll else g.dll;
+                var client = try wrapper.spawn(io, arena, arena, self_exe, "shiori", dll, .{ .prefix = wine_prefix });
+                errdefer client.close(io);
+                if (linux) if (view) |*v| try v.loaded(io);
+                return .{ .dll = .{ .client = client, .view = if (linux) view else {} } };
+            },
             .shiolink, .shiori_exe => {
                 try ipc.protectPipes();
                 const argv: []const Bytes = if (g.argv.len != 0) g.argv else &.{g.dll};
@@ -172,14 +187,25 @@ pub const Backend = union(enum) {
 
     pub fn call(self: *Backend, io: Io, arena: Allocator, input: Bytes) !ipc.Frame {
         return switch (self.*) {
-            .dll => |*client| try client.call(io, arena, .request, input),
+            .dll => |*module| try module.client.call(io, arena, .request, input),
             .direct => |*client| .{ .kind = .response, .payload = try client.request(io, arena, input) },
+        };
+    }
+
+    pub fn disconnected(self: *const Backend) bool {
+        return switch (self.*) {
+            .dll => |*module| module.client.child.id == null,
+            .direct => |*client| client.child.id == null,
         };
     }
 
     pub fn close(self: *Backend, io: Io) void {
         switch (self.*) {
-            inline else => |*client| client.close(io),
+            .dll => |*module| {
+                module.client.close(io);
+                if (linux) if (module.view) |*v| v.close(io);
+            },
+            .direct => |*client| client.close(io),
         }
     }
 };

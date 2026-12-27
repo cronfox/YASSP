@@ -30,19 +30,26 @@
 
 上游发行包不包含 `ghost/master/profile/`。YASSP 在启动 SHIORI 前创建这个存档目录；否则[上游数据库初始化](https://github.com/Taromati2/package-factory/blob/9b6e3d5d25dbd7ab9e5995fe6feb951ec210bbfc/Taromati2/ghost/master/dic/system/SQL.dic#L32-L39)在复制失败后会递归重试。仅解包成功不能说明数据库可用。
 
-另一个独立问题在 [GHOST.INgit](https://github.com/Taromati2/package-factory/blob/9b6e3d5d25dbd7ab9e5995fe6feb951ec210bbfc/Taromati2/ghost/master/dic/aya/master/file.dic#L208-L217)：当上级目录没有 Git 仓库时，辞书逐层追加 `/..`。在本地 Wine 隔离测试中，到达盘符根目录后检查仍继续，`OnFirstBoot` 超时。在已有 Git 根目录的独立对照环境中，原包可以进入姓名与密码交互。**普通目录首启仍不能判为通过**，也不要求用户把数据目录变成 Git 仓库。Windows 10 的行为须独立验证。
+另一个独立问题在 [GHOST.INgit](https://github.com/Taromati2/package-factory/blob/9b6e3d5d25dbd7ab9e5995fe6feb951ec210bbfc/Taromati2/ghost/master/dic/aya/master/file.dic#L208-L217)：找不到上级 `.git/config` 时，辞书逐层追加 `/..`。Wine 仍将盘符根的上一级解析为根目录，路径越来越长，直到触及引擎循环限制。没有兼容补丁时，YASSP 的 `OnFirstBoot` 会超时；只延长宿主等待时间不能解决重复查找。
+
+**原版 SSP 也能复现。** 使用 [SSP 2.9.53d](https://sspnormal.shillest.net/archive/ssp_2_9_53d.zip)、同一轻量 NAR 的原始辞书和 DLL、空存档与非 Git 目录，直接运行 `wine ssp.exe --option nobootcheck --sstp-listen none --ghost Taromati2`，没有 YASSP 进程。系统 Wine 11.23 在 95 秒观察期结束时仍显示加载窗，文件跟踪中超过 6900 次长父路径查询。另一个只改变路径归一化算法的实验版 Wine 约 35 秒出现角色和气球，仍有大量重复查询。两组都启用文件跟踪并在无声的 Xvfb 环境禁用了 XAudio 2.7–2.9；否则 SSP 在加载 SHIORI 之前即在 `xaudio2_9.dll` 异常退出。此对照不是 Windows 10 测试，也不是永久挂死的证明。
+
+YASSP 采用[按 Ghost 全名和辞书函数段指纹双重匹配的临时修正](usage.md#wine-下的-ghost-兼容补丁)，保留真实 Git 检查，最多搜索到盘符根。无需创建 Git 仓库、安装附加辞书、替换 DLL 或修改系统 Wine。对照时可设 `YASSP_DISABLE_GHOST_PATCHES=1`。
 
 ## 当前验收边界
 
-下表是 Linux、Wine 11.23 和隔离 X11 桌面下的离线结果。**Windows 10 原生对照尚未执行。** 这里的 Git 对照组使用已有的只读仓库作为父目录；它用于区分首启阻塞与后续对话问题，不是安装要求，也不计作普通目录通过。
+下表是 Linux、系统 Wine 11.23 和隔离 X11 桌面下的离线结果。**Windows 10 原生对照尚未执行。** 轻量包和追加数据包的测试各自使用空数据目录、新 Wine 前缀和独立用户目录。仅清空 Ghost 目录可能仍然触发引擎从其他位置恢复状态。下列时间从启动进程计到角色和气球出现，是各一次实测，不是性能保证。Git 对照组使用已有的只读仓库作为父目录，不是安装要求。
 
 | 用例 | 结果 | 边界 |
 | --- | --- | --- |
 | 轻量包与补充包 | 通过安装检查 | 单独安装和追加安装分别使用空数据目录。补充内容进入 `ghost/master`，保留原安装清单及 `QuickStart.dic`。未执行在线补全，也未观察到联网成功回调 |
-| 普通目录首启 | **失败** | 离线版的原包引擎创建了数据库，但 `OnFirstBoot` 超时。独立 Win32 文件查询在盘符根目录继续追加 `..` 仍返回目录存在；原引擎重复查找上级 Git 配置 |
+| 未修正的普通目录首启 | 复现阻塞 | 原包引擎创建了数据库，但 `OnFirstBoot` 超时。原版 SSP 对照也持续查询根目录的上级 |
+| 普通目录，轻量包 | 首启、交互、重启通过 | 首启 2.72 秒，重启 2.96 秒。原版 DLL、辞书和相关配置共 104 份，运行中和退出后 SHA-256 均未改变 |
+| 普通目录，轻量包加官方数据包 | 首启、交互、重启通过 | 首启 2.77 秒，重启 3.01 秒。核对 105 份原始文件。`QuickStart.dic` 仍在，不把这当成完成了在线更新 |
+| 运行时修正的生效范围 | 通过 | 仅载入阶段使用临时辞书，显示窗口时临时目录已删除，正常退出后路径别名也已移除。另用[隔离测试](../tests/ghost_patch_smoke.py)检查包目录改名、函数外编辑、同名异 UUID、不同名、段落修改或重复、原生引擎与手动禁用 |
 | 离线版对话 | Git 对照组部分通过 | 使用固定镜像的默认 Shell、原版辞书和 DLL，另装同一镜像的 wiz，不含其他外壳和音频。实测姓名提交、Esc 取消输入、双击打开菜单、选择「休闲 → 话题」和 F2 输入中文后收到 `OnCommunicate`。没有逐字比对回复 |
-| 输入框与选择项 | 原创回归用例通过 | 验证空闲时钟推进、等待输入时的 `opening`、密码遮蔽、选择「跳过」、按 ID 关闭和继续对话。尚未在原包界面确认两次「跳过」的完整路径 |
-| 退出与再启动 | Git 对照组部分通过 | 全退依次收到 `OnCloseAll`、`OnClose`、`OnDestroy`，退出后无残留窗口。相同数据目录再次启动收到 `OnBoot`，没有重复 `OnFirstBoot`。数据库和变量文件有写入，未核对 SQL、AI、MAGIC 的全部内容 |
+| 输入框、选择项和菜单 | 两种普通目录安装均通过 | 姓名和密码提示各点一次「跳过」，每次收到 `OnChoiceSelectEx` 并恢复空闲 `GET OnSecondChange`。双击后点菜单文字间的黑色背景，进入「休闲 → 话题」。F2 中文输入按回车后仅收到一次 `OnCommunicate`。密码遮蔽与按 ID 关闭另有原创回归用例 |
+| 退出与再启动 | 两种普通目录安装均通过 | 全退依次收到 `OnCloseAll`、`OnClose`、`OnDestroy`，退出后无残留窗口。相同数据目录再次启动收到 `OnBoot`，没有重复 `OnFirstBoot`。数据库、AI 和变量文件有写入，未核对 SQL、AI、MAGIC 的全部内容 |
 | 引擎内部扩展 | 部分通过 | 在独立的原引擎调用中观察到 `debeso.dll`、`lunar.dll` 和 `ChConverter.dll` 加载。已确认数据库文件创建，不把模块加载当作农历或转换结果正确的证明 |
 
 SSP 2.9.53 的事件对照使用原创 SHIORI 探针和本地安装包，不是第三方 Ghost 存档测试。`OnCloseAll` 返回 `400` 或 `204` 后均收到 `OnClose`；`OnInstallCompleteEx` 返回这两种状态后均收到 `OnInstallComplete`。单包成功拖放也收到 `OnInstallCompleteAll`。这些是特定事件的兼容行为，不能将其他事件的 `400` 当作成功或空响应。

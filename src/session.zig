@@ -1108,11 +1108,7 @@ const Channel = struct {
         const reply = channel.backend.call(channel.io, a, input) catch |err| {
             // Locally rejected frames leave the channel usable. A dead peer
             // cannot recover by dispatching yet another OnSecondChange.
-            switch (channel.backend) {
-                inline else => |*client| if (client.child.id == null) {
-                    channel.disconnection = err;
-                },
-            }
+            if (channel.backend.disconnected()) channel.disconnection = err;
             return err;
         };
         if (reply.kind != .response) return error.ChildRequestFailed;
