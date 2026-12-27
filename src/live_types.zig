@@ -249,6 +249,7 @@ pub const Actor = struct {
     marker: bool = false,
     balloon_sender: ?Bytes = null,
     balloon_number: ?Bytes = null,
+    online: bool = false,
     scroll: u32 = std.math.maxInt(u32),
     scroll_page: u64 = 0,
     selected: ?u32 = null,
@@ -397,6 +398,7 @@ pub const Update = struct {
     done: bool = false,
     activate: bool = false,
     minimize: bool = false,
+    restore_minimized: bool = false,
     draggable: bool = false,
     feedback: ?@import("preview/feedback.zig").Display = null,
     clear_pointer: ?WindowId = null,
@@ -434,7 +436,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit },
     scope: u32 = 0,
     menu_scope: ?u32 = null,
     number: u32 = 0,

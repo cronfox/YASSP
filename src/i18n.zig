@@ -28,6 +28,8 @@ pub const Key = enum {
     menu_balloon,
     menu_close,
     menu_quit,
+    menu_leave_dialogue,
+    menu_force_quit,
     settings_title,
     general,
     playback,

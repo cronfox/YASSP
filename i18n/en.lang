@@ -20,6 +20,8 @@ menu_dress=Dress &up
 menu_balloon=&Balloon
 menu_close=&Close
 menu_quit=&Quit all
+menu_leave_dialogue=&Leave restricted mode
+menu_force_quit=Force quit all
 
 settings_title=YASSP - Settings
 general=General

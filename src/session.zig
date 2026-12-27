@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 const Mode = enum { replace, embed, restart, web_reply };
+const DialogueMode = @import("dialogue_mode.zig").Mode;
 const max_depth = 64;
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -1277,7 +1278,7 @@ test "resident system samples notify before boot and deliver load edges only onc
         idle += 100 - load;
         const mem: u64 = if (load == 80) 85 else load;
         monitor.sample(.{ .ticks = .{ .total = i * 100, .idle = idle }, .memory = .{ .total_kb = 100, .available_kb = 100 - mem } });
-        session.passive = i == 4 or i == 7 or i == 10;
+        session.stage.player.dialogue_mode = if (i == 4 or i == 7 or i == 10) .passive else .normal;
         session.clock_second = 0;
         try session.scheduled(a, relay.time(session.io));
         if (i <= 7) try std.testing.expectEqual(0, capture.edges);
@@ -2663,12 +2664,13 @@ test "resident properties report live sparse scopes, shell defaults and SHIORI s
     try s.stage.refresh(null, .{ .items = &.{} });
     try s.stage.changeShell(a, s.stage.info.shells[0], 0);
     try s.stage.player.setSurface(42, 88);
-    s.passive = true;
+    s.stage.player.dialogue_mode = .passive;
     const vars = try s.variables(a, false, null);
     try std.testing.expectEqualStrings("passive/43/Green/88/19//0/hidden/auto", try translate.expand(a, "%property[currentghost.status]/%property[currentghost.scope.count]/%property[currentghost.scope(42).name]/" ++
         "%property[currentghost.scope(42).surface.num]/%property[currentghost.scope(42).seriko.defaultsurface]/" ++
         "%property[currentghost.keroname]/%property[currentghost.scope(0).seriko.defaultsurface]/" ++
         "%property[currentghost.sakura.bind.menu]/%property[currentghost.kero.bind.menu]", vars));
+    try s.userControl(a, .{ .kind = .leave_dialogue });
     s.stage.ghost_menu = true;
     try s.stage.publish(&s.properties, .{}, 42, &.{});
     var before = fixture.bridge.take() orelse return error.MissingPopup;
@@ -2691,11 +2693,12 @@ test "resident properties report live sparse scopes, shell defaults and SHIORI s
     var wire: Wire = .{};
     s.client.context = &wire;
     s.client.call = Wire.exchange;
-    try s.stage.start("\\![set,property,currentghost.shelllist(master).menu,]\\![set,property,currentghost.char42.bind.menu,auto]" ++
+    try s.stage.start("\\![enter,passivemode]\\![set,property,currentghost.shelllist(master).menu,]\\![set,property,currentghost.char42.bind.menu,auto]" ++
         "\\![get,property,OnProperties,currentghost.scope(42).name,currentghost.scope(42).surface.num,currentghost.scope(42).seriko.defaultsurface," ++
         "currentghost.scope(41).surface.num,currentghost.shelllist.current.menu,currentghost.char42.bind.menu,currentghost.status]", false, 0);
     try s.advance(1);
     try std.testing.expect(wire.read);
+    try s.userControl(a, .{ .kind = .leave_dialogue });
     try s.stage.publish(&s.properties, .{}, 42, &.{});
     var after = fixture.bridge.take() orelse return error.MissingPopup;
     defer after.memory.deinit();
@@ -4581,7 +4584,7 @@ test "resident pointer gestures retain their origin across captures, suppress cl
     try peer.expect(&.{ "OnMouseDown", "OnMouseDragStart", "OnMouseGesture", "OnMouseWheel", "OnMouseGesture", "OnMouseDragEnd", "OnMouseUp" });
     try std.testing.expect(fixture.bridge.take() == null);
 
-    s.passive = true;
+    s.setDialogueMode(.passive, 0);
     const end: t.Hit = .{ .part = .shell, .point = .{ .x = 10, .y = 32 }, .region = .{ .name = "Hand" } };
     for ([_]u8{ 1, 2 }) |button| {
         // Even if motion was compressed away, the up itself can end a drag.
@@ -5904,6 +5907,269 @@ test "resident calls: retained choices use their own privacy after either direct
     }
 }
 
+test "dialogue modes suppress restoration and speech clocks but only passive disarms choice and balloon deadlines" {
+    const Watch = struct {
+        mode: Bytes = "passive",
+        second: bool = false,
+        minute: bool = false,
+        hour: bool = false,
+        choice: bool = false,
+        balloon: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            const status = msg.get("Status") orelse "";
+            if (is(id, "OnSecondChange") or is(id, "OnMinuteChange")) {
+                const normal = self.mode.len == 0;
+                try std.testing.expectEqualStrings(if (normal) "GET" else "NOTIFY", msg.method.?);
+                try std.testing.expectEqualStrings(if (normal) "1" else "0", msg.get("Reference3").?);
+                if (normal) {
+                    try std.testing.expect(std.mem.find(u8, status, "passive") == null and std.mem.find(u8, status, "induction") == null);
+                } else try std.testing.expect(std.mem.find(u8, status, self.mode) != null);
+                if (is(id, "OnSecondChange")) self.second = true else self.minute = true;
+            } else if (is(id, "OnHourTimeSignal")) {
+                try std.testing.expect(self.mode.len == 0);
+                try std.testing.expectEqualStrings("1", msg.get("Reference3").?);
+                self.hour = true;
+            } else if (is(id, "OnChoiceTimeout")) {
+                self.choice = true;
+            } else if (is(id, "OnBalloonTimeout")) {
+                self.balloon = true;
+            } else return error.UnexpectedEvent;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var watch: Watch = .{};
+    s.client.context = &watch;
+    s.client.call = Watch.exchange;
+    s.bridge.config.headless = true; // Isolate the dialogue clock from live interface changes.
+    s.hour_pending = true;
+    try s.stage.start("first\\![set,balloontimeout,25]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(25, s.timeout_at);
+    try s.stage.start("\\![enter,passivemode]held\\![set,balloontimeout,2]", false, 10);
+    try s.advance(10);
+    try s.scheduled(a, 100);
+    try std.testing.expect(!watch.balloon and s.timeout_at == null);
+    try s.timeEvent(a, 100, "OnSecondChange");
+    try s.timeEvent(a, 100, "OnMinuteChange");
+    try std.testing.expect(watch.second and watch.minute);
+    try s.stage.start("\\![leave,passivemode]\\q[yes,OnYes]\\![set,choicetimeout,3]", true, 101);
+    try s.advance(101);
+    try s.scheduled(a, 999);
+    try std.testing.expect(!watch.choice and s.stage.player.choices() and s.timeout_at == null);
+
+    watch = .{ .mode = "induction" };
+    try s.stage.start("\\![enter,inductionmode]\\![leave,passivemode]\\q[yes,OnYes]\\![set,choicetimeout,15]", false, 1000);
+    try s.advance(1000);
+    try s.scheduled(a, 1014);
+    try std.testing.expect(!watch.choice);
+    try s.scheduled(a, 1015);
+    try std.testing.expect(watch.choice and !s.stage.player.choices() and s.restore_at == null);
+    try s.stage.start("second\\![set,balloontimeout,8]", false, 1020);
+    try s.advance(1020);
+    try s.timeEvent(a, 1020, "OnSecondChange");
+    try s.timeEvent(a, 1020, "OnMinuteChange");
+    try std.testing.expect(watch.second and watch.minute);
+    try s.scheduled(a, 1028);
+    try std.testing.expect(watch.balloon and s.restore_at == null);
+    watch = .{ .mode = "" };
+    try s.stage.start("\\![leave,inductionmode]back\\![set,balloontimeout,7]", false, 1030);
+    try s.advance(1030);
+    try s.timeEvent(a, 1030, "OnSecondChange");
+    try s.scheduled(a, 1037);
+    try std.testing.expect(watch.second and watch.hour and watch.balloon and s.restore_at != null);
+    try s.stage.start("\\![enter,passivemode]held", false, 1040);
+    try s.advance(1040);
+    try std.testing.expect(s.restore_at == null);
+}
+
+test "dialogue mode protects playback from stale controls and file drops without blocking choices, pages or script actions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const player = &s.stage.player;
+    const noCalls = struct {
+        fn exchange(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            return error.UnexpectedEvent;
+        }
+    };
+    s.client.call = noCalls.exchange;
+    try s.stage.start("\\![enter,passivemode]protected\\_w[500]\\x\\![change,ghost,Other]", false, 0);
+    try s.advance(0);
+    const generation = s.stage.generation;
+    const click: relay.Gesture = .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = generation };
+    try s.gesture(a, click);
+    var right = click;
+    right.input.button = 1;
+    try s.gesture(a, right);
+    var emergency = fixture.bridge.take() orelse return error.MissingEscapeMenu;
+    defer emergency.memory.deinit();
+    try std.testing.expectEqual(.passive, emergency.popup.?.dialogue_mode);
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = "/tmp/p.nar\x01/tmp/notes" } });
+    const installed: nar.Result = .{ .items = &.{.{ .kind = .balloon, .name = "New", .path = fixture.ghost.root, .replaced = false }} };
+    try s.notice(a, .{ .kind = .install_begin });
+    try s.notice(a, .{ .kind = .refresh, .result = installed });
+    try s.notice(a, .{ .kind = .install_success, .result = installed });
+    try s.userControl(a, .{ .kind = .switch_ghost, .value = "Other" });
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    try std.testing.expectError(error.DialogueRestricted, fixture.run(a, .{ .kind = .headline, .fallback = "replace" }));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expectEqual(generation, s.stage.generation);
+    s.client.call = ExplorerTest.exchange;
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 27 } });
+    try s.advance(500);
+    try std.testing.expect(player.waiting);
+    try s.gesture(a, click);
+    try s.advance(player.due);
+    const action = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.switch_ghost, action.kind);
+    try std.testing.expectEqualStrings("Other", action.target);
+    try s.notice(a, .{ .kind = .peer_declined });
+
+    try s.stage.start("\\q[Continue,OnContinue]\\![set,choicetimeout,40]", false, 600);
+    try s.advance(600);
+    try s.userControl(a, .{ .kind = .leave_dialogue });
+    try std.testing.expect(player.choices() and s.timeout_at != null);
+    try s.stage.start("\\![enter,inductionmode]\\q[Continue,OnContinue]", false, 700);
+    try s.advance(700);
+    var choice = click;
+    choice.generation = s.stage.generation;
+    choice.hit.label = 0;
+    try s.gesture(a, choice);
+    try std.testing.expect(!player.choices());
+}
+
+test "dialogue mode distinguishes ordinary, emergency, script and host exits and passive minimization" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\![enter,passivemode]\\t\\x", false, 0);
+    try s.advance(0);
+    try s.gesture(a, .{ .input = .{ .kind = .minimize } });
+    try std.testing.expect(!s.minimized and fixture.bridge.restore_minimized.swap(false, .acq_rel));
+    try s.gesture(a, .{ .input = .{ .kind = .restore } });
+    try s.stage.start("\\![set,windowstate,minimize]\\x", false, 10);
+    try s.advance(10);
+    try s.gesture(a, .{ .input = .{ .kind = .minimize } });
+    try std.testing.expect(s.minimized and !fixture.bridge.restore_minimized.load(.acquire));
+    try s.gesture(a, .{ .input = .{ .kind = .restore } });
+    try s.userControl(a, .{ .kind = .close });
+    try s.userControl(a, .{ .kind = .quit });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.userControl(a, .{ .kind = .force_quit });
+    try std.testing.expectEqual(.force_quit, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try s.gesture(a, .{ .input = .{ .kind = .key, .ctrl = true, .shift = true, .vk = 46 } });
+    try std.testing.expect(!s.stage.player.busy and s.stage.player.dialogue_mode == .normal);
+    try s.stage.start("\\![enter,inductionmode]text", false, 100);
+    try s.advance(100);
+    try s.gesture(a, .{ .input = .{ .kind = .minimize } });
+    try std.testing.expect(s.minimized);
+    try s.gesture(a, .{ .input = .{ .kind = .restore } });
+    try std.testing.expect(!s.minimized);
+    try s.userControl(a, .{ .kind = .close });
+    try std.testing.expectEqual(.close, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try s.userControl(a, .{ .kind = .quit });
+    try std.testing.expectEqual(.quit, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try s.stage.start("\\![enter,passivemode]\\-", false, 200);
+    try s.advance(200);
+    try std.testing.expect(s.done);
+}
+
+test "dialogue mode rolls back repeated native minimizes even with a full gesture FIFO" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var slots: [1]relay.Job = undefined;
+    const bridge = &fixture.bridge;
+    bridge.jobs = .initBuffer(&slots);
+    defer bridge.finish();
+    const s = &fixture.session;
+    try s.stage.start("\\![enter,passivemode]\\x", false, 0);
+    try s.advance(0);
+    try bridge.post(.{ .input = .{ .kind = .down } });
+    try bridge.post(.{ .input = .{ .kind = .minimize } });
+    try bridge.post(.{ .input = .{ .kind = .restore } });
+    try bridge.post(.{ .input = .{ .kind = .minimize } });
+    var rollbacks: u8 = 0;
+    while (bridge.next()) |job| {
+        var input = job.input;
+        defer input.memory.deinit();
+        try s.gesture(a, input.value);
+        if (bridge.restore_minimized.swap(false, .acq_rel)) rollbacks += 1;
+    }
+    try std.testing.expectEqual(2, rollbacks);
+    try std.testing.expect(!s.minimized and s.stage.player.waiting);
+}
+
+test "dialogue mode keeps legacy silent clocks from replacing the held page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.legacy = "2.3";
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.startsWith(u8, frame, "GET Sentence SHIORI/2.3\r\n"));
+            try std.testing.expect(std.mem.find(u8, frame, "Event: OnMinuteChange\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference3: 0\r\n") != null);
+            return "SHIORI/2.3 200 OK\r\nSentence: unwanted\r\n\r\n";
+        }
+    }.exchange;
+    try s.stage.start("\\![enter,inductionmode]held", false, 0);
+    try s.advance(0);
+    try s.timeEvent(pool.allocator(), 100, "OnMinuteChange");
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectEqualStrings("held", (try s.stage.player.actors(pool.allocator()))[0].text);
+}
+
+test "dialogue mode cannot veto supervisor shutdown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\![enter,passivemode]\\t\\x", false, 0);
+    try s.advance(0);
+    try s.notice(pool.allocator(), .{ .kind = .quit });
+    try std.testing.expect(s.done and s.close_by != null);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6859,8 +7125,6 @@ const Session = struct {
     geometry: screen.State = .{},
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
-    passive: bool = false,
-    induction: bool = false,
     minimized: bool = false,
     script_minimize: bool = false,
     placed_scopes: usize = 0,
@@ -7080,7 +7344,7 @@ const Session = struct {
         };
         var parts: [4]Bytes = undefined;
         var n: usize = 0;
-        for ([_]Bytes{ flags, opening, if (self.passive) "passive" else "", if (self.minimized) "minimizing" else "" }) |part| {
+        for ([_]Bytes{ flags, opening, self.stage.player.dialogue_mode.status(), if (self.minimized) "minimizing" else "" }) |part| {
             if (part.len == 0) continue;
             parts[n] = part;
             n += 1;
@@ -7593,9 +7857,30 @@ const Session = struct {
         if (request.waitsForPeer()) self.awaiting_peer = true;
     }
 
+    fn setDialogueMode(self: *Session, next: DialogueMode, now: u64) void {
+        const player = &self.stage.player;
+        const old = player.dialogue_mode;
+        if (old == next) return;
+        player.dialogue_mode = next;
+        if (next != .normal) {
+            self.restore_at = null;
+            self.cancelHeadlines();
+        }
+        // A script arms its own fresh deadline at .finished. When the user
+        // releases a held page instead, give them the full selection period.
+        if (next == .passive or player.busy) {
+            self.timeout_at = null;
+        } else if (old == .passive and player.source.len != 0) {
+            self.timeout_at = next.deadline(now, if (player.choices()) player.choice_timeout else player.balloon_timeout);
+        }
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
+        // A native menu can outlive both the page and the mode it opened in.
+        if (!self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
+        if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
         if (cmd.kind == .shell or cmd.kind == .balloon) {
             _ = try self.switchAppearance(a, cmd, true);
             return;
@@ -7698,11 +7983,12 @@ const Session = struct {
                 if (stage.player.external or stage.player.confidential) return false;
                 try self.requestGhost(a, c, false);
             },
-            .close, .quit, .reload => {
+            .close, .quit, .force_quit, .reload => {
                 if (self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = switch (c.kind) {
                     .close => .close,
                     .quit => .quit,
+                    .force_quit => .force_quit,
                     .reload => .reload,
                     else => unreachable,
                 }, .target = c.value, .scope = c.scope, .menu_scope = c.menu_scope });
@@ -7763,11 +8049,20 @@ const Session = struct {
             .hide_balloon => try self.dismiss(a, c.scope),
             .communicate, .input, .teach => try self.openPrompt(a, c, now),
             .get_property, .set_property, .property => try self.property(a, c, self.depth),
-            .passive => self.passive = c.number != 0,
             .select_mode, .collision_mode => {
                 if (try stage.shell_modes.change(a, stage, c)) |ev| _ = try self.send(a, ev);
             },
-            .induction => self.induction = c.number != 0,
+            .passive, .induction => {
+                const requested: DialogueMode = if (c.kind == .passive) .passive else .induction;
+                if (c.number != 0) {
+                    self.setDialogueMode(requested, now);
+                } else if (stage.player.dialogue_mode == requested) self.setDialogueMode(.normal, now);
+            },
+            .leave_dialogue => self.setDialogueMode(.normal, now),
+            .force_break => {
+                self.setDialogueMode(.normal, now);
+                try self.interrupt(a);
+            },
             .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
             .other_surface => self.listen_surface = is(c.value, "true") or is(c.value, "1"),
             .script => try self.play(a, .{ .id = "" }, c.value, .replace, 0),
@@ -7836,7 +8131,7 @@ const Session = struct {
         self.stage.clear();
         self.hover = null;
         self.timeout_at = null;
-        self.restore_at = relay.time(self.io) +| 15000;
+        self.restore_at = if (self.stage.player.dialogue_mode == .normal) relay.time(self.io) +| 15000 else null;
     }
 
     // A character reference may have no reversible mapping in the Ghost's
@@ -7954,7 +8249,7 @@ const Session = struct {
         var source = input;
         source.button = stroke.button;
         source.touch = stroke.touch;
-        const drag = !self.passive and (stroke.button == 1 or (stroke.button == 0 and !stroke.origin.region.nodrag));
+        const drag = self.stage.player.dialogue_mode == .normal and (stroke.button == 1 or (stroke.button == 0 and !stroke.origin.region.nodrag));
         const first = stroke.angle == null;
         if (stroke.sample(input.point, hit.point)) |step| {
             if (first and drag) _ = try self.send(a, try interaction.mouse(a, "OnMouseDragStart", source, stroke.origin));
@@ -8069,6 +8364,7 @@ const Session = struct {
         if (input.kind != .tick) self.idle_from = now;
         if (g.control) |cmd| return self.userControl(a, cmd);
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
+        if (interaction.shortcut(&input)) |cmd| return self.userControl(a, cmd);
         if (input.kind == .key or input.kind == .text) {
             // A prompt can outlive several scripts. Accept only input for
             // that instance, never an older editor or an ordinary key.
@@ -8089,6 +8385,7 @@ const Session = struct {
             return;
         }
         if (hit.part == .shell and modes.active.contains(hit.scope)) return;
+        const can_break = player.dialogue_mode == .normal and !player.no_break;
         switch (input.kind) {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
@@ -8119,6 +8416,10 @@ const Session = struct {
                 if (observation_error) |err| return err;
             },
             .minimize, .restore => {
+                if (input.kind == .minimize and !self.script_minimize and !self.os_window.forced and player.dialogue_mode == .passive) {
+                    self.bridge.restore_minimized.store(true, .release);
+                    return;
+                }
                 const reason: Bytes = if (self.script_minimize) "script" else "system";
                 if (input.kind == .restore) self.script_minimize = false;
                 if (!self.os_window.manualChanged(input.kind == .minimize, &self.minimized)) return;
@@ -8130,16 +8431,16 @@ const Session = struct {
                 });
             },
             .key => {
-                if (input.ctrl and input.shift and input.vk == 46) return self.dismiss(a, input.window.scope);
                 if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset, .value = "all" });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
                     if (g.generation == self.stage.generation) self.turnPage(now);
                     return;
                 }
                 const response = try self.send(a, try interaction.key(a, input, input.window.scope));
-                if (!speaks(response) and input.vk == 27 and !player.no_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
+                if (!speaks(response) and input.vk == 27 and can_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
             },
             .drop => if (input.text.len != 0 and std.mem.findAny(u8, input.text, "\r\n\x00") == null) {
+                if (player.dialogue_mode != .normal) return;
                 var packages: std.ArrayList(Bytes) = .empty;
                 var files: std.ArrayList(Bytes) = .empty;
                 var paths = std.mem.tokenizeScalar(u8, input.text, 1);
@@ -8194,6 +8495,16 @@ const Session = struct {
                     hit.part = .shell;
                 }
                 if (hit.part == .empty) return;
+                // An unhandled right click on a protected balloon would
+                // otherwise do nothing. Always provide a native escape route
+                // there, even if the Ghost handles Shell clicks or locks input.
+                if (player.dialogue_mode != .normal and input.kind == .up and input.button == 1 and !g.moved and
+                    (hit.part == .balloon or player.critical or hit.region.nocontextmenu))
+                {
+                    if (g.generation == self.stage.generation)
+                        try self.stage.publish(&self.properties, input.point, hit.scope, &.{});
+                    return;
+                }
                 if (hit.editor != .none) {
                     if (player.balloon_lock != .unlocked or !self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
                         input.kind != .up or input.button != 0 or g.moved or g.generation != self.stage.generation) return;
@@ -8212,7 +8523,7 @@ const Session = struct {
                     if (input.kind != .up or g.moved or !self.currentBalloon(g)) return;
                     if (try self.expiredBeforeInput(a, now)) return;
                     if (input.button == 1) {
-                        if (!player.no_break) try self.dismiss(a, hit.scope);
+                        if (can_break) try self.dismiss(a, hit.scope);
                     } else if (input.button == 0) {
                         if (hit.label) |index| {
                             if (player.activateLink(hit.scope, index)) |link| {
@@ -8220,7 +8531,7 @@ const Session = struct {
                                 const target = try interaction.select(a, try self.callbackLink(link));
                                 if (!try self.choose(a, target, link, g) and !link.anchor) try self.interrupt(a);
                             }
-                        } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.dismiss(a, hit.scope);
+                        } else if (player.waiting) self.turnPage(now) else if (can_break and !player.choices()) try self.dismiss(a, hit.scope);
                     }
                     return;
                 }
@@ -8230,7 +8541,7 @@ const Session = struct {
                     _ = try self.button(a, try interaction.mouse(a, "OnMouseDown", input, hit), input.button);
                     return;
                 }
-                if (self.passive) return;
+                if (player.dialogue_mode != .normal) return;
                 const id: Bytes = if (input.kind == .drag_start) "OnMouseDragStart" else "OnMouseDragEnd";
                 _ = try self.send(a, try interaction.mouse(a, id, input, hit));
             },
@@ -8287,6 +8598,9 @@ const Session = struct {
     }
 
     fn installation(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        // A package opened through the desktop may still be installed, but
+        // neither its events nor YASSP's fallback talk interrupt the Ghost.
+        if (self.stage.player.dialogue_mode != .normal) return;
         const d = self.dispatcher();
         const prior = self.stage.generation;
         switch (msg.kind) {
@@ -8365,19 +8679,20 @@ const Session = struct {
             },
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
+                const notify = installed.items.len == 0 or self.stage.player.dialogue_mode == .normal;
                 try self.stage.refresh(msg.inventory, installed);
                 try self.replaceUpdates(msg);
                 for (installed.items) |item| {
                     if (item.kind == .shell and library.samePath(item.path, self.stage.info.shell.path)) {
                         try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
                         self.explorerChanged();
-                        try lifecycle.changed(a, self.dispatcher(), self.stage.info);
+                        if (notify) try lifecycle.changed(a, self.dispatcher(), self.stage.info);
                     } else if (item.kind == .balloon and library.samePath(item.path, self.stage.info.balloon.path)) {
                         try self.stage.changeBalloon(self.stage.info.balloon);
-                        try lifecycle.balloonChanged(a, self.dispatcher(), self.stage.info);
+                        if (notify) try lifecycle.balloonChanged(a, self.dispatcher(), self.stage.info);
                     }
                 }
-                if (!self.stage.info.legacy) {
+                if (notify and !self.stage.info.legacy) {
                     try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
                     try self.mailProvider().notify(a, self.dispatcher());
                 }
@@ -8581,8 +8896,10 @@ const Session = struct {
             return "";
         }
         if (self.close_by != null or self.done) return error.GhostStopped;
-        if (self.bridge.config.headless) return error.Headless;
         const stage = &self.stage;
+        if (cmd.kind == .query_dialogue_mode) return stage.player.dialogue_mode.status();
+        if (self.bridge.config.headless) return error.Headless;
+        if (cmd.kind != .query and stage.player.dialogue_mode != .normal) return error.DialogueRestricted;
         switch (cmd.kind) {
             .query => return self.explorerState(a),
             .update_query => {
@@ -8622,7 +8939,7 @@ const Session = struct {
             .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path)) |script| {
                 try self.pluginScript(a, script, 1);
             },
-            .reserve, .unload_plugin => unreachable,
+            .reserve, .unload_plugin, .query_dialogue_mode => unreachable,
             .headline => try self.headline(a, cmd),
         }
         return "";
@@ -8631,8 +8948,8 @@ const Session = struct {
     fn otherCall(self: *Session, a: Allocator, msg: relay.Notice) !Bytes {
         if (self.close_by != null or self.done) return "notfound";
         if (self.stage.player.critical) return "timecritical";
-        if (self.passive) return "passivemode";
-        if (self.induction) return "inductionmode";
+        if (self.stage.player.dialogue_mode == .passive) return "passivemode";
+        if (self.stage.player.dialogue_mode == .induction) return "inductionmode";
         if (self.minimized) return "minimized";
         // SenderType external,raise identifies a peer; SecurityLevel follows
         // the initiating program separately, including delayed invocations.
@@ -8680,7 +8997,7 @@ const Session = struct {
 
     fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        return !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+        return !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
     }
 
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
@@ -8721,7 +9038,7 @@ const Session = struct {
         const confidential = player.confidential;
         const due = self.timeout_at.?;
         try self.dismissBalloon(a);
-        self.restore_at = due +| 15000;
+        self.restore_at = if (player.dialogue_mode == .normal) due +| 15000 else null;
         _ = try self.send(a, biff.protect(.{
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
@@ -8760,7 +9077,7 @@ const Session = struct {
             if (now < due) return;
             self.calendar_resume = null;
         }
-        if (self.bridge.calendar.pending.load(.acquire) == null) return;
+        if (self.stage.player.dialogue_mode != .normal or self.bridge.calendar.pending.load(.acquire) == null) return;
         const player = &self.stage.player;
         if (player.busy or player.choices() or self.headlines != null or self.pending_biff != null or self.stage.prompt.active()) return;
         const item = self.bridge.calendar.take() orelse return;
@@ -8885,8 +9202,8 @@ const Session = struct {
                     const choices = stage.player.choices();
                     const duration = if (choices) stage.player.choice_timeout else stage.player.balloon_timeout;
                     const visible = stage.player.hasBalloon();
-                    self.timeout_at = if (duration != null and visible) now +| duration.? else null;
-                    if (visible) self.restore_at = if (choices) null else (now +| (duration orelse 0)) +| 15000;
+                    self.timeout_at = if (visible) stage.player.dialogue_mode.deadline(now, duration) else null;
+                    if (visible) self.restore_at = if (choices or stage.player.dialogue_mode != .normal) null else (now +| (duration orelse 0)) +| 15000;
                     // Leave instant text visible, but resume by the expiry
                     // deadline: scheduled() gives the next page first refusal.
                     if (self.headlines) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);

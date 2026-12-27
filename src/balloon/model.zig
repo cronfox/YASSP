@@ -120,6 +120,7 @@ pub const Options = struct {
     wait: bool = false,
     optional_wait: bool = false,
     online: ?u32 = null,
+    optional_online: bool = false,
     sender: ?Bytes = null,
     number: ?Bytes = null,
     scroll: u32 = 0,

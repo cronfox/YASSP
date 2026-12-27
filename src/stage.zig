@@ -621,6 +621,7 @@ pub const Stage = struct {
         if (data.input) {
             data.editor_serial = self.prompt.serial;
             try self.prompt.appendEditor(a, &actors[0]);
+            actors[0].online = self.player.online_mode;
         }
         for (actors) |*actor| {
             // The UI owns the last displayed pixels. Do not copy intermediate
@@ -638,27 +639,29 @@ pub const Stage = struct {
         }
         data.scene.actors = actors;
         if (popup) |point| {
-            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu };
-            var shells: std.ArrayList(t.Pack) = .empty;
-            for (self.info.shells) |pack| {
-                if (self.ghost_menu and !properties.shellVisible(pack)) continue;
-                try shells.append(a, try copyPack(a, pack));
+            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu, .dialogue_mode = self.player.dialogue_mode };
+            if (self.player.dialogue_mode == .normal) {
+                var shells: std.ArrayList(t.Pack) = .empty;
+                for (self.info.shells) |pack| {
+                    if (self.ghost_menu and !properties.shellVisible(pack)) continue;
+                    try shells.append(a, try copyPack(a, pack));
+                }
+                data.ghosts = try copyList(a, self.info.installed);
+                data.balloons = try copyList(a, self.info.balloons);
+                data.shells = shells.items;
+                var dress: std.ArrayList(Menu.Dress) = .empty;
+                const mode = properties.dressMode(self.info.shell, scope, &self.outfit.characters);
+                const entries = if (self.ghost_menu and mode == .hidden) &.{} else try self.outfit.wardrobe.menuEntries(a, scope, self.ghost_menu and mode == .auto);
+                for (entries) |item| {
+                    try dress.append(a, .{
+                        .id = item.id,
+                        .name = try a.dupe(u8, item.name),
+                        .enabled = item.enabled,
+                        .thumbnail = try a.dupe(u8, item.thumbnail),
+                    });
+                }
+                data.dress = dress.items;
             }
-            data.ghosts = try copyList(a, self.info.installed);
-            data.balloons = try copyList(a, self.info.balloons);
-            data.shells = shells.items;
-            var dress: std.ArrayList(Menu.Dress) = .empty;
-            const mode = properties.dressMode(self.info.shell, scope, &self.outfit.characters);
-            const entries = if (self.ghost_menu and mode == .hidden) &.{} else try self.outfit.wardrobe.menuEntries(a, scope, self.ghost_menu and mode == .auto);
-            for (entries) |item| {
-                try dress.append(a, .{
-                    .id = item.id,
-                    .name = try a.dupe(u8, item.name),
-                    .enabled = item.enabled,
-                    .thumbnail = try a.dupe(u8, item.thumbnail),
-                });
-            }
-            data.dress = dress.items;
             const theme = try a.alloc(t.Resource, resources.len);
             for (resources, theme) |item, *dest| dest.* = .{ .id = try a.dupe(u8, item.id), .value = try a.dupe(u8, item.value) };
             data.resources = theme;

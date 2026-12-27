@@ -21,6 +21,7 @@ pub const Options = struct {
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
+    dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -74,7 +75,8 @@ fn buttonIds(comptime entries: []const Item) []const t.Bytes {
 
 const button_ids = buttonIds(&items);
 pub const resource_ids: []const t.Bytes = &[_]t.Bytes{
-    "sakura.popupmenu.visible", "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type",
+    "sakura.popupmenu.visible",   "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type",
+    "leavepassivebutton.caption",
 } ++ button_ids ++ @import("menu/skin.zig").resource_ids;
 
 fn resource(o: *const Options, id: t.Bytes) t.Bytes {
@@ -119,13 +121,14 @@ pub const Row = struct {
             .explorer => if (std.mem.eql(u8, self.action.value, "calendar")) "Ctrl+D" else "Ctrl+E",
             .close => "Ctrl+W",
             .quit => "Ctrl+Q",
+            .force_quit => "Ctrl+Shift+Q",
             else => "",
         };
     }
 };
 
-// One row per caption/visible pair. Catalog entries are generated lazily.
-pub const Rows = [button_ids.len / 2]Row;
+// One row per caption/visible pair and two host-owned escape actions.
+pub const Rows = [button_ids.len / 2 + 2]Row;
 
 pub const Popup = struct {
     point: t.Point,
@@ -206,11 +209,31 @@ fn menuScope(o: *const Options) ?u32 {
 }
 
 fn rootList(buffer: *Rows, o: *const Options) List {
-    if (std.mem.eql(u8, popup(o, o.scope, "visible"), "0")) return .{ .o = o, .len = 0 };
-    const mode = popup(o, o.scope, "type");
-    const brief = if (mode.len == 0) o.scope != 0 else std.mem.eql(u8, mode, "1");
-    var space: []Row = buffer;
-    return commandList(&space, o, &items, brief);
+    // Neither a short partner menu nor Ghost visibility resources may
+    // remove the user's way out of a restricted dialogue.
+    var n: usize = 0;
+    if (o.dialogue_mode != .normal) {
+        const caption = resource(o, "leavepassivebutton.caption");
+        buffer[n] = .{
+            .action = .{ .kind = .leave_dialogue, .scope = o.scope },
+            .label = if (caption.len == 0) lang.text(.menu_leave_dialogue) else caption,
+            .mnemonic = true,
+        };
+        n += 1;
+        if (o.dialogue_mode == .passive) {
+            buffer[n] = .{ .action = .{ .kind = .force_quit, .scope = o.scope }, .label = lang.text(.menu_force_quit) };
+            n += 1;
+        }
+    }
+    if (!std.mem.eql(u8, popup(o, o.scope, "visible"), "0")) {
+        const mode = popup(o, o.scope, "type");
+        const brief = if (mode.len == 0) o.scope != 0 else std.mem.eql(u8, mode, "1");
+        var space: []Row = buffer[n..];
+        const commands = commandList(&space, o, &items, brief);
+        if (n != 0 and commands.len != 0) buffer[n].divider = true;
+        n += commands.len;
+    }
+    return .{ .o = o, .len = n, .rows = buffer[0..n] };
 }
 
 fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: bool) List {
@@ -221,6 +244,7 @@ fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: b
     var last: ?@FieldType(Item, "group") = null;
     for (entries) |item| {
         if (brief and !item.brief) continue;
+        if (!o.dialogue_mode.allowsUser(item.kind)) continue;
         if ((item.kind == .settings or item.kind == .ghost_options) and o.scope != 0) continue;
         if (std.mem.eql(u8, resource(o, item.id.visible), "0")) continue;
         const submenu = if (item.children.len != 0)
@@ -272,6 +296,33 @@ fn find(list: List, kind: Kind) ?Row {
 fn byLabel(list: List, label: t.Bytes) ?Row {
     for (list.rows) |row| if (std.mem.eql(u8, row.label, label)) return row;
     return null;
+}
+
+test "dialogue modes keep an escape even on a hidden partner menu and limit user commands" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.dialogue_mode = .passive;
+    const passive = rootList(&rows, &o);
+    try std.testing.expect(find(passive, .switch_ghost) == null and find(passive, .install) == null);
+    try std.testing.expect(find(passive, .quit) == null and find(passive, .close) == null);
+    const tools = byLabel(passive, lang.text(.menu_functions)).?.submenu.?;
+    try std.testing.expect(find(tools, .communicate) != null and find(tools, .hide_balloon) == null);
+    o.dialogue_mode = .induction;
+    const induction = rootList(&rows, &o);
+    try std.testing.expect(find(induction, .switch_ghost) == null and find(induction, .close) != null);
+    try std.testing.expect(find(induction, .quit) != null);
+    o.dialogue_mode = .passive;
+    o.scope = 1;
+    o.resources = &.{
+        .{ .id = "kero.popupmenu.visible", .value = "0" },
+        .{ .id = "leavepassivebutton.visible", .value = "0" },
+        .{ .id = "leavepassivebutton.caption", .value = "Unlimit" },
+    };
+    const hidden = rootList(&rows, &o);
+    try std.testing.expectEqualStrings("Unlimit", find(hidden, .leave_dialogue).?.label);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Q", find(hidden, .force_quit).?.hint());
+    o.dialogue_mode = .normal;
+    try std.testing.expectEqual(0, rootList(&rows, &o).len);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

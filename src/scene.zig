@@ -613,6 +613,8 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
         .marker = actor.marker,
         .sender = actor.balloon_sender,
         .number = actor.balloon_number,
+        .online = if (actor.online) 0 else null,
+        .optional_online = true,
         .wait = actor.wait,
         .optional_wait = true,
     };
@@ -784,7 +786,7 @@ pub const Renderer = struct {
             };
             if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
             var bubble: ?balloon.Result = null;
-            if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.balloon_sender != null or actor.balloon_number != null)) {
+            if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.online or actor.balloon_sender != null or actor.balloon_number != null)) {
                 if (descriptor == null) {
                     self.shell_text = try ShellText.load(io, gpa, arena, scene);
                     descriptor = self.shell_text.?.text;
@@ -1075,6 +1077,37 @@ test "overflowing optional base coordinates do not hide scaled surfaces or disca
     try testing.expectEqual(40, result.frames[0].bitmap.?.width);
     try testing.expectEqual(t.Point{ .x = 20, .y = 18 }, result.frames[0].surface_base.?);
     try testing.expectEqual(t.Point{ .x = 6, .y = 60 }, result.frames[2].surface_base.?);
+}
+
+test "online mode paints the primary balloon without text, including packs without online artwork" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\nonlinemarker.x,11\nonlinemarker.y,23\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 100, 70, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var scene: t.Scene = .{ .actors = &.{.{ .surface = -1, .online = true }}, .shell = path, .balloon = path };
+    const missing = try renderer.draw(io, testing.allocator, a, scene);
+    const fallback_pixel = missing.frames[1].bitmap.?.at(11, 23).*;
+    try testing.expect(!std.meta.eql(fallback_pixel, blue));
+    try tmp.dir.writeFile(io, .{ .sub_path = "online0.png", .data = "\x89PNG\r\n\x1a\n" });
+    try testing.expectError(error.InvalidPng, balloon.render(io, a, path, 0, .{ .online = 0 }));
+    const damaged = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(fallback_pixel, damaged.frames[1].bitmap.?.at(11, 23).*);
+    try swatch(a, tmp.dir, "online0.png", 3, 3, red);
+    const marked = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(red, marked.frames[1].bitmap.?.at(11, 23).*);
+    scene.balloon = "";
+    const plain = try renderer.draw(io, testing.allocator, a, scene);
+    const bitmap = plain.frames[1].bitmap.?;
+    try testing.expect(!std.meta.eql(bitmap.at(20, 145).*, bitmap.at(10, 145).*));
+    scene.actors = &.{.{ .surface = -1 }};
+    try testing.expect((try renderer.draw(io, testing.allocator, a, scene)).frames[1].bitmap == null);
 }
 
 test "scene resolves desktop alignment by scope, with Shell globals above Ghost overrides" {

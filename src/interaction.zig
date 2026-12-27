@@ -144,6 +144,11 @@ pub fn keyName(vk: u32) Bytes {
 pub fn shortcut(input: *const t.Input) ?t.Control {
     if (input.kind != .key or !input.ctrl) return null;
     if (input.vk == 188 or std.mem.eql(u8, input.key, ",")) return .{ .kind = .settings };
+    if (input.shift and !input.alt) return switch (input.vk) {
+        'Q' => .{ .kind = .force_quit, .scope = input.window.scope },
+        46 => .{ .kind = .force_break, .scope = input.window.scope },
+        else => null,
+    };
     if (input.shift or input.alt) return null;
     return switch (input.vk) {
         'E' => .{ .kind = .explorer, .scope = input.window.scope },

@@ -715,11 +715,15 @@ const Pump = struct {
             }
             try self.setMinimized(true);
         }
-        if (update.activate) {
+        if (update.activate or update.restore_minimized) {
             try self.setMinimized(false);
             for (self.order[0..self.count]) |w| {
                 if (w.visible and !w.subsurface()) self.api.gtk_window_deiconify(w.widget);
             }
+            if (self.task) |*task| self.api.gtk_window_deiconify(task.widget);
+        }
+        // Rejecting a minimize is not permission to steal focus.
+        if (update.activate) {
             if (self.task) |*task| {
                 gtk.api.gtk_window_present(task.widget);
             } else if (self.front()) |w| gtk.api.gtk_window_present(w.widget);

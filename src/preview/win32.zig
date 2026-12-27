@@ -1271,6 +1271,9 @@ const Live = struct {
                 owner.signals.visible = true;
             }
         }
+        if (update.restore_minimized and self.minimized()) {
+            _ = ShowWindow(self.primary.?.hwnd, 4); // SW_SHOWNOACTIVATE
+        }
         if (update.activate) {
             if (self.foreground()) |part| {
                 if (part.signals.minimized) _ = ShowWindow(part.hwnd, 9); // SW_RESTORE

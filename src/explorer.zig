@@ -52,6 +52,7 @@ pub const Guard = struct {
     context: *anyopaque,
     owner_name: Bytes,
     check: *const fn (*anyopaque, Allocator, Selection) anyerror!void,
+    check_dialogue: *const fn (*anyopaque, Allocator) anyerror!void,
     reserve: *const fn (*anyopaque, Allocator, []const Bytes) anyerror!void,
     update_query: *const fn (*anyopaque, Allocator, model.Id, t.Event) anyerror!Bytes,
 };
@@ -589,6 +590,7 @@ pub const Manager = struct {
                 break :blk .{ .create = .{ .mode = mode, .output = output } };
             },
         };
+        if (work == .headline or work == .check) try guard.check_dialogue(guard.context, a);
         const needs_lease = work == .update and (self.kind == .shell or self.kind == .balloon);
         if (needs_lease) {
             const roots = try memory.alloc(Bytes, job.packages.len);

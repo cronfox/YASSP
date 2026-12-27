@@ -692,6 +692,8 @@ pub const Player = struct {
     waiting: bool = false,
     critical: bool = false,
     no_break: bool = false,
+    dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
+    online_mode: bool = false,
     choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
     balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
     keep_balloon: bool = false,
@@ -761,7 +763,8 @@ pub const Player = struct {
         const s = &p.scopes[i];
         if (s.balloon == id) return;
         if (id < 0 and s.shownLinks().len != 0) s.link_revision +%= 1;
-        if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current)) p.revision +%= 1;
+        if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current) or
+            (i == 0 and p.online_mode)) p.revision +%= 1;
         s.balloon = id;
     }
 
@@ -772,8 +775,19 @@ pub const Player = struct {
     }
 
     pub fn balloonVisible(p: *const Player, i: usize) bool {
+        return p.hasContent(i) or (i == 0 and p.onlineVisible());
+    }
+
+    fn hasContent(p: *const Player, i: usize) bool {
         const s = &p.scopes[i];
         return s.visible() or (s.balloon >= 0 and p.waiting and p.current == i);
+    }
+
+    // The switch survives clear/timeout, but isn't itself a new talk.
+    fn onlineVisible(p: *const Player) bool {
+        if (!p.online_mode or p.scopes[0].balloon < 0) return false;
+        for (0..p.count) |i| if (p.hasContent(i)) return true;
+        return false;
     }
 
     pub fn actors(p: *Player, arena: Allocator) ![]t.Actor {
@@ -793,6 +807,7 @@ pub const Player = struct {
                 .marker = s.marker,
                 .balloon_sender = if (visible) s.decorations.sender else null,
                 .balloon_number = if (visible) s.decorations.number else null,
+                .online = i == 0 and p.onlineVisible(),
                 .wait = p.waiting and i == p.current,
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
                 .spans = if (s.text.items.len == s.position_bytes) &.{} else s.spans.items,
@@ -860,6 +875,7 @@ pub const Player = struct {
         if (p.busy) try out.appendSlice(arena, "talking,");
         if (p.critical) try out.appendSlice(arena, "timecritical,");
         if (p.no_break) try out.appendSlice(arena, "nouserbreak,");
+        if (p.online_mode) try out.appendSlice(arena, "online,");
         if (p.choices()) try out.appendSlice(arena, "choosing,");
         var first = true;
         for (p.scopes[0..p.count], 0..) |*s, i| {
@@ -1251,6 +1267,10 @@ pub const Player = struct {
                     s.alpha = alpha;
                     p.revision +%= 1;
                 }
+            } else if (is(subject, "onlinemode") and (is(verb, "enter") or is(verb, "leave"))) {
+                const enable = is(verb, "enter");
+                if (p.online_mode != enable) p.revision +%= 1;
+                p.online_mode = enable;
             } else if (is(subject, "nouserbreakmode") and (is(verb, "enter") or is(verb, "leave"))) {
                 p.no_break = is(verb, "enter");
             } else if (control(args, s.id)) |c| return .{ .control = c };
@@ -1493,6 +1513,34 @@ test "player rejects a character reference that exceeds the remaining balloon by
     try p.start("\\_q" ++ prefix ++ "\\&[hellip]", false, 0);
     try testing.expectError(error.ScriptLimit, p.step(0));
     try testing.expectEqual(max_text - 2, (try actor(&p, 0)).text.len);
+}
+
+test "online mode follows live content across talks, never the selected speaker or the ordinary marker" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\1\\![enter,onlinemode]\\![*]B", false, 0);
+    try expectStep(&p, 500, .finished);
+    const main = try actor(&p, 0);
+    const partner = try actor(&p, 1);
+    try testing.expect(main.online and !main.marker and main.text.len == 0);
+    try testing.expect(partner.marker and !partner.online);
+    const flags = try p.status(testing.allocator);
+    defer testing.allocator.free(flags);
+    try testing.expect(std.mem.find(u8, flags, "balloon(0=0/1=0)") != null);
+
+    p.clear();
+    try testing.expect(!(try actor(&p, 0)).online);
+    try p.start("\\p[5]\\![leave,onlinemode]remote", true, 600);
+    try expectStep(&p, 1500, .finished);
+    try testing.expect((try actor(&p, 0)).online);
+    try testing.expect(!(try actor(&p, 5)).online);
+    try p.start("\\C\\0\\![*]\\1\\![leave,onlinemode]", false, 1600);
+    try expectStep(&p, 1600, .finished);
+    const left = try actor(&p, 0);
+    try testing.expect(!left.online and left.marker);
+    try p.start("\\![enter,onlinemode]remote", true, 1700);
+    try expectStep(&p, 3000, .finished);
+    try testing.expect(!(try actor(&p, 0)).online);
 }
 
 test "player paces whole UTF-8 characters and stops at raise before the suffix" {

@@ -90,6 +90,18 @@ const Parts = struct {
         return null;
     }
 
+    fn online(self: Parts, frame: u32, optional: bool) !?sm.Bitmap {
+        return self.get(.online, frame, !optional) catch |err| {
+            if (!optional) return err;
+            // A damaged decoration must not take down the resident. Keep
+            // resource limits, cancellation and allocation failures intact.
+            return switch (err) {
+                error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.UnexpectedEndOfFile, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnsafeShellPath, error.TooManyShellFiles, error.InputOutput => null,
+                else => err,
+            };
+        };
+    }
+
     fn draw(self: Parts, dst: sm.Bitmap, kind: model.Part, frame: u32, pos: model.Point, required: bool) !void {
         const image = try self.get(kind, frame, required) orelse return;
         paint.image(dst, image, pos, self.outside);
@@ -507,7 +519,11 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
     if (opt.up or page.first != 0) try parts.draw(dst, .arrow_up, 0, geo.arrow[0], opt.up);
     if (opt.down or page.first + page.visible < page.lines) try parts.draw(dst, .arrow_down, 0, geo.arrow[1], opt.down);
     if (opt.wait) try parts.draw(dst, .wait, 0, geo.wait, !opt.optional_wait);
-    if (opt.online) |frame| try parts.draw(dst, .online, frame, geo.online, true);
+    if (opt.online) |frame| {
+        if (try parts.online(frame, opt.optional_online)) |icon| {
+            paint.image(dst, icon, geo.online, parts.outside);
+        } else onlineIndicator(dst, geo.online);
+    }
     if (opt.sender) |sender| {
         try parts.draw(dst, .sstp, 0, geo.sstp, false);
         try caption(arena, dst, geo, theme.sender, sender, false);
@@ -525,6 +541,10 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
         .editor_height = if (skin != null) dst.height else 0,
         .alternate = background.alternate,
     };
+}
+
+fn onlineIndicator(dst: sm.Bitmap, p: model.Point) void {
+    paint.fill(dst, .{ .left = p.x, .top = p.y, .right = p.x +| 7, .bottom = p.y +| 7 }, .{ .r = 0, .g = 148, .b = 94 });
 }
 
 const plain_width = 320;
@@ -589,6 +609,7 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
     const small = model.Font{ .name = body.name, .height = 10, .color = ink };
     if (opt.sender) |sender| try caption(arena, dst, geo, small, sender, false);
     if (opt.number) |number| try caption(arena, dst, geo, small, number, true);
+    if (opt.online != null) onlineIndicator(dst, geo.online);
     return .{ .canvas = .{ .bitmap = dst }, .asset = "", .scope = opt.scope, .id = id, .input = opt.input, .geometry = geo, .page = page };
 }
 

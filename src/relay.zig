@@ -32,7 +32,7 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit },
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -209,7 +209,7 @@ const Exit = struct {
 
     fn fromGesture(g: *const Gesture) ?Exit {
         if (g.control) |cmd| return switch (cmd.kind) {
-            .close, .quit => .{ .kind = cmd.kind, .scope = cmd.scope, .menu_scope = cmd.menu_scope },
+            .close, .quit, .force_quit => .{ .kind = cmd.kind, .scope = cmd.scope, .menu_scope = cmd.menu_scope },
             else => null,
         };
         const scope = g.input.window.scope;
@@ -217,7 +217,7 @@ const Exit = struct {
         if (g.input.kind != .key or !g.input.ctrl) return null;
         return switch (g.input.vk) {
             'W', 115 => .{ .kind = .close, .scope = scope }, // Ctrl+W, Ctrl+F4
-            'Q' => .{ .kind = .quit, .scope = scope },
+            'Q' => .{ .kind = if (g.input.shift and !g.input.alt) .force_quit else .quit, .scope = scope },
             else => null,
         };
     }
@@ -242,7 +242,7 @@ pub const Snapshot = struct {
     input: bool = false,
     editor_serial: u64 = 0,
     topmost: bool = false,
-    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool } = null,
+    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode } = null,
     resources: []const t.Resource = &.{},
     shells: []const t.Pack = &.{},
     ghosts: []const t.Pack = &.{},
@@ -382,6 +382,7 @@ pub const Bridge = struct {
     ended: Io.Event = .unset,
     stop: Io.Event = .unset,
     activate: Io.Event = .unset,
+    restore_minimized: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
     pending: ?Snapshot = null,
     pending_menu: ?Snapshot = null,
@@ -554,8 +555,11 @@ pub const Bridge = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         if (Exit.fromGesture(&gesture)) |exit| {
-            // Quit All wins; repeats must not erase the original scope.
-            if (self.pending_exit) |prior| if (prior.kind == .quit or prior.kind == exit.kind) return;
+            // A forced exit must survive both a full FIFO and any pending
+            // ordinary exit, which the current dialogue might reject.
+            if (self.pending_exit) |prior| {
+                if (prior.kind == .force_quit or prior.kind == exit.kind or (prior.kind == .quit and exit.kind == .close)) return;
+            }
             self.pending_exit = exit;
         } else if (gesture.os_event) |event| {
             try self.os_events.push(self.gpa, event, self.window_delivered +% self.window_changes);
@@ -905,6 +909,22 @@ test "menu, window and keyboard exits reach Session with a full gesture queue" {
     defer click.memory.deinit();
     try std.testing.expectEqual(.down, click.value.input.kind);
     try std.testing.expect(bridge.next() == null);
+}
+
+test "dialogue mode emergency exit outranks a queued quit even when gesture slots are full" {
+    var slots: [1]Job = undefined;
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&slots) };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .down } });
+    try bridge.post(.{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } });
+    const key: t.Input = .{ .kind = .key, .ctrl = true, .shift = true, .vk = 'Q', .window = .{ .scope = 3 } };
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = @import("interaction.zig").shortcut(&key).? });
+    try bridge.post(.{ .input = .{ .kind = .close } });
+    try bridge.post(.{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } });
+    const action = (bridge.next() orelse return error.MissingExit).exit.control();
+    try std.testing.expectEqual(.force_quit, action.kind);
+    try std.testing.expectEqual(3, action.scope);
 }
 
 test "fresh moves supersede undrained completions from a discarded Shell without exhausting the mailbox" {

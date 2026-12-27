@@ -20,6 +20,8 @@ menu_dress=换装(&U)
 menu_balloon=气球(&B)
 menu_close=关闭(&C)
 menu_quit=全部退出(&Q)
+menu_leave_dialogue=解除对话限制(&L)
+menu_force_quit=强制全部退出
 
 settings_title=YASSP - 本体设置
 general=常规

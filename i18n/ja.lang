@@ -20,6 +20,8 @@ menu_dress=着せ替え(&U)
 menu_balloon=バルーン(&B)
 menu_close=終了(&C)
 menu_quit=すべて終了(&Q)
+menu_leave_dialogue=制限モードを解除(&L)
+menu_force_quit=すべて強制終了
 
 settings_title=YASSP - 本体設定
 general=一般

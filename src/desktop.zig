@@ -561,6 +561,7 @@ pub const Desktop = struct {
         const opening = data.popup.?;
         return .{
             .scope = opening.scope,
+            .dialogue_mode = opening.dialogue_mode,
             .io = self.bridge.io,
             .skin_master = if (opening.ghost_menu) data.scene.master else null,
             .ghost = self.pack,
@@ -754,6 +755,7 @@ pub const Desktop = struct {
         if (bridge.ended.isSet()) return .{ .done = true };
         var result: t.Update = .{};
         if (input.kind == .tick) {
+            result.restore_minimized = bridge.restore_minimized.swap(false, .acq_rel);
             if (bridge.activate.isSet()) {
                 bridge.activate.reset();
                 result.activate = true;

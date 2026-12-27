@@ -479,6 +479,49 @@ test "resident calls: a stopped worker awaiting its final poll is notfound, not 
     try std.testing.expectEqualDeep(@as([]const ?Bytes, &.{ "notfound", "C", "OnLast" }), result.?.event.?.refs);
 }
 
+// Do not tear down SSTP until all active residents permit a user Quit All.
+// A failed query must not become permission. Emergency and host exits never
+// depend on a query; a single-Ghost Close was checked by its own session.
+fn shutdownForExit(net: *Network, a: Allocator, msg: relay.Notice, residents: anytype) bool {
+    if (msg.kind == .quit) {
+        for (residents) |peer| {
+            if (peer.closing or peer.disconnected) continue;
+            const mode = peer.manage(a, .{ .kind = .query_dialogue_mode }) catch return false;
+            if (is(mode, "passive")) return false;
+        }
+    }
+    net.shutdown();
+    return true;
+}
+
+test "dialogue mode protects a passive peer and the listener from ordinary Quit All but not emergency quit" {
+    const Peer = struct {
+        mode: @import("dialogue_mode.zig").Mode,
+        closing: bool = false,
+        disconnected: bool = false,
+
+        fn manage(self: *@This(), _: Allocator, command: management.Command) !Bytes {
+            if (command.kind != .query_dialogue_mode) return error.InvalidWorkerCommand;
+            return self.mode.status();
+        }
+    };
+    var peers = [_]Peer{ .{ .mode = .normal }, .{ .mode = .passive } };
+    const a = std.testing.allocator;
+    var net = Network.init(std.testing.io, a, null, false, .off, null);
+    defer net.shutdown();
+    const residents = [_]*Peer{ &peers[0], &peers[1] };
+    try std.testing.expect(!shutdownForExit(&net, a, .{ .kind = .quit }, &residents));
+    try std.testing.expect(!net.stop.load(.acquire));
+    try std.testing.expect(shutdownForExit(&net, a, .{ .kind = .force_quit }, &residents));
+    try std.testing.expect(net.stop.load(.acquire));
+
+    peers[1].mode = .induction;
+    var next = Network.init(std.testing.io, a, null, false, .off, null);
+    defer next.shutdown();
+    try std.testing.expect(shutdownForExit(&next, a, .{ .kind = .quit }, &residents));
+    try std.testing.expect(next.stop.load(.acquire));
+}
+
 const App = struct {
     io: Io,
     gpa: Allocator,
@@ -1273,8 +1316,9 @@ const App = struct {
                     try self.sendPeers(a);
                 }
             },
-            .close, .quit => {
-                if (msg.kind == .quit or self.count == 1) {
+            .close, .quit, .force_quit => {
+                if (msg.kind != .close or self.count == 1) {
+                    if (!shutdownForExit(net, a, msg, self.instances[0..self.count])) return false;
                     self.finishAll(a, msg.scope, msg.menu_scope);
                 } else if (!inst.closing) {
                     try inst.send(a, msg);
@@ -1423,7 +1467,6 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 if (msg.kind == .web_permission and relay.endedReport(report)) continue;
-                if (msg.kind == .quit or (msg.kind == .close and self.count == 1)) net.shutdown();
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -1470,7 +1513,18 @@ const App = struct {
         return self.instances[index].manage(a, .{ .kind = .update_query, .events = &.{event} });
     }
 
+    // Recheck after any modal prompt. An Explorer opened before a script
+    // entered a restricted mode must not bypass the current menu policy.
+    fn checkDialogue(ctx: *anyopaque, a: Allocator) !void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const owner = self.manager.owner orelse return;
+        const inst = self.instances[self.residentIndex(owner) orelse return error.GhostStopped];
+        const mode = try inst.manage(a, .{ .kind = .query_dialogue_mode });
+        if (mode.len != 0) return error.DialogueRestricted;
+    }
+
     fn checkSelection(ctx: *anyopaque, a: Allocator, selected: []const *const model.Row) !void {
+        try checkDialogue(ctx, a);
         const self: *App = @ptrCast(@alignCast(ctx));
         const active = try self.currentResidents(a);
         for (selected) |row| {
@@ -1578,6 +1632,7 @@ const App = struct {
             self.selectLanguage(a, code);
             return;
         }
+        try checkDialogue(self, a);
         var archives: std.ArrayList(Bytes) = .empty;
         var it = std.mem.tokenizeScalar(u8, selected, 1);
         while (it.next()) |path| try archives.append(a, path);
@@ -1623,11 +1678,13 @@ const App = struct {
                 if (self.count == 0) return error.NoGhostStarted;
             },
             .call => |paths| {
+                try checkDialogue(self, a);
                 for (paths) |path| {
                     _ = try self.message(net, a, index orelse return error.GhostStopped, .{ .kind = .call_ghost, .target = path });
                 }
             },
             .switch_ghost => |path| {
+                try checkDialogue(self, a);
                 _ = try self.message(net, a, index orelse return error.GhostStopped, .{ .kind = .switch_ghost, .target = path });
             },
         }
@@ -1767,6 +1824,7 @@ const App = struct {
             .context = self,
             .owner_name = if (self.residentIndex(manager.owner)) |index| self.instances[index].g.name else "",
             .check = checkSelection,
+            .check_dialogue = checkDialogue,
             .reserve = reserve,
             .update_query = updateQuery,
         }) catch |err| {
