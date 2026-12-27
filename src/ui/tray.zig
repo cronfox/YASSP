@@ -18,6 +18,18 @@ notes: model.Notifications = .{},
 serial: u64 = 0,
 window: u64 = 0,
 requests: u8 = 0,
+next_check: u64 = 0,
+installed: bool = false,
+
+// The notification backend may exist without a tray. Avoid querying
+// the desktop server for every animation or service pulse.
+pub fn canRestore(self: *Tray, now: u64) bool {
+    if (now >= self.next_check) {
+        self.next_check = now +| 500;
+        self.installed = self.api.available.?(self.view) != 0;
+    }
+    return self.installed;
+}
 
 fn label(action: c.YasspWxTrayAction) callconv(.c) [*c]const u8 {
     return lang.text(switch (action) {

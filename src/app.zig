@@ -2716,7 +2716,8 @@ const App = struct {
                 if (self.quitting) self.remove(i) else i += 1;
                 continue;
             }
-            const report = inst.call(a, .poll, "") catch |err| {
+            const route: Bytes = if (inst.tray) |*tray| if (tray.canRestore(relay.time(self.io))) relay.tray_route else "" else "";
+            const report = inst.call(a, .poll, route) catch |err| {
                 std.log.err("{s} disconnected: {t}", .{ inst.g.name, err });
                 if (!try self.message(net, a, i, .{ .kind = .failed })) i += 1;
                 continue;
@@ -4463,6 +4464,10 @@ test "tray menu pulses deliver completed modal clicks across replacement and sto
     const Native = struct {
         clicked: bool = true,
 
+        fn available(_: ?*c.YasspWxTray) callconv(.c) c_int {
+            return 1;
+        }
+
         fn result(view: ?*c.YasspWxTray, token: [*c]u64) callconv(.c) c.YasspWxTrayAction {
             const self: *@This() = @ptrCast(@alignCast(view.?));
             if (!self.clicked) return c.YWX_TRAY_IDLE;
@@ -4526,7 +4531,7 @@ test "tray menu pulses deliver completed modal clicks across replacement and sto
     var net = Network.init(io, gpa, null, true, .off, null);
     defer net.shutdown();
     var native: Native = .{};
-    const api: c.YasspWxTrayApi = .{ .result = Native.result, .input = Native.input, .notify = Native.notify, .hide = Native.hide };
+    const api: c.YasspWxTrayApi = .{ .available = Native.available, .result = Native.result, .input = Native.input, .notify = Native.notify, .hide = Native.hide };
     var inst: Instance = undefined;
     inst.io = io;
     inst.id = @splat('a');

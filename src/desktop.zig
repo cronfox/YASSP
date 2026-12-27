@@ -595,6 +595,7 @@ pub const Desktop = struct {
     handle_count: usize = 0,
     offscreen: bool = false,
     os_history: os_events.History = .{},
+    had_restore_route: bool = false,
     suppressed: bool = false,
     blank: [2 * t.max_scopes]t.Frame = undefined,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
@@ -779,12 +780,7 @@ pub const Desktop = struct {
             // clamped row per page. Never carry a wheel request across \c.
             if (old.generation != data.generation or !old.scene.autoscroll or !data.scene.autoscroll) self.scroll = null;
             if (old.topmost != data.topmost) result.topmost = data.topmost;
-            if (old.show_taskbar != data.show_taskbar) {
-                result.show_taskbar = data.show_taskbar;
-                // Don't remove the only restore target from an iconified
-                // Ghost, including a minimize coalesced into this frame.
-                if (!data.show_taskbar and (self.os_history.manual or data.minimize)) result.activate = true;
-            }
+            if (old.show_taskbar != data.show_taskbar) result.show_taskbar = data.show_taskbar;
             old.memory.deinit();
         } else {
             if (data.topmost) result.topmost = true;
@@ -931,6 +927,10 @@ pub const Desktop = struct {
         const data = if (self.current) |*s| s else return if (bridge.ended.isSet()) .{ .done = true } else error.MissingDesktopFrame;
         result.text_input = data.input;
         if (input.kind == .tick) {
+            const can_restore = data.show_taskbar or bridge.tray_available.load(.acquire);
+            if (self.had_restore_route and !can_restore and (self.os_history.manual or result.minimize))
+                result.restore_minimized = true;
+            self.had_restore_route = can_restore;
             const now = relay.time(bridge.io);
             if (result.repaint) if (self.pointer.window) |window| {
                 const hit = self.view.hit(window, self.pointer.point);

@@ -805,7 +805,7 @@ pub const Stage = struct {
     }
 
     pub fn canMinimize(self: *const Stage) bool {
-        return self.show_taskbar and !self.bridge.config.headless;
+        return !self.bridge.config.headless and (self.show_taskbar or self.bridge.tray_available.load(.acquire));
     }
 
     pub fn publish(self: *Stage, properties: *const @import("runtime_properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {

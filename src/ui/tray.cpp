@@ -229,6 +229,10 @@ struct TrayView {
         return std::exchange(result, YWX_TRAY_IDLE);
     }
 
+    int available() const {
+        return icon && icon->IsIconInstalled() && wxTaskBarIcon::IsAvailable();
+    }
+
     YasspWxTrayAction input(YasspWxPulse pulse) {
         if (std::exchange(popup, false) && icon) menu(pulse);
         return std::exchange(command, YWX_TRAY_IDLE);
@@ -284,6 +288,7 @@ const YasspWxTrayApi *yassp::trayApi() noexcept {
     static const YasspWxTrayApi api{
         openTray, destroyTray, invoke<&TrayView::icons>, invoke<&TrayView::frame>,
         invoke<&TrayView::notify>, invoke<&TrayView::hide>, invoke<&TrayView::takeResult>, invoke<&TrayView::input>,
+        invoke<&TrayView::available>,
     };
     return &api;
 #else

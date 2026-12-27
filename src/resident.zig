@@ -18,7 +18,10 @@ const Reply = struct {
 
 fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
     switch (frame.kind) {
-        .poll => return .{ .payload = try bridge.poll(arena) },
+        .poll => {
+            bridge.tray_available.store(std.mem.eql(u8, frame.payload, relay.tray_route), .release);
+            return .{ .payload = try bridge.poll(arena) };
+        },
         .signal => {
             const msg = try relay.decode(relay.Notice, arena, frame.payload);
             if (msg.kind == .messenger_send) {

@@ -18,6 +18,9 @@ const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 
+/// Private supervisor poll marker, never supplied by a Ghost or SSTP.
+pub const tray_route = "tray";
+
 pub const Config = struct {
     bin_snapshot: ?@import("recycle_bin.zig").Snapshot = null,
     last_installed: @import("appearance.zig").Installed = .{},
@@ -477,6 +480,7 @@ pub const Bridge = struct {
     ended: Io.Event = .unset,
     stop: Io.Event = .unset,
     activate: Io.Event = .unset,
+    tray_available: std.atomic.Value(bool) = .init(false),
     restore_minimized: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
     pending: ?Snapshot = null,

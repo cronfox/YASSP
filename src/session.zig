@@ -3108,6 +3108,12 @@ test "menu minimize requires a restore route and reports user through native res
     defer events_seen.deinit();
     session.client = .{ .context = &events_seen, .call = SoundRequests.exchange, .charset = "UTF-8" };
     try std.testing.expect(!(try menuRow(&session.stage, &ui, "Fold")).enabled);
+    fixture.bridge.tray_available.store(true, .release);
+    const tray_row = try menuRow(&session.stage, &ui, "Fold");
+    try std.testing.expect(tray_row.enabled);
+    fixture.bridge.tray_available.store(false, .release);
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = tray_row.action });
+    try std.testing.expect(!session.stage.minimize);
     session.stage.applySettings(&.{ .settings = .{ .show_taskbar = true } });
     const row = try menuRow(&session.stage, &ui, "Fold");
     try std.testing.expect(row.enabled);
@@ -3124,10 +3130,17 @@ test "menu minimize requires a restore route and reports user through native res
     _ = try MenuDesktop.update(&ui, .{ .kind = .minimize });
     try drainGestures(a, session);
     try std.testing.expect(session.minimized);
+    // Hand off to the tray without forcing a restore. Losing the panel
+    // must still recover the group, even if no new frame is published.
+    fixture.bridge.tray_available.store(true, .release);
     session.stage.applySettings(&.{ .settings = .{} });
     try session.stage.publish(&session.properties, null, 0, &.{});
+    const hidden = try MenuDesktop.update(&ui, menu_tick);
+    try std.testing.expect(!hidden.activate and !hidden.restore_minimized and !hidden.show_taskbar.?);
+    fixture.bridge.tray_available.store(false, .release);
     const revoked = try MenuDesktop.update(&ui, menu_tick);
-    try std.testing.expect(revoked.activate and !revoked.show_taskbar.?);
+    try std.testing.expect(revoked.restore_minimized and !revoked.activate);
+    try std.testing.expect(!(try MenuDesktop.update(&ui, menu_tick)).restore_minimized);
     _ = try MenuDesktop.update(&ui, .{ .kind = .restore });
     try drainGestures(a, session);
     try std.testing.expect(!session.minimized);

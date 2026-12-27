@@ -116,6 +116,7 @@ typedef struct {
     // popup during which the pulse can detach the original tray.
     YasspWxTrayAction (*result)(YasspWxTray *, uint64_t *token);
     YasspWxTrayAction (*input)(YasspWxTray *, YasspWxPulse pulse);
+    int (*available)(YasspWxTray *);
 } YasspWxTrayApi;
 
 // A zero result from any fallible operation means failure. A nullptr from
