@@ -123,6 +123,8 @@ struct CalendarWindow {
         post->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             if (!authorized->IsChecked() || !post->IsEnabled()) return;
             submitting = true;
+            // A disabled Post button cannot receive the next key on GTK.
+            title->SetFocus();
             post->Disable();
         });
     }
@@ -202,7 +204,6 @@ struct CalendarWindow {
         cancelHover();
         dialog.SetTitle(wxString::FromUTF8(data.title));
         close->SetLabel(wxString::FromUTF8(data.label("ex_close")));
-        resetGrant();
         generation = data.generation;
         editor->Enable(data.can_post != 0);
         auto label = [&](const char *key) { return wxString::FromUTF8(data.label(key)); };
@@ -212,6 +213,8 @@ struct CalendarWindow {
         timeLabel->SetLabelText(label("ex_post_time"));
         authorized->SetLabelText(label("ex_post_allow"));
         post->SetLabelText(label("ex_post_submit"));
+        // wxGTK creates the native button label lazily. Disable it only now.
+        resetGrant();
         posted = label("ex_post_sent");
         select(picker->GetDate(), true);
         dialog.Layout();
@@ -235,7 +238,7 @@ struct CalendarWindow {
         heading->SetFont(heading->GetFont().Bold());
         details = new wxTextCtrl(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition,
                                  dialog.FromDIP(wxSize(260, 140)), wxTE_MULTILINE | wxTE_READONLY | wxTE_WORDWRAP);
-        close = new wxButton(&dialog, wxID_ANY);
+        close = new wxButton(&dialog, wxID_CANCEL);
         for (wxWindow *control : std::array<wxWindow *, 3>{picker, heading, details}) {
             if (data.foreground >= 0) control->SetForegroundColour(colour(data.foreground));
             if (data.background >= 0) control->SetBackgroundColour(colour(data.background));
@@ -270,8 +273,7 @@ struct CalendarWindow {
         // The host pumps native messages without running wx's main loop.
         // Hide on dispatch; only the controller releases the window, outside
         // the callback, without relying on idle-time deferred destruction.
-        dialog.SetEscapeId(close->GetId());
-        close->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.Hide(); });
+        dialog.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.Hide(); }, wxID_CANCEL);
         dialog.Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { dialog.Hide(); });
         return true;
     }

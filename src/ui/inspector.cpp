@@ -161,7 +161,7 @@ struct YasspInspector {
         });
         footer->Add(refresh);
         footer->AddStretchSpacer();
-        button(&dialog, footer, tr("ex_close"), YINS_CLOSE);
+        footer->Add(new wxButton(&dialog, wxID_CANCEL, tr("ex_close")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
         dialog.Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { queue(YINS_CLOSE); });
         dialog.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { queue(YINS_CLOSE); }, wxID_CANCEL);
         dialog.SetMinClientSize({dip(490), dip(360)});

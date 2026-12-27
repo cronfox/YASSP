@@ -75,10 +75,9 @@ struct YasspMessenger {
         buttons->AddStretchSpacer();
         send = new wxButton(&dialog, wxID_ANY);
         send->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { submit(); });
-        send->Disable();
         buttons->Add(send, 0, wxRIGHT, pad);
         close = new wxButton(&dialog, wxID_CANCEL);
-        close->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { closed = true; });
+        dialog.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { closed = true; }, wxID_CANCEL);
         buttons->Add(close);
         auto size = dialog.FromDIP(wxSize(510, 340));
         size.DecTo(wxDisplay(&dialog).GetClientArea().GetSize());

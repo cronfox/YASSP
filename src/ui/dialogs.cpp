@@ -356,11 +356,10 @@ YasspWxReader *reader(const char *title, const YasspWxDocument *pages, size_t co
             if (!url.empty() && !wxLaunchDefaultBrowser(url)) wxBell();
         });
     }
-    auto *done = new wxButton(&dialog, wxID_ANY);
+    auto *done = new wxButton(&dialog, wxID_CANCEL);
     done->SetLabelText(wxString::FromUTF8(close));
     buttons->Add(done);
-    dialog.SetEscapeId(done->GetId());
-    done->Bind(wxEVT_BUTTON, [view](wxCommandEvent&) { view->dialog.Hide(); });
+    dialog.Bind(wxEVT_BUTTON, [view](wxCommandEvent&) { view->dialog.Hide(); }, wxID_CANCEL);
     dialog.Bind(wxEVT_CLOSE_WINDOW, [view](wxCloseEvent&) { view->dialog.Hide(); });
     auto size = dialog.FromDIP(wxSize(720, 485));
     size.DecTo(wxDisplay(&dialog).GetClientArea().GetSize());
