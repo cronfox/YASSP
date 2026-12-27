@@ -17,7 +17,11 @@ pub fn prepare(arena: Allocator, data: Bytes, pna: ?Bytes, mode: model.Alpha, as
 /// A PNA can reveal keyed pixels. The shell chooses whether those pixels
 /// retain their original RGB or are painted black before the mask is applied.
 pub fn prepareWithOptions(arena: Allocator, data: Bytes, pna: ?Bytes, mode: model.Alpha, asis: bool, paint_black: bool) !Bitmap {
-    const decoded = try png.decode(arena, data);
+    const use_key = !asis and (mode == .key or (mode == .self and pna == null));
+    const decoded = try png.decodeWithPaletteKey(arena, data, if (use_key) .{
+        .override_alpha = mode == .key,
+        .paint_black = paint_black,
+    } else null);
     const bitmap = decoded.bitmap;
     errdefer arena.free(bitmap.pixels);
     if (asis) {
@@ -28,7 +32,7 @@ pub fn prepareWithOptions(arena: Allocator, data: Bytes, pna: ?Bytes, mode: mode
     }
     if (mode != .key and decoded.has_alpha) return bitmap;
 
-    if (mode == .key or (mode == .self and pna == null)) {
+    if (use_key and !decoded.palette_keyed) {
         const key = bitmap.pixels[0];
         for (bitmap.pixels) |*p| {
             if (p.r == key.r and p.g == key.g and p.b == key.b) {

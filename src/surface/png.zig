@@ -11,6 +11,12 @@ const signature = "\x89PNG\r\n\x1a\n";
 pub const Decoded = struct {
     bitmap: model.Bitmap,
     has_alpha: bool,
+    palette_keyed: bool,
+};
+
+const PaletteKey = struct {
+    override_alpha: bool,
+    paint_black: bool,
 };
 
 fn word(bytes: *const [4]u8) u32 {
@@ -44,6 +50,7 @@ const Format = struct {
     palette: Bytes = &.{},
     transparency: Bytes = &.{},
     key: [3]u16 = @splat(0),
+    palette_key: ?PaletteKey = null,
 
     fn header(data: Bytes) !Format {
         if (data.len != 13 or data[10] != 0 or data[11] != 0 or data[12] > 1) return error.InvalidPng;
@@ -134,12 +141,12 @@ const Format = struct {
                 const index: usize = f.sample(row, x);
                 if (index >= f.palette.len / 3) return error.InvalidPng;
                 const rgb = f.palette[index * 3 ..][0..3];
-                return .{
-                    .r = rgb[0],
-                    .g = rgb[1],
-                    .b = rgb[2],
-                    .a = if (index < f.transparency.len) f.transparency[index] else 255,
-                };
+                const alpha: u8 = if (f.palette_key) |mode| blk: {
+                    if (index != f.key[0]) break :blk 255;
+                    if (mode.paint_black) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+                    break :blk 0;
+                } else if (index < f.transparency.len) f.transparency[index] else 255;
+                return .{ .r = rgb[0], .g = rgb[1], .b = rgb[2], .a = alpha };
             },
             .gray, .gray_alpha => {
                 const alpha = f.color == .gray_alpha;
@@ -263,7 +270,7 @@ fn expectEnd(reader: *Reader) !void {
     if ((reader.readSliceShort(&byte) catch return error.InvalidPng) != 0) return error.InvalidPng;
 }
 
-fn inflate(arena: Allocator, chunks: Bytes, f: *const Format, bitmap: model.Bitmap) !void {
+fn inflate(arena: Allocator, chunks: Bytes, f: *Format, bitmap: model.Bitmap) !void {
     var scratch: [4096]u8 = undefined;
     var input = Idat.init(chunks, &scratch);
     const header = input.reader.peek(2) catch return error.InvalidPng;
@@ -292,6 +299,9 @@ fn inflate(arena: Allocator, chunks: Bytes, f: *const Format, bitmap: model.Bitm
             adler.update(current);
             const row = current[1..];
             try unfilter(current[0], row, previous[1..], (bits + 7) / 8);
+            // Pass zero includes (0,0) even with Adam7. Distinct palette
+            // entries may have identical RGB, so key before expanding them.
+            if (f.palette_key != null and y == 0 and pass.x == 0) f.key[0] = f.sample(row, 0);
             const dest = bitmap.pixels[y * f.width + pass.x ..];
             if (pass.dx == 1 and f.color == .rgba and f.depth == 8) {
                 @memcpy(std.mem.sliceAsBytes(dest[0..width]), row);
@@ -331,6 +341,10 @@ pub fn headerSize(bytes: *const Header) !Size {
 }
 
 pub fn decode(arena: Allocator, bytes: Bytes) !Decoded {
+    return decodeWithPaletteKey(arena, bytes, null);
+}
+
+pub fn decodeWithPaletteKey(arena: Allocator, bytes: Bytes, key: ?PaletteKey) !Decoded {
     var pos: usize = undefined;
     var format = try readHeader(bytes, &pos);
     var start: usize = 0;
@@ -360,13 +374,14 @@ pub fn decode(arena: Allocator, bytes: Bytes) !Decoded {
             else => if (chunk.kind & 0x20000000 == 0) return error.InvalidPng,
         }
     }
+    const has_alpha = format.color == .gray_alpha or format.color == .rgba or format.transparency.len != 0;
+    if (key) |mode| {
+        if (format.color == .indexed and (mode.override_alpha or !has_alpha)) format.palette_key = mode;
+    }
     const bitmap = try model.Bitmap.init(arena, format.width, format.height);
     errdefer arena.free(bitmap.pixels);
     try inflate(arena, bytes[start..end], &format, bitmap);
-    return .{
-        .bitmap = bitmap,
-        .has_alpha = format.color == .gray_alpha or format.color == .rgba or format.transparency.len != 0,
-    };
+    return .{ .bitmap = bitmap, .has_alpha = has_alpha, .palette_keyed = format.palette_key != null };
 }
 
 fn beginChunk(w: *Writer, kind: *const [4]u8) !usize {
@@ -427,6 +442,38 @@ test "packed palette indices use partial tRNS across split and empty IDATs" {
     defer testing.allocator.free(image.bitmap.pixels);
     try testing.expect(image.has_alpha);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 123, 255, 0, 0, 0 }, std.mem.sliceAsBytes(image.bitmap.pixels));
+}
+
+test "keyed indexed art keeps an opaque duplicate of the top-left palette color" {
+    // Indices 3, 1, 0, 2, 3. Both 3 and 1 encode #abcd00. The optional
+    // tRNS makes a different color transparent and the key partly opaque.
+    const header = "0000000d4948445200000005000000010803000000212094c1" ++
+        "0000000c504c5445342303abcd00000000abcd00faa43d6d";
+    const pixels = "0000000e49444154789c63606664606206000020000ac8a4a94f";
+    const indexed = fixture(header ++ pixels);
+    const transparent = fixture(header ++ "0000000474524e539bff00046027f0cb" ++ pixels);
+    const image = @import("image.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Bytes{ &indexed, &transparent }) |bytes| {
+        const keyed = try image.prepare(a, bytes, null, .key, false);
+        for (keyed.pixels, [_]u8{ 0, 255, 255, 255, 0 }) |p, alpha| try testing.expectEqual(alpha, p.a);
+        try testing.expectEqual(0, keyed.pixels[0].r);
+        try testing.expectEqual(0xab, keyed.pixels[1].r);
+    }
+    const fallback = try image.prepareWithOptions(a, &indexed, null, .self, false, false);
+    try testing.expectEqual(0, fallback.pixels[0].a);
+    try testing.expectEqual(0xab, fallback.pixels[0].r);
+    try testing.expectEqual(255, fallback.pixels[1].a);
+    const embedded = try image.prepare(a, &transparent, null, .self, false);
+    for (embedded.pixels, [_]u8{ 4, 255, 155, 0, 4 }) |p, alpha| try testing.expectEqual(alpha, p.a);
+    const opaque_art = try image.prepare(a, &transparent, null, .key, true);
+    for (opaque_art.pixels) |p| try testing.expectEqual(255, p.a);
+    const masked = try image.prepare(a, &transparent, &indexed, .key, false);
+    try testing.expectEqual(0xab, masked.pixels[0].a);
+    try testing.expectEqual(0, masked.pixels[0].r);
+    try testing.expectEqual(0xab, masked.pixels[1].r);
 }
 
 test "Adam7 resets packed grayscale scanline boundaries and skips empty passes" {
