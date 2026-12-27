@@ -241,6 +241,7 @@ pub const Update = struct {
     text_input: bool = false,
     popup: ?@import("menu.zig").Popup = null,
     topmost: ?bool = null,
+    show_taskbar: ?bool = null,
 };
 pub const Driver = struct {
     context: *anyopaque,

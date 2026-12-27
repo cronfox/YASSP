@@ -166,8 +166,12 @@ const Desktop = struct {
                 self.scroll = null;
             }
             if (old.topmost != data.topmost) result.topmost = data.topmost;
+            if (old.show_taskbar != data.show_taskbar) result.show_taskbar = data.show_taskbar;
             old.memory.deinit();
-        } else if (data.topmost) result.topmost = true;
+        } else {
+            if (data.topmost) result.topmost = true;
+            if (data.show_taskbar) result.show_taskbar = true;
+        }
         self.current = data;
         self.redraw(result, data.reset, data.reset_balloons) catch |err| {
             // Definitions can be valid even after a partial reinstall left

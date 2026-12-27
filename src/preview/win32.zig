@@ -393,10 +393,10 @@ const Signals = struct {
     }
 
     fn resize(self: *Signals, minimized: bool) void {
-        // Ignore WM_SIZE from our own repaints. The remaining states always
-        // alternate, so a count retains every transition without a queue.
+        // Ignore WM_SIZE from our own repaints or switcher-style changes.
+        // The remaining states alternate, so a count retains every transition.
         self.offscreen = null;
-        if (minimized == self.minimized) return;
+        if (self.applying or minimized == self.minimized) return;
         self.minimized = minimized;
         if (!minimized) self.display_changed = true;
         if (self.primary) self.size_changes += 1;
@@ -504,6 +504,13 @@ const Handles = struct {
     }
 };
 
+// Neither mode uses NOACTIVATE: every visible part can still take focus.
+fn taskbarStyle(style: usize, primary: bool, enabled: bool) usize {
+    const app_window: usize = 0x00040000;
+    const tool_window: usize = 0x80;
+    return (style & ~(app_window | tool_window)) | (if (primary and enabled) app_window else tool_window);
+}
+
 const Part = struct {
     app: *Live,
     hwnd: usize,
@@ -522,10 +529,8 @@ const Part = struct {
         defer if (helper) |name| app.gpa.free(name);
         const title = try std.unicode.utf8ToUtf16LeAllocZ(app.gpa, if (helper) |name| name else app.driver.title);
         defer app.gpa.free(title);
-        // Only the primary Shell has a taskbar entry. The owned Balloon is
-        // always above its Shell but can take focus normally when clicked.
-        var ex_style: u32 = 0x00080000 | 0x10; // LAYERED | ACCEPTFILES
-        ex_style |= if (primary) @as(u32, 0x00040000) else 0x80; // APPWINDOW / TOOLWINDOW
+        // Only the primary Shell can opt in to the taskbar and Alt+Tab.
+        var ex_style: u32 = @intCast(taskbarStyle(0x00080000 | 0x10, primary, app.show_taskbar)); // LAYERED | ACCEPTFILES
         if (app.topmost) ex_style |= 8; // TOPMOST
         var style: u32 = 0x80000000 | 0x00080000; // POPUP | SYSMENU
         if (primary) style |= 0x00020000; // MINIMIZEBOX
@@ -838,6 +843,8 @@ const Live = struct {
     primary: ?*Part = null,
     started: bool = false,
     topmost: bool = false,
+    show_taskbar: bool = false,
+    taskbar_pending: bool = false,
     text_input: bool = false,
     pending_popup: ?@import("../menu.zig").Popup = null,
     menu_keys: [256]bool = @splat(false),
@@ -938,6 +945,40 @@ const Live = struct {
         return null;
     }
 
+    fn syncTaskbar(self: *Live) !void {
+        // Hiding the owner mid-grab can lose capture or truncate the final
+        // position sample. Leave the change pending until a subsequent tick.
+        if (GetCapture() != 0) return;
+        const shell = self.primary.?;
+        const hwnd = shell.hwnd;
+        const old = user.getWindowLong(hwnd, -20); // GWL_EXSTYLE
+        const style = taskbarStyle(old, true, self.show_taskbar);
+        self.taskbar_pending = false;
+        if (old == style) return;
+
+        // Explorer learns about taskbar eligibility on hide/show. Preserve
+        // script hides, iconic state and focus, including on an owned Balloon.
+        const visible = IsWindowVisible(hwnd) != 0;
+        const active = if (visible) self.byHandle(GetForegroundWindow()) else null;
+        const previous_loss = if (active) |part| part.signals.focus_lost else null;
+        shell.signals.applying = true;
+        defer shell.signals.applying = false;
+        if (visible) _ = ShowWindow(hwnd, 0); // SW_HIDE
+        defer {
+            if (visible) {
+                _ = ShowWindow(hwnd, if (shell.signals.minimized) 7 else 8); // SW_SHOWMINNOACTIVE / SW_SHOWNA
+                if (active) |part| {
+                    if (GetForegroundWindow() != part.hwnd) _ = SetForegroundWindow(part.hwnd);
+                    if (GetForegroundWindow() == part.hwnd) part.signals.focus_lost = previous_loss;
+                }
+            }
+        }
+        // The previous style always includes WS_EX_LAYERED, so zero is failure.
+        if (setWindowLong(hwnd, -20, style) == 0) return error.WindowStyleFailed;
+        // FRAMECHANGED | NOOWNERZORDER | NOACTIVATE | NOZORDER | NOMOVE | NOSIZE
+        if (SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0237) == 0) return error.WindowPositionFailed;
+    }
+
     fn send(self: *Live, input: t.Input, source: ?*Part) !bool {
         const update = try self.driver.send(input);
         self.done = update.done;
@@ -948,6 +989,12 @@ const Live = struct {
                 if (part.signals.visible) try part.syncTopmost();
             }
         }
+        if (update.show_taskbar) |enabled| {
+            self.show_taskbar = enabled;
+            // Before the first frame, Part.init will use the requested style.
+            self.taskbar_pending = self.primary != null;
+        }
+        if (self.taskbar_pending and input.kind == .tick) try self.syncTaskbar();
         if (update.frames) |frames| try self.apply(frames, update.repaint);
         self.driver.didPresent();
         if (update.activate) {
@@ -1159,6 +1206,7 @@ const TrackMouse = extern struct {
 
 extern "user32" fn PostMessageW(usize, u32, usize, isize) callconv(.winapi) i32;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+extern "user32" fn GetForegroundWindow() callconv(.winapi) usize;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn BeginDeferWindowPos(i32) callconv(.winapi) ?*anyopaque;
@@ -1339,6 +1387,16 @@ test "native movement ignores applied and minimized positions but coalesces exte
     shell.moved(.{ .x = -68, .y = 79 });
     try std.testing.expectEqual(t.Point{ .x = -68, .y = 79 }, shell.pending_move.?);
     try std.testing.expectEqual(t.Point{ .x = -112, .y = -3 }, balloon.pending_move.?);
+}
+
+test "switcher opt-in lists only the primary Shell and preserves the other window styles" {
+    const normal = 0x00080018; // LAYERED | ACCEPTFILES | TOPMOST
+    const hidden = 0x00080098;
+    const listed = 0x000c0018;
+    try std.testing.expectEqual(hidden, taskbarStyle(normal, true, false));
+    try std.testing.expectEqual(listed, taskbarStyle(hidden, true, true));
+    try std.testing.expectEqual(hidden, taskbarStyle(listed, true, false));
+    try std.testing.expectEqual(hidden, taskbarStyle(normal, false, true));
 }
 
 test "late lower scopes publish ordered pairs without mixing up previous balloon HWNDs" {

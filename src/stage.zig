@@ -203,6 +203,7 @@ pub const Stage = struct {
     player: Player,
     prompt: Prompt = .{},
     ghost_menu: bool,
+    show_taskbar: bool,
     display: relay.Display,
     pinned: preferences.Pins,
     display_revision: Settings.DisplayRevision = .{},
@@ -246,6 +247,7 @@ pub const Stage = struct {
             .bridge = bridge,
             .g = g,
             .ghost_menu = settings.ghost_menu,
+            .show_taskbar = settings.show_taskbar,
             .display = effectiveDisplay(settings, personal),
             .pinned = personal.pinned,
             .display_revision = settings.display_revision,
@@ -274,6 +276,10 @@ pub const Stage = struct {
         const settings = &update.settings;
         self.display_revision = settings.display_revision;
         self.ghost_menu = settings.ghost_menu;
+        if (self.show_taskbar != settings.show_taskbar) {
+            self.show_taskbar = settings.show_taskbar;
+            self.dirty = true;
+        }
         self.player.configure(settings);
         inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
             if (@field(update.changed, field) and !@field(self.pinned, field)) {
@@ -470,6 +476,7 @@ pub const Stage = struct {
             .generation = self.generation,
             .input = self.prompt.active(),
             .topmost = self.display.topmost,
+            .show_taskbar = self.show_taskbar,
             .reset = self.reset,
             .reset_balloons = self.reset_balloons,
         };

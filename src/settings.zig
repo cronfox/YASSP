@@ -16,6 +16,7 @@ language: lang.Code = .{},
 developer: bool = false,
 trace_shiori: bool = false, // Live session only; never part of Stored.
 topmost: bool = false,
+show_taskbar: bool = false,
 shell_scale: u16 = 100,
 balloon_scale: u16 = 100,
 text_speed: u16 = 40,
@@ -45,7 +46,7 @@ pub fn range(comptime key: Numeric) Range {
 }
 
 pub fn presentationChanged(before: Settings, after: Settings) bool {
-    if (before.topmost != after.topmost) return true;
+    if (before.topmost != after.topmost or before.show_taskbar != after.show_taskbar) return true;
     inline for (std.enums.values(Numeric)) |key| {
         if (@field(before, @tagName(key)) != @field(after, @tagName(key))) return true;
     }
@@ -63,6 +64,7 @@ const Stored = struct {
     language: []const u8 = "",
     developer: bool = defaults.developer,
     topmost: bool = defaults.topmost,
+    show_taskbar: bool = defaults.show_taskbar,
     display_revision: DisplayRevision = .{},
     // Only integer tokens in the slider's range override its default.
     // A fractional or oversized number must not invalidate other fields.
@@ -153,6 +155,43 @@ test "invalid presentation parameters do not erase privacy choices or valid zero
     try std.testing.expectEqual(0, reopened.text_speed);
     try std.testing.expectEqual(120, reopened.balloon_timeout);
     try std.testing.expectEqual(0, reopened.choice_timeout);
+}
+
+test "taskbar visibility is opt-in and persists on Apply without invalidating Ghost overrides" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data =
+        \\{"topmost":true,"display_revision":{"topmost":2,"shell_scale":3,"balloon_scale":4}}
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    var saved = try load(io, a, base);
+    try std.testing.expect(saved.topmost and !saved.show_taskbar);
+
+    const session = saved.forLaunch(true);
+    var draft = session;
+    draft.show_taskbar = true;
+    const enable: Change = .{ .developer = true };
+    const live = enable.resolve(session);
+    saved.update(session, live);
+    try saved.save(io, a, base);
+    try std.testing.expect(!(try load(io, a, base)).show_taskbar);
+
+    draft.developer = live.developer;
+    const change: Change = .{ .apply = draft };
+    const next = change.resolve(live);
+    try std.testing.expect(live.presentationChanged(next));
+    saved.update(live, next);
+    try saved.save(io, a, base);
+    const reopened = try load(io, a, base);
+    try std.testing.expect(reopened.show_taskbar and !reopened.music and !reopened.video);
+    try std.testing.expectEqual(live.display_revision, reopened.display_revision);
 }
 
 test "choosing Ghosts at startup requires Apply and survives changes to session overrides" {

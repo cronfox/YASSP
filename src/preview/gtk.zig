@@ -71,6 +71,7 @@ const Api = struct {
     gtk_window_set_focus_on_map: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_accept_focus: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_skip_taskbar_hint: *const fn (*W, c_int) callconv(.c) void,
+    gtk_window_set_skip_pager_hint: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_hide: *const fn (*W) callconv(.c) void,
     gtk_window_set_titlebar: *const fn (*W, *W) callconv(.c) void,
     gtk_header_bar_new: *const fn () callconv(.c) *W,
@@ -353,6 +354,9 @@ const Pump = struct {
     focused: ?*Window = null,
     text_input: bool = false,
     topmost: bool = false,
+    show_taskbar: bool = false,
+    task: ?Window = null,
+    raised: bool = false,
     popup: menu.Popup = .{},
     popup_owner: ?*Window = null,
     choosing: bool = false,
@@ -386,6 +390,7 @@ const Pump = struct {
     fn deinit(self: *Pump) void {
         self.done = true;
         self.popup.deinit();
+        if (self.task) |*task| task.deinit();
         if (self.im) |im| {
             self.api.gtk_im_context_set_client_window(im, null);
             gtk.api.g_object_unref(im);
@@ -492,6 +497,35 @@ const Pump = struct {
         return error.TooManyWindows;
     }
 
+    fn switcher(self: *Pump, enabled: bool) !void {
+        self.show_taskbar = enabled;
+        if (self.layer == null) {
+            if (self.find(.{})) |w| w.setListed(enabled);
+            return;
+        }
+        // A layer surface cannot also be an xdg_toplevel. In opt-in mode
+        // give this Ghost one keyboard/activation target, with an empty
+        // pointer region. Its events go to the primary Shell's scope.
+        if (enabled) {
+            const title = try self.gpa.dupeSentinel(u8, self.mode.desktop.title, 0);
+            defer self.gpa.free(title);
+            self.task = .{ .pump = self, .id = .{}, .api = self.api, .widget = self.api.gtk_window_new(0), .is_task = true };
+            const task = &self.task.?;
+            task.configure(title, null);
+            try task.showAnchor();
+        } else if (self.task) |*task| {
+            task.deinit();
+            self.task = null;
+            self.raiseLayers(false);
+        }
+    }
+
+    fn raiseLayers(self: *Pump, active: bool) void {
+        if (self.raised == active) return;
+        self.raised = active;
+        if (!self.topmost) for (self.order[0..self.count]) |w| w.setTopmost();
+    }
+
     fn sameWindows(self: *const Pump, frames: []const t.Frame) bool {
         if (frames.len != self.count) return false;
         for (frames, self.order[0..self.count]) |frame, w| {
@@ -579,6 +613,7 @@ const Pump = struct {
             self.topmost = top;
             for (self.order[0..self.count]) |w| w.setTopmost();
         }
+        if (update.show_taskbar) |enabled| try self.switcher(enabled);
         if (update.frames) |frames| try self.sync(frames, update.repaint);
         self.mode.desktop.didPresent();
         const source = if (input.kind != .tick) self.find(input.window) else null;
@@ -592,7 +627,9 @@ const Pump = struct {
             for (self.order[0..self.count]) |w| {
                 if (w.visible and !w.subsurface()) self.api.gtk_window_deiconify(w.widget);
             }
-            if (self.front()) |w| gtk.api.gtk_window_present(w.widget);
+            if (self.task) |*task| {
+                gtk.api.gtk_window_present(task.widget);
+            } else if (self.front()) |w| gtk.api.gtk_window_present(w.widget);
         }
         if (update.text_input != self.text_input) {
             self.text_input = update.text_input;
@@ -656,6 +693,7 @@ const Pump = struct {
     }
 
     fn tick(self: *Pump) !void {
+        if (self.raised and self.focused == null) self.raiseLayers(false);
         if (self.x11) {
             self.work = null;
             for (self.order[0..self.count], 0..) |w, i| {
@@ -735,6 +773,7 @@ const Pump = struct {
         } else if (self.choosing or self.popup.handle != null) {
             self.suppressed[vk] = true;
         } else if (target) |widget| {
+            if (self.task) |*task| if (widget == task.widget) return 0;
             for (self.order[0..self.count]) |w| if (widget == w.widget) return 0;
             self.suppressed[vk] = true;
         }
@@ -804,6 +843,7 @@ const Window = struct {
     visible: bool = false,
     mapped: bool = false,
     configured: bool = false,
+    is_task: bool = false,
 
     fn subsurface(self: *const Window) bool {
         return self.id.part == .balloon and !self.pump.x11 and self.pump.layer == null;
@@ -813,27 +853,31 @@ const Window = struct {
         return self.id.part == .shell and !self.pump.x11 and self.pump.layer == null;
     }
 
+    fn setListed(self: *Window, listed: bool) void {
+        self.api.gtk_window_set_skip_taskbar_hint(self.widget, @intFromBool(!listed));
+        self.api.gtk_window_set_skip_pager_hint(self.widget, @intFromBool(!listed));
+    }
+
     fn configure(self: *Window, title: [*:0]const u8, parent: ?*Window) void {
         const api = self.api;
         const widget = self.widget;
         if (api.gdk_screen_get_rgba_visual(self.pump.screen)) |visual| api.gtk_widget_set_visual(widget, visual);
-        gtk.api.gtk_window_set_title(widget, title);
-        if (self.pump.layer) |layer| {
-            layer.configure(widget, title);
-        } else if (self.compositorMoved()) {
-            // Prevent GTK from negotiating a server decoration on Wayland.
+        if (self.is_task or self.compositorMoved()) {
+            // A custom header suppresses server decoration, but GTK also
+            // copies its empty title into the window when installing it.
             api.gtk_window_set_titlebar(widget, api.gtk_header_bar_new());
-        }
+        } else if (self.pump.layer) |layer| layer.configure(widget, title);
+        gtk.api.gtk_window_set_title(widget, title);
         if (parent) |shell| {
             if (self.pump.layer == null) api.gtk_window_set_transient_for(widget, shell.widget);
-            api.gtk_window_set_skip_taskbar_hint(widget, 1);
         }
-        if (parent != null or self.id.scope != 0) api.gtk_window_set_focus_on_map(widget, 0);
+        if (self.is_task or parent != null or self.id.scope != 0) api.gtk_window_set_focus_on_map(widget, 0);
         api.gtk_window_set_decorated(widget, 0);
         api.gtk_window_set_resizable(widget, 0);
         api.gtk_widget_set_app_paintable(widget, 1);
         api.gtk_widget_add_events(widget, 0x004 | 0xf00 | 0x6000 | (1 << 21) | (1 << 23));
-        if (self.pump.mode == .desktop) {
+        if (self.pump.mode == .desktop and !self.is_task) {
+            self.setListed(self.pump.show_taskbar and self.pump.layer == null and self.id.scope == 0 and parent == null);
             self.setTopmost();
             self.api.gtk_drag_dest_set(widget, 1 | 4, null, 0, 2); // motion + drop, copy only
             self.api.gtk_drag_dest_add_uri_targets(widget);
@@ -855,7 +899,7 @@ const Window = struct {
 
     fn setTopmost(self: *Window) void {
         if (self.pump.layer) |layer| {
-            layer.topmost(self.widget, self.pump.topmost);
+            layer.topmost(self.widget, self.pump.topmost or self.pump.raised);
         } else if (!self.subsurface()) {
             self.api.gtk_window_set_keep_above(self.widget, @intFromBool(self.pump.topmost));
         }
@@ -874,6 +918,7 @@ const Window = struct {
         const pump = self.pump;
         if (gained) {
             pump.focused = self;
+            if (self.is_task) pump.raiseLayers(true);
             if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, gtk.api.gtk_widget_get_window(self.widget));
             if (pump.text_input) pump.imFocus(true);
         } else if (pump.focused == self) {

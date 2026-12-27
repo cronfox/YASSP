@@ -61,6 +61,9 @@ pub fn sections(comptime page: Page) []const Section {
                 slider(.shell_scale),                   slider(.balloon_scale),
                 .{ .kind = .note, .id = "scale_help" },
             } },
+            .{ .title = .switcher_group, .rows = &.{
+                .{ .kind = .check, .id = "show_taskbar" },
+            } },
         },
         .dialogue => &.{
             .{ .title = .speed_group, .rows = &.{slider(.text_speed)} },

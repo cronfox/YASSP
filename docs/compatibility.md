@@ -44,6 +44,7 @@
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 初始化、首次与常规启动、时钟、键鼠、选择、通信、教学、翻译、关闭和销毁；多 Ghost 独立运行 | 按[早期事件表](https://usada.sakura.vg/contents/specification2.html#shioriprotocol)与现行规范实现对话相关事件。空闲时长按本实例收到的输入计 |
 | [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、[导入 `.lang`](usage.md#界面语言)、菜单覆盖、播放通知、窗口置顶、缩放、文字速度与超时 | 设置、菜单及对话框统一使用 [wxWidgets](usage.md#wxwidgets-桌面依赖)。保留应用、确定和取消，不直接解析 SSP 语言包 |
+| [任务栏与切换器](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 默认隐藏角色与气球，可在「显示」开启每个 Ghost 的主角色入口 | Wayland 是否列出普通顶层窗口由合成器决定；尚无托盘图标和托盘菜单 |
 | [Ghost 设置](https://ukatech.shillest.net/ukadoc-ssp/config/eachghost/) | 置顶、外壳和气球倍率独立覆盖或继承；Linux 支持[全局和按 Ghost 的 Wine 前缀](usage.md#linuxwine-前缀) | 倍率按 Ghost 而非按 Shell 保存；不提供 SSP 全部声音和动画开关。Wine 选项是 YASSP 扩展 |
 | [开发者选项](usage.md#关于与开发者选项) | 在「关于」点击版本号 7 次开启，可单独启用本次运行的 SHIORI 跟踪 | 不等同于 SSP 调试面板；不自动启用跟踪或解除限制 |
 | [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |

@@ -8,7 +8,7 @@ const wx = @import("../ui/wx.zig");
 const files = @import("../ui/files.zig");
 const model = @import("model.zig");
 const Allocator = std.mem.Allocator;
-const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .topmost, .trace_shiori };
+const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .topmost, .show_taskbar, .trace_shiori };
 const project = "https://github.com/cronfox/YASSP";
 
 pub const Window = struct {

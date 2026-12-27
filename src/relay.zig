@@ -166,6 +166,7 @@ pub const Snapshot = struct {
     ghosts: []const t.Pack = &.{},
     balloons: []const t.Pack = &.{},
     dress: []const Menu.Dress = &.{},
+    show_taskbar: bool = false,
     reset: bool = false,
     reset_balloons: bool = false,
 
