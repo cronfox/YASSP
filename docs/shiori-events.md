@@ -188,7 +188,7 @@
 
 ## 安装
 
-代码：[app](../src/app.zig)、[nar](../src/nar.zig)、[session](../src/session.zig)、[nar_events](../src/nar_events.zig)、[nar_target](../src/nar_target.zig)。
+代码：[app](../src/app.zig)、[nar](../src/nar.zig)、[session](../src/session.zig)、[nar/events](../src/nar/events.zig)、[nar/target](../src/nar/target.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -433,7 +433,7 @@
 
 ## 语音
 
-代码：[stage](../src/stage.zig)、[session](../src/session.zig)、[shiori_reply](../src/shiori_reply.zig)、[lifecycle](../src/lifecycle.zig)。
+代码：[stage](../src/stage.zig)、[session](../src/session.zig)、[shiori/reply](../src/shiori/reply.zig)、[lifecycle](../src/lifecycle.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -443,7 +443,7 @@
 
 ## 其他事件
 
-[播放器设置与验证](compatibility.md#播放器通知) · [原生事件](../src/media.zig) · [MPRIS](../src/media_linux.zig) · [GSMTC](../src/media_windows.zig)
+[播放器设置与验证](compatibility.md#播放器通知) · [原生事件](../src/media.zig) · [MPRIS](../src/media/linux.zig) · [GSMTC](../src/media/windows.zig)
 
 代码：[preview_linux](../src/preview_linux.zig)、[preview_windows](../src/preview_windows.zig)、[desktop](../src/desktop.zig)、[session](../src/session.zig)、[interaction](../src/interaction.zig)、[translate](../src/translate.zig)、[router](../src/router.zig)、[player](../src/player.zig)、[app](../src/app.zig)、[runtime_properties](../src/runtime_properties.zig)。
 

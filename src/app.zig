@@ -11,8 +11,8 @@ const ipc = @import("ipc.zig");
 const router = @import("router.zig");
 const Network = @import("roster_net.zig").Network;
 const nar = @import("nar.zig");
-const n = @import("nar_types.zig");
-const mail = @import("install_inbox.zig");
+const n = @import("nar/types.zig");
+const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
 const lang = @import("i18n.zig");
 const SettingsWindow = switch (builtin.os.tag) {
@@ -524,7 +524,7 @@ const App = struct {
     fn playback(self: *App, a: Allocator) !void {
         var sample = self.monitor.take(self.io) orelse return;
         defer sample.deinit();
-        var messages: [@import("media_types.zig").max_sessions]?Bytes = @splat(null);
+        var messages: [@import("media/types.zig").max_sessions]?Bytes = @splat(null);
         for (self.instances[0..self.count]) |inst| {
             if (inst.closing or inst.disconnected) continue;
             var changed = inst.playback.changes(sample.tracks, self.settings);

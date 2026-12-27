@@ -1,7 +1,7 @@
 const std = @import("std");
-const b = @import("balloon.zig");
-const sm = @import("surface/model.zig");
-const png = @import("surface/png.zig");
+const b = @import("../balloon.zig");
+const sm = @import("../surface/model.zig");
+const png = @import("../surface/png.zig");
 const t = std.testing;
 const io = t.io;
 

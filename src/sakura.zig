@@ -1,5 +1,5 @@
 const std = @import("std");
-const catalog = @import("sakura_catalog.zig");
+const catalog = @import("sakura/catalog.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 

@@ -1,18 +1,18 @@
 //! Installation is an explicit local action. The caller owns the profile
 //! lock; neither archive inspection nor publication loads a Ghost or plugin.
 const std = @import("std");
-const n = @import("nar_types.zig");
-const archive = @import("nar_archive.zig");
-const manifest = @import("nar_manifest.zig");
-const target = @import("nar_target.zig");
-const transaction = @import("nar_commit.zig");
+const n = @import("nar/types.zig");
+const archive = @import("nar/archive.zig");
+const manifest = @import("nar/manifest.zig");
+const target = @import("nar/target.zig");
+const transaction = @import("nar/commit.zig");
 const library = @import("library.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = n.Bytes;
 
 pub const Result = n.Result;
-pub const events = @import("nar_events.zig");
+pub const events = @import("nar/events.zig");
 pub const preferredBalloon = manifest.preferredBalloon;
 
 pub fn isArchive(path: Bytes) bool {

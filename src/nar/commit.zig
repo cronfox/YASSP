@@ -1,7 +1,7 @@
 //! Stage each replacement independently; publish only fully prepared branches.
 const std = @import("std");
-const n = @import("nar_types.zig");
-const filename = @import("filename.zig");
+const n = @import("types.zig");
+const filename = @import("../filename.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;

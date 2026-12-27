@@ -146,7 +146,7 @@ const Egl = struct {
 
 const Wgl = struct {
     const win = std.os.windows;
-    const user = @import("direct_win32.zig");
+    const user = @import("../platform/win32.zig");
     const wide = std.unicode.utf8ToUtf16LeStringLiteral;
     const Api = struct {
         wglGetCurrentContext: *const fn () callconv(.winapi) ?win.HGLRC,

@@ -2,7 +2,7 @@
 //! Queue GetAll for every player before waiting: a suspended player must not
 //! consume the time available to the others, or multiply the shutdown delay.
 const std = @import("std");
-const media = @import("media_types.zig");
+const media = @import("types.zig");
 const Track = media.Track;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;

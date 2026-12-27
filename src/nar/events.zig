@@ -1,6 +1,6 @@
 const std = @import("std");
-const n = @import("nar_types.zig");
-const t = @import("live_types.zig");
+const n = @import("types.zig");
+const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 

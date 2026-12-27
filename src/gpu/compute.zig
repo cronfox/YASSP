@@ -1,6 +1,6 @@
 const std = @import("std");
-const Context = @import("gpu_context.zig").Context;
-const Bitmap = @import("surface/model.zig").Bitmap;
+const Context = @import("context.zig").Context;
+const Bitmap = @import("../surface/model.zig").Bitmap;
 
 const storage_buffer = 0x90D2;
 const dynamic_draw = 0x88E8;

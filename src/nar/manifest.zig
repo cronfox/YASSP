@@ -1,8 +1,8 @@
 //! Inspect descriptors and installation terms in a private, already extracted NAR tree.
 const std = @import("std");
-const n = @import("nar_types.zig");
-const charset = @import("charset.zig");
-const fold = @import("filename.zig").fold;
+const n = @import("types.zig");
+const charset = @import("../charset.zig");
+const fold = @import("../filename.zig").fold;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = n.Bytes;

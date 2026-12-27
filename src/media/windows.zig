@@ -1,6 +1,6 @@
 //! Read-only GSMTC snapshots on the media worker's WinRT apartment.
 const std = @import("std");
-const types = @import("media_types.zig");
+const types = @import("types.zig");
 const Track = types.Track;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;

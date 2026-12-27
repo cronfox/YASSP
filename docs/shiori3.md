@@ -16,7 +16,7 @@
 | 标头和结束符 | 每行 `名称: 值`，换行用 CRLF，最后一个标头后以 `\r\n\r\n` 结束 | 支持。单条 SHIORI 报文不带正文；缺空行、裸 LF 或末尾多余数据均不作为完整单条报文接受 | 未标注 |
 | 扩展能力通知 | 初始化时以 [`capability`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#capability) 通知，每个 `ReferenceN` 放一个 `request.` 或 `response.` 加小写标头名 | 支持。`OnInitialize` 后发 `NOTIFY`，依次声明 `request.sendertype`、`request.securitylevel`、`request.status`、`request.baseid`、`response.valuenotify`。声明不表示所有子项都可用 | 否（SSP 扩展） |
 
-[报文解析](../src/protocol.zig)保留标头原拼写、顺序、重复项和空值，查单值时忽略名称大小写并取首项。[方法识别](../src/shiori_wire.zig)和[字段解析](../src/messages.zig)不执行脚本；`parse-message` 能读出标头，不表示本体会生成或使用它。[常驻收发](../src/events.zig)另做编码转换、来源处理和响应分类。
+[报文解析](../src/protocol.zig)保留标头原拼写、顺序、重复项和空值，查单值时忽略名称大小写并取首项。[方法识别](../src/shiori/wire.zig)和[字段解析](../src/messages.zig)不执行脚本；`parse-message` 能读出标头，不表示本体会生成或使用它。[常驻收发](../src/events.zig)另做编码转换、来源处理和响应分类。
 
 ## 请求
 
@@ -76,7 +76,7 @@
 
 ### 状态码
 
-[响应分类](../src/shiori_reply.zig)结合请求方法、ID 和状态码选择脚本或数据。[常驻会话](../src/session.zig)与[教学框](../src/prompt.zig)负责后续交互；单独解析一个状态码不会打开输入框。
+[响应分类](../src/shiori/reply.zig)结合请求方法、ID 和状态码选择脚本或数据。[常驻会话](../src/session.zig)与[教学框](../src/prompt.zig)负责后续交互；单独解析一个状态码不会打开输入框。
 
 | 状态 | SSP 含义 | YASSP | 核心 |
 | --- | --- | --- | --- |
@@ -104,7 +104,7 @@
 | `Marker` | 在本方气球下方显示附加文字 | 仅解析。不把此标头显示在气球上；脚本控制的标记不是该标头 | 否（SSP 扩展） |
 | `BalloonOffset` | 以 `X,Y` 指定气球偏移 | 仅解析。保留字符串，不据此调整气球坐标 | 否（SSP 扩展） |
 
-依据：[编码](../src/charset.zig)、[字段解析](../src/messages.zig)、[响应处理](../src/events.zig)、[资源与脚本分类](../src/shiori_reply.zig)、[会话执行](../src/session.zig)和[播放器](../src/player.zig)。
+依据：[编码](../src/charset.zig)、[字段解析](../src/messages.zig)、[响应处理](../src/events.zig)、[资源与脚本分类](../src/shiori/reply.zig)、[会话执行](../src/session.zig)和[播放器](../src/player.zig)。
 
 ### ValueNotify 白名单
 

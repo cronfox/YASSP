@@ -1,5 +1,5 @@
 const std = @import("std");
-const protocol = @import("protocol.zig");
+const protocol = @import("../protocol.zig");
 const wire = @import("shiori_wire");
 const Bytes = []const u8;
 

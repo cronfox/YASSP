@@ -3,7 +3,7 @@
 const std = @import("std");
 const sm = @import("surface/model.zig");
 const image = @import("surface/image.zig");
-const compute = @import("gpu_compute.zig");
+const compute = @import("gpu/compute.zig");
 const Allocator = std.mem.Allocator;
 const Size = compute.Size;
 const Bitmap = sm.Bitmap;
@@ -36,7 +36,7 @@ pub const Engine = struct {
 
     fn run(self: *Engine, sources: []const []const u8, params: []const u32, dst: Bitmap, middle: ?Size) bool {
         if (self.device == null) {
-            self.device = compute.Device.init(@embedFile("bitmap.comp")) catch |err| return self.disable(err);
+            self.device = compute.Device.init(@embedFile("gpu/bitmap.comp")) catch |err| return self.disable(err);
             const name = self.device.?.name();
             if (self.mode == .auto and (std.ascii.findIgnoreCase(name, "llvmpipe") != null or
                 std.ascii.findIgnoreCase(name, "softpipe") != null)) return self.disable(error.SoftwareRenderer);

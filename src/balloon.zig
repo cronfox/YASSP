@@ -475,7 +475,7 @@ test "inline wait permits a missing icon only for live playback" {
 }
 
 test {
-    _ = @import("balloon_test.zig");
+    _ = @import("balloon/test.zig");
     _ = @import("balloon/windows_font.zig");
     _ = @import("balloon/linux_font.zig");
 }

@@ -15,7 +15,7 @@ pub fn build(b: *Build) void {
     // whose separate SIMD objects otherwise reference a missing panic export.
     const encoding = b.dependency("encoding", .{ .target = target, .optimize = optimize, .dispatch = false });
     // No target here: the same source is also built into the i386 helper.
-    const wire = b.addModule("shiori_wire", .{ .root_source_file = b.path("src/shiori_wire.zig") });
+    const wire = b.addModule("shiori_wire", .{ .root_source_file = b.path("src/shiori/wire.zig") });
     const transport = b.addModule("shiori_transport", .{
         .root_source_file = b.path("src/transport/root.zig"),
         .target = target,

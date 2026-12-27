@@ -2,12 +2,12 @@
 //! SHIORI calls run under the mailbox lock. Only the latest sample matters.
 const std = @import("std");
 const t = @import("live_types.zig");
-const types = @import("media_types.zig");
+const types = @import("media/types.zig");
 const Settings = @import("settings.zig");
 const charset = @import("charset.zig");
 const Source = switch (@import("builtin").os.tag) {
-    .linux => @import("media_linux.zig").Source,
-    .windows => @import("media_windows.zig").Source,
+    .linux => @import("media/linux.zig").Source,
+    .windows => @import("media/windows.zig").Source,
     else => void,
 };
 const Allocator = std.mem.Allocator;

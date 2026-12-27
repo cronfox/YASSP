@@ -6,7 +6,7 @@ const Bytes = []const u8;
 const testing = std.testing;
 const ipc = @import("ipc.zig");
 const protocol = @import("protocol.zig");
-const version = @import("pe_version.zig");
+const version = @import("wrapper/pe_version.zig");
 const windows = builtin.os.tag == .windows;
 const Machine = std.coff.IMAGE.FILE.MACHINE;
 
