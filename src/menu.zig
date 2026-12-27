@@ -164,6 +164,7 @@ const items = [_]Item{
         .{ .kind = .quiet, .id = button("switchquietbutton"), .label = .menu_quiet },
         .{ .kind = .ignore_seriko_move, .id = button("switchignoreserikomovebutton"), .label = .menu_ignore_seriko_move },
         .{ .kind = .defined_only, .id = button("definedsurfaceonlybutton"), .label = .menu_defined_only },
+        .{ .kind = .ghost_options, .value = "reset_display", .id = button("resettodefaultbutton"), .label = .menu_reset_display },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -202,9 +203,12 @@ fn buttonIds(comptime entries: []const Item) []const t.Bytes {
     return ids;
 }
 
+const other_scale = button("shellscaleotherbutton");
 const button_ids = buttonIds(&items);
 const resource_ids = button_ids ++ @import("menu/skin.zig").resource_ids ++ [_]Bytes{
-    "updatebuttoncaption", "readmebuttoncaption", "vanishbuttoncaption", "vanishbuttonvisible",
+    other_scale.caption,   other_scale.visible,
+    "updatebuttoncaption", "readmebuttoncaption",
+    "vanishbuttoncaption", "vanishbuttonvisible",
 };
 
 fn resource(resources: []const t.Resource, id: Bytes) Bytes {
@@ -360,7 +364,8 @@ pub const List = struct {
             },
             .language => o.languages.len + 1,
             .charset => if (o.encoding != null) std.enums.values(Fallback).len else 0,
-            .shell_scale, .balloon_scale => scales.len,
+            .shell_scale => scales.len + @as(usize, @intFromBool(!std.mem.eql(u8, resource(o.resources, other_scale.visible), "0"))),
+            .balloon_scale => scales.len,
             else => return null,
         };
         return .{ .o = o, .kind = kind, .len = len };
@@ -398,6 +403,16 @@ pub const List = struct {
                 return .{ .action = action, .label = if (encoding == .automatic) lang.text(.automatic) else action.value, .checked = encoding == o.encoding };
             },
             .shell_scale, .balloon_scale => {
+                if (i == scales.len) {
+                    const label = resource(o.resources, other_scale.caption);
+                    return .{
+                        .label = if (label.len != 0) label else lang.text(.menu_other_scale),
+                        .action = .{ .kind = .shell_scale, .scope = o.scope, .number = o.shell_scale, .value = "other" },
+                        .checked = std.mem.findScalar(u32, &scales, o.shell_scale) == null,
+                        .divider = true,
+                        .mnemonic = true,
+                    };
+                }
                 action.number = scales[i];
                 const current = if (self.kind == .shell_scale) o.shell_scale else o.balloon_scale;
                 return .{ .action = action, .label = percentages[i], .checked = action.number == current };
@@ -858,6 +873,38 @@ test "locale menu keeps Language fixed and routes automatic and installed langua
     try std.testing.expect(find(rest, .charset) == null);
     const reopened = byLabel(next, "Language").?.submenu.?;
     try std.testing.expect(reopened.at(1).checked and !reopened.at(0).checked);
+}
+
+test "display menu honors custom scale and reset resources without changing balloon presets" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.shell_scale = 137;
+    o.resources = &.{
+        .{ .id = "shellscaleotherbutton.caption", .value = "&Custom" },
+        .{ .id = "resettodefaultbutton.caption", .value = "&Restore" },
+    };
+    const main = rootList(&rows, &o);
+    const shell = find(main, .shell_scale).?.submenu.?;
+    const other = shell.at(shell.len - 1);
+    try std.testing.expectEqualStrings("&Custom", other.label);
+    try std.testing.expect(other.checked and other.mnemonic);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .shell_scale, .number = 137, .value = "other" }, other.action);
+    const options = byLabel(main, lang.text(.menu_settings)).?.submenu.?;
+    const reset = byLabel(options, "&Restore") orelse return error.MissingReset;
+    try std.testing.expectEqualDeep(t.Control{ .kind = .ghost_options, .value = "reset_display" }, reset.action);
+    const balloon = find(main, .balloon_scale).?.submenu.?;
+    try std.testing.expectEqual(25, balloon.at(balloon.len - 1).action.number);
+    o.shell_scale = 125;
+    try std.testing.expect(!shell.at(shell.len - 1).checked);
+    o.resources = &.{
+        .{ .id = "shellscaleotherbutton.visible", .value = "0" },
+        .{ .id = "resettodefaultbutton.visible", .value = "0" },
+        .{ .id = "resettodefaultbutton.caption", .value = "&Restore" },
+    };
+    const hidden = rootList(&rows, &o);
+    const presets = find(hidden, .shell_scale).?.submenu.?;
+    try std.testing.expectEqual(25, presets.at(presets.len - 1).action.number);
+    try std.testing.expect(byLabel(byLabel(hidden, lang.text(.menu_settings)).?.submenu.?, "&Restore") == null);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

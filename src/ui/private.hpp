@@ -34,6 +34,8 @@ int files(uintptr_t owner, int archive, const char *title, const char *filter, Y
 int addressBar(const YasspWxAddress *labels, YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept;
 int voice(const char *title, const char *heading, const char *cancel, const char *ok,
           YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept;
+int displayPrompt(uintptr_t owner, const char *title, size_t length, YasspLabel label,
+                  int low, int high, int *percent, YasspWxPulse pulse) noexcept;
 int runModal(wxDialog& dialog, YasspWxPulse pulse);
 wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initial,
                   const wxString& filter, YasspWxPulse pulse);

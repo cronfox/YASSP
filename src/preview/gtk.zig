@@ -846,14 +846,14 @@ const Pump = struct {
 
     fn selected(self: *Pump) !void {
         const owner = self.popup_owner orelse return;
-        const install = try self.popup.dispatch(self.mode.desktop);
+        const pending = try self.popup.dispatch(self.mode.desktop);
         if (self.popup.handle != null) return;
         self.popup_owner = null;
         if (!owner.visible and owner.mapped and !(self.layer != null and self.focused == owner)) {
             const child = self.find(.{ .scope = owner.id.scope, .part = .balloon });
             if (!owner.compositorMoved() or child == null or !child.?.visible) try owner.hide(false);
         }
-        if (!install) return;
+        const dialog = pending orelse return;
         // ShowModal pumps GLib too. Suppress recursive ticks, menu requests
         // and canvas input while the chooser owns the gesture.
         const paths = blk: {
@@ -863,7 +863,7 @@ const Pump = struct {
             defer gtk.api.g_object_unref(group);
             for (self.order[0..self.count]) |w| self.api.gtk_window_group_add_window(group, w.widget);
             defer for (self.order[0..self.count]) |w| self.api.gtk_window_group_remove_window(group, w.widget);
-            const selection = menu.archive(self.gpa, 0, self.pulse());
+            const selection = try dialog.run(self.gpa, 0, self.pulse(), self.mode.desktop);
             if (gtk.heldActivation()) |key| self.suppressed[virtualKey(key.symbol, key.code)] = true;
             break :blk selection orelse return;
         };

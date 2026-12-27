@@ -705,6 +705,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
         yassp::inspector(),
         yassp::voice,
         yassp::messengerApi(),
+        yassp::displayPrompt,
     };
     return &api;
 }

@@ -8,6 +8,7 @@ const thumbnail = @import("../ui/thumbnail.zig");
 const Site = @import("sites.zig").Site;
 const Allocator = std.mem.Allocator;
 const Row = wx.c.YasspWxMenuRow;
+const scale_range = @import("../settings.zig").range(.shell_scale);
 
 const Actions = struct {
     entries: std.MultiArrayList(struct { command: t.Control, source: thumbnail.Source }) = .empty,
@@ -129,21 +130,62 @@ pub const Popup = struct {
     }
 
     // Called by the outer pump, never by a native activation/hide callback.
-    // Return true only for Install, after the menu has released its grabs.
-    pub fn dispatch(self: *Popup, driver: t.Driver) !bool {
-        const handle = self.handle orelse return false;
+    // Release all menu grabs before entering another native modal loop.
+    pub fn dispatch(self: *Popup, driver: t.Driver) !?Dialog {
+        const handle = self.handle orelse return null;
         const id = self.api.menu_result.?(handle);
-        if (id < 0) return false;
+        if (id < 0) return null;
         defer self.deinit();
-        const cmd = self.actions.lookup(id) orelse return false;
-        if (driver.stopping()) return false;
-        if (cmd.kind == .install) return true;
+        const cmd = self.actions.lookup(id) orelse return null;
+        if (driver.stopping()) return null;
+        if (Dialog.from(cmd)) |dialog| return dialog;
         try driver.choose(cmd);
-        return false;
+        return null;
     }
 };
 
-pub fn archive(a: Allocator, owner: usize, pulse: wx.Pulse) ?[]u8 {
+// Only copy scalar state out of the popup arena.
+pub const Dialog = union(enum) {
+    install,
+    scale: struct { scope: u32, current: u32 },
+    reset_display,
+
+    fn from(cmd: t.Control) ?Dialog {
+        return switch (cmd.kind) {
+            .install => .install,
+            .shell_scale => if (std.mem.eql(u8, cmd.value, "other")) .{ .scale = .{ .scope = cmd.scope, .current = cmd.number } } else null,
+            .ghost_options => if (std.mem.eql(u8, cmd.value, "reset_display")) .reset_display else null,
+            else => null,
+        };
+    }
+
+    fn answer(self: Dialog, result: c_int, percent: c_int) ?t.Control {
+        if (result != 1) return null;
+        return switch (self) {
+            .install => unreachable,
+            .reset_display => .{ .kind = .ghost_options, .value = "reset_display" },
+            .scale => |scale| if (percent >= scale_range.min and percent <= scale_range.max)
+                .{ .kind = .shell_scale, .scope = scale.scope, .number = @intCast(percent) }
+            else
+                null,
+        };
+    }
+
+    // Install returns paths to the original window's drop handler. Display
+    // choices use the same resident gesture queue as the preset percentages.
+    pub fn run(self: Dialog, a: Allocator, owner: usize, pulse: wx.Pulse, driver: t.Driver) !?[]u8 {
+        if (self == .install) return archive(a, owner, pulse);
+        const api = wx.get() catch return null;
+        var percent: c_int = if (self == .scale) @intCast(self.scale.current) else 0;
+        const result = api.display_prompt.?(owner, driver.title.ptr, driver.title.len, @import("../explorer/window.zig").label, scale_range.min, scale_range.max, if (self == .scale) &percent else null, pulse);
+        if (pulse.stop.?(pulse.context) != 0) return null;
+        if (result < 0) std.log.warn("cannot open Ghost display dialog", .{});
+        if (self.answer(result, percent)) |cmd| try driver.choose(cmd);
+        return null;
+    }
+};
+
+fn archive(a: Allocator, owner: usize, pulse: wx.Pulse) ?[]u8 {
     const paths = @import("../ui/files.zig").choose(a, .archive, owner, pulse) catch |err| {
         std.log.warn("{s} ({t})", .{ @import("../i18n.zig").text(.archive_help), err });
         return null;
@@ -251,6 +293,22 @@ test "site menus retain the selected record and local banner after frame replace
     try std.testing.expectEqual(1, next.number);
     try std.testing.expectEqual(1, next.scope);
     try std.testing.expectEqualStrings("Two\x01script:\\0Two\x01https://two.example/banner.png", next.value);
+}
+
+test "display menu accepts only confirmed in-range percentages and explicit resets" {
+    const scale = Dialog.from(.{ .kind = .shell_scale, .value = "other", .scope = 4, .number = 137 }).?;
+    try std.testing.expect(scale.answer(0, 139) == null);
+    try std.testing.expect(scale.answer(-1, 139) == null);
+    for ([_]c_int{ -1, 0, 24, 301, 65536 }) |bad| try std.testing.expect(scale.answer(1, bad) == null);
+    for ([_]u32{ 25, 139, 300 }) |good| {
+        try std.testing.expectEqualDeep(t.Control{ .kind = .shell_scale, .scope = 4, .number = good }, scale.answer(1, @intCast(good)).?);
+    }
+    const reset = Dialog.from(.{ .kind = .ghost_options, .value = "reset_display" }).?;
+    try std.testing.expect(reset.answer(0, 0) == null);
+    try std.testing.expect(reset.answer(-1, 0) == null);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .ghost_options, .value = "reset_display" }, reset.answer(1, 0).?);
+    try std.testing.expect(Dialog.from(.{ .kind = .shell_scale, .number = 125 }) == null);
+    try std.testing.expect(Dialog.from(.{ .kind = .ghost_options }) == null);
 }
 test "late submenu activation keeps the original scoped payload and ignores disabled and stale IDs" {
     const a = std.testing.allocator;

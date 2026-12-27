@@ -13,6 +13,7 @@ const messenger = @import("messenger.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
 const profile_data = @import("settings/user_info.zig");
+const DisplayRevision = @import("settings.zig").DisplayRevision;
 const ipc = @import("ipc.zig");
 const Channel = @import("worker.zig").Channel;
 const reloads = @import("reload.zig");
@@ -7453,11 +7454,16 @@ test "Ghost lifecycle aliases and options distinguish script, menu, cancellation
     try std.testing.expectEqual(.manual, menu_request.trigger);
     menu_request.destination = second;
     capture.manual = true;
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    _ = try s.bridge.poll(a);
     _ = try s.handle(a, .{ .signal = &menu_request });
     try s.advance(s.stage.player.due);
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = s.stage.generation });
     try std.testing.expect(!s.done and s.close_by == null);
     try std.testing.expectEqual(.switch_cancelled, (try relay.decode(relay.Notice, a, try s.bridge.poll(a))).kind);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 139 });
+    try std.testing.expectEqual(139, s.stage.display.shell_scale);
+    _ = try s.bridge.poll(a);
     _ = try s.send(a, .{ .id = "OnPrivate", .confidential = true });
     try s.advance(s.stage.player.due);
     try std.testing.expectEqualStrings("", try s.bridge.poll(a));
@@ -10549,6 +10555,278 @@ test "user profile defaults share no fields and legacy grants send silent encode
     try std.testing.expectError(error.StaleSelection, s.userInfo(a, .{ .owner = .init(grant.owner.inode, "Other"), .info = grant.info }));
     try std.testing.expectEqual(2, peer.frames.items.len);
 }
+
+test "display menu sends manual scaling and resets only through trusted user actions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnShellScaling", .refs = &.{ "137", "100", "137", "100" } },
+        .{ .id = "OnShellScaling", .refs = &.{ "119", "137", "119", "137" } },
+    } };
+    peer.attach(s);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 137 });
+    const edit = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(137, edit.personal.?.shell_scale);
+    const reset: t.Control = .{ .kind = .ghost_options, .value = "reset_display" };
+    _ = try s.control(a, reset);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.userControl(a, reset);
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.reset_display, request.kind);
+    try std.testing.expectEqual(137, s.stage.display.shell_scale);
+    _ = try s.handle(a, .{ .signal = &.{
+        .kind = .reset_display,
+        .settings = .{ .shell_scale = 119 },
+        .overrides = .{},
+        .display_epoch = .{ .shell_scale = 1, .topmost = 1, .balloon_scale = 1 },
+    } });
+    try std.testing.expectEqual(119, s.stage.display.shell_scale);
+    try std.testing.expectEqual(0, peer.turns.len);
+    fixture.bridge.config.headless = true;
+    try s.userControl(a, reset);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+fn drainDisplay(a: Allocator, session: *Session) void {
+    while (session.replayDisplay(a)) {}
+}
+
+fn saveDisplayEdits(a: Allocator, fixture: *ExplorerTest, epoch: DisplayRevision) !@import("settings/personal.zig").Personal {
+    const personal = @import("settings/personal.zig");
+    const root = fixture.ghost.root;
+    const io = std.testing.io;
+    var messages = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (messages.next()) |line| {
+        const notice = try relay.decode(relay.Notice, a, line);
+        const edit = notice.personal orelse return error.MissingEdit;
+        if (personal.current(edit, notice.display_epoch.?, epoch))
+            try personal.remember(io, a, root, root, edit, notice.display_revision.?);
+    }
+    return personal.load(io, a, root, root, fixture.session.stage.display_revision);
+}
+
+test "display menu holds later gestures through reset and preserves concurrent Ghost settings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const root = fixture.ghost.root;
+    const personal = @import("settings/personal.zig");
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 151 });
+    try s.userControl(a, .{ .kind = .balloon_scale, .number = 149 });
+    try s.userControl(a, .{ .kind = .topmost });
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.reset_display, request.kind);
+    try std.testing.expectEqual(0, request.display_epoch.?.shell_scale);
+
+    // The modeless Ghost window applied a balloon override while the
+    // supervisor had not yet processed the reset from its poll.
+    const window: personal.DisplayEdit = .{ .values = .{ .balloon_scale = 80 }, .fields = .{ .balloon_scale = true } };
+    try personal.configure(std.testing.io, a, root, root, window, null);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .ghost_options, .overrides = window, .settings = .{}, .display_epoch = window.advance(.{}) } });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const reset: personal.DisplayEdit = .{ .fields = .{ .topmost = true, .shell_scale = true } };
+    try personal.configure(std.testing.io, a, root, root, reset, null);
+    const epoch = reset.advance(window.advance(.{}));
+    _ = try s.handle(a, .{ .signal = &.{
+        .kind = .reset_display,
+        .settings = .{ .shell_scale = 119, .topmost = true },
+        .overrides = reset,
+        .display_epoch = epoch,
+    } });
+    drainDisplay(a, s);
+    try std.testing.expectEqual(151, s.stage.display.shell_scale);
+    try std.testing.expect(!s.stage.display.topmost);
+    try std.testing.expectEqual(80, s.stage.display.balloon_scale);
+    const saved = try saveDisplayEdits(a, &fixture, epoch);
+    try std.testing.expectEqual(151, saved.shell_scale);
+    try std.testing.expectEqual(false, saved.topmost);
+    try std.testing.expectEqual(80, saved.overrides().balloon_scale);
+}
+
+test "display menu duplicate resets keep their original field order across a modeless Apply" {
+    const personal = @import("settings/personal.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const reset: t.Control = .{ .kind = .ghost_options, .value = "reset_display" };
+    try s.userControl(a, reset);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 151 });
+    try s.userControl(a, reset);
+    try s.userControl(a, .{ .kind = .topmost });
+    _ = try fixture.bridge.poll(a);
+    const root = fixture.ghost.root;
+    const window: personal.DisplayEdit = .{ .values = .{ .balloon_scale = 80 }, .fields = .{ .balloon_scale = true } };
+    try personal.configure(std.testing.io, a, root, root, window, null);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .ghost_options, .overrides = window, .settings = .{}, .display_epoch = window.advance(.{}) } });
+    const applied: personal.DisplayEdit = .{ .fields = .{ .topmost = true, .shell_scale = true } };
+    const first = applied.advance(window.advance(.{}));
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .reset_display, .overrides = applied, .settings = .{}, .display_epoch = first } });
+    drainDisplay(a, s);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    const scale = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingEdit);
+    try personal.remember(std.testing.io, a, root, root, scale.personal.?, scale.display_revision.?);
+    const again = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingReset);
+    try std.testing.expectEqual(.reset_display, again.kind);
+    try std.testing.expectEqual(0, again.display_epoch.?.balloon_scale);
+    try std.testing.expectEqual(1, again.display_epoch.?.shell_scale);
+    try std.testing.expectEqual(1, again.display_epoch.?.topmost);
+    try personal.configure(std.testing.io, a, root, root, applied, null);
+    const second = applied.advance(first);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .reset_display, .overrides = applied, .settings = .{}, .display_epoch = second } });
+    drainDisplay(a, s);
+    const saved = try saveDisplayEdits(a, &fixture, second);
+    try std.testing.expectEqual(80, saved.overrides().balloon_scale);
+    try std.testing.expectEqual(null, saved.shell_scale);
+    try std.testing.expectEqual(true, saved.topmost);
+}
+
+test "display menu full gesture queue respects preempting Settings and persists the final scale" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const b = &fixture.bridge;
+    var jobs: [128]relay.Job = undefined;
+    b.jobs = .initBuffer(&jobs);
+    defer b.finish();
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    try b.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon_scale, .number = 133 } });
+    for (1..jobs.len) |i| {
+        try b.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell_scale, .number = @intCast(101 + i) } });
+    }
+    try drainGestures(a, s);
+    const request = try relay.decode(relay.Notice, a, try b.poll(a));
+    try std.testing.expectEqual(.reset_display, request.kind);
+    const display: @import("settings/personal.zig").DisplayEdit = .{};
+    const epoch = display.advance(.{});
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .reset_display, .overrides = display, .settings = b.config.settings, .display_epoch = epoch } });
+    try std.testing.expectEqualStrings("", try b.poll(a));
+    var defaults = b.config.settings;
+    defaults.language = lang.currentCode();
+    defaults.balloon_scale = 94;
+    defaults.display_revision.balloon_scale = 1;
+    b.queueSettings(.{ .settings = defaults });
+    try std.testing.expect(!s.replayDisplay(a));
+    try s.applySettings(a, (b.next() orelse return error.MissingSettings).settings);
+    drainDisplay(a, s);
+    const saved = try saveDisplayEdits(a, &fixture, epoch);
+    try std.testing.expectEqual(228, saved.shell_scale);
+    try std.testing.expectEqual(null, saved.balloon_scale);
+    try std.testing.expectEqual(94, s.stage.display.balloon_scale);
+}
+
+test "display menu failed reset releases later gestures against the unchanged epoch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 169 });
+    _ = try fixture.bridge.poll(a);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .reset_display } });
+    drainDisplay(a, s);
+    const saved = try saveDisplayEdits(a, &fixture, .{});
+    try std.testing.expectEqual(169, saved.shell_scale);
+    try std.testing.expectEqual(169, s.stage.display.shell_scale);
+
+    // Passive mode still permits display settings, even if it started
+    // while the first reset awaited acknowledgement.
+    for (0..2) |_| try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    _ = try fixture.bridge.poll(a);
+    s.setDialogueMode(.passive, 0);
+    try s.notice(a, .{ .kind = .reset_display });
+    drainDisplay(a, s);
+    const queued = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.reset_display, queued.kind);
+    try s.notice(a, .{ .kind = .reset_display, .overrides = .{}, .settings = .{ .shell_scale = 119 }, .display_epoch = .{ .shell_scale = 1 } });
+    try std.testing.expectEqual(119, s.stage.display.shell_scale);
+    try std.testing.expectEqual(.passive, s.stage.player.dialogue_mode);
+}
+
+test "display menu acknowledges committed reset despite malformed scaling response and persists later edits" {
+    for ([_]Bytes{
+        "GET SHIORI/3.0\r\nID: not-a-response\r\n\r\n",
+        "SHIORI/3.0 200 OK\r\nValue: hello\r\nAge: bad\r\n\r\n",
+        "SHIORI/3.0 200 OK\r\nValue: hello\r\nReference65536: bad\r\n\r\n",
+    }) |reply| try rejectedDisplayReply(reply);
+}
+
+fn rejectedDisplayReply(reply: Bytes) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 137 });
+    try std.testing.expectEqual(137, (try saveDisplayEdits(a, &fixture, .{})).shell_scale);
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    _ = try fixture.bridge.poll(a);
+    const root = fixture.ghost.root;
+    const personal = @import("settings/personal.zig");
+    const display: personal.DisplayEdit = .{};
+    try personal.configure(std.testing.io, a, root, root, display, null);
+    const Peer = struct {
+        response: Bytes,
+        rejected: bool = false,
+        balloon: bool = false,
+
+        fn call(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.rejected and std.mem.find(u8, raw, "ID: OnShellScaling\r\n") != null) {
+                self.rejected = true;
+                return self.response;
+            }
+            if (std.mem.find(u8, raw, "ID: OnBalloonScaling\r\n") != null) self.balloon = true;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var peer: Peer = .{ .response = reply };
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    const epoch = display.advance(.{});
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .reset_display, .settings = .{ .shell_scale = 119, .balloon_scale = 95 }, .overrides = display, .display_epoch = epoch } });
+    try std.testing.expect(peer.rejected and peer.balloon);
+    try std.testing.expectEqual(119, s.stage.display.shell_scale);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 157 });
+    try s.userControl(a, .{ .kind = .topmost });
+    const saved = try saveDisplayEdits(a, &fixture, epoch);
+    try std.testing.expectEqual(157, saved.shell_scale);
+    try std.testing.expectEqual(true, saved.topmost);
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12043,6 +12321,9 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     const s = &fixture.session;
     try s.stage.start("\\![timerraise,200,1,OnTick]old", false, 0);
     try s.advance(0);
+    // Switching away can overtake a reset before the supervisor polls it.
+    try s.userControl(a, .{ .kind = .ghost_options, .value = "reset_display" });
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 146 });
     try fixture.bridge.queueMessenger(.{ .serial = 7, .body = "stale" });
     const change: relay.Notice = .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } };
     try std.testing.expect(try fixture.bridge.deferForMessenger(&change, try relay.encode(a, change)));
@@ -12065,6 +12346,10 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     const query = "%property[history.ghost.index(0).name]/%property[history.ghost.index(1).name]/%property[rateofuselist(Test).boottime]";
     try std.testing.expectEqualStrings("Test/Other/3", try translate.expand(a, query, try s.variables(a, false, null)));
     try std.testing.expect(!s.cached and !s.done and s.close_by == null);
+    drainDisplay(a, s);
+    try std.testing.expectEqual(100, s.stage.display.shell_scale);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 125 });
+    try std.testing.expectEqual(125, s.stage.display.shell_scale);
     try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
 }
 
@@ -12155,6 +12440,8 @@ const Session = struct {
     reserved_packages: []const Bytes = &.{},
     reservation_memory: ?Arena = null,
     pending_shell: ?struct { path: Bytes, generation: u64, user: bool, cause: u8 } = null,
+    display_reset_pending: bool = false,
+    deferred_display: std.Deque(DisplayGesture) = .empty,
     scaling_due: ?u64 = null,
     talk: ?t.Event = null,
     calendar_speaking: bool = false,
@@ -12239,6 +12526,7 @@ const Session = struct {
         self.power.deinit(self.io);
         self.cancelShell();
         self.inspector.clearScripts();
+        self.deferred_display.deinit(self.gpa);
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
         self.web.deinit();
@@ -13255,11 +13543,16 @@ const Session = struct {
         } });
     }
 
-    fn displayChanged(self: *Session, a: Allocator, old: relay.Display) !void {
+    // Post-commit notifications have no veto over persistence or the IPC
+    // acknowledgement. Report each independently. The session loop still
+    // checks channel.disconnection after every job, including these calls.
+    fn displayChanged(self: *Session, a: Allocator, old: relay.Display) void {
         const new = self.stage.display;
         const relative = self.stage.player.scopes[0].scaling.current;
-        try self.scaleEvent(a, "OnShellScaling", relative.effective(old.shell_scale), relative.effective(new.shell_scale));
-        try self.scaleEvent(a, "OnBalloonScaling", .uniform(old.balloon_scale), .uniform(new.balloon_scale));
+        self.scaleEvent(a, "OnShellScaling", relative.effective(old.shell_scale), relative.effective(new.shell_scale)) catch |err|
+            std.log.warn("OnShellScaling: {t}", .{err});
+        self.scaleEvent(a, "OnBalloonScaling", .uniform(old.balloon_scale), .uniform(new.balloon_scale)) catch |err|
+            std.log.warn("OnBalloonScaling: {t}", .{err});
     }
 
     fn tickScaling(self: *Session, now: u64) void {
@@ -13389,6 +13682,77 @@ const Session = struct {
         return true;
     }
 
+    // A supervisor poll can be delayed by another Ghost's modal dialog.
+    // Retain only scalar menu state, never slices owned by an input arena.
+    const DisplayGesture = struct {
+        kind: @FieldType(t.Control, "kind"),
+        scope: u32,
+        number: u32,
+        epoch: DisplayRevision,
+    };
+
+    fn discardDeferredDisplay(self: *Session, fields: anytype, defaults: bool) void {
+        var keep: usize = 0;
+        const queue = &self.deferred_display;
+        for (0..queue.len) |i| {
+            const action = queue.atPtr(i).*;
+            switch (action.kind) {
+                inline .shell_scale, .balloon_scale, .topmost => |kind| {
+                    const field = @tagName(kind);
+                    if (@field(fields, field) and (!defaults or !@field(self.stage.pinned, field))) continue;
+                },
+                else => {},
+            }
+            if (keep != i) queue.atPtr(keep).* = action;
+            keep += 1;
+        }
+        queue.len = keep;
+    }
+
+    fn requestDisplayReset(self: *Session, a: Allocator, epoch: DisplayRevision) !void {
+        if (self.bridge.config.headless or self.close_by != null) return;
+        try self.bridge.signal(a, .{ .kind = .reset_display, .display_epoch = epoch });
+        self.display_reset_pending = true;
+    }
+
+    fn retireDisplayEdits(self: *Session) void {
+        self.display_reset_pending = false;
+        self.deferred_display.deinit(self.gpa);
+        self.deferred_display = .empty;
+    }
+
+    fn acknowledgeDisplayReset(self: *Session, previous: DisplayRevision) void {
+        self.display_reset_pending = false;
+        // Our own earlier reset precedes a queued reset. Rebase only those
+        // fields, never a field changed by an intervening modeless Apply.
+        for (0..self.deferred_display.len) |i| {
+            const action = self.deferred_display.atPtr(i);
+            if (action.kind != .ghost_options) continue;
+            inline for (comptime std.meta.fieldNames(DisplayRevision)) |field| {
+                if (@field(action.epoch, field) == @field(previous, field))
+                    @field(action.epoch, field) = @field(self.stage.display_epoch, field);
+            }
+        }
+    }
+
+    // Run at most one deferred gesture per interpreter turn. Never spend a
+    // whole queue's event budget or hold up a synchronous reset response.
+    fn replayDisplay(self: *Session, a: Allocator) bool {
+        if (self.display_reset_pending or self.deferred_display.len == 0 or self.close_by != null) return false;
+        const bridge = self.bridge;
+        bridge.mutex.lockUncancelable(self.io);
+        const preempt = bridge.pending_exit != null or bridge.pending_settings != null;
+        bridge.mutex.unlock(self.io);
+        if (preempt) return false;
+        const action = self.deferred_display.popFront().?;
+        const result = if (action.kind == .ghost_options)
+            self.requestDisplayReset(a, action.epoch)
+        else
+            self.userControl(a, .{ .kind = action.kind, .scope = action.scope, .number = action.number });
+        result catch |err| std.log.warn("display gesture: {t}", .{err});
+        return true;
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
@@ -13480,6 +13844,11 @@ const Session = struct {
             },
             else => {},
         }
+        const reset = cmd.kind == .ghost_options and is(cmd.value, "reset_display");
+        if (self.display_reset_pending and (reset or cmd.kind == .shell_scale or cmd.kind == .balloon_scale or cmd.kind == .topmost)) {
+            return self.deferred_display.pushBack(self.gpa, .{ .kind = cmd.kind, .scope = cmd.scope, .number = cmd.number, .epoch = self.stage.display_epoch });
+        }
+        if (reset) return self.requestDisplayReset(a, self.stage.display_epoch);
         if (cmd.kind == .shell or cmd.kind == .balloon) {
             _ = try self.switchAppearance(a, cmd, true);
             return;
@@ -13690,7 +14059,7 @@ const Session = struct {
                 return true;
             },
             .ghost_options => {
-                if (self.bridge.config.headless) return false;
+                if (self.bridge.config.headless or c.value.len != 0) return false;
                 try self.bridge.signal(a, .{ .kind = .open_ghost_options });
                 return true;
             },
@@ -13784,7 +14153,7 @@ const Session = struct {
                 if (percent.* == next) return false;
                 percent.* = next;
                 stage.dirty = true;
-                try self.displayChanged(a, old);
+                self.displayChanged(a, old);
             },
             .hide_balloon => try self.dismiss(a, c.scope),
             .communicate, .input, .teach => try self.openPrompt(a, c, now),
@@ -13870,6 +14239,9 @@ const Session = struct {
         self.abortVanish(a);
         if (self.switching) {
             try self.bridge.signal(a, .{ .kind = .switch_cancelled });
+            // The supervisor skips reset requests from closing residents.
+            // A canceled switch cannot leave the resumed menu blocked.
+            self.retireDisplayEdits();
             self.switching = false;
             self.parking = false;
             self.close_by = null;
@@ -14490,8 +14862,9 @@ const Session = struct {
         if (!self.inspector.unlocked or update.reset_inspector) self.inspector.reset(a, self.inspectorDispatcher());
         if (self.close_by != null) return;
         const before = self.stage.display;
+        self.discardDeferredDisplay(update.changed, true);
         self.stage.applySettings(&update);
-        try self.displayChanged(a, before);
+        self.displayChanged(a, before);
         if (update.reload_language) try lang.refresh(self.io, self.lifetime, self.bridge.config.base, settings.language);
         if (!lang.needsApply(settings.language)) return;
         lang.apply(settings.language);
@@ -14594,19 +14967,28 @@ const Session = struct {
                 }
                 try self.userInfo(a, grant);
             },
-            .ghost_options => {
+            .ghost_options, .reset_display => {
                 if (self.close_by != null) return;
+                if (msg.kind == .reset_display and msg.overrides == null) {
+                    self.display_reset_pending = false;
+                    return;
+                }
                 const settings = msg.settings orelse return error.InvalidSettings;
                 const overrides = msg.overrides orelse return error.InvalidSettings;
                 const before = self.stage.display;
+                const previous = self.stage.display_epoch;
                 self.stage.applyGhostOptions(&settings, overrides, msg.display_epoch orelse return error.InvalidSettings);
+                if (msg.kind == .ghost_options)
+                    self.discardDeferredDisplay(overrides.fields, false)
+                else
+                    self.acknowledgeDisplayReset(previous);
                 // This synchronous request separates older menu actions from
                 // newer ones. The pipe reader needs the same pins when it
                 // coalesces global updates ahead of the gesture queue.
                 self.bridge.mutex.lockUncancelable(self.io);
                 self.bridge.display_pins = self.stage.pinned;
                 self.bridge.mutex.unlock(self.io);
-                try self.displayChanged(a, before);
+                self.displayChanged(a, before);
             },
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
@@ -14783,6 +15165,7 @@ const Session = struct {
         self.timeout_at = null;
         self.restore_at = null;
         self.hover = null;
+        self.retireDisplayEdits();
         try self.stage.hideCached();
         try self.bridge.signal(a, .{ .kind = .cache_suspended, .script = script, .shell = self.stage.info.shell.name });
         self.cached = true;
@@ -15476,7 +15859,8 @@ const Session = struct {
             }
             if (self.parking and (self.done or !self.stage.player.busy or relay.time(self.io) >= self.close_by.?))
                 try self.park(a);
-            const job = bridge.next();
+            const replayed = !self.cached and self.replayDisplay(a);
+            const job = if (replayed) null else bridge.next();
             if (self.cached) {
                 if (job) |item| switch (item) {
                     .request => |req| {
@@ -15502,6 +15886,7 @@ const Session = struct {
                 .messenger => |queued| self.deliverMessage(a, queued, relay.time(self.io)) catch |err| std.log.warn("messenger reply: {t}", .{err}),
                 .deferred => |raw| self.deferredNotice(a, raw) catch |err| std.log.warn("deferred notice: {t}", .{err}),
                 .release_packages => self.releasePackages(),
+                .reset_declined => self.display_reset_pending = false,
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);
@@ -15523,7 +15908,7 @@ const Session = struct {
             self.playback(a);
             if (self.channel.?.disconnection) |err| return err;
             try self.publish(a, null, 0, &.{});
-            if (!self.done and job == null) self.wait(relay.time(self.io));
+            if (!self.done and !replayed and job == null) self.wait(relay.time(self.io));
         }
     }
 };

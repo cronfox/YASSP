@@ -44,7 +44,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display },
     address: ?AddressBar = null,
     recent: ?t.RecentKey = null,
     package_uuid: ?[24]u8 = null,
@@ -265,7 +265,7 @@ const Exit = struct {
 };
 
 pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages, reset_declined };
 
 test "inspector reset survives developer mode being re-enabled before the interpreter wakes" {
     var bridge: Bridge = .{
@@ -578,6 +578,12 @@ pub const Bridge = struct {
                 // a queued and potentially discarded command is not delivery.
                 if (cmd.kind != .reserve or cmd.paths.len != 0) return error.PackageBusy;
                 self.deferred.release_packages = true;
+            },
+            .reset_display => {
+                // A successful edit requires the live preflight and cannot be
+                // deferred. A failed preflight must release the reset barrier.
+                if (msg.overrides != null) return error.PackageBusy;
+                self.deferred.reset_declined = true;
             },
             .event,
             .talk_before,
@@ -1005,6 +1011,11 @@ pub const Bridge = struct {
                 self.messengerDrained();
                 return .release_packages;
             }
+            if (self.deferred.reset_declined) {
+                self.deferred.reset_declined = false;
+                self.messengerDrained();
+                return .reset_declined;
+            }
             if (self.deferred.pop()) |raw| {
                 self.deferred.running = true;
                 return .{ .deferred = raw };
@@ -1068,7 +1079,7 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings, .movement, .ai_graph, .release_packages => {},
+            .exit, .settings, .movement, .ai_graph, .release_packages, .reset_declined => {},
             .messenger => |queued| self.releaseMessenger(queued),
             .deferred => |raw| self.releaseDeferred(raw),
             .request => |r| r.done.set(self.io),
@@ -1121,12 +1132,16 @@ test "local messenger bounds deferred peer traffic and always admits a pending q
     const raw = "{\"kind\":\"talk_before\"}";
     for (0..32) |_| try std.testing.expect(try bridge.deferForMessenger(&msg, raw));
     try std.testing.expectError(error.PackageBusy, bridge.deferForMessenger(&msg, raw));
+    // Refusing a reset is a completion, not an ordinary notification. A full
+    // queue must still release the user's later display gestures.
+    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .reset_display }, "{\"kind\":\"reset_display\"}"));
     const release: Notice = .{ .kind = .explorer, .explorer = .{ .kind = .reserve } };
     try std.testing.expect(try bridge.deferForMessenger(&release, "{\"kind\":\"explorer\",\"explorer\":{\"kind\":\"reserve\"}}"));
     try bridge.post(.{ .input = .{ .kind = .close } });
     bridge.releaseMessenger(held);
     try std.testing.expectEqual(.close, bridge.next().?.exit.kind);
     try std.testing.expect(bridge.next().? == .release_packages);
+    try std.testing.expect(bridge.next().? == .reset_declined);
     try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .quit }, "{\"kind\":\"quit\"}"));
     const end = (bridge.next() orelse return error.MissingQuit).deferred;
     defer bridge.releaseDeferred(end);

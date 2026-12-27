@@ -9,6 +9,9 @@ const testing = std.testing;
 pub const Key = enum {
     name,
     menu_shell_size,
+    menu_other_scale,
+    menu_reset_display,
+    confirm_reset_display,
     menu_balloon_size,
     menu_talk,
     menu_voice_synthesis,

@@ -150,6 +150,10 @@ typedef struct {
     int (*voice)(const char *title, const char *heading, const char *cancel, const char *ok,
                  YasspWxPulse pulse, void *context, YasspWxPath receive);
     const YasspMessengerApi *messenger;
+    // Null percent asks for confirmation of display reset. Otherwise edit
+    // the supplied percent in [low, high]. 1 accepted, 0 cancel, -1 failure.
+    int (*display_prompt)(uintptr_t owner, const char *title, size_t length, YasspLabel label,
+                          int low, int high, int *percent, YasspWxPulse pulse);
 } YasspWxApi;
 
 #ifdef _WIN32

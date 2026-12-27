@@ -55,6 +55,66 @@ fn is(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 
+fn resetDisplay(io: Io, a: Allocator, base: Bytes, target: *const ghost.Ghost, sent: Settings.DisplayRevision, current: Settings.DisplayRevision) !personal.DisplayEdit {
+    // A modeless Apply between confirmation and poll owns the fields it touched.
+    var display: personal.DisplayEdit = .{};
+    inline for (comptime std.meta.fieldNames(personal.Pins)) |field| {
+        @field(display.fields, field) = @field(sent, field) == @field(current, field);
+    }
+    if (!std.meta.eql(display.fields, personal.Pins{}))
+        try personal.configure(io, a, base, target.root, display, null);
+    return display;
+}
+
+test "display menu reset inherits saved defaults and preserves same-named Ghosts and Wine" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const settings: Settings = .{ .language = lang.Code.parse("ja").?, .shell_scale = 119, .balloon_scale = 87, .topmost = true };
+    try settings.save(io, a, base);
+    const first: ghost.Ghost = .{ .root = "one", .name = "Same", .sakura = "Same", .kero = "", .dll = "", .shell = "red", .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var second = first;
+    second.root = "two";
+    try personal.configure(io, a, base, first.root, .{ .values = .{ .shell_scale = 151 } }, "/wine/one");
+    try personal.configure(io, a, base, second.root, .{ .values = .{ .topmost = false, .balloon_scale = 76 } }, "/wine/two");
+    try personal.remember(io, a, base, second.root, .{ .shell_scale = 137 }, .{});
+    try personal.remember(io, a, base, second.root, .{ .shell = "red" }, .{});
+    const edit = try resetDisplay(io, a, base, &second, .{}, .{});
+    try std.testing.expectEqualDeep(settings, try Settings.load(io, a, base));
+    const reset = try personal.load(io, a, base, second.root, settings.display_revision);
+    try std.testing.expectEqual(null, reset.shell_scale);
+    try std.testing.expectEqual(null, reset.balloon_scale);
+    try std.testing.expectEqual(null, reset.topmost);
+    try std.testing.expectEqualStrings("/wine/two", reset.wine_prefix);
+    try std.testing.expectEqualStrings("red", reset.shell);
+    try std.testing.expectEqual(151, (try personal.load(io, a, base, first.root, settings.display_revision)).overrides().shell_scale);
+    try std.testing.expect(!personal.current(.{ .shell_scale = 137 }, .{}, edit.advance(.{})));
+}
+
+test "display menu reset does not overwrite a newer pinned field before the supervisor polls" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const target: ghost.Ghost = .{ .root = "one", .name = "A", .sakura = "A", .kero = "", .dll = "", .shell = "red", .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    try personal.configure(io, a, base, target.root, .{ .values = .{ .shell_scale = 137, .balloon_scale = 80 } }, null);
+    const now: Settings.DisplayRevision = .{ .balloon_scale = 1 };
+    const edit = try resetDisplay(io, a, base, &target, .{}, now);
+    const saved = try personal.load(io, a, base, target.root, .{});
+    try std.testing.expectEqual(null, saved.shell_scale);
+    try std.testing.expectEqual(80, saved.overrides().balloon_scale);
+    const epoch = edit.advance(now);
+    try std.testing.expect(personal.current(.{ .balloon_scale = 90 }, now, epoch));
+    try std.testing.expect(!personal.current(.{ .shell_scale = 137 }, now, epoch));
+}
+
 test "unattended transport limits are explicit and ghost lists stop at flags" {
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
@@ -1666,6 +1726,7 @@ const App = struct {
     const GhostSave = struct {
         app: *App,
         recipients: [max_ghosts]*Instance = undefined,
+        reset_owner: ?*Instance = null,
         profile_failed: bool = false,
         root: Bytes = "",
         count: usize = 0,
@@ -1689,6 +1750,13 @@ const App = struct {
                 self.recipients[self.count] = inst;
                 self.count += 1;
             }
+        }
+
+        fn reset(self: *GhostSave, a: Allocator, inst: *Instance, sent: Settings.DisplayRevision) !void {
+            try check(self, a, inst.g.root);
+            const display = try resetDisplay(self.app.io, a, self.app.base, &inst.g, sent, inst.display_epoch);
+            self.reset_owner = inst;
+            committed(self, a, display, null);
         }
 
         fn committed(ctx: *anyopaque, a: Allocator, display: ?personal.DisplayEdit, profile: ?user.Grant) void {
@@ -1720,7 +1788,12 @@ const App = struct {
                 // Even a malformed reply must fence off older menu edits.
                 inst.display_epoch = edit.advance(inst.display_epoch);
                 edit.updatePins(&inst.pins);
-                inst.send(a, .{ .kind = .ghost_options, .overrides = edit, .settings = self.app.settings, .display_epoch = inst.display_epoch }) catch |err|
+                inst.send(a, .{
+                    .kind = if (inst == self.reset_owner) .reset_display else .ghost_options,
+                    .overrides = edit,
+                    .settings = self.app.settings,
+                    .display_epoch = inst.display_epoch,
+                }) catch |err|
                     std.log.warn("Ghost settings saved; live update for {s}: {t}", .{ inst.g.name, err });
             }
         }
@@ -2140,6 +2213,18 @@ const App = struct {
             },
             .open_voice_synthesis, .open_voice_recognition, .voice_unavailable => {
                 if (!inst.closing and !self.opts.headless and !self.quitting) self.voice.request(inst.id, msg);
+            },
+            .reset_display => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting) {
+                const sent = msg.display_epoch orelse return error.InvalidSettings;
+                var save = GhostSave{ .app = self };
+                save.reset(a, inst, sent) catch |err| {
+                    std.log.warn("cannot reset Ghost display settings: {t}", .{err});
+                    // No settings payload means the reset did not commit.
+                    inst.send(a, .{ .kind = .reset_display }) catch |failure|
+                        std.log.warn("Ghost reset acknowledgement: {t}", .{failure});
+                    alert(lang.text(if (err == error.PackageBusy) .ghost_busy else .settings_failed));
+                    return false;
+                };
             },
             .open_ghost_options => if (!inst.closing) {
                 self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);

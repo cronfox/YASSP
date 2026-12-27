@@ -1384,8 +1384,8 @@ const Live = struct {
             if (part.mouse.buttons.down != 0) try part.cancelMouse();
             if (self.done) return;
         }
-        if (!try popup.dispatch(self.driver)) return;
-        const paths = menu.archive(self.gpa, owner.hwnd, pulse) orelse return;
+        const dialog = try popup.dispatch(self.driver) orelse return;
+        const paths = try dialog.run(self.gpa, owner.hwnd, pulse, self.driver) orelse return;
         defer self.gpa.free(paths);
         _ = try owner.send(.{ .kind = .drop, .drop_kind = .archives, .text = paths });
     }

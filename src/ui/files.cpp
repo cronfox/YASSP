@@ -7,6 +7,7 @@
 #include <wx/filefn.h>
 #include <wx/filename.h>
 #include <wx/timer.h>
+#include <wx/valtext.h>
 #ifdef __WXMSW__
 #include <wx/nativewin.h>
 #include <cwchar>
@@ -340,6 +341,85 @@ wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initi
     if (!dialog.Create(parent, title, file.GetPath(), file.GetFullName(), filter,
                        wxFD_SAVE | wxFD_OVERWRITE_PROMPT) || timer.run() != 1) return {};
     return dialog.GetPath();
+}
+
+int displayPrompt(uintptr_t owner, const char *title, size_t length, YasspLabel label,
+                  int low, int high, int *percent, YasspWxPulse pulse) noexcept try {
+    wxWindow *parent = nullptr;
+#ifdef __WXMSW__
+    DialogDpi dpi;
+    std::optional<ResidentOwner> resident;
+    if (owner) {
+        HWND hwnd = reinterpret_cast<HWND>(owner);
+        if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
+            !resident.emplace().Create(hwnd)) return -1;
+        parent = &*resident;
+    }
+#else
+    wxUnusedVar(owner);
+#endif
+    wxDialog dialog;
+    if (!dialog.Create(parent, wxID_ANY, wxString::FromUTF8(title, length))) return -1;
+    auto *layout = new wxBoxSizer(wxVERTICAL);
+    dialog.SetSizer(layout);
+    const int pad = dialog.FromDIP(12);
+    auto *heading = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
+    auto prompt = wxString::FromUTF8(label(percent ? "shell_scale" : "confirm_reset_display"));
+    if (prompt.empty()) return -1;
+    if (percent) prompt += wxString::Format(wxS("  %d\u2013%d"), low, high);
+    heading->SetLabelText(prompt);
+    heading->Wrap(dialog.FromDIP(400));
+    layout->Add(heading, 0, wxALL | wxEXPAND, pad);
+
+    // A spin control can clamp typed values on focus loss. Keep the raw
+    // digits until acceptance so 301 cannot silently become 300.
+    wxTextCtrl *entry = nullptr;
+    if (percent) {
+        entry = new wxTextCtrl(&dialog, wxID_ANY, wxString::Format("%d", *percent),
+                               wxDefaultPosition, wxDefaultSize, 0, wxTextValidator(wxFILTER_DIGITS));
+        layout->Add(entry, 0, wxLEFT | wxRIGHT | wxEXPAND, pad);
+    }
+    auto *buttons = new wxBoxSizer(wxHORIZONTAL);
+    auto *cancel = new wxButton(&dialog, wxID_CANCEL);
+    auto *accept = new wxButton(&dialog, wxID_ANY);
+    cancel->SetLabelText(wxString::FromUTF8(label("cancel")));
+    accept->SetLabelText(wxString::FromUTF8(label(percent ? "ok" : "ghost_restore")));
+    if (accept->GetLabelText().empty() || cancel->GetLabelText().empty() ||
+        accept->GetLabelText() == cancel->GetLabelText()) return -1;
+    buttons->Add(cancel);
+    buttons->Add(accept, 0, wxLEFT, pad);
+    layout->Add(buttons, 0, wxALIGN_RIGHT | wxALL, pad);
+    dialog.SetEscapeId(wxID_CANCEL);
+    dialog.SetAffirmativeId(wxID_NONE);
+    accept->Bind(wxEVT_BUTTON, [&dialog](wxCommandEvent&) { dialog.EndModal(wxID_YES); });
+    const auto value = [entry, low, high]() -> int {
+        long n;
+        const auto text = entry->GetValue();
+        return text.IsNumber() && text.ToLong(&n, 10) && n >= low && n <= high ? static_cast<int>(n) : 0;
+    };
+    if (entry) {
+        entry->Bind(wxEVT_TEXT, [accept, value](wxCommandEvent&) { accept->Enable(value() != 0); });
+        accept->Enable(value() != 0);
+        accept->SetDefault();
+        entry->SelectAll();
+        entry->SetFocus();
+    } else {
+        cancel->SetDefault();
+        cancel->SetFocus();
+    }
+    layout->SetSizeHints(&dialog);
+    dialog.CentreOnScreen();
+    const int result = runModal(dialog, pulse);
+    if (result == wxID_CANCEL) return 0;
+    if (result != wxID_YES) return -1;
+    if (percent) {
+        const int selected = value();
+        if (!selected) return -1;
+        *percent = selected;
+    }
+    return 1;
+} catch (...) {
+    return -1;
 }
 
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
