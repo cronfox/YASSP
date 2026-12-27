@@ -121,6 +121,7 @@ const Program = struct {
     tokens: []const sakura.Token,
     pc: usize = 0,
     byte: usize = 0,
+    parent_confidential: bool = false,
 
     fn init(gpa: Allocator, source: Bytes) !Program {
         if (source.len > max_input) return error.ScriptLimit;
@@ -692,6 +693,8 @@ pub const Player = struct {
     sync: u16 = 0,
     programs: [16]Program = undefined,
     web_parent: ?struct { depth: usize, external: bool } = null,
+    reading: @import("voice.zig").Reading = .{},
+    voice_generation: ?u64 = null,
     depth: usize = 0,
     due: u64 = 0,
     epoch: u64 = 0,
@@ -737,6 +740,7 @@ pub const Player = struct {
 
     pub fn deinit(p: *Player) void {
         p.stop();
+        p.reading.pending.deinit(p.gpa);
         p.gpa.free(p.source);
         for (p.scopes[0..p.count]) |*s| s.deinit(p.gpa);
         p.* = undefined;
@@ -969,8 +973,14 @@ pub const Player = struct {
     }
 
     pub fn stop(p: *Player) void {
+        p.reading.discard();
+        p.complete();
+    }
+
+    fn complete(p: *Player) void {
         p.sync_wait.cancel();
         p.releaseScriptLocks();
+        p.reading.muted = false;
         while (p.depth > 0) p.pop();
         if (p.waiting and p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         for (p.scopes[0..p.count]) |*s| {
@@ -1023,6 +1033,7 @@ pub const Player = struct {
         p.external = external;
         p.biff = false;
         p.confidential = false;
+        p.voice_generation = null;
         p.due = now;
         p.epoch = now;
         p.timing = p.preferences;
@@ -1063,12 +1074,16 @@ pub const Player = struct {
         if (restart) {
             p.sync_wait.cancel();
             p.releaseScriptLocks();
+            p.reading.discard();
+            p.reading.muted = false;
             while (p.depth > 0) p.pop();
             p.gpa.free(p.source);
             p.source = program.source;
         }
         p.external = restricted;
+        if (p.external) p.reading.discard();
         p.programs[p.depth] = program;
+        p.programs[p.depth].parent_confidential = p.confidential;
         p.depth += 1;
     }
 
@@ -1083,8 +1098,16 @@ pub const Player = struct {
 
     fn write(p: *Player, bytes: Bytes, layout: ?t.Inline) !void {
         if (bytes.len == 0) return;
+        if (!p.external and !p.confidential and (layout == null or bytes[0] == '\n')) try p.reading.append(p.gpa, bytes);
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.target(i)) continue;
+            if (s.active) |link_index| {
+                // An embedded response may add private or untrusted text to
+                // a caption opened in a different program.
+                const link_item = &s.links.items[link_index];
+                link_item.confidential = link_item.confidential or p.confidential;
+                link_item.external = link_item.external or p.external;
+            }
             try s.append(p.gpa, bytes, layout, false);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
@@ -1112,6 +1135,7 @@ pub const Player = struct {
     fn links(p: *Player, token: *const sakura.Token) !void {
         const args = token.args;
         const single = token.name[0] == 'q';
+        if (single and args.len >= 2 and !p.external and !p.confidential) try p.reading.append(p.gpa, args[@intFromBool(token.legacy_choice)]);
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.target(i)) continue;
             if (args.len == 0) {
@@ -1128,6 +1152,7 @@ pub const Player = struct {
                 .external = p.external,
                 .biff = p.biff,
                 .confidential = p.confidential,
+                .voice_generation = p.voice_generation,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1183,6 +1208,8 @@ pub const Player = struct {
             if (!std.meta.eql(previous, s.alignment) and s.visible()) p.revision +%= 1;
         } else if (is(name, "_n")) {
             s.style.no_wrap = !s.style.no_wrap;
+        } else if (is(name, "__v")) {
+            if (!p.external and !p.confidential) try p.reading.tag(p.gpa, args);
         } else if (is(name, "_q")) {
             p.quick = !p.quick;
         } else if (is(name, "_s")) {
@@ -1210,7 +1237,7 @@ pub const Player = struct {
         } else if (is(name, "*")) {
             p.choice_timeout = null;
         } else if (is(name, "e") or is(name, "z")) {
-            p.stop();
+            p.complete();
             return .finished;
         } else if (is(name, "!")) {
             if (!p.external and is(first, "sound")) return .{ .sound = token };
@@ -1355,13 +1382,14 @@ pub const Player = struct {
             if (program.pc == program.tokens.len) {
                 if (p.depth > 1) {
                     const callback = p.web_parent != null;
+                    p.confidential = program.parent_confidential;
                     p.pop();
                     // The session must re-check a synchronous barrier before
                     // consuming even one token from the suspended program.
                     if (callback and p.web_parent == null) return null;
                     continue;
                 }
-                p.stop();
+                p.complete();
                 return .finished;
             }
             const token = &program.tokens[program.pc];
@@ -1625,6 +1653,43 @@ test "online mode follows live content across talks, never the selected speaker 
     try p.start("\\![enter,onlinemode]remote", true, 1700);
     try expectStep(&p, 3000, .finished);
     try testing.expect(!(try actor(&p, 0)).online);
+}
+
+test "offline voice preserves visual glyphs and speaks alternate once across pauses and synchronized scopes" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    p.reading.enabled = true;
+    p.configure(&.{ .text_speed = 0 });
+    try p.start("A\\__v[disable]secret\\__v\\_s\\__v[alternate,\"さく,ら\"]桜\\x[noclear]子\\__v\\_s\\_u[33]\\q[OK,OnYes]\\e", false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("Asecret桜", (try actor(&p, 0)).text);
+    try testing.expectEqualStrings("Aさく,ら", p.reading.pending.items);
+    p.reading.discard();
+    p.advance(10);
+    try expectStep(&p, 10, .finished);
+    try testing.expectEqualStrings("Asecret桜子!OK", (try actor(&p, 0)).text);
+    try testing.expectEqualStrings("桜子", (try actor(&p, 1)).text);
+    try testing.expectEqualStrings("!OK", p.reading.pending.items);
+}
+
+test "offline voice suppresses external and cancelled phrases without poisoning the next program" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 0 });
+    try p.start("disabled", false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("", p.reading.pending.items);
+    p.reading.enabled = true;
+    try p.start("before\\__v[disable]private\\x", false, 0);
+    try testing.expect(try p.step(0) == null);
+    try p.start("\\__v[alternate,attack]remote\\__vtext", true, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("", p.reading.pending.items);
+    try p.start("local\\x", false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("local", p.reading.pending.items);
+    p.stop();
+    try testing.expectEqualStrings("", p.reading.pending.items);
 }
 
 test "player paces whole UTF-8 characters and stops at raise before the suffix" {

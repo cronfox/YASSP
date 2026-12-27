@@ -31,6 +31,8 @@ int prefix(const char *title, const char *heading, const char *cancel, const cha
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
           void *context, YasspWxPath receive) noexcept;
 int addressBar(const YasspWxAddress *labels, YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept;
+int voice(const char *title, const char *heading, const char *cancel, const char *ok,
+          YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept;
 int runModal(wxDialog& dialog, YasspWxPulse pulse);
 wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initial,
                   const wxString& filter, YasspWxPulse pulse);

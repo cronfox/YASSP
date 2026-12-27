@@ -30,6 +30,7 @@ const pointing = @import("pointer.zig");
 const drops = @import("drop.zig");
 const nar = @import("nar.zig");
 const menu = @import("menu.zig");
+const voice = @import("voice.zig");
 const lang = @import("i18n.zig");
 const Stage = @import("stage.zig").Stage;
 const appearance = @import("appearance.zig");
@@ -2998,6 +2999,37 @@ test "choice wrapping moves scaled vertical targets and sends the whole title th
     try std.testing.expectEqualStrings("chosen", (try s.stage.player.actors(a))[0].text);
 }
 
+test "offline voice protects property-derived links across an embed and a continued public page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const player = &s.stage.player;
+    player.reading.enabled = true;
+    s.username = try s.gpa.dupe(u8, "Private");
+    const local = t.Event{ .id = "OnTalk", .notranslate = true };
+    try s.play(a, local, "\\_q\\_a[hidden]%property[currentghost.username]\\_a", .replace, 0);
+    try s.advance(player.due);
+    try std.testing.expectEqualStrings("Private", player.link(0, 0).?.label);
+    try std.testing.expectEqualStrings("", player.reading.pending.items);
+    try std.testing.expect(player.link(0, 0).?.confidential);
+
+    // A public link can enclose private text supplied by an embedded event.
+    try s.play(a, local, "\\C\\_q\\_a[second]A\\![embed,OnInner]B\\_a\\q[Public,next]", .replace, 0);
+    try std.testing.expectEqual(.embed, (try player.step(player.due)).?.directive.kind);
+    try s.play(a, local, "%property[currentghost.username]", .embed, 1);
+    try s.advance(player.due);
+    try std.testing.expectEqualStrings("APrivateB", player.link(0, 1).?.label);
+    try std.testing.expectEqualStrings("ABPublic", player.reading.pending.items);
+    try std.testing.expect(player.link(0, 0).?.confidential and player.link(0, 1).?.confidential);
+    try std.testing.expect(!player.link(0, 2).?.confidential);
+}
+
 test "script link palette freezes visited anchors after a valid release and isolates other scopes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3561,7 +3593,7 @@ test "idle Balloon frame loses its marker on silent SSTP and counter on the owne
 
         // A local raise and an incoming event can both spell the updater's
         // ID, but neither originates from a confirmed update job.
-        try session.directive(a, .{ .kind = .raise, .id = id }, 0);
+        try session.issue(a, .{ .kind = .raise, .id = id }, false, 0);
         const request = try std.fmt.allocPrint(a, "GET SHIORI/3.0\r\nSenderType: external,sstp\r\nUpdateStarted: true\r\nID: {s}\r\n\r\n", .{id});
         const response = try session.handle(a, .{ .frame = .{ .kind = .request, .payload = request } });
         try std.testing.expect(std.mem.startsWith(u8, response, "SHIORI/3.0 204"));
@@ -8691,6 +8723,234 @@ test "inspector legacy engine information uses GET String and never requests a l
     try std.testing.expectEqualStrings("C:\\w0\\engine.log", path);
     try std.testing.expectEqual(5, peer.calls);
 }
+
+test "offline voice recognition is menu-only, private, one-shot and limited to the original scope" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, temp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Capture = struct {
+        frames: std.ArrayList(Bytes) = .empty,
+        fn call(ctx: *anyopaque, aa: Allocator, frame: Bytes) !Bytes {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            try c.frames.append(aa, frame);
+            if (std.mem.find(u8, frame, "ID: OnVoiceRecognitionWord\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: private answer\\![timerraise,50,1,OnLater,secret]\\![raiseother,peer,OnReply,secret]\r\nValueNotify: \\![notifyother,peer,OnReply,secret]\r\nReference0: peer\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    s.client.context = &capture;
+    s.client.call = Capture.call;
+    s.stage.info.others = &.{"peer"};
+    try testing.expectError(error.NativeMenuOnly, s.control(a, .{ .kind = .voice_recognition }));
+    try s.userControl(a, .{ .kind = .voice_recognition, .scope = 4 });
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try testing.expectEqual(.open_voice_recognition, request.kind);
+    try testing.expectEqual(4, request.scope);
+    try s.notifyVoice(a);
+    try s.notice(a, .{ .kind = .voice_result, .scope = 4, .target = "stale" });
+    try s.notice(a, .{ .kind = .voice_begin, .scope = 4 });
+    try s.notice(a, .{ .kind = .voice_result, .scope = 1, .target = "wrong" });
+    try s.notice(a, .{ .kind = .voice_result, .scope = 4, .target = "hello" });
+    try s.notice(a, .{ .kind = .voice_result, .scope = 4, .target = "duplicate" });
+    const frames = capture.frames.items;
+    try testing.expectEqual(5, frames.len);
+    try testing.expect(std.mem.startsWith(u8, frames[0], "NOTIFY SHIORI/3.0"));
+    try testing.expect(std.mem.find(u8, frames[0], "ID: OnSpeechSynthesisStatus\r\nReference0: 0\r\n") != null);
+    try testing.expect(std.mem.startsWith(u8, frames[1], "NOTIFY SHIORI/3.0"));
+    try testing.expect(std.mem.find(u8, frames[1], "ID: OnVoiceRecognitionStatus\r\nReference0: 0\r\n") != null);
+    try testing.expect(std.mem.startsWith(u8, frames[2], "GET SHIORI/3.0"));
+    try testing.expect(std.mem.find(u8, frames[2], "ID: OnVoiceRecognitionStatus\r\nReference0: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, frames[3], "SecurityLevel: external\r\n") != null);
+    try testing.expect(std.mem.find(u8, frames[3], "ID: OnVoiceRecognitionWord\r\nReference0: 4\r\nReference1: hello\r\n") != null);
+    try testing.expect(std.mem.find(u8, frames[4], "ID: OnVoiceRecognitionStatus\r\nReference0: 0\r\n") != null);
+    try testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try testing.expect(s.stage.player.confidential and s.stage.player.external);
+    try s.advance(s.stage.player.due);
+    try testing.expect(s.timers.next() == null);
+    try testing.expectEqualStrings("private answer", (try s.stage.player.actors(a))[0].text);
+    try testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "offline voice serializes word and status dialogue, and keeps old links private on continued pages" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, temp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Peer = struct {
+        off: bool = false,
+
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnVoiceRecognitionWord\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\q[secret,confirm]\\q[private,script:hidden]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnVoiceRecognitionStatus\r\nReference0: 0\r\n") != null) {
+                self.off = true;
+                return "SHIORI/3.0 200 OK\r\nValue: stopped\r\n\r\n";
+            }
+            if (std.mem.find(u8, frame, "ID: OnChoiceHover\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\Cmore\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var peer = Peer{};
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    s.stage.info.others = &.{"peer"};
+    try s.notice(a, .{ .kind = .voice_begin });
+    try s.notice(a, .{ .kind = .voice_result, .target = "secret" });
+    try testing.expect(peer.off);
+    const player = &s.stage.player;
+    try s.advance(player.due);
+    try testing.expectEqualStrings("secretprivate", (try player.actors(a))[0].text);
+    try s.resumeVoice(a, player.due + 3000);
+    try testing.expect(player.choices());
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .balloon, .label = 0, .link_revision = player.linkRevision(0), .choice_revision = player.link(0, 0).?.revision }, .generation = s.stage.generation });
+    s.hover.?.at = 0;
+    try s.fireHover(a, player.due);
+    try s.advance(player.due);
+    try testing.expectEqualStrings("secretprivatemore", (try player.actors(a))[0].text);
+    try testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 1, .link_revision = player.linkRevision(0), .choice_revision = player.link(0, 1).?.revision }, .generation = s.stage.generation });
+    try s.advance(player.due);
+    try testing.expectEqualStrings("hidden", (try player.actors(a))[0].text);
+    try s.resumeVoice(a, player.due + 3000);
+    try s.advance(player.due);
+    try testing.expectEqualStrings("stopped", (try player.actors(a))[0].text);
+    try s.notice(a, .{ .kind = .voice_begin });
+    try s.notice(a, .{ .kind = .voice_result, .target = "secret" });
+    try s.advance(player.due);
+    // Character links retained by \\C can have a different origin from the
+    // current dialogue. A script: link must carry its own permission bits.
+    try s.play(a, .{ .id = "public" }, "\\C\\q[next,public]", .replace, 0);
+    try s.advance(player.due);
+    _ = try fixture.bridge.poll(a);
+    try testing.expect(!player.link(0, 2).?.confidential);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 1, .link_revision = player.linkRevision(0), .choice_revision = player.link(0, 1).?.revision }, .generation = s.stage.generation });
+    try s.advance(player.due);
+    try testing.expectEqualStrings("hidden", (try player.actors(a))[0].text);
+    try testing.expect(s.stage.player.confidential and player.external);
+    try testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.resumeVoice(a, player.due + 3000);
+    try testing.expect(!player.busy);
+}
+
+test "offline voice queues nested OFF speech in order and unrelated private media cancels the generation" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, temp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Peer = struct {
+        raised: bool = false,
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnVoiceRecognitionWord\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\q[choose,OnAnswer]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnAnswer\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: chosen\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnVoiceRecognitionStatus\r\nReference0: 0\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValueNotify: \\![raise,OnStopped,extra]\r\nValue: final\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnStopped\r\nReference0: extra\r\n") != null) {
+                self.raised = true;
+                return "SHIORI/3.0 200 OK\r\nValue: nested\r\n\r\n";
+            }
+            if (std.mem.find(u8, frame, "ID: OnMusicPlayEx\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: media\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var peer = Peer{};
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    const player = &s.stage.player;
+    for ([_]bool{ false, true }) |replace| {
+        var request = Arena.init(testing.allocator);
+        {
+            defer request.deinit();
+            try s.notice(request.allocator(), .{ .kind = .voice_begin });
+            try s.notice(request.allocator(), .{ .kind = .voice_result, .target = "word" });
+        }
+        try testing.expect(peer.raised);
+        try s.advance(player.due);
+        try testing.expectEqualStrings("choose", (try player.actors(a))[0].text);
+        try s.resumeVoice(a, player.due + 2000);
+        try testing.expect(player.choices());
+        if (replace) {
+            const song = try @import("media.zig").event(a, .{ .title = "title", .source = "test" });
+            try s.notice(a, .{ .kind = .media, .event = song });
+            try s.advance(player.due);
+            try testing.expect(s.stage.player.confidential);
+            try s.resumeVoice(a, player.due + 2000);
+            try s.advance(player.due);
+            try testing.expectEqualStrings("media", (try player.actors(a))[0].text);
+        } else {
+            try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0, .link_revision = player.linkRevision(0), .choice_revision = player.link(0, 0).?.revision }, .generation = s.stage.generation });
+            try s.advance(player.due);
+            try testing.expectEqualStrings("chosen", (try player.actors(a))[0].text);
+            for ([_]Bytes{ "nested", "final" }) |expected| {
+                try s.resumeVoice(a, player.due + 2000);
+                try s.advance(player.due);
+                try testing.expectEqualStrings(expected, (try player.actors(a))[0].text);
+            }
+        }
+    }
+}
+
+test "offline voice rejects headless activation and reports recognition loss without an empty legacy word" {
+    const testing = std.testing;
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, temp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Capture = struct {
+        frames: std.ArrayList(Bytes) = .empty,
+        fn call(ctx: *anyopaque, aa: Allocator, frame: Bytes) !Bytes {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            try c.frames.append(aa, frame);
+            return "SHIORI/2.3 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    s.client = .{ .context = &capture, .charset = "UTF-8", .call = Capture.call, .legacy = "2.3" };
+    fixture.bridge.config.headless = true;
+    try s.userControl(a, .{ .kind = .voice_synthesis });
+    try s.notice(a, .{ .kind = .voice_begin });
+    try testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try testing.expectEqual(0, capture.frames.items.len);
+    fixture.bridge.config.headless = false;
+    try s.notice(a, .{ .kind = .voice_begin });
+    try s.notice(a, .{ .kind = .voice_result });
+    try testing.expectEqual(2, capture.frames.items.len);
+    for (capture.frames.items, [_]Bytes{ "Reference0: 1", "Reference0: 0" }) |frame, field| {
+        try testing.expect(std.mem.startsWith(u8, frame, "GET Sentence SHIORI/2.3"));
+        try testing.expect(std.mem.find(u8, frame, "Event: OnVoiceRecognitionStatus\r\n") != null);
+        try testing.expect(std.mem.find(u8, frame, field) != null);
+    }
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10089,7 +10349,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, voice_generation: ?u64 = null };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -10170,6 +10430,11 @@ const Session = struct {
     awaiting_peer: bool = false,
     switching: bool = false,
     switch_script: ?Bytes = null,
+    synthesis: ?voice.Synthesis = null,
+    recognition_scope: ?u32 = null,
+    voice_reply: ?voice.Replies = null,
+    // Set only while dispatching a callback caused by a recognition talk.
+    voice_origin: ?u64 = null,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     vanish: @import("vanish.zig").Dialogue = .{},
@@ -10197,6 +10462,8 @@ const Session = struct {
         self.archives.deinit();
         self.web.deinit();
         self.vanish.reset(self.gpa);
+        if (self.synthesis) |provider| provider.deinit();
+        self.cancelVoiceReply();
         self.cancelHeadlines();
         self.cancelBiff();
         drops.cancel(&self.pending_drop);
@@ -10309,6 +10576,7 @@ const Session = struct {
             if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
         }
         if (startup_name) try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
+        try self.notifyVoice(a);
         const name = try self.send(a, .{ .id = "username" });
         const replacement = try self.gpa.dupe(u8, name.value orelse "");
         self.gpa.free(self.username);
@@ -10454,6 +10722,70 @@ const Session = struct {
             .shell = self.stage.info.shell.name,
             .script = if (self.switching) self.switch_script orelse current else if (current.len != 0) current else self.saved_public,
         });
+    }
+
+    fn notifyVoice(self: *Session, a: Allocator) !void {
+        _ = try self.send(a, voice.status(.synthesis, self.synthesis != null, true));
+        _ = try self.send(a, voice.status(.recognition, self.recognition_scope != null, true));
+    }
+
+    fn stopSynthesis(self: *Session, a: Allocator) !void {
+        const provider = self.synthesis orelse return;
+        provider.deinit();
+        self.synthesis = null;
+        self.stage.player.reading.enabled = false;
+        self.stage.player.reading.discard();
+        _ = try self.send(a, voice.status(.synthesis, false, false));
+    }
+
+    fn voiceResult(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        if (self.recognition_scope != msg.scope) return;
+        self.recognition_scope = null;
+        const name = switch (msg.scope) {
+            0 => self.stage.info.sakura,
+            1 => self.stage.info.kero,
+            else => "",
+        };
+        const generation = self.stage.generation;
+        const event = try voice.word(a, msg.scope, msg.target, name, self.client.charset);
+        if (event) |ev| {
+            self.voice_origin = generation;
+            defer self.voice_origin = null;
+            _ = self.send(a, ev) catch |err| {
+                _ = self.send(a, voice.status(.recognition, false, false)) catch |failure| std.log.warn("voice status: {t}", .{failure});
+                return err;
+            };
+        }
+        // Keep the GET and ValueNotify calls synchronous, but collect *all*
+        // resulting speech, including nested raises, behind the word reply.
+        if (generation != self.stage.generation) {
+            self.stage.player.voice_generation = self.stage.generation;
+            self.voice_reply = .{ .generation = self.stage.generation, .memory = .init(self.gpa) };
+        }
+        errdefer self.cancelVoiceReply();
+        _ = try self.send(a, voice.status(.recognition, false, false));
+        if (self.voice_reply) |*pending| {
+            pending.collecting = false;
+            if (pending.talks.items.len == 0) self.cancelVoiceReply();
+        }
+    }
+
+    fn cancelVoiceReply(self: *Session) void {
+        if (self.voice_reply) |*reply| reply.memory.deinit();
+        self.voice_reply = null;
+    }
+
+    fn resumeVoice(self: *Session, a: Allocator, now: u64) !void {
+        const pending = if (self.voice_reply) |*p| p else return;
+        const player = &self.stage.player;
+        if (player.voice_generation != pending.generation) return self.cancelVoiceReply();
+        if (now < (pending.due orelse return) or player.busy or player.choices() or self.stage.prompt.active()) return;
+        const talk = pending.talks.items[pending.next];
+        pending.next += 1;
+        pending.due = null;
+        errdefer self.cancelVoiceReply();
+        try self.replaceTalk(a, .{ .event = talk.event, .script = talk.script, .external = talk.external, .depth = talk.depth, .voice_generation = pending.generation });
+        if (pending.next == pending.talks.items.len) self.cancelVoiceReply();
     }
 
     fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
@@ -10625,7 +10957,9 @@ const Session = struct {
 
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
-            const response = try self.owner.client.request(a, event);
+            var request = event;
+            request.confidential = self.confidential;
+            const response = try self.owner.client.request(a, request);
             self.external = self.external or response.external;
             for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, self.confidential);
             return response;
@@ -10651,19 +10985,28 @@ const Session = struct {
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
         const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
+            // Translating a local property can make an otherwise public
+            // reply private, including one queued behind a voice menu.
             var event = ev;
             event.confidential = private;
-            return self.replaceTalk(a, .{ .event = event, .script = script, .external = state.external, .depth = depth, .web_reply = mode == .web_reply });
+            if (self.voice_reply) |*pending| {
+                if (pending.collecting) return pending.enqueue(event, script, state.external, depth);
+                if (self.voice_origin != pending.generation) self.cancelVoiceReply();
+            }
+            return self.replaceTalk(a, .{ .event = event, .script = script, .external = state.external, .depth = depth, .voice_generation = self.voice_origin, .web_reply = mode == .web_reply });
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
             self.web_caller = .{ .depth = self.depth, .confidential = self.stage.player.confidential };
             self.stage.player.confidential = true;
-        } else {
-            try self.stage.player.embed(script, state.external, mode == .restart);
-            if (self.stage.player.busy and script.len != 0)
-                self.stage.player.confidential = self.stage.player.confidential or private;
+            self.depth = depth;
+            return;
         }
+        if (mode == .restart) if (self.synthesis) |provider| provider.cancel();
+        const player = &self.stage.player;
+        if (!player.busy or script.len == 0) return;
+        try player.embed(script, state.external, mode == .restart);
+        player.confidential = player.confidential or private;
         self.depth = depth;
     }
 
@@ -10672,6 +11015,7 @@ const Session = struct {
         script: Bytes,
         external: bool,
         depth: u8 = 0,
+        voice_generation: ?u64 = null,
         web_reply: bool = false,
     };
 
@@ -10693,6 +11037,7 @@ const Session = struct {
         try self.stage.start(talk.script, talk.external, relay.time(self.io));
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
+        self.stage.player.voice_generation = talk.voice_generation;
         self.web_root = if (talk.web_reply) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
@@ -10724,6 +11069,7 @@ const Session = struct {
             drops.cancel(&self.pending_drop);
             self.playing_install = false;
             self.install_feedback_at = null;
+            if (self.synthesis) |provider| provider.cancel();
             self.calendar_speaking = false;
             self.calendar_resume = null;
             self.cancelBiff();
@@ -10785,6 +11131,9 @@ const Session = struct {
         d.confidential = confidential or self.confidential_context;
         d.external = d.external or d.confidential;
         if ((d.external and d.plugin) or (d.confidential and d.target != null)) return;
+        // A recognition reply may echo the transcript. Never queue it in a
+        // timer, including timers raised through a retained private link.
+        if (d.confidential and self.voice_origin != null and d.delay != null) return;
         if (d.delay != null) return self.timers.set(self.gpa, relay.time(self.io), d);
         try self.directive(a, d, depth);
     }
@@ -11180,6 +11529,14 @@ const Session = struct {
             return self.persist(a, .reset_shell_positions);
         }
         if (cmd.kind == .switch_ghost or cmd.kind == .call_ghost) return self.requestGhost(a, cmd, true);
+        if (cmd.kind == .voice_synthesis or cmd.kind == .voice_recognition) {
+            if (self.bridge.config.headless or self.close_by != null) return;
+            if (cmd.kind == .voice_synthesis and self.synthesis != null) return self.stopSynthesis(a);
+            return self.bridge.signal(a, .{
+                .kind = if (cmd.kind == .voice_synthesis) .open_voice_synthesis else .open_voice_recognition,
+                .scope = cmd.scope,
+            });
+        }
         if (!try self.control(a, cmd)) return;
         const stage = &self.stage;
         const change: Change = switch (cmd.kind) {
@@ -11265,7 +11622,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -11500,9 +11857,10 @@ const Session = struct {
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
-        if (!self.stage.ghost_menu) return self.publish(a, point, scope, &.{});
-        const resources = try menu.query(a, .{ .context = self, .call = menuResource }, scope);
-        try self.publish(a, point, scope, resources);
+        const resources = if (self.stage.ghost_menu) try menu.query(a, .{ .context = self, .call = menuResource }, scope) else &.{};
+        if (self.synthesis == null) return self.publish(a, point, scope, resources);
+        const enabled = [_]t.Resource{.{ .id = "yassp.synthesis", .value = "1" }};
+        try self.publish(a, point, scope, try std.mem.concat(a, t.Resource, &.{ resources, &enabled }));
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
@@ -11512,6 +11870,7 @@ const Session = struct {
             self.switching = false;
             self.parking = false;
             self.close_by = null;
+            self.stage.player.reading.enabled = self.synthesis != null;
         }
         self.bridge.sound.stop(self.io, self.gpa);
         try self.dismissBalloon(a);
@@ -11520,6 +11879,7 @@ const Session = struct {
     fn dismissBalloon(self: *Session, a: Allocator) !void {
         try self.finishTalk(a, true);
         try self.savePublic();
+        self.cancelVoiceReply();
         self.stage.clear();
         self.hover = null;
         self.timeout_at = null;
@@ -11561,7 +11921,7 @@ const Session = struct {
         // A public \C continuation can leave a private choice on the page.
         const private = link.biff;
         if (target.script) |script| {
-            try self.play(a, biff.protect(.{ .id = "", .external = link.external, .confidential = confidential }, private), try a.dupe(u8, script), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential }, private), try a.dupe(u8, script.text), .replace, 0);
             return true;
         }
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
@@ -11773,6 +12133,8 @@ const Session = struct {
             else => self.userControl(a, cmd),
         };
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
+        if (input.kind == .key and input.ctrl and input.shift and input.vk == 'M' and self.synthesis != null)
+            return self.stopSynthesis(a);
         if (interaction.shortcut(&input)) |cmd| return self.userControl(a, cmd);
         if (self.vanish.playing() and hit.part == .balloon and input.button == 0) {
             if (g.moved or g.generation != self.stage.generation) return;
@@ -11973,6 +12335,8 @@ const Session = struct {
                         if (hit.label) |index| {
                             if (player.activateLink(hit.scope, index)) |link| {
                                 if (link.anchor and !link.visited) self.stage.dirty = true;
+                                self.voice_origin = link.voice_generation;
+                                defer self.voice_origin = null;
                                 const target = try interaction.select(a, try self.callbackLink(link));
                                 if (!try self.choose(a, target, link, g) and !link.anchor) try self.interrupt(a);
                             }
@@ -12004,12 +12368,16 @@ const Session = struct {
             var leave = try interaction.hover(a, null, h.anchor, false);
             leave.external = h.external;
             leave.confidential = h.confidential;
+            self.voice_origin = h.voice_generation;
+            defer self.voice_origin = null;
             _ = try self.send(a, biff.protect(leave, h.biff));
         };
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .voice_generation = link.voice_generation };
+                    self.voice_origin = link.voice_generation;
+                    defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = link.confidential;
                     _ = try self.send(a, try detached(a, biff.protect(enter, link.biff)));
@@ -12103,6 +12471,7 @@ const Session = struct {
         // parsed as commands, even when the receiving Ghost has no handler.
         const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
+        self.cancelVoiceReply();
         try self.replaceTalk(a, .{ .script = script, .external = true });
     }
 
@@ -12165,6 +12534,21 @@ const Session = struct {
                 if (self.close_by != null) return;
                 _ = try self.send(a, try calendar.forRecipient(a, msg.event orelse return, self.client.charset));
             },
+            .voice_enable => {
+                if (self.bridge.config.headless or self.close_by != null or self.synthesis != null) return;
+                const code = lang.currentCode();
+                self.synthesis = voice.Synthesis.open(a, self.exe, code.slice()) catch
+                    return self.bridge.signal(a, .{ .kind = .voice_unavailable });
+                self.stage.player.reading.enabled = true;
+                _ = try self.send(a, voice.status(.synthesis, true, false));
+            },
+            .voice_begin => {
+                if (self.bridge.config.headless or self.close_by != null or self.recognition_scope != null) return;
+                self.cancelVoiceReply();
+                self.recognition_scope = msg.scope;
+                _ = try self.send(a, voice.status(.recognition, true, false));
+            },
+            .voice_result => if (self.close_by == null) try self.voiceResult(a, msg),
             .media => {
                 if (self.close_by != null) return;
                 const event = try @import("media.zig").forRecipient(a, msg.event orelse return, self.client.charset);
@@ -12265,6 +12649,7 @@ const Session = struct {
             .cache_restore => {
                 if (!self.cached) return error.GhostNotCached;
                 self.cached = false;
+                self.stage.player.reading.enabled = self.synthesis != null;
                 self.close_by = null;
                 self.stage.dirty = true;
                 self.clock_second = Io.Clock.real.now(self.io).toSeconds();
@@ -12307,6 +12692,9 @@ const Session = struct {
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
         self.stage.moves.discard(self.gpa);
+        self.recognition_scope = null;
+        self.cancelVoiceReply();
+        self.stage.player.reading.enabled = false;
         self.stage.dirty = true;
         self.stage.waiting = null;
         try self.finishTalk(a, true);
@@ -12711,6 +13099,8 @@ const Session = struct {
         self.hover.?.at = null;
         if (self.stage.player.critical) return;
         const link = self.currentLink(hover.scope, hover.label, hover.revision, hover.choice_revision) orelse return;
+        self.voice_origin = link.voice_generation;
+        defer self.voice_origin = null;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
         event.confidential = link.confidential;
         _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
@@ -12752,9 +13142,16 @@ const Session = struct {
             if (delivery.sync) self.stage.player.due = @max(now, self.stage.player.due);
             _ = try self.fire(a, delivery.event, .web_reply, delivery.depth);
         }
+        if (self.synthesis) |*provider| {
+            if (!provider.healthy()) {
+                try self.stopSynthesis(a);
+                try self.bridge.signal(a, .{ .kind = .voice_unavailable });
+            }
+        }
         try self.resumeHeadlines(a, now);
         try drops.resumeDue(a, self.bridge, self.dispatcher(), &self.pending_drop, now);
         try self.resumeInstallation(a, now);
+        try self.resumeVoice(a, now);
         try self.resumeBiff(a, now);
         try self.resumeCalendar(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
@@ -12841,7 +13238,7 @@ const Session = struct {
             defer self.confidential_context = prior_private;
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
-            switch (effect orelse break) {
+            if (effect) |e| switch (e) {
                 .finished => {
                     try self.finishTalk(a, false);
                     try self.finishShell(a);
@@ -12869,6 +13266,7 @@ const Session = struct {
                     }
                     if (self.pending_drop) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);
                     if (self.playing_install or self.install_feedback.len != 0) self.install_feedback_at = now +| @min(duration orelse 1000, 1000);
+                    if (self.voice_reply) |*reply| reply.due = now +| @min(duration orelse 1000, 1000);
                     if (self.close_by != null) self.done = true;
                 },
                 .close => {
@@ -12878,10 +13276,13 @@ const Session = struct {
                 .sound => |token| {
                     if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
                 },
-                .directive => |d| if (!stage.player.biff) try self.issue(a, d, stage.player.confidential, self.depth),
+                .directive => |d| if (!stage.player.biff) {
+                    self.voice_origin = stage.player.voice_generation;
+                    defer self.voice_origin = null;
+                    try self.issue(a, d, stage.player.confidential, self.depth);
+                },
                 .sync_wait => |request| {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
-                    if (stage.player.sync_wait.active()) break;
                 },
                 .script_archive => |request| {
                     if (stage.player.external or self.close_by != null) continue;
@@ -12896,6 +13297,8 @@ const Session = struct {
                     };
                 },
                 .control => |c| {
+                    self.voice_origin = stage.player.voice_generation;
+                    defer self.voice_origin = null;
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
                     if (c.kind == .vanish_ghost and (stage.player.external or stage.player.confidential)) continue;
@@ -12903,7 +13306,19 @@ const Session = struct {
                         try self.scriptScale(a, c.args[2..], now);
                     } else if (c.kind != .explorer or !stage.player.external) _ = try self.control(a, c);
                 },
+            };
+            if (self.synthesis) |*provider| {
+                const p = &stage.player;
+                if (!p.busy or p.waiting or p.sync_wait.active() or self.archives.blocked(stage.generation) or stage.waiting != null or p.due > now +| 150 or p.reading.ready()) {
+                    p.reading.flush(self.gpa, provider) catch {
+                        // Only dispatch after consuming the effect: arguments
+                        // may borrow from the program a status GET replaces.
+                        try self.stopSynthesis(a);
+                        try self.bridge.signal(a, .{ .kind = .voice_unavailable });
+                    };
+                }
             }
+            if (effect == null or stage.player.sync_wait.active()) break;
         }
     }
 
@@ -12921,6 +13336,11 @@ const Session = struct {
             self.install_feedback_at orelse now
         else
             null;
+        if (self.voice_reply) |reply| {
+            if (reply.due) |due| {
+                if (!player.busy and !player.choices() and !self.stage.prompt.active()) next = @min(next, due);
+            }
+        }
         const biff_at: ?u64 = if (self.pending_biff) |pending| pending.due else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by, self.vanish.turn_due }) |at| if (at) |due| {
             next = @min(next, due);
@@ -12937,9 +13357,11 @@ const Session = struct {
             std.log.warn("playback: {t}", .{err});
             self.boot_pending = false;
             self.abortVanish(a);
+            if (self.synthesis) |provider| provider.cancel();
             self.cancelHeadlines();
             self.cancelBiff();
             drops.cancel(&self.pending_drop);
+            self.cancelVoiceReply();
             self.stage.player.stop();
             self.stage.dirty = true;
             self.stage.waiting = null;

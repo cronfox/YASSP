@@ -10,7 +10,7 @@ const Bytes = t.Bytes;
 pub const Selection = struct {
     primary: ?t.Event = null,
     fallback: ?t.Event = null,
-    script: ?Bytes = null,
+    script: ?struct { text: Bytes, external: bool, confidential: bool } = null,
 };
 
 fn linkRefs(a: Allocator, link: t.Link, direct: bool) ![]const ?Bytes {
@@ -37,7 +37,7 @@ pub fn select(a: Allocator, link: t.Link) !Selection {
     if (!link.anchor and std.mem.startsWith(u8, link.id, prefix)) {
         const suffix = link.id[prefix.len..];
         if (suffix.len == 0 or std.mem.findScalar(u8, suffix, 0) != null) return .{};
-        return .{ .script = suffix };
+        return .{ .script = .{ .text = suffix, .external = link.external, .confidential = link.confidential } };
     }
 
     const refs = try linkRefs(a, link, false);
@@ -260,6 +260,21 @@ fn expectEvent(actual_event: ?t.Event, id: Bytes, refs: []const Bytes) !void {
     }
 }
 
+test "offline voice links preserve confidentiality through direct events, fallbacks and hover" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |anchor| {
+        var link: t.Link = .{ .label = "private", .id = "yes", .confidential = true, .external = true, .anchor = anchor };
+        const indirect = try select(a, link);
+        try std.testing.expect(indirect.primary.?.confidential and indirect.fallback.?.confidential);
+        try std.testing.expect((try hover(a, link, anchor, true)).confidential);
+        try std.testing.expect((try hover(a, link, anchor, false)).confidential);
+        link.id = "OnYes";
+        try std.testing.expect((try select(a, link)).primary.?.confidential);
+    }
+}
+
 test "direct targets preserve empty arguments and bypass both selection events" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -298,7 +313,7 @@ test "script choice yields only the nested suffix and never dispatches it as a t
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const picked = try select(arena.allocator(), .{ .label = "more", .id = "script:\\q[next,script:last]" });
-    try std.testing.expectEqualStrings("\\q[next,script:last]", picked.script orelse return error.MissingScript);
+    try std.testing.expectEqualStrings("\\q[next,script:last]", (picked.script orelse return error.MissingScript).text);
     try std.testing.expect(picked.primary == null and picked.fallback == null);
     const empty = try select(arena.allocator(), .{ .label = "none", .id = "script:" });
     try std.testing.expect(empty.primary == null and empty.fallback == null and empty.script == null);

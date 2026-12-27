@@ -310,6 +310,18 @@ test "resident reload reopens the requested Ghost when the cached backend discon
     try std.testing.expectEqualStrings(root, app.instances[0].g.root);
 }
 
+test "offline voice supervisor drops a pending authorization when its resident disappears" {
+    var app: App = undefined;
+    app.opts = .{};
+    app.count = 0;
+    app.voice = .{};
+    app.voice.request(@splat('0'), .{ .kind = .open_voice_recognition, .scope = 1 });
+    try std.testing.expect(app.voice.pending != null);
+    var net: Network = undefined;
+    try app.pumpVoice(&net, std.testing.allocator);
+    try std.testing.expect(app.voice.pending == null and app.voice.job == null);
+}
+
 const Options = struct {
     roots: []const Bytes = &.{},
     profile: ?Bytes = null,
@@ -673,6 +685,7 @@ const App = struct {
     relations: screen.Relations = .{},
     activity: history.Store = .{},
     activity_writable: bool = true,
+    voice: @import("voice/desktop.zig") = .{},
     instances: [max_ghosts]*Instance = undefined,
     cached: ?*Instance = null,
     count: usize = 0,
@@ -1484,7 +1497,7 @@ const App = struct {
         net: *Network,
         failure: ?anyerror = null,
         owner: ?model.Id = null,
-        terms_owner: ?model.Id = null,
+        prompt_owner: ?model.Id = null,
         help_owner: ?model.Id = null,
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
@@ -1502,7 +1515,7 @@ const App = struct {
             if (self.app.pickers.active) |item| {
                 if (item.cancelled or self.app.residentIndex(item.owner) == null) return 1;
             }
-            if (self.terms_owner != null and self.app.residentIndex(self.terms_owner) == null) return 1;
+            if (self.prompt_owner != null and self.app.residentIndex(self.prompt_owner) == null) return 1;
             if (self.help_owner) |id| if (self.app.helpRecipient(id) == null) return 1;
             self.app.playback(a) catch |err| {
                 self.failure = err;
@@ -1781,6 +1794,9 @@ const App = struct {
             .open_inspector => self.openInspector(a, inst, msg.target, msg.scope) catch |err| self.explorerError(a, err),
             .inspector_changed => if (inst.inspector) |*window| {
                 _ = window.refresh(a, inst, -1) catch |err| std.log.warn("SHIORI: {t}", .{err});
+            },
+            .open_voice_synthesis, .open_voice_recognition, .voice_unavailable => {
+                if (!inst.closing and !self.opts.headless and !self.quitting) self.voice.request(inst.id, msg);
             },
             .open_ghost_options => if (!inst.closing) {
                 self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);
@@ -2626,7 +2642,7 @@ const App = struct {
         for (self.instances[0..self.count]) |inst| {
             if (!inst.terms_pending or inst.closing or inst.disconnected) continue;
             inst.terms_pending = false;
-            var modal = Modal{ .app = self, .net = net, .terms_owner = inst.id };
+            var modal = Modal{ .app = self, .net = net, .prompt_owner = inst.id };
             self.beginPrompt();
             defer self.endPrompt();
             const response = documents.prompt(self.io, a, .{ .name = inst.g.name, .path = inst.g.root }, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
@@ -2635,11 +2651,45 @@ const App = struct {
             };
             if (modal.failure) |err| return err;
             if (self.quitting) return;
-            const i = self.residentIndex(modal.terms_owner) orelse return;
+            const i = self.residentIndex(modal.prompt_owner) orelse return;
             self.instances[i].terms_pending = false;
             if (response) |event| self.instances[i].send(a, .{ .kind = .event, .event = event }) catch |err| std.log.warn("Ghost terms event: {t}", .{err});
             return;
         }
+    }
+
+    fn pumpVoice(self: *App, net: *Network, a: Allocator) !void {
+        if (ui == void or self.opts.headless) return;
+        if (self.voice.job) |job| {
+            const index = self.residentIndex(job.owner);
+            if (try self.voice.poll(a, index != null)) |notice|
+                self.instances[index.?].send(a, notice) catch |err| std.log.warn("voice callback: {t}", .{err});
+        }
+        if (self.voice.warning) |key| {
+            self.voice.warning = null;
+            alert(lang.text(key));
+        }
+        const prompt = self.voice.begin() orelse return;
+        defer self.voice.end();
+        const source = self.instances[self.residentIndex(prompt.owner) orelse return];
+        var modal = Modal{ .app = self, .net = net, .prompt_owner = prompt.owner };
+        self.beginPrompt();
+        defer self.endPrompt();
+        const path = prompt.consent(a, source.g.name, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+            if (modal.failure) |failure| return failure;
+            std.log.warn("voice consent: {t}", .{err});
+            return;
+        };
+        if (modal.failure) |failure| return failure;
+        // The dialog ran the service loop: the old instance may be gone.
+        if (path == null or self.quitting or !self.voice.reserved(prompt)) return;
+        const inst = self.instances[self.residentIndex(prompt.owner) orelse return];
+        if (prompt.recognize) {
+            self.voice.job = @import("voice.zig").Recognition.start(self.io, self.gpa, self.exe, path.?, inst.id, prompt.scope) catch {
+                self.voice.warning = .voice_recognition_failed;
+                return;
+            };
+        } else inst.send(a, .{ .kind = .voice_enable }) catch |err| std.log.warn("voice enable: {t}", .{err});
     }
 
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
@@ -2679,6 +2729,7 @@ const App = struct {
         defer self.relations.deinit(self.gpa);
         defer self.ghost_usage.close();
         defer self.balloon_usage.close();
+        defer self.voice.deinit();
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
         defer self.readers.deinit();
@@ -2687,6 +2738,8 @@ const App = struct {
             const a = pool.allocator();
             const active = try self.service(&net, a);
             self.finishDownload(a) catch |err| std.log.warn("download: {t}", .{err});
+            if (self.count == 0) break;
+            if (!self.quitting) try self.pumpVoice(&net, a);
             if (self.count == 0) break;
             if (!self.quitting) try self.pumpWindows(&net, a);
             if (self.count == 0) break;

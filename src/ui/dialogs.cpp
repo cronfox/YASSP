@@ -384,6 +384,46 @@ void readerDestroy(YasspWxReader *view) noexcept {
     delete view;
 }
 
+// A plain edit avoids the native file picker's recent-file history. Never
+// accept a default path, or turn a close/timeout into permission.
+int voice(const char *title, const char *heading, const char *cancel, const char *ok,
+          YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    Choice choice;
+    wxTextCtrl field;
+    if (!choice.create(title, heading, cancel, ok) ||
+        !field.Create(&choice.dialog, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                      wxTE_MULTILINE | wxTE_BESTWRAP | (receive ? 0 : wxTE_READONLY))) return -1;
+#ifdef __WXGTK3__
+    if (!covers(choice.heading, heading) || !covers(choice.cancel, cancel) || !covers(choice.accept, ok)) return -1;
+#else
+    if (!selectFont(choice, field, wxString::FromUTF8(heading))) return -1;
+#endif
+    if (receive) {
+        field.SetMaxLength(4096);
+        choice.accept.Disable();
+        field.Bind(wxEVT_TEXT, [&choice, &field](wxCommandEvent&) {
+            choice.accept.Enable(!field.IsEmpty());
+        });
+    } else {
+        // The entire warning stays readable even on a short display.
+        field.ChangeValue(choice.heading.GetLabelText());
+        choice.heading.SetLabelText(wxString::FromUTF8(title));
+    }
+    if (!choice.layout(field)) return -1;
+    choice.cancel.SetDefault();
+    choice.cancel.SetFocus();
+    if (runModal(choice.dialog, pulse) != wxID_YES) return 0;
+    if (!receive) return 1;
+    const auto value = field.GetValue();
+    const auto path = value.utf8_str();
+    return path.length() && receive(context, path.data(), path.length()) ? 1 : -1;
+} catch (...) {
+    return -1;
+}
+
 int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
            const char *const *paths, size_t count, const char *global_label, int *global) noexcept try {
 #ifdef __WXMSW__

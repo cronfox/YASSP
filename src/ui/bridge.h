@@ -128,6 +128,9 @@ typedef struct {
     int (*ghost_terms)(const YasspWxTerms *, const char *text, size_t length, YasspWxPulse pulse);
     void (*bell)(void);
     const YasspInspectorApi *inspector;
+    // A path receiver requests one local WAV; null requests synthesis only.
+    int (*voice)(const char *title, const char *heading, const char *cancel, const char *ok,
+                 YasspWxPulse pulse, void *context, YasspWxPath receive);
 } YasspWxApi;
 
 #ifdef _WIN32

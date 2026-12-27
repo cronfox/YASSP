@@ -68,6 +68,8 @@ const items = [_]Item{
         .{ .kind = .address_bar, .id = button("addressbarbutton"), .label = .menu_address_bar },
         .{ .kind = .purge_ghost_cache, .id = button("purgeghostcachebutton"), .label = .menu_purge_ghost_cache },
         .{ .kind = .reload_info, .id = button("reloadinfobutton"), .label = .menu_reload_info },
+        .{ .kind = .voice_synthesis, .id = button("texttospeechbutton"), .label = .menu_voice_synthesis },
+        .{ .kind = .voice_recognition, .id = button("dictationbutton"), .label = .menu_voice_recognition },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
         .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
@@ -188,7 +190,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .talk_ghost, .compatible_mode => true,
+            .topmost, .voice_synthesis, .talk_ghost, .compatible_mode => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -337,7 +339,7 @@ fn rootList(buffer: *Rows, o: *const Options) List {
     return .{ .o = o, .len = n, .rows = buffer.commands[0..n] };
 }
 
-fn caption(o: *const Options, item: Item) ?Bytes {
+fn caption(o: *const Options, item: Item, synthesis: bool) ?Bytes {
     const r = o.resources;
     var visible = resource(r, item.id.visible);
     var label = resource(r, item.id.caption);
@@ -351,7 +353,7 @@ fn caption(o: *const Options, item: Item) ?Bytes {
         }
     }
     if (item.label == .menu_vanish and visible.len == 0) visible = resource(r, "vanishbuttonvisible");
-    if (eq(u8, visible, "0")) return null;
+    if (!synthesis and eq(u8, visible, "0")) return null;
     if (label.len == 0 and item.legacy_caption.len != 0) label = resource(r, item.legacy_caption);
     if (item.opt_in and !eq(u8, visible, "1") and label.len == 0) return null;
     return if (label.len != 0) label else lang.text(item.label);
@@ -370,7 +372,8 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode => continue,
             else => {},
         };
-        const label = caption(o, item) orelse continue;
+        const synthesis = item.kind == .voice_synthesis and std.mem.eql(u8, resource(o.resources, "yassp.synthesis"), "1");
+        const label = caption(o, item, synthesis) orelse continue;
         if (item.kind == .vanish_ghost) {
             for (o.ghosts) |pack| {
                 if (@import("library.zig").samePath(pack.path, o.ghost.path)) break;
@@ -392,6 +395,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
             .checked = switch (item.kind) {
                 .topmost => o.topmost,
+                .voice_synthesis => synthesis,
                 .talk_ghost => o.talk.talk_ghost,
                 .compatible_mode => o.talk.compatible_mode,
                 else => false,
@@ -694,6 +698,22 @@ test "package menu honors custom address, purge and reload buttons on the invoki
     }
 }
 
+test "offline voice menu overrides retain invoking scope and checked synthesis can always be stopped" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 4;
+    o.resources = &.{
+        .{ .id = "char4.popupmenu.type", .value = "0" },
+        .{ .id = "dictationbutton.caption", .value = "Recognize once" },
+        .{ .id = "texttospeechbutton.caption", .value = "Read aloud" },
+        .{ .id = "texttospeechbutton.visible", .value = "0" },
+        .{ .id = "yassp.synthesis", .value = "1" },
+    };
+    const functions = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    try std.testing.expectEqualDeep(t.Control{ .kind = .voice_recognition, .scope = 4 }, byLabel(functions, "Recognize once").?.action);
+    try std.testing.expect(byLabel(functions, "Read aloud").?.checked);
+}
+
 test "hidden parents suppress their commands and hidden children never leave empty cascades" {
     var rows: Rows = undefined;
     var o = test_options;
@@ -710,6 +730,8 @@ test "hidden parents suppress their commands and hidden children never leave emp
     o.resources = &.{
         .{ .id = "configurationbutton.visible", .value = "0" },
         .{ .id = "communicatebutton.visible", .value = "0" },
+        .{ .id = "dictationbutton.visible", .value = "0" },
+        .{ .id = "texttospeechbutton.visible", .value = "0" },
         .{ .id = "ghostexplorerbutton.visible", .value = "0" },
         .{ .id = "calendarbutton.visible", .value = "0" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
