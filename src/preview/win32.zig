@@ -705,7 +705,9 @@ const Part = struct {
         }
         if (self.signals.capture_changed) {
             self.signals.capture_changed = false;
-            if (GetCapture() != self.hwnd) try self.cancelMouse();
+            // ReleaseCapture sends this notification for our own completed
+            // gestures too. Only cancel a grab that was actually interrupted.
+            if (self.mouse.buttons.down != 0 and GetCapture() != self.hwnd) try self.cancelMouse();
             if (self.app.done) return;
         }
         while (self.signals.takeSize()) |input| {
@@ -724,6 +726,7 @@ const Part = struct {
         }
         if (self.signals.display_changed) {
             self.signals.display_changed = false;
+            self.uploaded = 0;
             try self.presentFrame();
         }
     }
@@ -1273,7 +1276,8 @@ test "captured drag keeps the threshold crossing and the newest point, including
     try std.testing.expectEqual(.drag_end, mouse.buttons.release(0, .{}).?.kind);
 
     // No intervening move: the up itself can start and finish a new drag.
-    mouse.press(0, false, .{ .x = -53, .y = 91 }, .{ .x = 1, .y = 3 }, true);
+    try std.testing.expect(!mouse.buttons.acceptsDouble(0));
+    mouse.press(0, mouse.buttons.acceptsDouble(0), .{ .x = -53, .y = 91 }, .{ .x = 1, .y = 3 }, true);
     try std.testing.expect(mouse.sample(.{ .x = -72, .y = 104 }));
     try std.testing.expectEqual(t.Point{ .x = -73, .y = 101 }, mouse.request(mouse.takeMotion().?));
     try std.testing.expectEqual(.drag_end, mouse.buttons.release(0, .{}).?.kind);
