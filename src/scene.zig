@@ -369,7 +369,11 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     for (labels, actor.links) |*label, link| {
         label.* = .{ .text = link.label, .kind = if (link.anchor) .anchor else .choice };
     }
+    var files: @import("balloon/font_files.zig") = .{};
+    defer files.deinit();
+    try files.load(io, a, scene.master, path, actor.spans);
     var options: balloon.Options = .{
+        .font_files = if (files.len != 0) &files else null,
         .scope = actor.scope,
         .text = actor.text,
         .spans = actor.spans,
@@ -856,6 +860,72 @@ test "appearance mirrors rendered pixels and hit coordinates on independent rela
     try testing.expectEqual(red, flipped.frames[0].bitmap.?.at(3, 5).*);
     try testing.expectEqual(t.Point{ .x = 3, .y = 0 }, flipped.hit(.{}, .{ .x = 3, .y = 5 }).point);
     try testing.expectEqual(t.Point{ .x = -1, .y = 2 }, flipped.local(.{}, .{ .x = -1, .y = -1 }).?);
+}
+
+test "script typography skips unsafe font files and preserves family priority and Balloon fallback" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\nfont.name,serif\nfont.height,23\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 300, 100, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.ttf", .data = "broken" });
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const scene: t.Scene = .{ .actors = &.{}, .shell = "", .balloon = path, .master = path };
+    const plain = try renderSpeech(io, a, &scene, &.{ .text = "iiiWWW" }, null);
+    try p.start(
+        \\\_q\f[name,../bad.otf,broken.ttf,YASSPAbsentFamily]iiiWWW
+    , false, 0);
+    try testing.expect((try p.step(0)).? == .finished);
+    const actor = (try p.actors(a))[0];
+    const fallback = try renderSpeech(io, a, &scene, &actor, null);
+    try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, fallback.canvas.bitmap.pixels);
+    try p.start(
+        \\\_q\f[name,YASSPAbsentFamily,monospace,serif]iiiWWW
+    , false, 0);
+    try testing.expect((try p.step(0)).? == .finished);
+    const ordered = try renderSpeech(io, a, &scene, &(try p.actors(a))[0], null);
+    const mono = try balloon.render(io, a, path, 0, .{ .text = "iiiWWW", .font = "monospace" });
+    try testing.expectEqualSlices(sm.Pixel, mono.canvas.bitmap.pixels, ordered.canvas.bitmap.pixels);
+}
+
+test "script typography moves painted choice and hit target together during a wait without adding glyphs" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_q\q[Click,OnClick]\_w[100]\f[align,right]\_w[100]
+    , false, 0);
+    var views: [2]HitMap = undefined;
+    var frames: [2]t.Frame = undefined;
+    for (0..2) |i| {
+        const before = p.revision;
+        try testing.expect(try p.step(i * 100) == null);
+        try testing.expect(before != p.revision);
+        const actors = try p.actors(a);
+        const scene: t.Scene = .{ .actors = actors, .shell = "", .balloon = "" };
+        const result = renderSpeech(testing.io, a, &scene, &actors[0], null) catch |err| switch (@as(anyerror, err)) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return err,
+        };
+        const bitmap = result.canvas.bitmap;
+        views[i] = .{ .targets = try Target.collect(a, &result), .balloon_width = bitmap.width, .balloon_height = bitmap.height };
+        frames[i] = .{ .id = .{ .part = .balloon }, .bitmap = bitmap };
+        const x = if (i == 0) result.geometry.origin.x else result.geometry.wrap - 1;
+        const y = result.geometry.origin.y + 17;
+        try testing.expectEqual(0, views[i].hit(&frames[i], .{ .x = x, .y = y }).label);
+        const pixel = bitmap.at(@intCast(x), @intCast(y));
+        try testing.expectEqual(156, pixel.b);
+    }
+    const old = views[0].targets[0].bounds;
+    try testing.expectEqual(null, views[1].hit(&frames[1], .{ .x = old.left, .y = old.top }).label);
+    try testing.expectEqualStrings("Click", p.link(0, 0).?.label);
 }
 
 test "scene routes local hits to the requested scaled window and only visible inline text" {

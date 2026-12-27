@@ -75,27 +75,41 @@ fn speed(value: Bytes, normal: u64, current: u64) u64 {
     return if (scale >= 0 and scale <= 100) @intFromFloat(@round(scale * @as(f32, @floatFromInt(normal)))) else current;
 }
 
-fn color(args: []const Bytes) ?u32 {
-    if (args.len >= 3) {
-        var rgb: u32 = 0;
-        for (args[0..3]) |v| rgb = (rgb << 8) | (std.fmt.parseInt(u8, v, 10) catch return null);
-        return rgb;
+fn fontHeight(style: *t.Style, value: Bytes) void {
+    if (value.len == 0) return;
+    if (is(value, "default") or is(value, "disable")) {
+        style.height = null;
+        style.scale = 10000;
+        style.delta = 0;
+        style.disabled.height = is(value, "disable");
+        return;
     }
-    const value = arg(args, 0);
-    if (std.mem.startsWith(u8, value, "#")) {
-        if (value.len == 7) return std.fmt.parseInt(u24, value[1..], 16) catch null;
-        if (value.len != 4) return null;
-        var rgb: u32 = 0;
-        for (value[1..]) |c| rgb = (rgb << 8) | @as(u32, std.fmt.charToDigit(c, 16) catch return null) * 17;
-        return rgb;
+    const relative = value[0] == '+' or value[0] == '-';
+    const units = .{ .{ "%", 100.0, true }, .{ "em", 10000.0, true }, .{ "px", 1.0, false }, .{ "pt", 96.0 / 72.0, false }, .{ "", 1.0, false } };
+    inline for (units) |unit| {
+        if (std.mem.cutSuffix(u8, value, unit[0])) |raw| {
+            const n = std.fmt.parseFloat(f64, raw) catch return;
+            if (!std.math.isFinite(n)) return;
+            if (unit[2]) {
+                style.height = null;
+                style.delta = 0;
+                style.scale = @intFromFloat(std.math.clamp(@round(n * unit[1]), 0, 5120000));
+                style.disabled.height = false;
+            } else {
+                const px: i32 = @intFromFloat(std.math.clamp(@round(n * unit[1]), -32768, 32767));
+                if (relative and style.height == null) {
+                    style.delta +|= @intCast(px);
+                } else {
+                    const base: i32 = if (relative) style.height.? else 0;
+                    style.height = @intCast(std.math.clamp(base + px, 1, 512));
+                    style.delta = 0;
+                    style.scale = 10000;
+                    style.disabled.height = false;
+                }
+            }
+            return;
+        }
     }
-    const named = std.StaticStringMap(u32).initComptime(.{
-        .{ "black", 0x000000 },  .{ "white", 0xffffff },   .{ "red", 0xff0000 },  .{ "green", 0x008000 },
-        .{ "blue", 0x0000ff },   .{ "yellow", 0xffff00 },  .{ "gray", 0x808080 }, .{ "silver", 0xc0c0c0 },
-        .{ "purple", 0x800080 }, .{ "fuchsia", 0xff00ff }, .{ "lime", 0x00ff00 }, .{ "aqua", 0x00ffff },
-        .{ "maroon", 0x800000 }, .{ "olive", 0x808000 },   .{ "navy", 0x000080 }, .{ "teal", 0x008080 },
-    });
-    return named.get(value);
 }
 
 // Each program owns its token arena. Balloon state never borrows from these
@@ -134,9 +148,14 @@ fn layoutTag(layout: ?t.Inline) ?std.meta.Tag(t.Inline) {
     return std.meta.activeTag(layout orelse return null);
 }
 
+fn movesCursor(layout: ?t.Inline) bool {
+    const item = layout orelse return false;
+    return item == .position and (item.position.x != null or item.position.y != null);
+}
+
 fn character(layout: ?t.Inline) bool {
     return switch (layout orelse return true) {
-        .position => false,
+        .position, .alignment => false,
         .picture => |picture| picture.at == null,
         .newline => true,
     };
@@ -150,7 +169,19 @@ const Units = struct {
     lines: bool,
     pos: usize = 0,
 
-    const Range = struct { start: usize, end: usize };
+    const Range = struct {
+        start: usize,
+        end: usize,
+
+        // A mark at a line boundary follows a newline, but precedes the
+        // cursor move at the same byte offset. In the latter case it still
+        // belongs to the row ending there, as does a final mark at EOF.
+        fn ownsMark(self: Range, text: Bytes, at: usize) bool {
+            if (at == self.start) return at == 0 or text[at - 1] == '\n';
+            if (at == self.end) return text[at - 1] != '\n';
+            return self.start < at and at < self.end;
+        }
+    };
 
     fn layout(it: *Units) ?t.Inline {
         while (it.spans.len != 0 and it.spans[0].end <= it.pos) it.spans = it.spans[1..];
@@ -219,6 +250,7 @@ const Scope = struct {
     position_bytes: usize = 0,
     metadata: std.heap.ArenaAllocator,
     style: t.Style = .{},
+    alignment: t.TextAlignment = .{},
     active: ?u32 = null,
 
     fn init(gpa: Allocator, id: u32, pose: i32) Scope {
@@ -248,22 +280,68 @@ const Scope = struct {
         s.marker = false;
         s.active = null;
         s.style = .{};
+        s.alignment = .{};
         _ = s.metadata.reset(.free_all);
     }
 
     fn clearText(s: *Scope, gpa: Allocator) !void {
         // \c erases the current balloon; unlike a page break it isn't a font reset.
         var style = s.style;
+        const alignment = s.alignment;
         var fresh = std.heap.ArenaAllocator.init(gpa);
         errdefer fresh.deinit();
         if (style.name) |name| style.name = try fresh.allocator().dupe(u8, name);
         s.clear();
         s.metadata = fresh;
+        fresh = .init(gpa);
         s.style = style;
+        try s.alignText(gpa, alignment);
     }
 
     fn shifted(pos: usize, from: usize, to: usize) usize {
         return pos - (@min(pos, to) -| from);
+    }
+
+    // Deletion can join rows or remove the command that set alignment.
+    // Reconstruct the live state from the same boundaries the renderer sees.
+    fn alignmentAt(text: Bytes, spans: []const t.Span) t.TextAlignment {
+        var moved = false;
+        var i = spans.len;
+        while (i != 0) {
+            i -= 1;
+            const span = &spans[i];
+            const item = span.layout orelse continue;
+            if (item == .alignment) {
+                var result = item.alignment;
+                if (moved or std.mem.findAny(u8, text[span.start..], "\r\n") != null)
+                    result.horizontal = .left;
+                return result;
+            }
+            if (movesCursor(item)) moved = true;
+        }
+        return .{};
+    }
+
+    const RemovedMark = struct { index: usize, alignment: t.TextAlignment };
+
+    fn carryVertical(s: *Scope, mark: RemovedMark, from: usize) void {
+        var index = mark.index;
+        var at = from;
+        const spans = s.spans.items;
+        // Apply inherited valign *after* a surviving move. Before it the
+        // marker would retroactively move the previous, unrelated row.
+        if (index < spans.len and spans[index].start == at and layoutTag(spans[index].layout) == .position) {
+            at = spans[index].end;
+            index += 1;
+        } else if (at == s.text.items.len and at > 0 and s.text.items[at - 1] != '\n') {
+            return;
+        }
+        if (index < spans.len and spans[index].start == at and layoutTag(spans[index].layout) == .alignment) return;
+        var before = alignmentAt(s.text.items[0..at], spans[0..index]);
+        if (before.vertical == mark.alignment.vertical) return;
+        before.vertical = mark.alignment.vertical;
+        // Removing at least one alignment span made room for this boundary.
+        s.spans.insertAssumeCapacity(index, .{ .start = at, .end = at, .layout = .{ .alignment = before } });
     }
 
     fn erase(s: *Scope, gpa: Allocator, args: []const Bytes) !bool {
@@ -281,8 +359,13 @@ const Scope = struct {
         const to = remove.end;
         // A character deletion leaves cursor moves and positioned art intact.
         var n: usize = 0;
+        var removed_mark: ?RemovedMark = null;
         s.position_bytes = 0;
         for (s.spans.items) |old| {
+            if (units.lines and layoutTag(old.layout) == .alignment and remove.ownsMark(text, old.start)) {
+                removed_mark = .{ .index = n, .alignment = old.layout.?.alignment };
+                continue;
+            }
             var span = old;
             if (!units.lines and old.start >= remove.start and old.start < to and !character(old.layout)) {
                 std.mem.copyForwards(u8, text[from..], text[old.start..old.end]);
@@ -292,7 +375,7 @@ const Scope = struct {
             } else {
                 span.start = shifted(old.start, from, to);
                 span.end = shifted(old.end, from, to);
-                if (span.start == span.end) continue;
+                if (span.start == span.end and layoutTag(span.layout) != .alignment) continue;
             }
             if (layoutTag(span.layout) == .position) s.position_bytes += span.end - span.start;
             s.spans.items[n] = span;
@@ -301,6 +384,8 @@ const Scope = struct {
         s.spans.shrinkRetainingCapacity(n);
         std.mem.copyForwards(u8, text[from..], text[to..]);
         s.text.shrinkRetainingCapacity(text.len - (to - from));
+        if (removed_mark) |mark| s.carryVertical(mark, from);
+        s.alignment = alignmentAt(s.text.items, s.spans.items);
         if (s.text.items.len == 0 and s.active == null) {
             try s.clearText(gpa);
         } else {
@@ -309,31 +394,85 @@ const Scope = struct {
         return s.balloon >= 0;
     }
 
-    fn font(s: *Scope, args: []const Bytes) !void {
+    // A zero-byte boundary can move text even with no following glyph (e.g.
+    // before a wait). Never put it in the UTF-8 buffer or a link caption.
+    fn alignText(s: *Scope, gpa: Allocator, next: t.TextAlignment) !void {
+        if (std.meta.eql(next, s.alignment)) return;
+        const at = s.text.items.len;
+        if (s.spans.getLastOrNull()) |last| {
+            if (last.start == at and layoutTag(last.layout) == .alignment) {
+                s.spans.items[s.spans.items.len - 1].layout = .{ .alignment = next };
+                s.alignment = next;
+                return;
+            }
+        }
+        if (s.spans.items.len >= 8192) return error.ScriptLimit;
+        try s.spans.append(gpa, .{ .start = at, .end = at, .layout = .{ .alignment = next } });
+        s.alignment = next;
+    }
+
+    fn font(s: *Scope, gpa: Allocator, args: []const Bytes, external: bool) !void {
         const key = args[0];
         const value = arg(args, 1);
-        if (is(key, "default")) {
-            s.style = .{};
+        const disabled = is(value, "disable");
+        if (is(key, "align") or is(key, "valign")) {
+            var next = s.alignment;
+            if (is(key, "align")) {
+                next.horizontal = std.meta.stringToEnum(@TypeOf(next.horizontal), value) orelse return;
+            } else {
+                next.vertical = std.meta.stringToEnum(@TypeOf(next.vertical.?), value) orelse return;
+            }
+            try s.alignText(gpa, next);
+        } else if (is(key, "default") or is(key, "disable")) {
+            s.style = .{ .no_wrap = s.style.no_wrap };
+            if (is(key, "disable")) {
+                inline for (comptime std.meta.fieldNames(@TypeOf(s.style.disabled))) |name| @field(s.style.disabled, name) = true;
+                s.style.color = .disable;
+            }
+            try s.alignText(gpa, .{});
         } else if (is(key, "name")) {
-            if (is(value, "default") or value.len == 0) {
+            s.style.disabled.name = disabled;
+            s.style.local_fonts = false;
+            if (is(value, "default") or disabled or value.len == 0) {
                 s.style.name = null;
-            } else if (!is(s.style.name orelse "", value)) {
+            } else {
                 if (s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
-                s.style.name = try s.metadata.allocator().dupe(u8, value);
+                const name = if (args.len == 2 and is(s.style.name orelse "", value))
+                    s.style.name.?
+                else
+                    try std.mem.join(s.metadata.allocator(), ",", args[1..]);
+                if (name.len > 4096 or std.mem.findAny(u8, name, "\r\n\x00") != null) return;
+                s.style.name = name;
+                if (!external) {
+                    var choices = std.mem.tokenizeScalar(u8, name, ',');
+                    while (choices.next()) |choice| {
+                        if (@import("balloon/inline/assets.zig").fontFile(std.mem.trim(u8, choice, " \t"))) {
+                            s.style.local_fonts = true;
+                            break;
+                        }
+                    }
+                }
             }
         } else if (is(key, "height")) {
-            if (is(value, "default")) {
-                s.style.height = null;
-            } else {
-                const n = std.fmt.parseInt(i32, value, 10) catch return;
-                const base: i32 = if (value[0] == '+' or value[0] == '-') s.style.height orelse 12 else 0;
-                s.style.height = @intCast(std.math.clamp(base +| n, 1, 512));
-            }
+            fontHeight(&s.style, value);
         } else if (is(key, "color")) {
-            s.style.color = color(args[1..]);
+            const parsed = @import("sakura/font_color.zig").parse(args[1..]) orelse return;
+            s.style.color = if (parsed == .default) null else parsed;
+        } else if (is(key, "sub") or is(key, "sup")) {
+            const baseline: @TypeOf(s.style.baseline) = if (is(key, "sub")) .sub else .sup;
+            if (boolean(value) orelse false) {
+                s.style.baseline = baseline;
+            } else if (s.style.baseline == baseline and (disabled or is(value, "default") or boolean(value) != null)) {
+                s.style.baseline = .normal;
+            }
         } else {
             inline for (.{ "bold", "italic", "underline", "strike" }) |attribute| {
-                if (is(key, attribute)) @field(s.style, attribute) = boolean(value);
+                if (is(key, attribute)) {
+                    const flag = boolean(value);
+                    if (flag == null and !disabled and !is(value, "default")) return;
+                    @field(s.style, attribute) = flag;
+                    @field(s.style.disabled, attribute) = disabled;
+                }
             }
         }
     }
@@ -462,6 +601,8 @@ const Scope = struct {
         if (capacity != s.text.capacity) s.rebind(false);
         if (label) |index| s.extendCaption(index, start, end, tag == .picture);
         if (tag == .position) s.position_bytes += bytes.len;
+        if (movesCursor(layout) or tag == .newline or std.mem.findAny(u8, bytes, "\r\n") != null)
+            s.alignment.horizontal = .left;
         if (merge) {
             s.spans.items[s.spans.items.len - 1].end = end;
         } else if (rich) {
@@ -803,7 +944,11 @@ pub const Player = struct {
         } else if (is(name, "c")) {
             if (try s.erase(p.gpa, args)) p.revision +%= 1;
         } else if (is(name, "f")) {
-            try s.font(args);
+            const previous = s.alignment;
+            try s.font(p.gpa, args, p.external);
+            if (!std.meta.eql(previous, s.alignment) and s.visible()) p.revision +%= 1;
+        } else if (is(name, "_n")) {
+            s.style.no_wrap = !s.style.no_wrap;
         } else if (is(name, "_q")) {
             p.quick = !p.quick;
         } else if (is(name, "_s")) {
@@ -1278,7 +1423,7 @@ test "player keeps styled choices, anchor targets and legacy ordering across pag
     try testing.expectEqual(4, a.spans[2].start);
     try testing.expectEqual(7, a.spans[2].end);
     try testing.expectEqual(true, a.spans[2].style.bold);
-    try testing.expectEqual(0x123456, a.spans[2].style.color);
+    try testing.expectEqual(0x123456, a.spans[2].style.color.?.rgb);
     try testing.expectEqual(28, a.spans[2].style.height);
     p.advance(5000);
     try expectStep(&p, 5000, .finished);

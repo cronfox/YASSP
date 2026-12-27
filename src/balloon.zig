@@ -118,6 +118,8 @@ fn decoration(theme: *const model.Styles, opt: Options, index: u32) model.Decora
 const BodyFonts = struct {
     arena: Allocator,
     base: model.Font,
+    theme: *const model.Styles,
+    files: ?*const @import("balloon/font_files.zig"),
     vertical: bool,
     spans: []const t.Span,
     entries: [8]?Entry = @splat(null),
@@ -131,14 +133,26 @@ const BodyFonts = struct {
 
     fn font(self: *const BodyFonts, index: ?u32) model.Font {
         var result = self.base;
-        const style = self.spans[index orelse return result].style;
-        inline for (.{ "name", "height", "bold", "italic", "underline", "strike" }) |key| {
+        const span = &self.spans[index orelse return result];
+        const style = &span.style;
+        const disabled = &self.theme.disabled;
+        if (style.local_fonts) result.files = self.files;
+        inline for (.{ "name", "bold", "italic", "underline", "strike" }) |key| {
+            if (@field(style.disabled, key)) @field(result, key) = @field(disabled, key);
             if (@field(style, key)) |value| @field(result, key) = value;
         }
-        if (style.color) |rgb| result.color = .{
-            .r = @truncate(rgb >> 16),
-            .g = @truncate(rgb >> 8),
-            .b = @truncate(rgb),
+        const step = style.lineStep(@as(u32, self.base.height) + 2, disabled.height);
+        result.height = @intCast(style.glyphStep(step) - 2);
+        if (style.disabled.effects) {
+            result.outline = disabled.outline;
+            result.shadow = disabled.shadow;
+            result.shadow_style = disabled.shadow_style;
+        }
+        if (style.color) |color| switch (color) {
+            .@"default.cursor", .@"default.cursornotselect", .@"default.plain" => if (span.label != null) {
+                result.color = color.resolve(self.theme);
+            },
+            else => result.color = color.resolve(self.theme),
         };
         return result;
     }
@@ -149,11 +163,15 @@ const BodyFonts = struct {
         for (&self.entries) |*slot| {
             const entry = if (slot.*) |*value| value else break;
             const key = entry.font;
-            if (key.height == shape.height and key.bold == shape.bold and key.italic == shape.italic and
+            if (key.files == shape.files and key.height == shape.height and key.bold == shape.bold and key.italic == shape.italic and
                 key.underline == shape.underline and key.strike == shape.strike and std.mem.eql(u8, key.name, shape.name))
                 return &entry.face;
         }
-        const face = try Face.init(self.arena, shape);
+        var spec_with_fallback = shape;
+        if (shape.files) |files|
+            spec_with_fallback.name = try files.families(self.arena, shape.name);
+        if (!std.mem.eql(u8, shape.name, self.base.name)) spec_with_fallback.fallback = self.base.name;
+        const face = try Face.init(self.arena, spec_with_fallback);
         const slot = &self.entries[self.next];
         if (slot.*) |*old| old.face.deinit();
         slot.* = .{ .font = shape, .face = face };
@@ -195,10 +213,11 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     if (opt.font) |name| spec.name = name;
     if (opt.font_height) |height| spec.height = height;
     const vertical = geo.vertical and !opt.input;
-    var fonts = BodyFonts{ .arena = arena, .base = spec, .vertical = vertical, .spans = opt.spans };
+    var fonts = BodyFonts{ .arena = arena, .base = spec, .theme = theme, .files = opt.font_files, .vertical = vertical, .spans = opt.spans };
     defer fonts.deinit();
     const metrics: BodyMetrics = .{ .fonts = &fonts, .line_height = @as(u32, spec.height) + 2 };
     var layout = opt;
+    layout.disabled_height = theme.disabled.height;
     layout.canvas = .{ .x = @intCast(dst.width), .y = @intCast(dst.height) };
     const page = try flow.layout(arena, geo, layout, metrics, indent);
     // The hit map consumes this same order: foreground wins, and later
@@ -231,8 +250,10 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         const raster = if (style) |s| paint.usesRasterOp(s) else false;
         if (!raster) if (style) |s| {
             if (run.span == null or opt.spans[run.span.?].style.color == null) font.color = s.font.color;
-            font.shadow = s.font.shadow;
-            font.shadow_style = s.font.shadow_style;
+            if (run.span == null or !opt.spans[run.span.?].style.disabled.effects) {
+                font.shadow = s.font.shadow;
+                font.shadow_style = s.font.shadow_style;
+            }
         };
         var cell = run.bounds;
         if (vertical) {
@@ -449,6 +470,7 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
     const selected = model.Decoration{ .square = true, .pen = blue, .brush = blue, .font = .{ .color = paper } };
     const theme = model.Styles{
         .body = body,
+        .disabled = .{ .name = body.name, .height = body.height, .color = .{ .r = 181, .g = 181, .b = 180 } },
         .box = body,
         .choice = .{ .font = .{ .color = blue }, .pen = blue, .underline = true },
         .anchor = .{ .font = .{ .color = green }, .pen = green, .underline = true },
@@ -490,6 +512,54 @@ pub fn beside(io: Io, arena: Allocator, output: Allocator, result: Result, dir: 
     return .{ .bitmap = dst, .x = x, .y = y };
 }
 
+test "script typography renders raised and lowered links, descriptor disable, relative heights and scoped colors" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var p = @import("player.zig").Player.init(std.testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_qX\f[sup,true]\q[2,high]\f[sup,default]\f[sub,1]\q[2,low]\f[default]Y\n\f[disable]M\f[bold,default]\f[color,100%,50%,0%]M\f[default]\f[height,150%]\f[height,+3]M
+    , false, 0);
+    try std.testing.expect((try p.step(0)).? == .finished);
+    const actor = (try p.actors(a))[0];
+    const geo = try geometry.resolve(&.{}, 320, 150, null);
+    const dst = try sm.Bitmap.init(a, 320, 150);
+    @memset(dst.pixels, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    const page = drawBody(a, dst, geo, .{
+        .text = actor.text,
+        .spans = actor.spans,
+        .labels = &.{ .{ .text = "2" }, .{ .text = "2" } },
+    }, &.{
+        .body = .{ .height = 24 },
+        .disabled = .{ .height = 18, .bold = true, .color = .{ .b = 191 } },
+    }, 0) catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    try std.testing.expectEqual(7, page.runs.len);
+    const up = page.runs[1];
+    const down = page.runs[2];
+    try std.testing.expectEqual(0, up.label);
+    try std.testing.expectEqual(1, down.label);
+    try std.testing.expect(up.bounds.top < down.bounds.top);
+    try std.testing.expect(up.bounds.height() < page.runs[0].bounds.height());
+    try std.testing.expectEqual(up.bounds.height(), down.bounds.height());
+    try std.testing.expectEqual(26, page.runs[3].bounds.height());
+    try std.testing.expectEqual(20, page.runs[4].bounds.height());
+    try std.testing.expectEqual(41, page.runs[6].bounds.height());
+    for (page.runs[4..6], [_]model.Color{ .{ .b = 191 }, .{ .r = 255, .g = 128 } }) |run, expected| {
+        var ink = false;
+        for (@intCast(run.bounds.top)..@intCast(run.bounds.bottom)) |y| {
+            for (@intCast(run.bounds.left)..@intCast(run.bounds.right)) |x| {
+                const pixel = dst.at(@intCast(x), @intCast(y));
+                if (pixel.a != 0 and pixel.r == expected.r and pixel.g == expected.g and pixel.b == expected.b) ink = true;
+            }
+        }
+        try std.testing.expect(ink);
+    }
+}
+
 test "inline styled text uses the same native metrics and ink as an equivalent body font" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
@@ -506,7 +576,7 @@ test "inline styled text uses the same native metrics and ink as an equivalent b
         .spans = &.{.{ .start = 0, .end = text.len, .style = .{
             .name = "serif",
             .height = 22,
-            .color = 0xc3185b,
+            .color = .{ .rgb = 0xc3185b },
             .bold = true,
             .italic = true,
             .underline = true,

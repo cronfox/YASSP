@@ -143,11 +143,42 @@ pub const Variables = struct {
 pub const Style = struct {
     name: ?Bytes = null,
     height: ?u16 = null,
-    color: ?u32 = null,
+    // Resolve sizes against the actual Balloon (including user overrides).
+    scale: u32 = 10000,
+    delta: i16 = 0,
+    color: ?@import("sakura/font_color.zig").Color = null,
     bold: ?bool = null,
     italic: ?bool = null,
     underline: ?bool = null,
     strike: ?bool = null,
+    baseline: enum { normal, sub, sup } = .normal,
+    no_wrap: bool = false,
+    local_fonts: bool = false,
+    disabled: struct {
+        name: bool = false,
+        height: bool = false,
+        bold: bool = false,
+        italic: bool = false,
+        strike: bool = false,
+        underline: bool = false,
+        effects: bool = false,
+    } = .{},
+
+    pub fn lineStep(self: *const Style, body: u32, disabled_height: u16) u32 {
+        if (self.height) |px| return @as(u32, px) + 2;
+        if (!self.disabled.height and self.scale == 10000 and self.delta == 0) return body;
+        const base: i64 = if (self.disabled.height) disabled_height else body -| 2;
+        const px = @divFloor(base * self.scale + 5000, 10000) + self.delta;
+        return @intCast(std.math.clamp(px, 1, 512) + 2);
+    }
+
+    pub fn glyphStep(self: *const Style, step: u32) u32 {
+        return if (self.baseline == .normal) step else @max(1, ((step -| 2) * 2 + 1) / 3) + 2;
+    }
+};
+pub const TextAlignment = struct {
+    horizontal: enum { left, center, right } = .left,
+    vertical: ?enum { top, center, bottom } = null,
 };
 pub const Axis = struct {
     value: f64 = 0,
@@ -164,7 +195,7 @@ pub const Picture = struct {
     foreground: bool = false,
     fixed: bool = false,
 };
-pub const Inline = union(enum) { position: Cursor, newline: i32, picture: Picture };
+pub const Inline = union(enum) { position: Cursor, newline: i32, picture: Picture, alignment: TextAlignment };
 pub const Span = struct {
     start: usize,
     end: usize,

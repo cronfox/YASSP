@@ -25,7 +25,7 @@ pub const Face = struct {
             .underline = @intFromBool(spec.underline),
             .strike = @intFromBool(spec.strike),
         };
-        try desc.chooseFamily(dc, spec.name);
+        try desc.chooseFamily(dc, spec);
         const font = CreateFontIndirectW(&desc) orelse return error.FontCreationFailed;
         errdefer _ = DeleteObject(font);
         const old = SelectObject(dc, font) orelse return error.FontSelectionFailed;
@@ -156,23 +156,33 @@ const LogFont = extern struct {
     pitch_and_family: u8 = 0,
     name: [32]u16 = @splat(0),
 
-    fn chooseFamily(self: *LogFont, dc: win.HDC, names: Bytes) !void {
-        var families = std.mem.splitScalar(u8, names, ',');
-        while (families.next()) |raw| {
-            const family = std.mem.trim(u8, raw, " \t");
-            if (family.len == 0 or try std.unicode.calcUtf16LeLen(family) >= self.name.len) continue;
-            self.name[try std.unicode.utf8ToUtf16Le(&self.name, family)] = 0;
-            // CreateFontIndirectW silently substitutes unavailable families.
-            var found = false;
-            _ = EnumFontFamiliesExW(dc, self, familyFound, &found, 0);
-            if (found) return;
-        }
+    fn chooseFamily(self: *LogFont, dc: win.HDC, spec: m.Font) !void {
+        if (try self.firstFamily(dc, spec.name, spec.files)) return;
+        if (spec.fallback) |fallback| if (try self.firstFamily(dc, fallback, null)) return;
         // With no installed match, use the system dialog face and smoothing
         // policy rather than the font mapper's arbitrary substitute.
         const dialog = std.unicode.utf8ToUtf16LeStringLiteral("MS Shell Dlg 2");
         @memcpy(self.name[0..dialog.len], dialog);
         self.name[dialog.len] = 0;
         self.quality = 0; // DEFAULT_QUALITY
+    }
+
+    fn firstFamily(self: *LogFont, dc: win.HDC, names: Bytes, local: ?*const @import("font_files.zig")) !bool {
+        var families = std.mem.splitScalar(u8, names, ',');
+        while (families.next()) |raw| {
+            const family = std.mem.trim(u8, raw, " \t");
+            if (family.len == 0 or try std.unicode.calcUtf16LeLen(family) >= self.name.len) continue;
+            self.name[try std.unicode.utf8ToUtf16Le(&self.name, family)] = 0;
+            // AddFontMemResourceEx faces are private and non-enumerable.
+            if (local) |files| for (files.entries[0..files.len]) |entry| {
+                if (std.mem.eql(u8, entry.family, family)) return true;
+            };
+            // CreateFontIndirectW silently substitutes unavailable families.
+            var found = false;
+            _ = EnumFontFamiliesExW(dc, self, familyFound, &found, 0);
+            if (found) return true;
+        }
+        return false;
     }
 
     fn familyFound(_: *const LogFont, _: *const anyopaque, _: u32, found: *bool) callconv(.winapi) i32 {

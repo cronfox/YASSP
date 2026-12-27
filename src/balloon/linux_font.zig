@@ -101,6 +101,45 @@ fn pixelsFromPango(units: c_int) f64 {
 
 const Strike = struct { position: f64, thickness: f64 };
 
+// Avoid modifying the process-wide Fontconfig setup. The private map owns
+// a reference to its config; the frame keeps all backing memfds open.
+fn addFiles(map: *FontMap, files: *const @import("font_files.zig")) void {
+    const Config = opaque {};
+    const lib = &Runtime.lib;
+    const create = lib.lookup(*const fn () callconv(.c) ?*Config, "FcInitLoadConfigAndFonts") orelse return;
+    const destroy = lib.lookup(*const fn (*Config) callconv(.c) void, "FcConfigDestroy") orelse return;
+    const add = lib.lookup(*const fn (*Config, [*:0]const u8) callconv(.c) c_int, "FcConfigAppFontAddFile") orelse return;
+    const attach = lib.lookup(*const fn (*FontMap, *Config) callconv(.c) void, "pango_fc_font_map_set_config") orelse return;
+    const config = create() orelse return;
+    defer destroy(config);
+    for (files.entries[0..files.len]) |entry| {
+        var buf: [48]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "/proc/self/fd/{d}\x00", .{entry.native.fd}) catch unreachable;
+        _ = add(config, path[0 .. path.len - 1 :0]);
+    }
+    attach(map, config);
+}
+
+// Appending the Balloon name to the selected face also changes Pango's
+// per-glyph fallback (notably for mixed Latin and CJK). Choose one installed
+// script family first, falling back to the original Balloon list as a unit.
+fn familyName(arena: Allocator, map: *FontMap, spec: m.Font) ![:0]u8 {
+    const fallback = spec.fallback orelse return arena.dupeSentinel(u8, spec.name, 0);
+    const lookup = Runtime.lib.lookup(*const fn (*FontMap, [*:0]const u8) callconv(.c) ?*anyopaque, "pango_font_map_get_family") orelse
+        return arena.printSentinel("{s},{s}", .{ spec.name, fallback }, 0);
+    var candidates = std.mem.tokenizeScalar(u8, spec.name, ',');
+    while (candidates.next()) |raw| {
+        const name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) continue;
+        const family = try arena.dupeSentinel(u8, name, 0);
+        if (std.ascii.eqlIgnoreCase(name, "serif") or std.ascii.eqlIgnoreCase(name, "sans-serif") or
+            std.ascii.eqlIgnoreCase(name, "monospace") or lookup(map, family) != null)
+            return family;
+        arena.free(family);
+    }
+    return arena.dupeSentinel(u8, fallback, 0);
+}
+
 pub const Face = struct {
     api: *const Api,
     layout: *Layout,
@@ -114,6 +153,7 @@ pub const Face = struct {
         // retains the context, which in turn retains the map and its caches.
         const map = api.pango_cairo_font_map_new() orelse return error.FontUnavailable;
         defer api.g_object_unref(map);
+        if (spec.files) |files| addFiles(map, files);
         const context = api.pango_font_map_create_context(map);
         defer api.g_object_unref(context);
         const layout = api.pango_layout_new(context);
@@ -121,7 +161,7 @@ pub const Face = struct {
 
         const desc = api.pango_font_description_new();
         defer api.pango_font_description_free(desc);
-        const family = try arena.dupeSentinel(u8, spec.name, 0);
+        const family = try familyName(arena, map, spec);
         defer arena.free(family);
         api.pango_font_description_set_family(desc, family);
         api.pango_font_description_set_absolute_size(desc, @as(f64, @floatFromInt(spec.height)) * pango_scale);
@@ -248,6 +288,64 @@ fn hasInk(mask: m.Mask) bool {
         }
     }
     return false;
+}
+
+test "script typography repeated missing font on choices leaves room for a later bundled face" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    // Use a real host font as a temporary package asset; don't ship a font or
+    // assume a distro-specific file path.
+    _ = try Runtime.get();
+    const Pattern = opaque {};
+    const lib = &Runtime.lib;
+    const parse = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*Pattern, "FcNameParse") orelse return error.SkipZigTest;
+    const match = lib.lookup(*const fn (?*anyopaque, *Pattern, *c_int) callconv(.c) ?*Pattern, "FcFontMatch") orelse return error.SkipZigTest;
+    const get = lib.lookup(*const fn (*Pattern, [*:0]const u8, c_int, *[*:0]const u8) callconv(.c) c_int, "FcPatternGetString") orelse return error.SkipZigTest;
+    const release = lib.lookup(*const fn (*Pattern) callconv(.c) void, "FcPatternDestroy") orelse return error.SkipZigTest;
+    const query = parse("DejaVu Sans Mono") orelse return error.SkipZigTest;
+    defer release(query);
+    var result: c_int = undefined;
+    const font = match(null, query, &result) orelse return error.SkipZigTest;
+    defer release(font);
+    var file: [*:0]const u8 = undefined;
+    var family: [*:0]const u8 = undefined;
+    if (get(font, "file", 0, &file) != 0 or get(font, "family", 0, &family) != 0 or
+        !std.mem.eql(u8, std.mem.span(family), "DejaVu Sans Mono")) return error.SkipZigTest;
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(file), a, .limited(8 << 20));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "included.ttf", .data = data });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var player = @import("../player.zig").Player.init(std.testing.allocator, 0, null);
+    defer player.deinit();
+    const choices = comptime blk: {
+        var text: Bytes = "";
+        for (0..32) |_| text = text ++ "\\q[i,x]";
+        break :blk text;
+    };
+    try player.start("\\_q\\f[name,missing.ttf]" ++ choices ++ "\\n\\f[name,included.ttf]\\q[iMi,mono]", false, 0);
+    try std.testing.expect((try player.step(0)).? == .finished);
+    const actor = (try player.actors(a))[0];
+    var files: @import("font_files.zig") = .{};
+    defer files.deinit();
+    try files.load(io, a, root, "", actor.spans);
+    try std.testing.expectEqualStrings("DejaVu Sans Mono", try files.families(a, "included.ttf"));
+    const labels = try a.alloc(m.Label, actor.links.len);
+    for (labels, actor.links) |*label, link| label.* = .{ .text = link.label };
+    const page = (try @import("../balloon.zig").plain(a, 0, .{
+        .text = actor.text,
+        .spans = actor.spans,
+        .labels = labels,
+        .font_files = &files,
+    })).page;
+    var expected = try testFace(.{ .name = "DejaVu Sans Mono", .height = 16 });
+    defer expected.deinit();
+    const last = page.runs[page.runs.len - 1];
+    try std.testing.expectEqual(32, last.label);
+    try std.testing.expectEqual(try expected.measure("iMi"), @as(u32, @intCast(last.bounds.width())));
 }
 
 test "Pango shapes UTF-8 and keeps independent masks alive after releasing a face" {

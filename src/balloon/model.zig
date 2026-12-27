@@ -48,6 +48,8 @@ pub const Geometry = struct {
 
 pub const Color = struct { r: u8 = 0, g: u8 = 0, b: u8 = 0 };
 pub const Font = struct {
+    files: ?*const @import("font_files.zig") = null,
+    fallback: ?Bytes = null,
     name: Bytes = "ＭＳ ゴシック",
     height: u16 = 12,
     bold: bool = false,
@@ -123,6 +125,8 @@ pub const Options = struct {
     down: bool = false,
     font: ?Bytes = null,
     font_height: ?u16 = null,
+    disabled_height: u16 = 12,
+    font_files: ?*const @import("font_files.zig") = null,
     pressed: ?enum { ok, cancel, mode } = null,
 };
 

@@ -14,15 +14,22 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     var previous: usize = 0;
     var rich = false;
     for (opt.spans) |*span| {
-        if (span.start < previous or span.start >= span.end or span.end > opt.text.len or
-            opt.text[span.start] & 0xc0 == 0x80 or (span.end < opt.text.len and opt.text[span.end] & 0xc0 == 0x80) or
+        const alignment = span.layout != null and span.layout.? == .alignment;
+        if (span.start < previous or span.start > span.end or span.end > opt.text.len or
+            (span.start == span.end) != alignment or
+            (span.start < opt.text.len and opt.text[span.start] & 0xc0 == 0x80) or (span.end < opt.text.len and opt.text[span.end] & 0xc0 == 0x80) or
             (span.label != null and span.label.? >= opt.labels.len)) return error.InvalidSpan;
         if (span.style.height) |height| {
             if (height == 0 or height > 512) return error.InvalidFontHeight;
-            min_step = @min(min_step, @as(u32, height) + 2);
         }
+        min_step = @min(min_step, span.style.lineStep(face.line_height, opt.disabled_height));
+        if (span.style.no_wrap or span.style.baseline != .normal) rich = true;
         if (span.layout) |*control| {
-            const marker: Bytes = if (control.* == .newline) "\n" else "\u{fffc}";
+            const marker: Bytes = switch (control.*) {
+                .alignment => "",
+                .newline => "\n",
+                .position, .picture => "\u{fffc}",
+            };
             if (!std.mem.eql(u8, opt.text[span.start..span.end], marker)) return error.InvalidSpan;
             rich = true;
         }
@@ -47,6 +54,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
         .extent = @intCast(@max(0, limit)),
         .first_extent = if (indent == 0) null else remaining,
         .spans = opt.spans,
+        .disabled_height = opt.disabled_height,
     };
     if (rich) return Rich.layoutPage(&window, &opt, face, origin, clip, wrap, indent);
     if (opt.text.len > 0) try window.add(face, opt.text, null);
@@ -83,7 +91,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
         var cursor = line.start;
         const end = cursor.offset + line.text.len;
         while (cursor.offset < end) {
-            const part = cursor.next(opt.spans, end, face.line_height);
+            const part = cursor.next(&window, end, face.line_height);
             const text = line.text[cursor.offset - line.start.offset .. part.end - line.start.offset];
             cursor.offset = part.end;
             const style = try selectFace(face, part.span);
@@ -111,14 +119,15 @@ const Cursor = struct {
 
     const Part = struct { end: usize, step: u32, span: ?u32 = null };
 
-    fn next(self: *Cursor, spans: []const t.Span, end: usize, step: u32) Part {
+    fn next(self: *Cursor, window: *const Window, end: usize, step: u32) Part {
+        const spans = window.spans;
         while (self.index < spans.len) : (self.index += 1) {
             const span = &spans[self.index];
             if (self.offset >= span.end) continue;
             if (self.offset < span.start) return .{ .end = @min(end, span.start), .step = step };
             return .{
                 .end = @min(end, span.end),
-                .step = if (span.style.height) |height| @as(u32, height) + 2 else step,
+                .step = span.style.glyphStep(span.style.lineStep(step, window.disabled_height)),
                 .span = @intCast(self.index),
             };
         }
@@ -179,6 +188,9 @@ const Rich = struct {
     pen: m.Point,
     wrap: i32,
     occupied: bool,
+    body_step: u32,
+    alignment: t.TextAlignment = .{},
+    descent: i32 = 0,
     size: i32 = 0,
     start: usize = 0,
     // A vertical text entry represents one span of upright cells until the
@@ -205,25 +217,34 @@ const Rich = struct {
             .pen = origin,
             .wrap = wrap,
             .occupied = indent != 0,
+            .body_step = face.line_height,
         };
         self.along().* += @intCast(@min(indent, 1 << 20));
         var cursor: Cursor = .{};
         for (opt.spans, 0..) |*span, i| {
-            if (span.layout == null) continue;
-            try self.text(face, cursor, span.start);
+            if (span.layout == null and !span.style.no_wrap) continue;
+            try self.text(face, cursor, span.start, false);
             cursor = .{ .offset = span.end, .index = i + 1 };
-            const step: i32 = if (span.style.height) |height| @as(i32, height) + 2 else @intCast(face.line_height);
-            switch (span.layout.?) {
+            const step: i32 = @intCast(span.style.lineStep(face.line_height, opt.disabled_height));
+            switch (span.layout orelse {
+                try self.text(face, .{ .offset = span.start, .index = i }, span.end, true);
+                continue;
+            }) {
+                .alignment => |next| self.alignment = next,
                 .position => |at| {
                     if (at.x == null and at.y == null) continue;
                     try self.finish(0);
+                    self.alignment.horizontal = .left;
                     self.pen = try self.position(at, origin, .{}, step);
                 },
-                .newline => |percent| try self.newline(step, percent),
+                .newline => |percent| {
+                    try self.newline(step, percent);
+                    self.alignment.horizontal = .left;
+                },
                 .picture => |*pic| try self.picture(@intCast(i), pic, step),
             }
         }
-        try self.text(face, cursor, opt.text.len);
+        try self.text(face, cursor, opt.text.len, false);
         try self.finish(@intCast(face.line_height));
         return self.page(face, clip);
     }
@@ -258,24 +279,26 @@ const Rich = struct {
         return result;
     }
 
-    fn text(self: *Rich, face: anytype, start: Cursor, stop: usize) !void {
+    fn text(self: *Rich, face: anytype, start: Cursor, stop: usize, no_wrap: bool) !void {
         const bytes = self.opt.text[0..stop];
         const step: i32 = @intCast(face.line_height);
         var cursor = start;
         while (cursor.offset < stop) {
             const end = std.mem.findAnyPos(u8, bytes, cursor.offset, "\r\n") orelse stop;
             while (cursor.offset < end) {
-                const remaining: u32 = @intCast(@max(0, self.wrap - self.along().*));
-                const fit = try self.window.fitLine(face, bytes, cursor, end, remaining, self.occupied);
+                // Keep shaping bounded even for an invisible 64 KiB suffix.
+                // Its advance still matters for subsequent relative moves.
+                const remaining: u32 = if (no_wrap) 16384 else @intCast(@max(0, self.wrap - self.along().*));
+                const fit = try self.window.fitLine(face, bytes, cursor, end, remaining, !no_wrap and self.occupied);
                 if (fit.end == 0) {
                     try self.newline(step, 100);
                     continue;
                 }
-                const br = wordBreak(bytes[cursor.offset..end], fit.end);
+                const br: Break = if (no_wrap) .{ .end = fit.end, .next = fit.end } else wordBreak(bytes[cursor.offset..end], fit.end);
                 const last = cursor.offset + br.end;
                 const next = cursor.offset + br.next;
                 while (cursor.offset < last) {
-                    const part = cursor.next(self.opt.spans, last, face.line_height);
+                    const part = cursor.next(self.window, last, face.line_height);
                     const piece = bytes[cursor.offset..part.end];
                     const height: i32 = @intCast(part.step);
                     const advance = if (br.end == fit.end) fit.width else null;
@@ -289,10 +312,12 @@ const Rich = struct {
                     cursor.offset = part.end;
                 }
                 cursor.offset = next;
-                if (next < end) try self.newline(step, 100);
+                if (next < end and !no_wrap) try self.newline(step, 100);
             }
             if (end == stop) break;
-            try self.newline(step, 100);
+            const lf = cursor.next(self.window, stop, face.line_height);
+            try self.newline(@intCast(lf.step), 100);
+            self.alignment.horizontal = .left;
             cursor.offset = end + 1;
             if (bytes[end] == '\r' and cursor.offset < stop and bytes[cursor.offset] == '\n') cursor.offset += 1;
         }
@@ -309,7 +334,7 @@ const Rich = struct {
             return self.place(id, id, "", pos, w, h);
         }
         const advance = if (self.window.vertical) h else w;
-        if (self.occupied and advance > self.wrap - self.along().*) try self.newline(step, 100);
+        if (!self.opt.spans[id].style.no_wrap and self.occupied and advance > self.wrap - self.along().*) try self.newline(step, 100);
         try self.place(id, id, "", self.pen, w, h);
     }
 
@@ -331,15 +356,37 @@ const Rich = struct {
                 run.bounds.left -= w;
                 run.bounds.right -= w;
             }
-            self.size = @max(self.size, if (self.window.vertical) w else h);
-            self.along().* += if (self.window.vertical) h else w;
+            const cell = self.cellMetrics(run);
+            self.size = @max(self.size, cell.step);
+            self.descent = @max(self.descent, cell.descent);
+            const advance = if (self.window.vertical) h else w;
+            if (self.along().* > (1 << 29) - advance) return error.InvalidBalloonCoordinate;
+            self.along().* += advance;
             self.occupied = true;
         }
         try self.items.append(self.window.arena, run);
     }
 
+    // Use a full em as the alignment box for scripts. Superscripts sit at
+    // its top; subscripts descend below it, reserving space on the next row.
+    const Cell = struct { step: i32, shift: i32 = 0, descent: i32 = 0 };
+
+    fn cellMetrics(self: *const Rich, run: m.Run) Cell {
+        const actual = if (self.window.vertical) run.bounds.width() else run.bounds.height();
+        if (run.span) |id| {
+            const style = &self.opt.spans[id].style;
+            if (run.picture == null and style.baseline != .normal) {
+                const step: i32 = @intCast(style.lineStep(self.body_step, self.opt.disabled_height));
+                if (style.baseline == .sup) return .{ .step = step };
+                const descent = @divTrunc(step, 6);
+                return .{ .step = step, .shift = step - actual + descent, .descent = descent };
+            }
+        }
+        return .{ .step = actual };
+    }
+
     fn newline(self: *Rich, fallback: i32, percent: i32) !void {
-        const size = if (self.size == 0) fallback else self.size;
+        const size = if (self.size == 0) fallback else self.size + self.descent;
         try self.finish(fallback);
         const delta = @as(f64, @floatFromInt(size)) * @as(f64, @floatFromInt(percent)) / 100;
         if (self.window.vertical) {
@@ -360,13 +407,28 @@ const Rich = struct {
 
     fn finish(self: *Rich, fallback: i32) !void {
         const vertical = self.window.vertical;
-        const size = if (self.size == 0) fallback else self.size;
+        const size = if (self.size == 0) fallback else self.size + self.descent;
+        const room = @max(0, self.wrap - self.along().*);
+        const inset: i32 = if (self.size == 0) 0 else switch (self.alignment.horizontal) {
+            .left => 0,
+            .center => @divTrunc(room, 2),
+            .right => room,
+        };
+        self.along().* += inset;
         for (self.items.items[self.start..]) |*run| {
             if (self.positioned(run.*) != null) continue;
-            const b = &run.bounds;
-            if (vertical) shift(b, -@divTrunc(size - b.width(), 2), 0) else shift(b, 0, size - b.height());
+            const cell = self.cellMetrics(run.*);
+            const spare = self.size - cell.step;
+            const valign: @TypeOf(self.alignment.vertical.?) = self.alignment.vertical orelse if (vertical) .center else .bottom;
+            const cross = cell.shift + switch (valign) {
+                .top => @as(i32, 0),
+                .center => @divTrunc(spare, 2),
+                .bottom => spare,
+            };
+            if (vertical) shift(&run.bounds, -cross, inset) else shift(&run.bounds, inset, cross);
         }
         self.size = 0;
+        self.descent = 0;
         self.occupied = false;
         self.start = self.items.items.len;
         if (size == 0) return;
@@ -447,6 +509,7 @@ const Window = struct {
     extent: u32,
     first_extent: ?u32,
     spans: []const t.Span,
+    disabled_height: u16,
     lines: std.ArrayList(Line) = .empty,
     total: u32 = 0,
 
@@ -470,7 +533,7 @@ const Window = struct {
         var remaining = limit;
         var width: ?u32 = null;
         while (cursor.offset < end) {
-            const part = cursor.next(self.spans, end, face.line_height);
+            const part = cursor.next(self, end, face.line_height);
             const piece = text[cursor.offset..part.end];
             const fit = if (self.vertical)
                 columnFit(piece, part.step, remaining)
@@ -493,7 +556,11 @@ const Window = struct {
         const blank = Line{ .text = "", .label = label, .step = face.line_height };
         while (true) {
             const end = std.mem.findAnyPos(u8, text, cursor.offset, "\r\n") orelse text.len;
-            if (cursor.offset == end) try self.push(blank);
+            if (cursor.offset == end) {
+                var empty = blank;
+                if (end < text.len) empty.step = cursor.next(self, text.len, face.line_height).step;
+                try self.push(empty);
+            }
             while (cursor.offset < end) {
                 const marked = self.total == 0 and self.first_extent != null;
                 const limit = if (marked) self.first_extent.? else self.extent;
@@ -507,7 +574,7 @@ const Window = struct {
                 const last = start.offset + br.end;
                 var step: u32 = 0;
                 while (cursor.offset < last) {
-                    const part = cursor.next(self.spans, last, face.line_height);
+                    const part = cursor.next(self, last, face.line_height);
                     step = @max(step, part.step);
                     cursor.offset = part.end;
                 }
@@ -675,6 +742,152 @@ fn testGeometry() m.Geometry {
     geo.valid = .{ .left = 3, .top = 5, .right = 43, .bottom = 65 };
     geo.wrap = 21;
     return geo;
+}
+
+fn scriptPage(arena: Allocator, geo: m.Geometry, script: Bytes) !m.Page {
+    const player = try arena.create(@import("../player.zig").Player);
+    player.* = .init(arena, 0, null);
+    try player.start(script, false, 0);
+    try std.testing.expect((try player.step(0)).? == .finished);
+    const actor = (try player.actors(arena))[0];
+    var face: TestFace = .{};
+    const labels = try arena.alloc(m.Label, actor.links.len);
+    for (labels, actor.links) |*label, link| label.* = .{ .text = link.label };
+    return layout(arena, geo, .{ .text = actor.text, .spans = actor.spans, .labels = labels }, &face, 0);
+}
+
+test "script typography empty moves preserve occupied rows, height and wrapped choice targets" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var geo = testGeometry();
+    geo.wrap = 19;
+    geo.valid.right = geo.wrap;
+    const page = try scriptPage(pool.allocator(), geo,
+        \\\_q\f[height,18]ABCD\f[height,default]\_l[,]\q[E,OnE]
+    );
+    try std.testing.expectEqual(2, page.lines);
+    try std.testing.expectEqual(2, page.runs.len);
+    try std.testing.expectEqual(0, page.runs[1].label);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 25, .right = 7, .bottom = 35 }, page.runs[1].bounds);
+}
+
+test "script typography erasing a line drops its alignment and joins restore the preceding row state" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const page = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_q\f[align,right]A\n\q[B,OnB]\c[line,1,0]\f[align,left]
+    );
+    try std.testing.expectEqual(1, page.runs.len);
+    try std.testing.expectEqual(0, page.runs[0].label);
+    try std.testing.expectEqual(3, page.runs[0].bounds.left);
+
+    const joined = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_q\f[align,right]A\n\q[B,OnB]\c[char,1,1]\f[align,left]
+    );
+    try std.testing.expectEqual(2, joined.runs.len);
+    try std.testing.expectEqual(7, joined.runs[1].bounds.left);
+    try std.testing.expectEqual(0, joined.runs[1].label);
+}
+
+test "script typography line deletion leaves a preceding alignment before a cursor move on its original row" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const page = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_qA\f[align,right]\_l[0,20]B\c[line,1,1]
+    );
+    try std.testing.expectEqual(1, page.runs.len);
+    try std.testing.expectEqualStrings("A", page.runs[0].text);
+    try std.testing.expectEqual(21, page.runs[0].bounds.right);
+}
+
+test "script typography line deletion preserves inherited vertical alignment on a surviving link" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const page = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_q\f[valign,top]A\n\q[B,OnB]\f[height,32]C\c[line,1,0]
+    );
+    try std.testing.expectEqual(2, page.runs.len);
+    try std.testing.expectEqual(0, page.runs[0].label);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .right = 7, .top = 5, .bottom = 15 }, page.runs[0].bounds);
+    try std.testing.expectEqual(5, page.runs[1].bounds.top);
+}
+
+test "script typography removing a positioned row carries vertical alignment past the next move without shifting prior links" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const page = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_q\q[A,OnA]\f[height,18]D\f[height,default]\_l[0,20]\f[valign,top]B\f[align,right]\_l[0,40]\q[C,OnC]\f[height,18]E\c[line,1,1]
+    );
+    try std.testing.expectEqual(4, page.runs.len);
+    try std.testing.expectEqual(0, page.runs[0].label);
+    try std.testing.expectEqual(15, page.runs[0].bounds.top);
+    try std.testing.expectEqual(3, page.runs[0].bounds.left);
+    try std.testing.expectEqual(1, page.runs[2].label);
+    try std.testing.expectEqual(45, page.runs[2].bounds.top);
+    try std.testing.expectEqual(3, page.runs[2].bounds.left);
+}
+
+test "script typography styled blank lines keep the choice at the same height after alignment" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    for ([_]Bytes{ "", "\\f[align,right]" }, [_]i32{ 3, 17 }) |suffix, left| {
+        const script = try std.mem.join(pool.allocator(), "", &.{ "\\_q\\f[height,200%]\\n\\q[B,x]", suffix });
+        const page = try scriptPage(pool.allocator(), testGeometry(), script);
+        try std.testing.expectEqual(1, page.runs.len);
+        try std.testing.expectEqual(0, page.runs[0].label);
+        try std.testing.expectEqual(left, page.runs[0].bounds.left);
+        try std.testing.expectEqual(23, page.runs[0].bounds.top);
+    }
+}
+
+test "script typography realigns the current row including links, resets on intentional breaks, and centers after indent" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const page = try scriptPage(pool.allocator(), testGeometry(),
+        \\\_qA\q[B,OnB]\f[align,right]C\nD\_l[4,20]\f[align,center]\q[E,OnE]\_l[2,30]F\f[align,right]
+    );
+    try std.testing.expectEqual(6, page.runs.len);
+    try std.testing.expectEqual(9, page.runs[0].bounds.left);
+    try std.testing.expectEqual(m.Rect{ .left = 13, .right = 17, .top = 5, .bottom = 15 }, page.runs[1].bounds);
+    try std.testing.expectEqual(0, page.runs[1].label);
+    try std.testing.expectEqual(21, page.runs[2].bounds.right);
+    try std.testing.expectEqual(3, page.runs[3].bounds.left);
+    try std.testing.expectEqual(12, page.runs[4].bounds.left);
+    try std.testing.expectEqual(1, page.runs[4].label);
+    try std.testing.expectEqual(21, page.runs[5].bounds.right);
+}
+
+test "script typography no wrap clips overflow without eating a forced break or the next wrapped link" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var geo = testGeometry();
+    geo.valid.right = geo.wrap;
+    const page = try scriptPage(pool.allocator(), geo,
+        \\\_qA\_nBCDEFG\q[H,Hidden]\n[half]JKLMN\_n\q[Z,Visible]\n\f[align,right]12345
+    );
+    try std.testing.expectEqual(5, page.lines);
+    try std.testing.expectEqual(6, page.runs.len);
+    try std.testing.expectEqual(10, page.runs[2].bounds.top);
+    try std.testing.expectEqualStrings("Z", page.runs[3].text);
+    try std.testing.expectEqual(1, page.runs[3].label);
+    try std.testing.expectEqual(20, page.runs[3].bounds.top);
+    try std.testing.expectEqual(21, page.runs[4].bounds.right);
+    try std.testing.expectEqual(21, page.runs[5].bounds.right);
+}
+
+test "script typography vertical alignment repositions earlier runs, survives moves and breaks, and resets independently" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var geo = testGeometry();
+    geo.valid.bottom = 100;
+    const page = try scriptPage(pool.allocator(), geo,
+        \\\_q\q[A,x]\f[height,18]B\f[valign,top]\nC\f[height,default]D\_l[0,40]E\f[height,18]F\f[valign,center]\nG\f[default]H
+    );
+    try std.testing.expectEqual(8, page.runs.len);
+    try std.testing.expectEqual(5, page.runs[0].bounds.top);
+    try std.testing.expectEqual(25, page.runs[3].bounds.top);
+    try std.testing.expectEqual(50, page.runs[4].bounds.top);
+    try std.testing.expectEqual(75, page.runs[7].bounds.top);
 }
 
 test "shaped line widths, soft word breaks and multiline label identity" {

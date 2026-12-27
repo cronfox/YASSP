@@ -88,6 +88,16 @@ fn lookup(self: *Assets, dir: Io.Dir, name: Bytes, kind: Io.File.Kind, buf: *[25
     return actual;
 }
 
+pub fn fontFile(path: Bytes) bool {
+    return std.ascii.endsWithIgnoreCase(path, ".ttf") or std.ascii.endsWithIgnoreCase(path, ".otf") or std.ascii.endsWithIgnoreCase(path, ".ttc");
+}
+
+pub fn readFont(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+    if (!fontFile(path)) return error.UnsafePath;
+    try validateRelative(path);
+    return self.readValidated(a, path);
+}
+
 pub fn read(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     try validate(path, false);
     return self.readValidated(a, path);
