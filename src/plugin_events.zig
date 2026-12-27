@@ -23,7 +23,46 @@ fn safeSelector(value: Bytes) bool {
 }
 
 const Selector = union(enum) { script: Bytes, menu: Bytes };
-const Module = struct { root: Bytes, dll: Bytes, sender: Bytes };
+const Module = struct { root: Bytes, dll: Bytes, sender: Bytes, name: Bytes };
+pub const Script = struct { text: Bytes, sender: Bytes, notranslate: bool };
+const Result = union(enum) {
+    done,
+    failure: struct {
+        reason: Bytes,
+        target: Bytes,
+        name: Bytes = "",
+
+        // A plugin descriptor need not use the calling Ghost's code page.
+        // Omitting just Reference1 is preferable to losing the entire event.
+        pub fn forRecipient(self: @This(), encoding: Bytes) !?Bytes {
+            for ([_]Bytes{ self.target, self.name }) |value| {
+                if (value.len == 0 or std.mem.findAny(u8, value, "\r\n\x00") != null) continue;
+                charset.check(value, encoding) catch |err| switch (err) {
+                    error.UnrepresentableCharacter => continue,
+                    else => return err,
+                };
+                return value;
+            }
+            return null;
+        }
+    },
+    script: Script,
+
+    fn failed(reason: Bytes, target: Bytes) Result {
+        return .{ .failure = .{ .reason = reason, .target = target } };
+    }
+};
+
+// A wrapper/transport failure has no PLUGIN status. Keep diagnostics (paths,
+// OS errors, etc.) out of SHIORI and retain native menu error reporting.
+fn callFailure(err: anyerror, recipient: ?Bytes) anyerror!Result {
+    const target = recipient orelse return err;
+    return switch (err) {
+        error.OutOfMemory, error.Canceled => err,
+        error.Timeout, error.TimedOut => Result.failed("408", target),
+        else => Result.failed("500", target),
+    };
+}
 
 // Never treat a script selector as a path. Both routes start from the same
 // no-follow inventory, including grouped installations. findModule checks the
@@ -35,11 +74,16 @@ fn resolve(io: Io, a: Allocator, base: Bytes, selector: Selector) !?Module {
         .script => |name| if (!safeSelector(name)) return null,
         .menu => |root| if (!path.isAbsolute(root)) return null,
     }
+    const random = selector == .script and eql(selector.script, "random");
+    const latest = selector == .script and eql(selector.script, "lastinstalled");
+    var installed: i64 = 0;
+    var choices: usize = 0;
+    var generator: std.Random.DefaultPrng = undefined;
     var found: ?Module = null;
     for (try catalog.list(io, a, base, .plugin, "")) |entry| {
         const pack = entry.pack;
         switch (selector) {
-            .script => |name| if (!eql(name, entry.id) and !eql(name, pack.name) and !eql(name, pack.folder)) continue,
+            .script => |name| if (!random and !latest and !eql(name, entry.id) and !eql(name, pack.name) and !eql(name, pack.folder)) continue,
             .menu => |root| if (!std.mem.eql(u8, root, pack.path)) continue,
         }
         if (!safeSelector(pack.folder)) continue;
@@ -59,9 +103,26 @@ fn resolve(io: Io, a: Allocator, base: Bytes, selector: Selector) !?Module {
         };
         const ext = path.extension(dll);
         if (!eql(ext, ".so") and !eql(ext, ".dll") and !eql(ext, ".dylib")) continue;
-        // Don't let enumeration order decide which code runs.
-        if (found != null) return null;
-        found = .{ .root = pack.path, .dll = dll, .sender = if (safeSelector(entry.id)) entry.id else pack.folder };
+        if (random) {
+            choices += 1;
+            if (choices == 2) {
+                var seed: u64 = undefined;
+                io.random(std.mem.asBytes(&seed));
+                generator = .init(seed);
+            }
+            if (choices > 1 and generator.random().uintLessThan(usize, choices) != 0) continue;
+        } else if (latest) {
+            if (found) |current| {
+                if (entry.installed < installed or (entry.installed == installed and std.mem.lessThan(u8, pack.path, current.root))) continue;
+            }
+            installed = entry.installed;
+        } else if (found != null) return null; // Ambiguous explicit name.
+        found = .{
+            .root = pack.path,
+            .dll = dll,
+            .name = pack.name,
+            .sender = if (safeSelector(entry.id)) entry.id else if (pack.name.len > 0) try field(pack.name) else pack.folder,
+        };
     }
     return found;
 }
@@ -197,60 +258,78 @@ pub const Plugins = struct {
         return entry.value_ptr;
     }
 
-    pub fn send(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, d: t.Directive) !?Bytes {
-        if (d.external or !d.plugin or (d.kind != .raise and d.kind != .notify) or d.id.len == 0) return null;
-        const module = try resolve(io, a, base, .{ .script = d.target orelse return null }) orelse return null;
-        return self.invoke(io, gpa, a, exe, base, info, module, d);
+    pub fn send(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, d: t.Directive) !Result {
+        if (d.external or d.confidential or !d.plugin or (d.kind != .raise and d.kind != .notify) or d.id.len == 0) return .done;
+        const selector = d.target orelse return .done;
+        const module = (resolve(io, a, base, .{ .script = selector }) catch |err| return callFailure(err, selector)) orelse
+            return Result.failed("notfound", selector);
+        var result = try self.invoke(io, gpa, a, exe, base, info, module, d);
+        if (result == .failure and !std.mem.eql(u8, module.sender, module.name)) result.failure.name = module.name;
+        return result;
     }
 
-    pub fn menu(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, root: Bytes) !?Bytes {
+    pub fn menu(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, root: Bytes) !?Script {
         const module = try resolve(io, a, base, .{ .menu = root }) orelse return error.PluginNotFound;
-        return self.invoke(io, gpa, a, exe, base, info, module, null);
+        return switch (try self.invoke(io, gpa, a, exe, base, info, module, null)) {
+            .script => |script| script,
+            else => null,
+        };
     }
 
-    fn invoke(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, module: Module, script: ?t.Directive) !?Bytes {
-        const settings = try live.pluginSettings(io, a, base, module.root);
+    fn invoke(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, module: Module, script: ?t.Directive) !Result {
+        const recipient = if (script != null) module.sender else null;
+        const settings = live.pluginSettings(io, a, base, module.root) catch |err| return callFailure(err, recipient);
         if (!settings.enabled) {
             self.unload(io, gpa, module.root);
             if (script == null) return error.PluginDisabled;
-            return null;
+            return Result.failed("disabled", module.sender);
         }
-        const d = script orelse try menuDirective(a, info, module.sender);
+        var d = script orelse try menuDirective(a, info, module.sender);
+        // Use the resolved plugin identity, not a selector (possibly random)
+        // or a slice into the interrupted program, as the response sender.
+        d.target = module.sender;
         if (self.developer and settings.logging) {
             // IDs, references, sender names and replies can contain private data.
             const action: Bytes = if (script == null) "OnMenuExec" else if (d.kind == .notify) "NOTIFY" else "GET";
             std.debug.print("PLUGIN {s} {s}\n", .{ path.basename(module.root), action });
         }
-        const active = try self.instance(io, gpa, a, exe, base, module);
-        const wire = try request(a, info.name, d, active.encoding);
+        const active = self.instance(io, gpa, a, exe, base, module) catch |err| return callFailure(err, recipient);
+        const wire = request(a, info.name, d, active.encoding) catch |err| return callFailure(err, recipient);
         const reply = active.client.call(io, a, .request, wire) catch |err| {
             self.unload(io, gpa, module.root);
-            return err;
+            return callFailure(err, recipient);
         };
-        if (reply.kind == .failure) return error.ChildRequestFailed;
-        return self.response(a, info, d, active.encoding, reply.payload);
+        if (reply.kind == .failure) return callFailure(error.ChildRequestFailed, recipient);
+        return self.response(a, info, d, active.encoding, reply.payload) catch |err| switch (err) {
+            error.InvalidPluginResponse => callFailure(err, recipient),
+            else => err,
+        };
     }
 
-    fn response(self: *Plugins, a: Allocator, info: t.Identity, d: t.Directive, fallback: Bytes, raw: Bytes) !?Bytes {
-        if (d.kind != .raise) return null;
-        const msg = try protocol.parse(a, raw);
-        if (msg.protocol != .plugin or msg.status != 200) return null;
+    fn response(self: *Plugins, a: Allocator, info: t.Identity, d: t.Directive, fallback: Bytes, raw: Bytes) !Result {
+        const msg = protocol.parse(a, raw) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return error.InvalidPluginResponse;
+        };
+        if (msg.protocol != .plugin or msg.status == null) return error.InvalidPluginResponse;
+        if (msg.status.? != 200) return Result.failed(try a.print("{d}", .{msg.status.?}), d.target.?);
+        if (d.kind != .raise) return .done;
         var encoding: ?Bytes = null;
         var target: ?Bytes = null;
         for (msg.headers) |h| {
             if (eql(h.name, "Charset")) {
-                if (encoding != null) return null;
+                if (encoding != null) return .done;
                 encoding = h.value;
             } else if (eql(h.name, "Target")) {
-                if (target != null) return null;
+                if (target != null) return .done;
                 target = h.value;
             }
         }
         const label = encoding orelse fallback;
-        if (target) |value| if (!forOrigin(info, try charset.decode(a, value, label))) return null;
-        const event = msg.get("Event") orelse "";
+        if (target) |value| if (!forOrigin(info, try charset.decode(a, value, label))) return .done;
+        const reply = (try messages.interpret(a, msg)).plugin_response;
+        const event = reply.event orelse "";
         if (event.len != 0 and self.dispatcher != null) {
-            const reply = (try messages.interpret(a, msg)).plugin_response;
             const notify = for (reply.event_options) |option| {
                 if (eql(option, "notify")) break true;
             } else false;
@@ -262,11 +341,14 @@ pub const Plugins = struct {
                 .refs = try eventRefs(a, reply.references, label),
                 .notify = notify,
             });
-            if (answer.script) |played| if (!notify and played.len != 0) return null;
+            if (answer.script) |played| if (!notify and played.len != 0) return .done;
         }
-        const script = msg.get("Script") orelse return null;
-        if (script.len == 0) return null;
-        return try charset.decode(a, script, label);
+        const script = msg.get("Script") orelse return .done;
+        if (script.len == 0) return .done;
+        const notranslate = for (reply.script_options) |option| {
+            if (eql(option, "notranslate")) break true;
+        } else false;
+        return .{ .script = .{ .text = try charset.decode(a, script, label), .sender = d.target.?, .notranslate = notranslate } };
     }
 };
 
@@ -306,6 +388,22 @@ test "resident plugin: GET and NOTIFY identify the Ghost, preserve empty and lat
     try testing.expectError(error.InvalidHeader, request(a, caller.name, d, encoding));
 }
 
+test "resident plugin: both methods report PLUGIN status, not a script from a failed response" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var plugins: Plugins = .{};
+    defer plugins.deinit(testing.io, testing.allocator);
+    var d = raised;
+    for ([_]bool{ false, true }) |notify| {
+        d.kind = if (notify) .notify else .raise;
+        const empty = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 204 No Content\r\nScript: wrong\r\n\r\n");
+        try testing.expectEqualStrings("204", empty.failure.reason);
+        try testing.expectEqualStrings("stamps", empty.failure.target);
+        const refused = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 420 Refuse\r\nEvent: OnWrong\r\n\r\n");
+        try testing.expectEqualStrings("420", refused.failure.reason);
+    }
+}
 test "resident plugin: only a successful GET for the caller can return a UTF-8 Script" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
@@ -315,16 +413,17 @@ test "resident plugin: only a successful GET for the caller can return a UTF-8 S
     const raw = "PLUGIN/2.0 200 OK\r\nCharset: Shift_JIS\r\nTarget: Ghost\x82\xa0\r\nScript: \\0\x82\xa0\\e\r\n\r\n";
     var notified = raised;
     notified.kind = .notify;
-    try testing.expectEqualStrings("\\0あ\\e", (try plugins.response(a, caller, raised, "UTF-8", raw)).?);
-    try testing.expect(try plugins.response(a, caller, notified, "UTF-8", raw) == null);
-    try testing.expectEqualStrings("default", (try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nScript: default\r\n\r\n")).?);
+    try testing.expectEqualStrings("\\0あ\\e", (try plugins.response(a, caller, raised, "UTF-8", raw)).script.text);
+    try testing.expect(try plugins.response(a, caller, notified, "UTF-8", raw) == .done);
+    const fallback = (try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nScript: default\r\nScriptOption: notranslate\r\n\r\n")).script;
+    try testing.expectEqualStrings("default", fallback.text);
+    try testing.expect(fallback.notranslate);
     for ([_]Bytes{
         "PLUGIN/2.0 200 OK\r\nTarget: Other\r\nScript: wrong\r\n\r\n",
         "PLUGIN/2.0 200 OK\r\nTarget: ghost-id\r\nTarget: Other\r\nScript: wrong\r\n\r\n",
         "PLUGIN/2.0 200 OK\r\nValue: not script\r\n\r\n",
-        "PLUGIN/2.0 204 No Content\r\nScript: wrong\r\n\r\n",
-        "SHIORI/3.0 200 OK\r\nScript: wrong\r\n\r\n",
-    }) |reply| try testing.expect(try plugins.response(a, caller, raised, "UTF-8", reply) == null);
+    }) |reply| try testing.expect(try plugins.response(a, caller, raised, "UTF-8", reply) == .done);
+    try testing.expectError(error.InvalidPluginResponse, plugins.response(a, caller, raised, "UTF-8", "SHIORI/3.0 200 OK\r\nScript: wrong\r\n\r\n"));
 }
 
 test "resident plugin: dispatch external events to the origin before using the fallback script" {
@@ -334,7 +433,7 @@ test "resident plugin: dispatch external events to the origin before using the f
         fn receive(ctx: *anyopaque, _: Allocator, event: t.Event) !t.Answer {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.got = event;
-            if (event.notify) return .{};
+            if (event.notify or std.mem.eql(u8, event.id, "OnSilent")) return .{};
             return .{ .status = 200, .script = "\\0handled\\e", .external = event.external };
         }
     };
@@ -345,9 +444,9 @@ test "resident plugin: dispatch external events to the origin before using the f
     var plugins: Plugins = .{ .dispatcher = .{ .context = &recipient, .call = Recipient.receive } };
     defer plugins.deinit(testing.io, testing.allocator);
     const response = "PLUGIN/2.0 200 OK\r\nEvent: OnStamp\r\nReference2: \x82\xa0\r\nReference0: \r\nScript: fallback\r\n";
-    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: Other\r\n\r\n") == null);
+    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: Other\r\n\r\n") == .done);
     try testing.expect(recipient.got == null);
-    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: ghost-id\r\n\r\n") == null);
+    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: ghost-id\r\n\r\n") == .done);
     const event = recipient.got.?;
     try testing.expect(event.external);
     try testing.expectEqualStrings("external,plugin", event.sender_type);
@@ -355,8 +454,11 @@ test "resident plugin: dispatch external events to the origin before using the f
     try testing.expectEqualStrings("", event.refs[0].?);
     try testing.expect(event.refs[1] == null);
     try testing.expectEqualStrings("あ", event.refs[2].?);
-    try testing.expectEqualStrings("fallback", (try plugins.response(a, caller, raised, "Shift_JIS", response ++ "EventOption: notify\r\n\r\n")).?);
+    try testing.expectEqualStrings("fallback", (try plugins.response(a, caller, raised, "Shift_JIS", response ++ "EventOption: notify\r\n\r\n")).script.text);
     try testing.expect(recipient.got.?.notify);
+    const reply = try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nEvent: OnSilent\r\nScript: after 204\r\n\r\n");
+    try testing.expectEqualStrings("after 204", reply.script.text);
+    try testing.expectEqualStrings("OnSilent", recipient.got.?.id);
 }
 
 fn fixture(dir: Io.Dir, comptime folder: Bytes, descriptor: Bytes) !void {
@@ -401,13 +503,13 @@ test "resident plugin: grouped menu selection is exact; disabling stops script c
     const selected = try tmp.dir.realPathFileAlloc(io, grouped, a);
     var plugins: Plugins = .{};
     defer plugins.deinit(io, testing.allocator);
-    try testing.expectError(error.InvalidModule, plugins.send(io, testing.allocator, a, "", base, caller, raised));
+    try testing.expectEqualStrings("500", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
     try live.setPlugin(io, a, base, selected, false, false);
-    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, raised) == null);
+    try testing.expectEqualStrings("disabled", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
     try testing.expectError(error.PluginDisabled, plugins.menu(io, testing.allocator, a, "", base, caller, selected));
     try fixture(tmp.dir, "plugin/stamps", descriptor);
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "other" });
-    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, raised) == null);
+    try testing.expectEqualStrings("notfound", (try plugins.send(io, testing.allocator, a, "", base, caller, raised)).failure.reason);
     try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, "stamps"));
     const dll = try path.join(a, &.{ selected, "stamp.so" });
     try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, dll));
@@ -427,7 +529,7 @@ test "resident plugin: select installed id, name or folder only; refuse external
     try tmp.dir.createDirPath(io, "plugin/stamps/bin");
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/bin/stamp.dll", .data = "not an engine" });
     const module = try std.fs.path.join(a, &.{ base, "plugin", "stamps", "bin", "stamp.dll" });
-    for ([_]Bytes{ "ABC-123", "あ", "stamps" }) |selector| {
+    for ([_]Bytes{ "ABC-123", "あ", "stamps", "random", "lastinstalled" }) |selector| {
         try testing.expectEqualStrings(module, (try resolve(io, a, base, .{ .script = selector })).?.dll);
     }
     try fixture(tmp.dir, "plugin/notplugin", "type,ghost\nfilename,ghost.dll\n");
@@ -443,11 +545,11 @@ test "resident plugin: select installed id, name or folder only; refuse external
     defer plugins.deinit(io, testing.allocator);
     var d = raised;
     d.external = true;
-    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, d) == null);
+    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, d) == .done);
     d.kind = .notify;
-    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, d) == null);
+    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, d) == .done);
     d.external = false;
-    try testing.expectError(error.InvalidModule, plugins.send(io, testing.allocator, a, "", base, caller, d));
+    try testing.expectEqualStrings("500", (try plugins.send(io, testing.allocator, a, "", base, caller, d)).failure.reason);
 }
 
 test "resident plugin: resolve mixed-case installations and reject ambiguous profile components" {

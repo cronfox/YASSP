@@ -65,6 +65,25 @@ pub fn parse(args: []const Bytes, external: bool) !?t.Directive {
     };
 }
 
+/// Failure is a separate GET to the caller, even for a failed NOTIFY. Its
+/// original arguments start at Reference3; never collapse holes or empties.
+pub fn failure(a: Allocator, role: enum { ghost, plugin }, event: t.Event, reason: Bytes, target: ?Bytes) !t.Event {
+    const args = try a.alloc(?Bytes, 3 + event.refs.len);
+    args[0] = reason;
+    args[1] = target;
+    args[2] = event.id;
+    @memcpy(args[3..], event.refs);
+    return .{
+        .id = switch (role) {
+            .ghost => if (event.notify) "OnNotifyOtherFailure" else "OnRaiseOtherFailure",
+            .plugin => if (event.notify) "OnNotifyPluginFailure" else "OnRaisePluginFailure",
+        },
+        .refs = args,
+        .external = event.external,
+        .confidential = event.confidential,
+    };
+}
+
 /// SHIORI/3 ValueNotify permits only these ! command paths. Arguments are
 /// still checked by the command handler, including parse for event commands.
 pub fn allowedNotify(args: []const Bytes) bool {
@@ -117,6 +136,12 @@ pub const Timers = struct {
         const old = for (self.entries.items, 0..) |entry, i| {
             if (std.mem.eql(u8, entry.event.id, d.id)) break i;
         } else null;
+        // A remote or private script must not replace or cancel a timer
+        // registered with broader privileges, even through a different verb.
+        if (old) |i| {
+            const prior = self.entries.items[i].event;
+            if ((d.external and !prior.external) or (d.confidential and !prior.confidential)) return;
+        }
         if (delay == 0) {
             if (old) |i| self.remove(gpa, i);
             return;

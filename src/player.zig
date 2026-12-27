@@ -1376,8 +1376,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (value.len != 0 and !is(value, "rect")) return null;
         c.kind = if (is(subject, "collisionmode")) .collision_mode else .select_mode;
         c.number = @intFromBool(is(verb, "enter"));
-    } else if (is(subject, "passivemode") and (is(verb, "enter") or is(verb, "leave"))) {
-        c.kind = .passive;
+    } else if ((is(subject, "passivemode") or is(subject, "inductionmode")) and (is(verb, "enter") or is(verb, "leave"))) {
+        c.kind = if (is(subject, "passivemode")) .passive else .induction;
         c.number = @intFromBool(is(verb, "enter"));
     } else if (is(verb, "reset") and is(subject, "position")) {
         c.kind = .reset;

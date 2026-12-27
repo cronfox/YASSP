@@ -6,6 +6,7 @@ const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const screen = @import("screen.zig");
 const ghost_peers = @import("ghost_peers.zig");
+const peer_calls = @import("peer_calls.zig");
 const library = @import("library.zig");
 const Guard = @import("instance.zig").Guard;
 const ghost = @import("ghost.zig");
@@ -33,7 +34,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const max_ghosts = 32;
+const max_ghosts = peer_calls.max_peers;
 const windows = builtin.os.tag == .windows;
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -398,11 +399,15 @@ const Instance = struct {
     }
 
     fn call(self: *Instance, a: Allocator, kind: ipc.Kind, data: Bytes) !Bytes {
-        const frame = try self.client.call(self.io, a, kind, data);
+        return payload(self.g.name, try self.client.call(self.io, a, kind, data));
+    }
+
+    fn payload(name: Bytes, frame: ipc.Frame) !Bytes {
         if (frame.kind == .failure) {
             if (is(frame.payload, "InvalidShioriResponse")) return error.InvalidShioriResponse;
             if (is(frame.payload, "Timeout")) return error.Timeout;
-            std.log.warn("{s}: {s}", .{ self.g.name, frame.payload });
+            if (is(frame.payload, "GhostStopped")) return error.GhostStopped;
+            std.log.warn("{s}: {s}", .{ name, frame.payload });
             return error.ChildRequestFailed;
         }
         return frame.payload;
@@ -410,6 +415,11 @@ const Instance = struct {
 
     pub fn send(self: *Instance, a: Allocator, msg: relay.Notice) !void {
         _ = try self.call(a, .signal, try relay.encode(a, msg));
+    }
+
+    fn peerRequest(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+        const self: *Instance = @ptrCast(@alignCast(ctx));
+        return self.call(a, .signal, raw);
     }
 
     fn manage(self: *Instance, a: Allocator, cmd: management.Command) !Bytes {
@@ -447,6 +457,27 @@ const Instance = struct {
         };
     }
 };
+
+test "resident calls: a stopped worker awaiting its final poll is notfound, not a server error" {
+    const Stopped = struct {
+        fn submit(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const bridge: *relay.Bridge = @ptrCast(@alignCast(ctx));
+            const msg = try relay.decode(relay.Notice, a, raw);
+            return bridge.submit(a, .{ .signal = &msg }) catch |err|
+                Instance.payload("Closed", .{ .kind = .failure, .payload = @errorName(err) });
+        }
+    };
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var slots: [1]relay.Job = undefined;
+    var bridge: relay.Bridge = .{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&slots) };
+    defer bridge.deinit();
+    bridge.finish();
+    const result = try peer_calls.route(pool.allocator(), &.{
+        .{ .name = "Closed", .sakura = "C", .id = "id", .context = &bridge, .submit = Stopped.submit },
+    }, .{ .kind = .other_call, .target = "C", .event = .{ .id = "OnLast" } });
+    try std.testing.expectEqualDeep(@as([]const ?Bytes, &.{ "notfound", "C", "OnLast" }), result.?.event.?.refs);
+}
 
 const App = struct {
     io: Io,
@@ -721,25 +752,33 @@ const App = struct {
     fn deliver(self: *App, a: Allocator, source: *Instance, msg: relay.Notice) !void {
         if (msg.depth > 64) return;
         const event = msg.event orelse return;
+        if (event.confidential) return;
+        if (msg.kind == .other_call) {
+            var recipients: [max_ghosts]peer_calls.Peer = undefined;
+            var count: usize = 0;
+            for (self.instances[0..self.count]) |peer| {
+                if (peer == source or peer.closing or peer.disconnected) continue;
+                recipients[count] = .{ .context = peer, .name = peer.g.name, .sakura = peer.g.sakura, .id = &peer.id, .submit = Instance.peerRequest };
+                count += 1;
+            }
+            if (try peer_calls.route(a, recipients[0..count], msg)) |failure| {
+                if (!source.closing and !source.disconnected) try source.send(a, failure);
+            }
+            return;
+        }
+        // Talk, surface and automatic communication are not explicit calls.
+        // In particular, a missed communication has no *OtherFailure event.
         const broadcast = msg.kind != .event or is(msg.target, "__SYSTEM_ALL_GHOST__");
-        var delivered = false;
+        const raw = try relay.encode(a, msg);
         for (self.instances[0..self.count]) |peer| {
-            if (peer.closing or (broadcast and peer == source)) continue;
+            if (peer.closing or peer.disconnected or (broadcast and peer == source)) continue;
             if (!broadcast) {
                 var targets = std.mem.splitScalar(u8, msg.target, 1);
                 while (targets.next()) |name| {
                     if (is(name, peer.g.sakura) or is(name, peer.g.name) or is(name, &peer.id)) break;
                 } else continue;
             }
-            peer.send(a, msg) catch continue;
-            delivered = true;
-        }
-        if (!broadcast and !delivered and !is(event.id, "OnCommunicate")) {
-            try source.send(a, .{ .kind = .event, .depth = msg.depth, .event = .{
-                .id = if (event.notify) "OnNotifyOtherFailure" else "OnRaiseOtherFailure",
-                .refs = &.{ msg.target, event.id },
-                .external = event.external,
-            } });
+            _ = peer.call(a, .signal, raw) catch continue;
         }
     }
 
@@ -1219,7 +1258,7 @@ const App = struct {
                     alert(lang.text(.settings_open_failed));
                 };
             },
-            .event, .talk_before, .talk_after => self.deliver(a, inst, msg) catch |err| std.log.warn("peer event: {t}", .{err}),
+            .event, .other_call, .talk_before, .talk_after => self.deliver(a, inst, msg) catch |err| std.log.warn("peer event: {t}", .{err}),
             .geometry => {
                 const report = msg.windows orelse return error.InvalidWorkerCommand;
                 if (report.len > t.max_scopes) return error.InvalidWorkerCommand;

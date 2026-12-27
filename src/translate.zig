@@ -139,7 +139,7 @@ pub fn expandWithWords(a: Allocator, script: Bytes, ctx: t.Variables, words: ?Wo
     return out.items;
 }
 
-fn flags(a: Allocator, source: t.Event) !?Bytes {
+pub fn flags(a: Allocator, source: t.Event) !?Bytes {
     var communicate = eql(u8, source.id, "OnCommunicate");
     var sstp = false;
     var owned = false;
@@ -152,13 +152,14 @@ fn flags(a: Allocator, source: t.Event) !?Bytes {
         if (eql(u8, part, "plugin")) plugin = true;
     }
     const raw = source.id.len == 0;
-    var items: [5]Bytes = undefined;
+    var items: [6]Bytes = undefined;
     var count: usize = 0;
     for ([_]?Bytes{
         if (communicate) "communicate" else null,
         if (sstp and raw) "sstp-send" else null,
         if (sstp and owned) "owned" else null,
         if (sstp and source.external) "remote" else null,
+        if (source.notranslate) "notranslate" else null,
         if (plugin) (if (raw) "plugin-script" else "plugin-event") else null,
     }) |item| {
         items[count] = item orelse continue;

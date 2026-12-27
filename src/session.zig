@@ -18,6 +18,7 @@ const events = @import("events.zig");
 const lifecycle = @import("lifecycle.zig");
 const ghost_peers = @import("ghost_peers.zig");
 const directives = @import("directives.zig");
+const peer_calls = @import("peer_calls.zig");
 const translate = @import("translate.zig");
 const sakura = @import("sakura.zig");
 const interaction = @import("interaction.zig");
@@ -47,8 +48,22 @@ fn speaks(reply: t.Answer) bool {
 }
 
 fn privateScript(script: Bytes) bool {
-    // Prompt defaults can be sensitive before the opening command runs.
-    return std.mem.find(u8, script, "passwordinput") != null or std.mem.find(u8, script, "--password") != null;
+    if (std.mem.find(u8, script, "--password") != null) return true;
+    // A bare password question has no secret yet. Its other choices (e.g.
+    // Skip) must still be able to close the local editor. Keep defaults,
+    // references and ambiguous syntax private, even before the box opens.
+    var rest = script;
+    const marker = "passwordinput";
+    while (std.mem.find(u8, rest, marker)) |at| {
+        const tail = std.mem.cutPrefix(u8, rest[at + marker.len ..], ",") orelse return true;
+        const fields, const next = std.mem.cutScalar(u8, tail, ']') orelse return true;
+        rest = next;
+        if (std.mem.findAny(u8, fields, "\"\\[") != null) return true;
+        if (std.mem.cutScalar(u8, fields, ',')) |pair| {
+            if (std.mem.findNone(u8, pair[1], "-0123456789") != null) return true;
+        }
+    }
+    return false;
 }
 
 fn privateReferences(values: []const ?Bytes) bool {
@@ -5609,6 +5624,286 @@ test "Ghost lifecycle silent manual switch never exports speech from before the 
     }
 }
 
+const CallProbe = struct {
+    answer: Bytes = "SHIORI/3.0 204 No Content\r\n\r\n",
+    memory: Allocator = undefined,
+    last: Bytes = "",
+    count: usize = 0,
+
+    fn attach(self: *@This(), session: *Session) void {
+        self.memory = session.lifetime;
+        session.client.context = self;
+        session.client.call = exchange;
+        session.plugins.dispatcher = session.dispatcher();
+    }
+
+    fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+        self.count += 1;
+        self.last = try self.memory.dupe(u8, frame);
+        return self.answer;
+    }
+
+    fn submit(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+        const session: *Session = @ptrCast(@alignCast(ctx));
+        return session.handle(a, .{ .signal = &try relay.decode(relay.Notice, a, raw) });
+    }
+};
+
+test "resident calls: timer notifyother routes once, aggregates only failures and keeps original arguments and privilege" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixtures: [4]ExplorerTest = undefined;
+    var probes: [fixtures.len]CallProbe = @splat(.{});
+    for (&fixtures, &probes) |*fixture, *probe| {
+        try fixture.init(a, tmp.dir);
+        probe.attach(&fixture.session);
+    }
+    defer for (&fixtures) |*fixture| fixture.deinit();
+    const sender = &fixtures[0].session;
+    probes[1].answer = "SHIORI/3.0 200 OK\r\nValue: ignored\r\n\r\n";
+    const peers = [_]peer_calls.Peer{
+        .{ .name = "OK", .sakura = "alias", .id = "one", .context = &fixtures[1].session, .submit = CallProbe.submit },
+        .{ .name = "Silent", .sakura = "B", .id = "two", .context = &fixtures[2].session, .submit = CallProbe.submit },
+        .{ .name = "Busy", .sakura = "C", .id = "three", .context = &fixtures[3].session, .submit = CallProbe.submit },
+    };
+    fixtures[3].session.minimized = true;
+    try sender.stage.start("\\![timernotifyother,80,1,C\x01alias\x01Missing\x01B\x01one,OnCommunicate,,x,]", true, 0);
+    try sender.advance(0);
+    try std.testing.expectEqualStrings("", try sender.bridge.poll(a));
+    sender.clock_second = Io.Clock.real.now(sender.io).toSeconds();
+    try sender.scheduled(a, sender.timers.next().?);
+    try std.testing.expect(sender.timers.next() == null);
+    const msg = try relay.decode(relay.Notice, a, try sender.bridge.poll(a));
+    const failure = (try peer_calls.route(a, &peers, msg)).?;
+    _ = try CallProbe.submit(sender, a, try relay.encode(a, failure));
+    try std.testing.expectEqual(1, probes[1].count);
+    try std.testing.expect(!fixtures[1].session.stage.player.busy);
+    try std.testing.expect(std.mem.startsWith(u8, probes[1].last, "NOTIFY SHIORI/3.0\r\n"));
+    try std.testing.expect(std.mem.find(u8, probes[1].last, "Sender: A\r\nSenderType: external,raise\r\nSecurityLevel: external\r\n") != null);
+    try std.testing.expectEqual(0, probes[3].count);
+    try std.testing.expect(std.mem.find(u8, probes[0].last, "SecurityLevel: external\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, probes[0].last, "ID: OnNotifyOtherFailure\r\nReference0: minimized\x01notfound\x01204\r\nReference1: C\x01Missing\x01B\r\nReference2: OnCommunicate\r\nReference3: \r\nReference4: x\r\nReference5: \r\n") != null);
+
+    try sender.stage.start("\\![raiseother,__SYSTEM_ALL_GHOST__,OnWave,a]", false, 0);
+    try sender.advance(0);
+    const all = try relay.decode(relay.Notice, a, try sender.bridge.poll(a));
+    const mixed = (try peer_calls.route(a, &peers, all)).?;
+    _ = try CallProbe.submit(sender, a, try relay.encode(a, mixed));
+    try std.testing.expect(fixtures[1].session.stage.player.busy);
+    try std.testing.expect(!fixtures[1].session.stage.player.external);
+    try std.testing.expect(std.mem.find(u8, probes[1].last, "SenderType: external,raise\r\nSecurityLevel: local\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, probes[0].last, "ID: OnRaiseOtherFailure\r\nReference0: 204\x01minimized\r\nReference1: Silent\x01Busy\r\nReference2: OnWave\r\nReference3: a\r\n") != null);
+    try std.testing.expect(try peer_calls.route(a, peers[0..1], all) == null);
+    const alone = (try peer_calls.route(a, &.{}, all)).?;
+    try std.testing.expectEqualStrings("notfound", alone.event.?.refs[0].?);
+}
+
+test "resident calls: actual worker blocks busy targets without invoking SHIORI and reports legacy status" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const session = &f.session;
+    var probe: CallProbe = .{ .answer = "SHIORI/2.6 503 Service Unavailable\r\n\r\n" };
+    probe.attach(session);
+    session.client.legacy = "2.6";
+    const incoming: relay.Notice = .{ .kind = .other_call, .target = "A", .event = .{ .id = "OnTest", .refs = &.{ "", "arg" }, .external = true } };
+    const command: relay.Command = .{ .signal = &incoming };
+    try session.stage.start("\\t\\x", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("timecritical", try session.handle(a, command));
+    try session.stage.start("\\![enter,passivemode]", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("passivemode", try session.handle(a, command));
+    try session.stage.start("\\![leave,passivemode]\\![enter,inductionmode]", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("inductionmode", try session.handle(a, command));
+    try std.testing.expectEqual(0, probe.count);
+    try session.stage.start("\\![leave,inductionmode]", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("503", try session.handle(a, command));
+    try std.testing.expect(std.mem.startsWith(u8, probe.last, "GET Sentence SHIORI/2.6\r\n"));
+    try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: external\r\nEvent: OnTest\r\nReference0: \r\nReference1: arg\r\n") != null);
+}
+
+test "resident calls: missing and disabled plugin failures play as events, timer and external roles stay separate" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const session = &f.session;
+    var probe: CallProbe = .{};
+    probe.attach(session);
+    try tmp.dir.createDirPath(session.io, "plugin/p");
+    try tmp.dir.writeFile(session.io, .{ .sub_path = "plugin/p/descript.txt", .data = "type,plugin\nname,Stamp\nid,stamp-id\nfilename,module.so\n" });
+    try tmp.dir.writeFile(session.io, .{ .sub_path = "plugin/p/module.so", .data = "never load this" });
+    try explorer.setPlugin(session.io, a, f.bridge.config.base, try tmp.dir.realPathFileAlloc(session.io, "plugin/p", a), false, false);
+    try session.stage.start("\\![timerraiseplugin,50,1,Stamp,OnAdd,,late,]\\![notifyplugin,Missing,OnProbe,--x,]", false, 0);
+    try session.advance(0);
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnNotifyPluginFailure\r\nReference0: notfound\r\nReference1: Missing\r\nReference2: OnProbe\r\nReference3: --x\r\nReference4: \r\n") != null);
+    try session.stage.start("\\![timerraiseplugin,0,1,Stamp,OnAdd]\\![raiseplugin,Stamp,OnAdd]\\![timerraise,0,1,OnAdd]", true, 0);
+    try session.advance(0);
+    try std.testing.expectEqual(1, probe.count);
+    probe.answer = "SHIORI/3.0 200 OK\r\nValue: fallback\r\n\r\n";
+    session.clock_second = Io.Clock.real.now(session.io).toSeconds();
+    try session.scheduled(a, session.timers.next().?);
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnRaisePluginFailure\r\nReference0: disabled\r\nReference1: stamp-id\r\nReference2: OnAdd\r\nReference3: \r\nReference4: late\r\nReference5: \r\n") != null);
+    try std.testing.expectEqualStrings("fallback", session.stage.player.source);
+    try std.testing.expectEqual(1, session.depth);
+    probe.answer = "SHIORI/3.0 204 No Content\r\n\r\n";
+    try session.stage.start("\\![raiseplugin,random,OnPick,first]", false, 0);
+    try session.advance(0);
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnRaisePluginFailure\r\nReference0: disabled\r\nReference1: stamp-id\r\nReference2: OnPick\r\nReference3: first\r\n") != null);
+    try session.stage.start("\\![notifyplugin,lastinstalled,OnNew,last]", false, 0);
+    try session.advance(0);
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnNotifyPluginFailure\r\nReference0: disabled\r\nReference1: stamp-id\r\nReference2: OnNew\r\nReference3: last\r\n") != null);
+}
+
+test "resident calls: CP932 plugin failures use a representable name or omit only the unavailable identity" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const session = &f.session;
+    session.client.charset = "CP932";
+    var probe: CallProbe = .{};
+    probe.attach(session);
+    const io = session.io;
+    try tmp.dir.createDirPath(io, "plugin/p");
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/p/module.so", .data = "never load this" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/p/descript.txt", .data = "charset,UTF-8\ntype,plugin\nname,Stamp\nid,도장\nfilename,module.so\n" });
+    try explorer.setPlugin(io, a, f.bridge.config.base, try tmp.dir.realPathFileAlloc(io, "plugin/p", a), false, false);
+    try session.stage.start("\\![raiseplugin,Stamp,OnAdd,,あ]", false, 0);
+    try session.advance(0);
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnRaisePluginFailure\r\nReference0: disabled\r\nReference1: Stamp\r\nReference2: OnAdd\r\nReference3: \r\nReference4: \x82\xa0\r\n") != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/p/descript.txt", .data = "charset,UTF-8\ntype,plugin\nname,스탬프\nid,도장\nfilename,module.so\n" });
+    session.client.legacy = "2.6";
+    probe.answer = "SHIORI/2.6 204 No Content\r\n\r\n";
+    try session.stage.start("\\![notifyplugin,random,OnPick,あ,,later]", false, 0);
+    try session.advance(0);
+    try std.testing.expect(std.mem.find(u8, probe.last, "Event: OnNotifyPluginFailure\r\nReference0: disabled\r\nReference2: OnPick\r\nReference3: \x82\xa0\r\nReference4: \r\nReference5: later\r\n") != null);
+    try std.testing.expectEqual(2, probe.count);
+}
+
+test "resident calls: observers receive exact sender flags before and after, private nested replies stay local" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const session = &f.session;
+    session.stage.info.others = &.{"B"};
+    try session.play(a, .{ .id = "OnStamp", .sender_type = "external,plugin", .external = true, .refs = &.{ "a", null, "", "b" } }, "stamp", .replace, 1);
+    const before = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqual(.talk_before, before.kind);
+    try std.testing.expectEqualDeep(@as([]const ?Bytes, &.{ "Test", "A", "plugin-event", "OnStamp", "stamp", "a\x01\x01\x01b" }), before.event.?.refs);
+    try session.finishTalk(a, true);
+    const after = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqualStrings("break,plugin-event", after.event.?.refs[2].?);
+    try session.play(a, .{ .id = "", .sender_type = "external,plugin", .external = true, .notranslate = true }, "fallback", .replace, 1);
+    const raw = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqualStrings("notranslate,plugin-script", raw.event.?.refs[2].?);
+    try session.finishTalk(a, false);
+    _ = try f.bridge.poll(a);
+    try session.play(a, .{ .id = "", .sender_type = "external,sstp,owned", .external = true, .notranslate = true }, "hello", .replace, 0);
+    const remote = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqualStrings("sstp-send,owned,remote,notranslate", remote.event.?.refs[2].?);
+    try session.finishTalk(a, false);
+    _ = try f.bridge.poll(a);
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: \\![raiseother,B,OnLeak,hidden]\\![notifyplugin,P,OnLeak]\\![timerraiseother,50,1,B,OnLeak]\\![raise,OnNested]\r\nReference0: B\r\nValueNotify: \\![raiseother,B,OnLeak]\r\n\r\n" };
+    probe.attach(session);
+    _ = try session.send(a, .{ .id = "OnPassword", .confidential = true });
+    probe.answer = "SHIORI/3.0 200 OK\r\nValue: \\q[private,OnClick,hidden]\r\n\r\n";
+    try session.advance(relay.time(session.io));
+    try std.testing.expectEqual(2, probe.count);
+    try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: external\r\n") != null);
+    try std.testing.expect(session.timers.next() == null);
+    try session.advance(relay.time(session.io));
+    const label = (try session.stage.player.actors(a))[0].spans[0].label.?;
+    probe.answer = "SHIORI/3.0 200 OK\r\nValue: hidden\r\nReference0: B\r\n\r\n";
+    try session.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = label, .link_revision = session.stage.player.linkRevision(0), .choice_revision = session.stage.player.link(0, label).?.revision }, .generation = session.stage.generation });
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnClick\r\nReference0: hidden\r\n") != null);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+}
+
+test "resident calls: password references cannot escape through communication or ValueNotify" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: secret\r\nReference0: Other\r\nValueNotify: \\![raiseother,Other,OnForward,secret]\r\n\r\n" };
+    probe.attach(session);
+    _ = try session.send(a, .{ .id = "OnRead", .refs = &.{ "safe", "--password=secret" } });
+    try std.testing.expectEqualStrings("secret", session.stage.player.source);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "resident calls: retained choices use their own privacy after either direction of append" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]bool{ true, false }) |private| {
+        for ([_]@FieldType(t.Input, "kind"){ .move, .up }) |action| {
+            var f: ExplorerTest = undefined;
+            try f.init(a, tmp.dir);
+            defer f.deinit();
+            const session = &f.session;
+            var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: \\q[retained,OnRetained,argument]\r\n\r\n" };
+            probe.attach(session);
+            _ = try session.send(a, .{ .id = "OnOriginal", .confidential = private });
+            try session.advance(session.stage.player.due);
+            probe.answer = "SHIORI/3.0 200 OK\r\nValue: \\Cmore\r\n\r\n";
+            _ = try session.send(a, .{ .id = "OnAppend", .confidential = !private });
+            try session.advance(session.stage.player.due);
+            session.stage.info.others = &.{"B"};
+            probe.answer = "SHIORI/3.0 200 OK\r\nValue: reaction\r\n\r\n";
+            const label = (try session.stage.player.actors(a))[0].spans[0].label.?;
+            try session.gesture(a, .{ .input = .{ .kind = action }, .hit = .{ .part = .balloon, .label = label, .link_revision = session.stage.player.linkRevision(0), .choice_revision = session.stage.player.link(0, label).?.revision }, .generation = session.stage.generation });
+            const id: Bytes = if (action == .move) "OnChoiceEnter" else "OnRetained";
+            const request = try @import("protocol.zig").parse(a, probe.last);
+            try std.testing.expectEqualStrings(id, request.get("ID").?);
+            try std.testing.expectEqualStrings(if (private) "external" else "local", request.get("SecurityLevel").?);
+            const out = try f.bridge.poll(a);
+            if (private) {
+                try std.testing.expectEqualStrings("", out);
+            } else {
+                const talk = (try relay.decode(relay.Notice, a, out)).event.?;
+                try std.testing.expectEqualStrings("OnOtherGhostTalk", talk.id);
+                try std.testing.expectEqualStrings(id, talk.refs[3].?);
+                try std.testing.expectEqualStrings(if (action == .move) "retained\x01OnRetained\x01argument" else "argument", talk.refs[5].?);
+            }
+        }
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6565,6 +6860,7 @@ const Session = struct {
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
     passive: bool = false,
+    induction: bool = false,
     minimized: bool = false,
     script_minimize: bool = false,
     placed_scopes: usize = 0,
@@ -6823,7 +7119,7 @@ const Session = struct {
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
         self.bytes_left -= answer.raw.len;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
-        ev.external = ev.external or answer.external;
+        ev.external = ev.external or answer.external or ev.confidential;
         // A BIFF grant names one Ghost. Keep its response local even when
         // the SHIORI supplies a communication target or a ValueNotify.
         const private_mail = biff.privateEvent(ev);
@@ -6925,14 +7221,9 @@ const Session = struct {
         const owner = self.observer.allocator();
         const references = try a.alloc(Bytes, ev.refs.len);
         for (references, ev.refs) |*out, ref| out.* = ref orelse "";
-        const flags = try std.mem.concat(owner, u8, &.{
-            if (is(ev.id, "OnCommunicate")) @as(Bytes, "communicate,") else "",
-            if (ev.id.len == 0 and std.mem.find(u8, ev.sender_type, "sstp") != null) @as(Bytes, "sstp-send,") else "",
-            if (ev.notranslate) @as(Bytes, "notranslate,") else "",
-            if (external) @as(Bytes, "remote,") else "",
-        });
+        const flags = try translate.flags(owner, ev) orelse "";
         const info = self.stage.info;
-        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = info.sakura, .refs = try owner.dupe(?Bytes, &.{ info.name, info.sakura, std.mem.trimEnd(u8, flags, ","), try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
+        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = info.sakura, .refs = try owner.dupe(?Bytes, &.{ info.name, info.sakura, flags, try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
         try self.bridge.signal(a, .{ .kind = .talk_before, .event = self.talk, .depth = depth + 1 });
     }
 
@@ -6987,7 +7278,7 @@ const Session = struct {
         for (try sakura.parse(a, script)) |token| {
             if (token.kind != .command or !is(token.name, "!") or !directives.allowedNotify(token.args)) continue;
             if (try directives.parse(token.args, external)) |d| {
-                try self.directive(a, d, depth);
+                try self.issue(a, d, confidential, depth);
             } else if (!external and is(token.args[0], "sound")) {
                 _ = try self.sound(a, &token, depth, confidential);
             } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
@@ -6996,21 +7287,40 @@ const Session = struct {
         }
     }
 
+    fn issue(self: *Session, a: Allocator, command: t.Directive, confidential: bool, depth: u8) anyerror!void {
+        var d = command;
+        d.confidential = confidential or self.confidential_context;
+        d.external = d.external or d.confidential;
+        if ((d.external and d.plugin) or (d.confidential and d.target != null)) return;
+        if (d.delay != null) return self.timers.set(self.gpa, relay.time(self.io), d);
+        try self.directive(a, d, depth);
+    }
+
+    fn pluginScript(self: *Session, a: Allocator, script: @import("plugin_events.zig").Script, depth: u8) !void {
+        try self.play(a, .{
+            .id = "",
+            .sender = script.sender,
+            .sender_type = "external,plugin",
+            .external = true,
+            .notranslate = script.notranslate and !self.stage.g.always_translate,
+        }, script.text, .replace, depth);
+    }
+
     fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8) anyerror!void {
-        const prior_private = self.confidential_context;
-        self.confidential_context = prior_private or d.confidential;
-        defer self.confidential_context = prior_private;
-        if (self.confidential_context and (d.plugin or d.target != null)) return;
-        if (d.delay != null) {
-            var timer = d;
-            timer.confidential = self.confidential_context;
-            return self.timers.set(self.gpa, relay.time(self.io), timer);
-        }
         if (depth >= max_depth) return error.EventChainLimit;
         if (d.plugin) {
-            if (d.external) return;
-            if (try self.plugins.send(self.io, self.gpa, a, self.exe, self.bridge.config.base, self.stage.info, d)) |script| {
-                try self.play(a, .{ .id = "", .sender_type = "external,plugin", .external = true }, script, .replace, depth + 1);
+            const prior = self.cause;
+            self.cause = depth + 1;
+            defer self.cause = prior;
+            const result = try self.plugins.send(self.io, self.gpa, a, self.exe, self.bridge.config.base, self.stage.info, d);
+            switch (result) {
+                .done => {},
+                .script => |script| try self.pluginScript(a, script, depth + 1),
+                .failure => |failed| {
+                    const original: t.Event = .{ .id = d.id, .notify = d.kind == .notify, .refs = try refs(a, d.refs), .external = d.external };
+                    const failure = try directives.failure(a, .plugin, original, failed.reason, try failed.forRecipient(self.client.charset));
+                    _ = try self.fire(a, try detached(a, failure), .replace, depth + 1);
+                },
             }
             return;
         }
@@ -7020,11 +7330,12 @@ const Session = struct {
             .notify = d.kind == .notify,
             .refs = try refs(a, d.refs),
             .external = d.external,
+            .confidential = d.confidential,
             .sender = if (d.target != null) self.stage.info.sakura else "YASSP",
             .sender_type = if (d.target != null) "external,raise" else if (inline_event) "internal,embed" else "internal,raise",
         };
         if (d.target) |name| {
-            try self.bridge.signal(a, .{ .kind = .event, .target = name, .event = event, .depth = depth + 1 });
+            try self.bridge.signal(a, .{ .kind = .other_call, .target = name, .event = event, .depth = depth + 1 });
         } else {
             _ = try self.fire(a, try detached(a, event), switch (d.kind) {
                 .embed => .embed,
@@ -7456,6 +7767,7 @@ const Session = struct {
             .select_mode, .collision_mode => {
                 if (try stage.shell_modes.change(a, stage, c)) |ev| _ = try self.send(a, ev);
             },
+            .induction => self.induction = c.number != 0,
             .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
             .other_surface => self.listen_surface = is(c.value, "true") or is(c.value, "1"),
             .script => try self.play(a, .{ .id = "" }, c.value, .replace, 0),
@@ -8308,12 +8620,26 @@ const Session = struct {
                 try self.userControl(a, .{ .kind = .dress, .scope = cmd.scope, .number = cmd.id });
             },
             .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path)) |script| {
-                try self.play(a, .{ .id = "", .sender_type = "external,plugin", .external = true }, script, .replace, 1);
+                try self.pluginScript(a, script, 1);
             },
             .reserve, .unload_plugin => unreachable,
             .headline => try self.headline(a, cmd),
         }
         return "";
+    }
+
+    fn otherCall(self: *Session, a: Allocator, msg: relay.Notice) !Bytes {
+        if (self.close_by != null or self.done) return "notfound";
+        if (self.stage.player.critical) return "timecritical";
+        if (self.passive) return "passivemode";
+        if (self.induction) return "inductionmode";
+        if (self.minimized) return "minimized";
+        // SenderType external,raise identifies a peer; SecurityLevel follows
+        // the initiating program separately, including delayed invocations.
+        const event = msg.event orelse return error.InvalidWorkerCommand;
+        const answer = try self.fire(a, event, .replace, msg.depth);
+        if (speaks(answer) or (answer.status >= 200 and answer.status < 300 and answer.status != 204)) return "200";
+        return a.print("{d}", .{answer.status});
     }
 
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
@@ -8328,6 +8654,7 @@ const Session = struct {
                     // interpreter resumes and replaces its current program.
                     return if (speaks(answer)) try a.dupe(u8, self.publicScript()) else "";
                 }
+                if (msg.kind == .other_call) return self.otherCall(a, msg.*);
                 try self.notice(a, msg.*);
                 return "";
             },
@@ -8581,7 +8908,7 @@ const Session = struct {
                 .sound => |token| {
                     if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
                 },
-                .directive => |d| if (!stage.player.biff) try self.directive(a, d, self.depth),
+                .directive => |d| if (!stage.player.biff) try self.issue(a, d, stage.player.confidential, self.depth),
                 .sync_wait => |request| {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
                     if (stage.player.sync_wait.active()) break;
