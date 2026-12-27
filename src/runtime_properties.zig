@@ -1,5 +1,7 @@
 const std = @import("std");
 const t = @import("live_types.zig");
+const platform = @import("platform/system.zig");
+const Monitor = @import("system_monitor.zig").Monitor;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
@@ -24,22 +26,6 @@ fn unsigned(comptime T: type, text: Bytes) ?T {
     return std.fmt.parseUnsigned(T, text, 10) catch null;
 }
 
-// POSIX struct tm, including the trailing Linux timezone fields. The Windows
-// CRT has a different tm and localtime_s ABI; use Win32 local time there.
-const Tm = extern struct {
-    sec: c_int,
-    min: c_int,
-    hour: c_int,
-    mday: c_int,
-    mon: c_int,
-    year: c_int,
-    wday: c_int,
-    yday: c_int,
-    isdst: c_int,
-    gmtoff: c_long,
-    zone: ?[*:0]const u8,
-};
-extern "c" fn localtime_r(*const std.c.time_t, *Tm) ?*Tm;
 const Calendar = extern struct {
     year: u16,
     month: u16,
@@ -58,9 +44,7 @@ fn calendar(ms: i64) !Calendar {
         GetLocalTime(&time);
         return time;
     }
-    const seconds: std.c.time_t = @intCast(@divFloor(ms, std.time.ms_per_s));
-    var tm: Tm = undefined;
-    _ = localtime_r(&seconds, &tm) orelse return error.LocalTimeUnavailable;
+    const tm = try platform.native.localTime(ms);
     return .{
         .year = @intCast(tm.year + 1900),
         .month = @intCast(tm.mon + 1),
@@ -230,10 +214,11 @@ const Snapshot = struct {
         const s: *const Snapshot = @ptrCast(@alignCast(ptr));
         const info = s.info;
         if (is(key, "baseware.name")) return "YASSP";
-        if (is(key, "system.os.type")) return if (windows) "Windows" else "Linux";
+        if (is(key, "baseware.version")) return @import("release").version;
         if (is(key, "system.os.unixtime")) return decimal(buf, s.unix);
         if (is(key, "system.millisecond")) return decimal(buf, s.millisecond);
         if (is(key, "system.dayofweek")) return decimal(buf, s.weekday);
+        if (after(key, "system.")) |field| return s.owner.system.?.lookup(field, buf);
         if (is(key, "ghostlist.count")) return decimal(buf, info.installed.len);
         if (is(key, "activeghostlist.count")) return decimal(buf, info.others.len + 1);
         if (is(key, "balloonlist.count")) return decimal(buf, info.balloons.len);
@@ -295,6 +280,7 @@ fn readValue(vars: t.Variables, key: Bytes, buf: *[32]u8) ?Bytes {
 }
 
 pub const Properties = struct {
+    system: ?Monitor = null,
     menus: std.ArrayList(Menu) = .empty,
     active_shell: ?Bytes = null,
 
@@ -335,9 +321,15 @@ pub const Properties = struct {
         if (key.scope != null) self.active_shell = owned;
     }
 
+    pub fn monitor(self: *Properties, io: Io) *Monitor {
+        if (self.system == null) self.system = Monitor.init(io);
+        return &self.system.?;
+    }
+
     pub fn variables(self: *Properties, io: Io, a: Allocator, info: t.Identity, screen: t.Point, username: Bytes, ids: [2]i32) !t.Variables {
         const ms = Io.Clock.real.now(io).toMilliseconds();
         const time = try calendar(ms);
+        _ = self.monitor(io);
         const snap = try a.create(Snapshot);
         snap.* = .{
             .owner = self,
@@ -367,7 +359,7 @@ pub const Properties = struct {
             .hour = @intCast(time.hour),
             .minute = @intCast(time.minute),
             .second = @intCast(time.second),
-            .elapsed_ms = if (windows) @import("platform/win32.zig").GetTickCount64() else @intCast(@max(0, Io.Clock.boot.now(io).toMilliseconds())),
+            .elapsed_ms = platform.uptimeMs(io),
         };
     }
 
@@ -384,6 +376,7 @@ pub const Properties = struct {
             if (arg.len > @as(usize, if (set and i == 3) 64 * 1024 else 4096) or !safe(arg)) return null;
         }
         const snap = Snapshot.from(vars);
+        const encoding = if (snap) |s| s.info.charset else "UTF-8";
         if (set) {
             const s = snap orelse return null;
             const field = s.localField(args[2]) orelse return null;
@@ -410,6 +403,7 @@ pub const Properties = struct {
             var buf: [32]u8 = undefined;
             if (readValue(vars, key, &buf)) |value| {
                 if (value.len > remaining or !safe(value)) continue;
+                if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("charset.zig").check(value, encoding) catch continue;
                 remaining -= value.len;
                 out.* = try a.dupe(u8, value);
                 continue;
@@ -434,6 +428,7 @@ pub const Properties = struct {
             if (response.status != 200) continue;
             const value = response.value orelse continue;
             if (value.len > remaining or !safe(value)) continue;
+            if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("charset.zig").check(value, encoding) catch continue;
             remaining -= value.len;
             out.* = try a.dupe(u8, value);
         }
@@ -502,6 +497,33 @@ test "runtime properties expand from the live local clock, scopes and package al
         "%property[activeghostlist.current.balloon.name]:%property[balloonlist.index(0).path] " ++
         "%property[ghostlist(A).scope(0).surface.num],%property[currentghost.scope(1).surface.num]";
     try testing.expectEqualStrings("U:A:Ace:B 1280×720 Pair/1/Other 昼:1 Blue:/b 7,-1", try @import("translate.zig").expand(a, script, v));
+}
+
+test "system samples give script and callback the same averaged loads and physical MiB" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Properties = .{ .system = .{} };
+    defer p.deinit(testing.allocator);
+    var peer: Peer = .{};
+    const monitor = &p.system.?;
+    monitor.machine.cpu_name.set("Model A");
+    monitor.machine.clock = 3100;
+    monitor.sample(.{ .ticks = .{ .total = 900, .idle = 200 } });
+    const v = try p.variables(testing.io, a, sample, .{}, "", .{ 0, 10 });
+    const get: t.Control = .{ .kind = .get_property, .args = &.{
+        "get", "property", "OnRead", "system.cpu.load", "system.memory.phyt", "system.memory.phya", "system.memory.load", "system.cpu.clock", "system.os.parenttype", "system.cpu.unknown",
+    } };
+    const first = (try p.command(testing.allocator, a, get, v, peer.dispatcher())).?;
+    for (first.refs[0..4]) |value| try testing.expectEqualStrings("", value.?);
+    try testing.expectEqual(null, first.refs[6]);
+    monitor.sample(.{ .ticks = .{ .total = 1000, .idle = 210 }, .memory = .{ .total_kb = 8192, .available_kb = 2048 } });
+    monitor.sample(.{ .ticks = .{ .total = 1100, .idle = 270 }, .memory = .{ .total_kb = 8192, .available_kb = 6144 } });
+    const current = try p.variables(testing.io, a, sample, .{}, "", .{ 0, 10 });
+    const result = (try p.command(testing.allocator, a, get, current, peer.dispatcher())).?;
+    for (result.refs[0..6], [_]Bytes{ "65", "8", "6", "50", "3100", "" }) |value, expected| try testing.expectEqualStrings(expected, value.?);
+    try testing.expectEqualStrings("YASSP " ++ @import("release").version ++ " Model A 65/50", try @import("translate.zig").expand(a, "%property[baseware.name] %property[baseware.version] %property[system.cpu.name] %property[system.cpu.load]/%property[system.memory.load]", current));
+    try testing.expectEqual(0, peer.calls);
 }
 
 test "runtime properties preserve sparse get slots and delegate only local named extensions" {

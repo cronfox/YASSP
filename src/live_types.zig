@@ -280,6 +280,7 @@ pub const Control = struct {
 pub const Effect = union(enum) { directive: Directive, control: Control, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const Identity = struct {
+    charset: Bytes = "UTF-8",
     root: Bytes = "",
     selfname2: Bytes = "",
     name: Bytes,

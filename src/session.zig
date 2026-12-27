@@ -803,6 +803,126 @@ test "CP932 link callbacks keep ID fallback and omit unencodable captions and li
     }
 }
 
+test "resident system samples keep CP932 startup callbacks alive with unencodable OS metadata" {
+    const Capture = struct {
+        read: bool = false,
+        notified: bool = false,
+        booted: bool = false,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnInitialize\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValueNotify: \\![get,property,OnRead,system.os.name,system.cpu.num,system.cpu.name]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnRead\r\n") != null) {
+                try std.testing.expect(std.mem.startsWith(u8, frame, "GET SHIORI/3.0\r\nCharset: CP932\r\n"));
+                try std.testing.expect(std.mem.find(u8, frame, "Reference0:") == null);
+                try std.testing.expect(std.mem.find(u8, frame, "Reference1: 8\r\nReference2: \x95\x5c\r\n") != null);
+                self.read = true;
+            } else if (std.mem.find(u8, frame, "ID: OnNotifyOSInfo\r\n") != null) {
+                try std.testing.expect(std.mem.find(u8, frame, ",10.0,\r\nReference1: \x95\x5c,") != null);
+                self.notified = true;
+            } else if (std.mem.find(u8, frame, "ID: OnBoot\r\n") != null) {
+                self.booted = true;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var capture: Capture = .{};
+    fixture.ghost.charset = "CP932";
+    const stage = try Stage.init(&fixture.bridge, &fixture.ghost);
+    session.stage.deinit();
+    session.stage = stage;
+    session.client = .{ .charset = fixture.ghost.charset, .context = &capture, .call = Capture.exchange };
+    session.properties.system = .{};
+    const machine = &session.properties.system.?.machine;
+    machine.name.set("OS \u{20bb7}");
+    machine.version.set("10.0");
+    machine.count = 8;
+    machine.cpu_name.set("表");
+    try session.startup();
+    try std.testing.expect(capture.read and capture.notified and capture.booted);
+}
+
+test "resident system samples notify before boot and deliver load edges only once when idle" {
+    const Capture = struct {
+        started: u8 = 0,
+        edges: usize = 0,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const capture: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnNotifyOSInfo\r\n") != null) {
+                try std.testing.expectEqual(0, capture.started);
+                try std.testing.expect(std.mem.startsWith(u8, frame, "NOTIFY "));
+                try std.testing.expect(std.mem.find(u8, frame, "Reference0: " ++ (if (@import("builtin").os.tag == .windows) "Windows" else "Linux") ++ ",") != null);
+                const pos = std.mem.find(u8, frame, "Reference2: ") orelse return error.MissingMemory;
+                const total = std.mem.sliceTo(frame[pos + "Reference2: ".len ..], ',');
+                try std.testing.expect(try std.fmt.parseInt(u64, total, 10) > 0);
+                capture.started = 1;
+            } else if (std.mem.find(u8, frame, "ID: OnNotifyInternationalInfo\r\n") != null) {
+                try std.testing.expectEqual(1, capture.started);
+                try std.testing.expect(std.mem.startsWith(u8, frame, "NOTIFY "));
+                try std.testing.expect(std.mem.find(u8, frame, "Reference3: ") != null);
+                capture.started = 2;
+            } else if (std.mem.find(u8, frame, "ID: OnBoot\r\n") != null) {
+                try std.testing.expectEqual(2, capture.started);
+                capture.started = 3;
+            } else if (std.mem.find(u8, frame, "LoadHigh\r\n") != null or std.mem.find(u8, frame, "LoadLow\r\n") != null) {
+                const expected = [_]Bytes{
+                    "ID: OnCPULoadHigh\r\nReference0: 80\r\n",
+                    "ID: OnMemoryLoadHigh\r\nReference0: 85\r\n",
+                    "ID: OnCPULoadLow\r\nReference0: 59\r\n",
+                    "ID: OnMemoryLoadLow\r\nReference0: 59\r\n",
+                };
+                try std.testing.expect(capture.edges < expected.len);
+                try std.testing.expect(std.mem.startsWith(u8, frame, "GET "));
+                try std.testing.expect(std.mem.find(u8, frame, expected[capture.edges]) != null);
+                capture.edges += 1;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var capture: Capture = .{};
+    session.client.context = &capture;
+    session.client.call = Capture.exchange;
+    try session.startup();
+    try std.testing.expectEqual(3, capture.started);
+
+    const monitor = &session.properties.system.?;
+    monitor.* = .{ .next_ms = std.math.maxInt(u64) };
+    var idle: u64 = 0;
+    monitor.sample(.{ .ticks = .{ .total = 0, .idle = idle } });
+    // A pending High cools off in the dead band. After a real High, the
+    // pending Low rebounds immediately; neither stale event may escape.
+    for ([_]u8{ 99, 30, 80, 80, 70, 80, 80, 80, 80, 40, 95, 95, 60, 59, 59, 59 }, 1..) |load, i| {
+        idle += 100 - load;
+        const mem: u64 = if (load == 80) 85 else load;
+        monitor.sample(.{ .ticks = .{ .total = i * 100, .idle = idle }, .memory = .{ .total_kb = 100, .available_kb = 100 - mem } });
+        session.passive = i == 4 or i == 7 or i == 10;
+        session.clock_second = 0;
+        try session.scheduled(a, relay.time(session.io));
+        if (i <= 7) try std.testing.expectEqual(0, capture.edges);
+        if (i >= 9 and i <= 13) try std.testing.expectEqual(2, capture.edges);
+    }
+    try std.testing.expectEqual(4, capture.edges);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1346,9 +1466,11 @@ const Session = struct {
         self.idle_from = now;
         self.clock_second = Io.Clock.real.now(self.io).toSeconds();
         self.plugins.dispatcher = self.dispatcher();
+        const monitor = self.properties.monitor(self.io);
         try self.stage.activate(a, now);
         try lifecycle.initialize(a, self.dispatcher(), self.stage.info);
         if (!self.stage.info.legacy) {
+            try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
             try self.languageChanged(a, true);
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
         }
@@ -2254,17 +2376,18 @@ const Session = struct {
         return "";
     }
 
-    fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
+    fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        const free = !player.busy and self.headlines == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+        return !player.busy and self.headlines == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+    }
+
+    fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
+        const free = self.canTalk();
         if (is(id, "OnHourTimeSignal")) {
             if (!free) return;
             self.hour_pending = false;
         }
-        const uptime = if (@import("builtin").os.tag == .windows)
-            @import("platform/win32.zig").GetTickCount64() / 1000
-        else
-            @as(u64, @intCast(@max(0, Io.Clock.boot.now(self.io).toSeconds())));
+        const uptime = @import("platform/system.zig").uptimeMs(self.io) / 1000;
         const ev = try lifecycle.clock(a, id, .{
             .can_talk = free,
             .idle_seconds = (now -| self.idle_from) / 1000,
@@ -2313,6 +2436,12 @@ const Session = struct {
             const previous = self.clock_second;
             self.clock_second = second;
             if (@divFloor(previous, 3600) != @divFloor(second, 3600)) self.hour_pending = true;
+            if (self.properties.system) |*monitor| {
+                monitor.poll(self.io);
+                if (!self.stage.info.legacy and self.canTalk()) {
+                    if (try monitor.next(a)) |event| _ = try self.send(a, event);
+                }
+            }
             try self.timeEvent(a, now, "OnSecondChange");
             if (@divFloor(previous, 60) != @divFloor(second, 60)) try self.timeEvent(a, now, "OnMinuteChange");
         }

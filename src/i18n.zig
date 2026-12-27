@@ -731,7 +731,7 @@ fn env(name: [*:0]const u8) Bytes {
     return std.mem.span(std.c.getenv(name) orelse return "");
 }
 
-fn systemLocale(buf: *[85]u8) Bytes {
+pub fn systemLocale(buf: *[85]u8) Bytes {
     if (builtin.os.tag == .windows) {
         var wide: [85]u16 = undefined;
         const n = LCIDToLocaleName(GetUserDefaultUILanguage(), &wide, wide.len, 0);

@@ -230,6 +230,7 @@ pub const Stage = struct {
 
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         var info = bridge.config.identity;
+        info.charset = g.charset;
         const settings = &bridge.config.settings;
         const personal = &bridge.config.personal;
         var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell) catch |err| fallback: {
