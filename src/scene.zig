@@ -514,6 +514,7 @@ const Slot = struct {
     first: u32 = 0,
     seen: bool = false,
     hold_until: u64 = 0,
+    displayed_base: ?t.Point = null,
 
     fn visible(self: *const Slot) bool {
         return self.shown and self.picture != null and self.scale.x != 0 and self.scale.y != 0;
@@ -972,14 +973,19 @@ pub const Renderer = struct {
             if (visible) {
                 body.bitmap = character.bitmap;
                 body.bitmap_id = slot.picture.?.variant.?.id;
-                const base = slot.picture.?.referenceBase(descriptor.?, if (actor.selection == null) scene.shell_descriptor_revision else null, scene.ghost_descriptor);
-                if (base.x != null or base.y != null) {
-                    const axes = slot.picture.?.variant.?.scale;
-                    // Negative canvas origins add padding before surface (0,0).
-                    body.surface_base = .{
-                        .x = baseAxis(base.x, axes.x, character.x, character.bitmap.width, character.bitmap.width / 2),
-                        .y = baseAxis(base.y, axes.y, character.y, character.bitmap.height, character.bitmap.height),
-                    };
+                if (request_scene.shell_locked) {
+                    body.surface_base = slot.displayed_base;
+                } else {
+                    const base = slot.picture.?.referenceBase(descriptor.?, if (actor.selection == null) scene.shell_descriptor_revision else null, scene.ghost_descriptor);
+                    if (base.x != null or base.y != null) {
+                        const axes = slot.picture.?.variant.?.scale;
+                        // Negative canvas origins add padding before surface (0,0).
+                        body.surface_base = .{
+                            .x = baseAxis(base.x, axes.x, character.x, character.bitmap.width, character.bitmap.width / 2),
+                            .y = baseAxis(base.y, axes.y, character.y, character.bitmap.height, character.bitmap.height),
+                        };
+                    }
+                    slot.displayed_base = body.surface_base;
                 }
                 if (actor.selection) |selection| {
                     body.select_epoch = selection.epoch;
@@ -1186,6 +1192,18 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         const vars = try props.variables(io, a, identity, .{}, "", .{ .player = &player });
         const script = "%property[currentghost.scope(0).x],%property[currentghost.scope(0).y]/%property[currentghost.scope(12).x],%property[currentghost.scope(12).y]/%property[currentghost.scope(0).rect]";
         try testing.expectEqualStrings(case.expected, try @import("translate.zig").expand(a, script, vars));
+    }
+
+    // Selection owns the displayed pose even after the repaint lock is lifted.
+    // In particular the bitmap predates the latest descriptor-derived base.
+    var pinned = scene.actors[0];
+    pinned.selection = .{ .epoch = 1, .retained = true, .shell = "", .revision = 0 };
+    scene.actors = &.{pinned};
+    scene.selection_epoch = 1;
+    for ([_]bool{ true, false }) |locked| {
+        scene.shell_locked = locked;
+        const frozen = try renderer.draw(io, testing.allocator, a, scene);
+        try testing.expectEqual(t.Point{ .x = 80, .y = 40 }, frozen.frames[0].surface_base.?);
     }
 }
 
