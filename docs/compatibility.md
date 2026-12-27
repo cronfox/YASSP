@@ -1,4 +1,4 @@
-# YASSP v0.2.0 与 SSP 的功能对照
+# YASSP 与 SSP 的功能对照
 
 本版是试用范围，不以完整替代 SSP 为目标。下表记录当前行为，不是后续 Baseware 核心功能的承诺。下一版的 [Taromati2 互操作性验收](taromati2.md)单独记录，不计入本版已测结果。
 
@@ -41,7 +41,7 @@
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 初始化、首次与常规启动、时钟、键鼠、选择、通信、教学、翻译、关闭和销毁；多 Ghost 独立运行 | 按[早期事件表](https://usada.sakura.vg/contents/specification2.html#shioriprotocol)与现行规范实现对话相关事件。空闲时长按本实例收到的输入计 |
-| [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、[导入 `.lang`](usage.md#界面语言)、菜单覆盖、播放通知、窗口置顶、缩放、文字速度与超时；可选 [wxWidgets](usage.md#wxwidgets-设置窗口) | 沿用分类和分组布局，但保留应用、确定和取消。只展示已实现的选项，不直接解析 SSP 语言包 |
+| [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、[导入 `.lang`](usage.md#界面语言)、菜单覆盖、播放通知、窗口置顶、缩放、文字速度与超时 | 设置、菜单及对话框统一使用 [wxWidgets](usage.md#wxwidgets-桌面依赖)。保留应用、确定和取消，不直接解析 SSP 语言包 |
 | [开发者选项](usage.md#关于与开发者选项) | 在「关于」点击版本号 7 次开启，可单独启用本次运行的 SHIORI 跟踪 | 不等同于 SSP 调试面板；不自动启用跟踪或解除限制 |
 | [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 单独调用 SHIORI、SAORI、PLUGIN、HEADLINE；本地脚本可向已安装插件传递事件 | 不提供完整的插件管理、事件广播或新闻订阅界面，不通过 DirectSSTP 开放任意 SAORI 调用 |

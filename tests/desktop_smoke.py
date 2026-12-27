@@ -510,6 +510,14 @@ def exercise(exe, driver, click, tmp, handled):
             event("OnKeyPress", Reference0="f3")
             if b" OnKeyPress\n" in os.pread(log.fileno(), 65536, offset):
                 raise RuntimeError("leaving developer mode kept tracing live input")
+            if driver == "x11":
+                # A wxFileDialog runs its own event loop. Closing the last
+                # Ghost must still reach the supervisor and dismiss the picker.
+                press("ctrl+comma")
+                settings_window("Second", None)
+                press("ctrl+o")
+                until("chooser before shutdown", lambda: xwindows("--name", "^Fixture language file$"))
+                focus_ghost()
             press("ctrl+q")
             if proc.wait(timeout=10) != 0:
                 raise RuntimeError("restart did not exit cleanly")

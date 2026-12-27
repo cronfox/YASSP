@@ -75,6 +75,7 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     if (frame.kind == .shutdown) return;
     if (frame.kind != .configure) return error.InvalidWorkerCommand;
     const config = try relay.decode(relay.Config, a, frame.payload);
+    if (!config.headless) @import("ui/wx.zig").configure(exe);
     try @import("i18n.zig").init(io, a, exe, config.base, config.settings.language, config.deferred_languages);
     var jobs: [128]relay.Job = undefined;
     var bridge: relay.Bridge = .{ .io = io, .gpa = gpa, .config = config, .jobs = .initBuffer(&jobs) };

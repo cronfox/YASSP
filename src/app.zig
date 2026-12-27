@@ -16,7 +16,7 @@ const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
 const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
-const SettingsWindow = if (ui == void) void else @import("settings/window.zig").Window;
+const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
 const media = @import("media.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -295,8 +295,9 @@ const App = struct {
     }
 
     fn finishAll(self: *App, a: Allocator, scope: u32) void {
+        // A picker can be servicing this request inside its modal loop.
+        // The outer loop owns the parent and destroys it after the picker returns.
         self.quitting = true;
-        self.closeSettings();
         for (self.instances[0..self.count]) |peer| {
             peer.replacement = null;
             if (peer.closing or peer.disconnected) continue;
@@ -447,7 +448,7 @@ const App = struct {
     fn openSettings(self: *App) !void {
         if (SettingsWindow == void or self.opts.headless or self.quitting) return;
         if (self.settings_window) |*window| return window.raise();
-        self.settings_window = try SettingsWindow.open(self.gpa, self.settings, self.exe);
+        self.settings_window = try SettingsWindow.open(self.settings);
     }
 
     fn closeSettings(self: *App) void {
@@ -456,12 +457,35 @@ const App = struct {
         self.settings_window = null;
     }
 
-    fn pumpSettings(self: *App, a: Allocator) void {
+    // wxFileDialog owns a nested event loop. Keep servicing Ghosts and
+    // installation requests, but never poll or destroy its parent reentrantly.
+    const Modal = struct {
+        app: *App,
+        net: *Network,
+        failure: ?anyerror = null,
+
+        fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
+            const self: *Modal = @ptrCast(@alignCast(ctx.?));
+            if (self.failure != null or self.app.quitting or self.app.count == 0) return 1;
+            var pool = Arena.init(self.app.gpa);
+            defer pool.deinit();
+            const a = pool.allocator();
+            _ = self.app.service(self.net, a) catch |err| {
+                self.failure = err;
+                return 1;
+            };
+            if (self.app.quitting or self.app.count == 0) return 1;
+            self.app.playback(a) catch |err| {
+                self.failure = err;
+                return 1;
+            };
+            return 0;
+        }
+    };
+
+    fn pumpSettings(self: *App, net: *Network, a: Allocator) !void {
         if (SettingsWindow == void) return;
-        const window = if (self.settings_window) |*value| value else {
-            if (ui.idle) |idle| idle();
-            return;
-        };
+        const window = if (self.settings_window) |*value| value else return ui.wx.idle();
         const next = window.poll() catch |err| {
             self.closeSettings();
             std.log.warn("settings window: {t}", .{err});
@@ -470,13 +494,16 @@ const App = struct {
         if (window.closed()) {
             self.closeSettings();
         } else {
-            self.handleImport(window, a) catch |err| std.log.warn("language import: {t}", .{err});
+            var modal = Modal{ .app = self, .net = net };
+            self.handleImport(window, a, &modal) catch |err| std.log.warn("language import: {t}", .{err});
+            if (modal.failure) |err| return err;
         }
         if (next) |value| self.applySettings(a, value);
     }
 
-    fn handleImport(self: *App, window: *SettingsWindow, a: Allocator) !void {
-        const selection = window.takeImport(a) catch |err| {
+    fn handleImport(self: *App, window: *SettingsWindow, a: Allocator, modal: *Modal) !void {
+        const selection = window.takeImport(a, .{ .context = modal, .stop = Modal.stop }) catch |err| {
+            if (err == error.InvalidSelection) return window.imported(.invalid);
             std.log.warn("language file chooser: {t}", .{err});
             return window.imported(.unavailable);
         };
@@ -634,6 +661,41 @@ const App = struct {
         return false;
     }
 
+    fn service(self: *App, net: *Network, a: Allocator) !bool {
+        if (net.done.isSet() and !self.quitting) {
+            net.shutdown();
+            if (net.failure()) |err| return err;
+            self.finishAll(a, 0);
+        }
+        if (try self.guard.activated(self.io)) self.activated(a) catch |err| std.log.warn("activation: {t}", .{err});
+        var active = false;
+        var i: usize = 0;
+        while (i < self.count) {
+            const inst = self.instances[i];
+            if (inst.disconnected) {
+                if (self.quitting) self.remove(i) else i += 1;
+                continue;
+            }
+            const report = inst.call(a, .poll, "") catch |err| {
+                std.log.err("{s} disconnected: {t}", .{ inst.g.name, err });
+                if (!try self.message(net, a, i, .{ .kind = .failed })) i += 1;
+                continue;
+            };
+            if (report.len != 0) active = true;
+            var lines = std.mem.tokenizeScalar(u8, report, '\n');
+            while (lines.next()) |item| {
+                const msg = try relay.decode(relay.Notice, a, item);
+                if (msg.kind == .quit or (msg.kind == .close and self.count == 1)) net.shutdown();
+                if (try self.message(net, a, i, msg)) break;
+                if (inst.disconnected) {
+                    i += 1;
+                    break;
+                }
+            } else i += 1;
+        }
+        return active;
+    }
+
     fn drive(self: *App) !void {
         var pool = Arena.init(self.gpa);
         defer pool.deinit();
@@ -647,42 +709,11 @@ const App = struct {
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
-            if (net.done.isSet() and !self.quitting) {
-                net.shutdown();
-                if (net.failure()) |err| return err;
-                self.finishAll(a, 0);
-            }
-            if (try self.guard.activated(self.io)) self.activated(a) catch |err| std.log.warn("activation: {t}", .{err});
-            var active = false;
-            var i: usize = 0;
-            while (i < self.count) {
-                const inst = self.instances[i];
-                if (inst.disconnected) {
-                    if (self.quitting) self.remove(i) else i += 1;
-                    continue;
-                }
-                const report = inst.call(a, .poll, "") catch |err| {
-                    std.log.err("{s} disconnected: {t}", .{ inst.g.name, err });
-                    if (!try self.message(&net, a, i, .{ .kind = .failed })) i += 1;
-                    continue;
-                };
-                if (report.len != 0) active = true;
-                var lines = std.mem.tokenizeScalar(u8, report, '\n');
-                while (lines.next()) |item| {
-                    const msg = try relay.decode(relay.Notice, a, item);
-                    if (msg.kind == .quit or (msg.kind == .close and self.count == 1)) net.shutdown();
-                    if (try self.message(&net, a, i, msg)) break;
-                    if (inst.disconnected) {
-                        i += 1;
-                        break;
-                    }
-                } else i += 1;
-            }
+            const active = try self.service(&net, a);
             if (self.count == 0) break;
-            if (!self.quitting) {
-                self.pumpSettings(a);
-                try self.playback(a);
-            }
+            if (!self.quitting) try self.pumpSettings(&net, a);
+            if (self.count == 0) break;
+            if (self.quitting) self.closeSettings() else try self.playback(a);
             if (!active) {
                 if (self.settings_window == null) {
                     try self.io.sleep(.fromMilliseconds(70), .awake);
@@ -690,8 +721,8 @@ const App = struct {
                     // Keep UI latency independent of the cross-process polling rate.
                     for (0..4) |_| {
                         try self.io.sleep(.fromMilliseconds(16), .awake);
-                        if (self.settings_window == null) break;
-                        self.pumpSettings(a);
+                        if (self.settings_window == null or self.quitting or self.count == 0) break;
+                        try self.pumpSettings(&net, a);
                     }
                 }
             }
@@ -707,7 +738,7 @@ fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
 }
 
 fn alert(text: Bytes) void {
-    if (ui != void) ui.preview.alert(text);
+    if (ui != void) ui.dialogs.alert(text);
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {
@@ -719,7 +750,7 @@ test "installation dialogs cannot consent to truncated or invalid terms" {
 fn confirmTerms(a: Allocator, text: Bytes) anyerror!bool {
     if (ui == void or text.len == 0 or std.mem.findScalar(u8, text, 0) != null or
         !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
-    return ui.terms.confirm(a, text);
+    return ui.dialogs.confirm(a, text);
 }
 
 fn printTerms(text: Bytes, selector: ?Bytes) void {
@@ -807,6 +838,7 @@ pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
 }
 
 pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Environ.Map, exe: Bytes, args: []const Bytes) !u8 {
+    if (ui != void) ui.wx.configure(exe);
     const base = try library.dataRoot(io, a, exe, env);
     const saved = try loadLanguage(io, a, exe, base);
     if (args.len != 0 and (is(args[0], "--install") or nar.isArchive(args[0]))) {
@@ -823,6 +855,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         return 0;
     };
     defer guard.close(io);
+    if (ui != void and !opts.headless) _ = try ui.wx.get();
     const ghosts = try library.list(io, a, base, .ghost);
     const balloons = try library.list(io, a, base, .balloon);
     var inbox = try mail.Inbox.open(io, a, base);

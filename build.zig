@@ -8,6 +8,57 @@ fn platform(mod: *Build.Module, target: Build.ResolvedTarget) void {
     }
 }
 
+// Only desktop installs need a C++ toolchain or a target wxWidgets runtime.
+// Keep CMake's incremental build tree separate from the files we distribute.
+fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
+    const bridge = b.option([]const u8, "wx-bridge", "Prebuilt wxWidgets bridge for the target (required when cross-compiling)");
+    const runtime = b.option([]const u8, "wx-runtime-dir", "Directory containing the target wxMSW release DLLs");
+    const native = b.graph.host.result;
+    if (target.os.tag != .linux and target.os.tag != .windows) {
+        b.getInstallStep().dependOn(&b.addFail("The desktop requires Windows or Linux").step);
+        return;
+    }
+    if (bridge == null and (target.os.tag != native.os.tag or target.cpu.arch != native.cpu.arch or
+        (target.os.tag == .linux and target.abi != native.abi)))
+    {
+        b.getInstallStep().dependOn(&b.addFail("Cross-compiling the desktop requires -Dwx-bridge=<target library>; use 'zig build host' for headless use").step);
+        return;
+    }
+
+    // Give the packager the expected PE/ELF machine bytes in file order.
+    const machine: u16 = if (target.os.tag == .windows) @backingInt(target.toCoffMachine()) else @backingInt(target.toElfMachine());
+    const package = b.addSystemCommand(&.{
+        "cmake",
+        b.fmt("-DYASSP_OS={t}", .{target.os.tag}),
+        b.fmt("-DYASSP_ARCH={t}", .{target.cpu.arch}),
+        b.fmt("-DYASSP_MACHINE={x:0>4}", .{if (target.cpu.arch.endian() == .little) @byteSwap(machine) else machine}),
+        b.fmt("-DYASSP_NAME={s}", .{name}),
+    });
+    // Re-evaluate the SDK and toolchain environment on each invocation. CMake
+    // tracks the compiler's actual header dependencies and reuses its objects.
+    package.has_side_effects = true;
+    if (bridge) |path| {
+        package.addFileArg2(b.graph.cwdRelativePath(path), .{ .prefix = "-DYASSP_BRIDGE=", .make_absolute = true });
+    } else {
+        package.addDirectoryArg2(Build.LazyPath.cache_root, .{ .prefix = "-DYASSP_CACHE=", .make_absolute = true });
+        for ([_][]const u8{ "settings.cpp", "files.cpp", "dialogs.cpp", "menu.cpp", "bridge.h", "private.hpp" }) |file| {
+            package.addFileInput(b.path(b.pathJoin(&.{ "src/ui", file })));
+        }
+    }
+    if (runtime) |path| {
+        package.addDirectoryArg2(b.graph.cwdRelativePath(path), .{ .prefix = "-DYASSP_RUNTIME_DIR=", .make_absolute = true });
+    }
+    // Never merge runtimes from a previous toolchain into a new package.
+    const files = b.tmpPath();
+    package.addDirectoryArg2(files, .{ .prefix = "-DYASSP_DEST=", .make_absolute = true });
+    package.addArg("-P");
+    package.addFileArg2(b.path("src/ui/CMakeLists.txt"), .{});
+    const install = b.addInstallDirectory(.{ .source_dir = files, .install_dir = .bin, .install_subdir = "" });
+    install.step.dependOn(&package.step);
+    b.getInstallStep().dependOn(&install.step);
+    b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
+}
+
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -35,29 +86,16 @@ pub fn build(b: *Build) void {
     });
     platform(core, target);
     const release = b.addOptions();
-    if (target.result.os.tag == .windows) {
-        core.linkSystemLibrary("comctl32", .{});
-        core.linkSystemLibrary("dwmapi", .{});
-    }
-
-    // Optional native settings toolkit. Do not link C++ or a display server
-    // into the supervisor, its headless tools, or either wrapper process.
-    const bridge = b.option([]const u8, "wx-bridge", "Path to the wxWidgets settings bridge for this target");
-    release.addOption(bool, "wx", bridge != null);
-    if (bridge) |path| {
-        const name = switch (target.result.os.tag) {
-            .windows => "yassp-wx.dll",
-            .linux => "libyassp-wx.so",
-            else => @panic("wxWidgets settings require Windows or Linux"),
-        };
-        release.addOption([]const u8, "wx_name", name);
-        core.addImport("wx_bridge", b.addTranslateC(.{
-            .root_source_file = b.path("src/settings/wx/bridge.h"),
-            .target = target,
-            .optimize = optimize,
-        }).createModule());
-        b.getInstallStep().dependOn(&b.addInstallBinFile(.{ .cwd_relative = path }, name).step);
-    }
+    const host = b.step("host", "Install the headless host without the desktop toolkit");
+    b.getInstallStep().dependOn(host);
+    const wx_name = if (target.result.os.tag == .windows) "yassp-wx.dll" else "libyassp-wx.so";
+    release.addOption([]const u8, "wx_name", wx_name);
+    core.addImport("wx_bridge", b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/bridge.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule());
+    installDesktop(b, target.result, wx_name);
     const version = @import("build.zig.zon").version;
     const semver = std.SemanticVersion.parse(version) catch @panic("invalid YASSP version");
     release.addOption([]const u8, "version", version);
@@ -66,7 +104,7 @@ pub fn build(b: *Build) void {
     inline for (.{ "en.lang", "zh-CN.lang", "ja.lang" }) |name| {
         const source = "i18n/" ++ name;
         core.addAnonymousImport(name, .{ .root_source_file = b.path(source) });
-        b.installBinFile(source, source);
+        host.dependOn(&b.addInstallBinFile(b.path(source), source).step);
     }
     // The public-domain LZMA SDK from 7-Zip. Keep ZIP metadata, output
     // paths, size limits and publication under the installer's control.
@@ -91,13 +129,13 @@ pub fn build(b: *Build) void {
         }),
     });
     if (target.result.os.tag == .windows) main.subsystem = .windows;
-    b.installArtifact(main);
+    host.dependOn(&b.addInstallArtifact(main, .{}).step);
     const utf = encoding.builder.dependency("utf", .{ .target = target, .optimize = optimize, .dispatch = @as(?bool, false) });
     const arch = utf.builder.dependency("arch", .{ .target = target, .optimize = optimize });
     inline for (.{ encoding, utf, arch }, .{ "encoding", "utf", "arch" }) |dep, name| {
-        b.getInstallStep().dependOn(&b.addInstallFile(dep.path("LICENSE"), "share/licenses/yassp/" ++ name ++ "/LICENSE").step);
+        host.dependOn(&b.addInstallFile(dep.path("LICENSE"), "share/licenses/yassp/" ++ name ++ "/LICENSE").step);
     }
-    b.installFile("vendor/encoding/vendor/whatwg-encoding/LICENSE", "share/licenses/yassp/whatwg-encoding/LICENSE");
+    host.dependOn(&b.addInstallFile(b.path("vendor/encoding/vendor/whatwg-encoding/LICENSE"), "share/licenses/yassp/whatwg-encoding/LICENSE").step);
 
     // The helper must be x86 even when the host is built for Windows ARM64.
     const x86 = b.resolveTargetQuery(.{ .cpu_arch = .x86, .os_tag = .windows, .abi = .gnu });
@@ -115,7 +153,7 @@ pub fn build(b: *Build) void {
         });
         platform(legacy, x86);
         const adapter = b.addExecutable(.{ .name = "yassp-shiori1-i386", .root_module = legacy });
-        b.installArtifact(adapter);
+        host.dependOn(&b.addInstallArtifact(adapter, .{}).step);
         const fixture = b.addLibrary(.{
             .name = "shiori1",
             .linkage = .dynamic,
@@ -144,11 +182,13 @@ pub fn build(b: *Build) void {
         });
         const install = b.addInstallArtifact(helper, .{});
         if (target.result.os.tag == .windows) {
-            b.getInstallStep().dependOn(&install.step);
+            host.dependOn(&install.step);
         } else {
-            const wine = b.step("wine", "Install the native Linux host with the x86 Windows DLL wrapper");
+            const wrapper = b.step("wine-wrapper", "Install the x86 Windows DLL wrapper for Wine");
+            wrapper.dependOn(&install.step);
+            const wine = b.step("wine", "Install the Linux desktop with the x86 Windows DLL wrapper");
             wine.dependOn(b.getInstallStep());
-            wine.dependOn(&install.step);
+            wine.dependOn(wrapper);
         }
     }
 

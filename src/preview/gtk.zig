@@ -7,7 +7,8 @@ const Bitmap = model.Bitmap;
 const gtk = @import("../platform/gtk.zig");
 const W = gtk.Widget;
 const Handle = *anyopaque;
-const Popup = @import("../menu/gtk.zig").Popup;
+const menu = @import("../menu/wx.zig");
+const wx = @import("../ui/wx.zig");
 const common = @import("common.zig");
 const Point = common.Point;
 const Rect = common.Rect;
@@ -60,6 +61,9 @@ const Event = extern union {
 const Strings = [*:null]?[*:0]u8;
 const Api = struct {
     gtk_window_new: *const fn (c_int) callconv(.c) *W,
+    gtk_window_group_new: *const fn () callconv(.c) Handle,
+    gtk_window_group_add_window: *const fn (Handle, *W) callconv(.c) void,
+    gtk_window_group_remove_window: *const fn (Handle, *W) callconv(.c) void,
     gtk_window_set_decorated: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_titlebar: *const fn (*W, *W) callconv(.c) void,
     gtk_header_bar_new: *const fn () callconv(.c) *W,
@@ -263,8 +267,8 @@ const Window = struct {
     im: ?Handle = null,
     focused: bool = false,
     text_input: bool = false,
-    popup: Popup = .{},
-    chooser: gtk.Chooser = .{},
+    popup: menu.Popup = .{},
+    choosing: bool = false,
     repeats: [256]u32 = @splat(0),
     suppressed: [256]bool = @splat(false),
     done: bool = false,
@@ -294,7 +298,6 @@ const Window = struct {
 
     fn deinit(self: *Window) void {
         self.done = true;
-        self.chooser.deinit();
         self.popup.deinit();
         if (self.im) |im| {
             self.api.gtk_im_context_set_client_window(im, null);
@@ -453,30 +456,43 @@ const Window = struct {
             self.buttons = .{};
             // A script can request a popup in the very first snapshot.
             if (gtk.api.gtk_widget_get_window(self.widget) == null) gtk.api.gtk_widget_show(self.widget);
-            try self.popup.show(self.gpa, self.widget, model_popup);
+            try self.popup.show(self.gpa, @intFromPtr(self.widget), model_popup, self.pulse());
         }
+    }
+
+    fn stop(context: ?*anyopaque) callconv(.c) c_int {
+        const self: *Window = @ptrCast(@alignCast(context.?));
+        return @intFromBool(self.done or self.mode.desktop.stopping());
+    }
+
+    fn pulse(self: *Window) wx.Pulse {
+        return .{ .context = self, .stop = stop };
     }
 
     fn selected(self: *Window) !void {
-        const cmd = self.popup.take() orelse return;
-        if (self.mode.desktop.stopping()) return;
-        if (cmd.kind == .install) {
-            self.chooser.show(self.widget, .archive) catch std.debug.print("{s}\n", .{lang.text(.archive_help)});
-        } else try self.mode.desktop.choose(cmd);
+        if (!try self.popup.dispatch(self.mode.desktop)) return;
+        // ShowModal pumps GLib too. Suppress recursive ticks, menu requests
+        // and canvas input while the chooser owns the gesture.
+        const paths = blk: {
+            self.choosing = true;
+            defer self.choosing = false;
+            // GTK drops GDK_DELETE for other windows in a modal grab's group.
+            // Let the resident receive close requests while the picker is open.
+            const group = self.api.gtk_window_group_new();
+            defer gtk.api.g_object_unref(group);
+            self.api.gtk_window_group_add_window(group, self.widget);
+            defer self.api.gtk_window_group_remove_window(group, self.widget);
+            const selection = menu.archive(self.gpa, 0, self.pulse());
+            // A portal may have received the initial press in another process.
+            // Quarantine its repeats on both acceptance and cancellation.
+            if (gtk.heldActivation()) |key| self.suppressed[virtualKey(key.symbol, key.code)] = true;
+            break :blk selection orelse return;
+        };
+        defer self.gpa.free(paths);
+        try self.send(.{ .kind = .drop, .text = paths });
     }
 
     fn tick(self: *Window) !void {
-        // A menu activation and the timeout may run in one GLib iteration.
-        // Dispatch the retained control before refreshing the scene.
-        try self.selected();
-        if (self.chooser.take(self.gpa) catch blk: {
-            std.debug.print("{s}\n", .{lang.text(.archive_help)});
-            break :blk null;
-        }) |paths| {
-            defer self.gpa.free(paths);
-            try self.send(.{ .kind = .drop, .text = paths });
-            if (self.done) return;
-        }
         var area: Rect = undefined;
         self.api.gdk_monitor_get_geometry(try self.monitor(null), &area);
         var input: t.Input = .{ .kind = .tick, .screen = .{ .x = area.w, .y = area.h } };
@@ -490,7 +506,10 @@ const Window = struct {
     }
 
     fn timeout(self: *Window) callconv(.c) c_int {
-        if (!self.done) self.tick() catch |err| self.fail(err);
+        // A menu activation and the timeout may share one GLib iteration.
+        // Let the outer pump dispatch the retained command before a new frame.
+        if (!self.done and !self.choosing and !self.popup.finished())
+            self.tick() catch |err| self.fail(err);
         return 1; // removed by run(), including error exits
     }
 
@@ -500,7 +519,7 @@ const Window = struct {
     }
 
     fn commitText(_: Handle, text: [*:0]const u8, self: *Window) callconv(.c) void {
-        if (self.done or !self.text_input or self.popup.visible()) return;
+        if (self.done or !self.text_input or self.choosing or self.popup.handle != null) return;
         self.send(.{ .kind = .text, .text = std.mem.span(text) }) catch |err| self.fail(err);
     }
 
@@ -512,7 +531,7 @@ const Window = struct {
         if (key.header.kind == .key_release) {
             self.suppressed[vk] = false;
             self.repeats[vk] = 0;
-        } else if (self.popup.visible() or (target != null and target != self.widget)) {
+        } else if (self.choosing or self.popup.handle != null or (target != null and target != self.widget)) {
             self.suppressed[vk] = true;
         }
         return 0;
@@ -653,7 +672,7 @@ const Window = struct {
             },
             else => {},
         }
-        if (self.popup.visible()) return false;
+        if (self.choosing or self.popup.handle != null) return false;
         switch (e.kind) {
             .motion => try self.motion(e),
             .button_press, .double_press, .button_release => try self.button(&e.mouse),
@@ -695,7 +714,7 @@ const Window = struct {
     }
 
     fn received(_: *W, _: Handle, x: c_int, y: c_int, selection: Handle, _: u32, _: u32, self: *Window) callconv(.c) void {
-        if (self.done or self.popup.visible()) return;
+        if (self.done or self.choosing or self.popup.handle != null) return;
         self.drop(selection, .{ .x = x, .y = y }) catch |err| self.fail(err);
     }
 
@@ -755,25 +774,6 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     var window = try Window.init(gpa, .{ .desktop = driver }, title);
     defer window.deinit();
     try window.run(io, diagnostics);
-}
-
-extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
-
-pub fn alert(message: []const u8) void {
-    if (@import("builtin").is_test) return;
-    const display = getenv("DISPLAY") orelse "";
-    const wayland = getenv("WAYLAND_DISPLAY") orelse "";
-    if (display[0] == 0 and wayland[0] == 0) return;
-    const api = gtk.load(struct {
-        gtk_message_dialog_new: *const fn (?*W, c_int, c_int, c_int, [*:0]const u8, ...) callconv(.c) *W,
-        gtk_dialog_run: *const fn (*W) callconv(.c) c_int,
-    }) catch return;
-    const text = std.heap.c_allocator.dupeSentinel(u8, message, 0) catch return;
-    defer std.heap.c_allocator.free(text);
-    const dialog = api.gtk_message_dialog_new(gtk.parent, 1, 3, 2, "%s", text.ptr); // modal, error, Close
-    defer gtk.closeWindow(dialog);
-    gtk.api.gtk_window_set_title(dialog, "YASSP");
-    _ = api.gtk_dialog_run(dialog);
 }
 
 test {

@@ -1,0 +1,62 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const lang = @import("../i18n.zig");
+const wx = @import("wx.zig");
+
+pub fn alert(message: []const u8) void {
+    if (builtin.is_test) return;
+    const api = wx.get() catch return;
+    const text = std.heap.c_allocator.dupeSentinel(u8, message, 0) catch return;
+    defer std.heap.c_allocator.free(text);
+    api.alert.?("YASSP", text.ptr);
+}
+
+fn termsLabels(decline: [:0]const u8, accept: [:0]const u8) !wx.c.YasspWxTerms {
+    if (std.mem.eql(u8, decline, accept)) return error.DialogUnavailable;
+    return .{
+        .title = lang.text(.terms_title).ptr,
+        .heading = lang.text(.terms_heading).ptr,
+        .decline = decline.ptr,
+        .accept = accept.ptr,
+        .missing_title = lang.text(.missing_font_title).ptr,
+        .missing = lang.text(.missing_font).ptr,
+    };
+}
+
+fn decision(result: c_int) !bool {
+    return switch (result) {
+        1 => true,
+        0 => false,
+        -2 => if (builtin.os.tag == .windows) error.TermsFontUnavailable else error.DialogUnavailable,
+        else => error.DialogUnavailable,
+    };
+}
+
+pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
+    _ = a; // The modal call borrows the complete byte slice, not a C string.
+    const labels = try termsLabels(lang.text(.decline), lang.text(.accept));
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, text.ptr, text.len));
+}
+
+test "NAR consent fails closed without a display" {
+    if (builtin.os.tag != .linux or std.c.getenv("DISPLAY") != null or std.c.getenv("WAYLAND_DISPLAY") != null)
+        return error.SkipZigTest;
+    try std.testing.expectError(error.DialogUnavailable, confirm(std.testing.allocator, "synthetic terms"));
+}
+
+test "NAR consent preserves literal localized actions that differ only at the end and rejects identical actions" {
+    const start = "Mit den Bedingungen für die Installation dieses Pakets _A&B <1> bin ich ";
+    const decline = start ++ "nicht einverstanden";
+    const agree = start ++ "einverstanden";
+    try std.testing.expectError(error.DialogUnavailable, termsLabels(agree, agree));
+    const labels = try termsLabels(decline, agree);
+    try std.testing.expectEqualStrings(decline, std.mem.span(labels.decline));
+    try std.testing.expectEqualStrings(agree, std.mem.span(labels.accept));
+}
+
+test "NAR consent distinguishes decline from a dialog that could not display the complete agreement" {
+    try std.testing.expect(!try decision(0));
+    try std.testing.expectError(error.DialogUnavailable, decision(-1));
+    try std.testing.expectError(if (builtin.os.tag == .windows) error.TermsFontUnavailable else error.DialogUnavailable, decision(-2));
+}

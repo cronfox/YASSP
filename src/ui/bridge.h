@@ -1,0 +1,102 @@
+// Private toolkit boundary. Only the UI thread of the owning process enters
+// wxWidgets. Identifiers are static ASCII; labels and paths are borrowed UTF-8.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct YasspWxView YasspWxView;
+typedef struct YasspWxMenu YasspWxMenu;
+
+// Nonzero requests dismissal. Only callable synchronously inside a modal call.
+typedef struct {
+    void *context;
+    int (*stop)(void *context);
+} YasspWxPulse;
+
+typedef struct {
+    const char *label;
+    size_t length;
+    const char *hint;
+    size_t hint_length;
+    int id;             // positive action, zero submenu
+    unsigned depth;     // preorder, root depth 0
+    int divider;
+    int enabled;
+    int checkable;
+    int checked;
+    int mnemonic;
+} YasspWxMenuRow;
+
+typedef struct {
+    const char *title, *heading, *decline, *accept;
+    const char *missing_title, *missing;
+} YasspWxTerms;
+
+// The receiver copies each selected path and returns nonzero on success.
+typedef int (*YasspWxPath)(void *context, const char *path, size_t length);
+
+typedef enum {
+    YWX_LANGUAGE, YWX_CHECK, YWX_NOTE, YWX_SLIDER, YWX_BUTTON,
+    YWX_PAIR, YWX_VERSION, YWX_BUILD, YWX_BACKEND, YWX_STATUS
+} YasspWxKind;
+
+typedef struct {
+    YasspWxKind kind;
+    const char *id;
+    const char *other;
+    int min;
+    int max;
+} YasspWxRow;
+
+// A zero result from any fallible operation means failure. A nullptr from
+// poll means idle. No native widget or C++ exception crosses this boundary.
+typedef struct {
+    YasspWxView *(*create)(void);
+    void (*destroy)(YasspWxView *);
+    int (*page)(YasspWxView *, const char *id, const char *heading_id);
+    int (*section)(YasspWxView *, const char *id);
+    int (*row)(YasspWxView *, const YasspWxRow *);
+    int (*finish)(YasspWxView *);
+    void (*present)(YasspWxView *);
+    void (*enable)(YasspWxView *, int enabled, unsigned held_keycode);
+    int (*label)(YasspWxView *, const char *id, const char *text);
+    int (*categories)(YasspWxView *, const char *const *ids, const char *const *names, int count, const char *selected_id);
+    void (*show_page)(YasspWxView *, const char *id);
+    void (*set_value)(YasspWxView *, const char *id, int value);
+    int (*get_value)(YasspWxView *, const char *id);
+    int (*languages)(YasspWxView *, const char *const *names, int count, int selected);
+    int (*selected_language)(YasspWxView *);
+    const char *(*poll)(YasspWxView *);
+    const char *(*take_drop)(YasspWxView *);
+    int (*copy)(YasspWxView *, const char *text);
+    int (*open_url)(YasspWxView *, const char *url);
+    void (*alert)(const char *title, const char *message);
+    // Confirmation: 1 explicit consent, 0 decline, -1 unavailable, -2 missing glyphs.
+    int (*confirm)(const YasspWxTerms *, const char *text, size_t length);
+    // Zero-based choice, -1 cancel, -2 unavailable.
+    int (*prefix)(const char *title, const char *heading, const char *cancel, const char *ok,
+                  const char *const *paths, size_t count);
+    // Files: 1 selected, 0 cancel, -1 failure.
+    int (*files)(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
+                 void *context, YasspWxPath receive);
+    YasspWxMenu *(*menu)(uintptr_t parent, int x, int y, const YasspWxMenuRow *rows,
+                         size_t count, YasspWxPulse pulse);
+    // -1 pending, 0 cancelled, otherwise selected row id.
+    int (*menu_result)(YasspWxMenu *);
+    void (*menu_destroy)(YasspWxMenu *);
+} YasspWxApi;
+
+#ifdef _WIN32
+#define YWX_EXPORT __declspec(dllexport)
+#else
+#define YWX_EXPORT __attribute__((visibility("default")))
+#endif
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v2(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,30 @@
+#pragma once
+#include "bridge.h"
+#include <wx/wx.h>
+#ifdef __WXMSW__
+#include <wx/msw/wrapwin.h>
+#endif
+
+namespace yassp {
+#ifdef __WXMSW__
+// Restore the host thread's DPI context on every return to Zig.
+struct DialogDpi {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DialogDpi() {
+        if (previous) SetThreadDpiAwarenessContext(previous);
+    }
+};
+#endif
+
+wxWindow *settingsParent() noexcept;
+void alert(const char *title, const char *message) noexcept;
+int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept;
+int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
+           const char *const *paths, size_t count) noexcept;
+int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
+          void *context, YasspWxPath receive) noexcept;
+YasspWxMenu *menu(uintptr_t parent, int x, int y, const YasspWxMenuRow *rows,
+                  size_t count, YasspWxPulse pulse) noexcept;
+int menuResult(YasspWxMenu *popup) noexcept;
+void menuDestroy(YasspWxMenu *popup) noexcept;
+} // namespace yassp

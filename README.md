@@ -15,7 +15,17 @@ network updates are not.
 
 ## Start the desktop
 
-Initialize submodules, install a trusted local NAR, then launch normally:
+Extract the entire release archive. Keep the wxWidgets bridge, `i18n/`
+and the runtime libraries beside the executable. Linux archives include
+wxGTK in `lib/` and require system GTK 3.24 and PangoCairo. Windows
+archives require the [Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+for the target architecture.
+
+For the current source tree, install Zig 0.17.1, CMake 3.18+, a C++17
+compiler and [wxWidgets](docs/usage.md#wxwidgets-桌面依赖). On Arch Linux
+the UI package is `wxwidgets-gtk3`; on Ubuntu use `libwxgtk3.2-dev`,
+`libgtk-3-dev` and `pkg-config`. On Windows use a matching wxMSW 3.4 SDK.
+Then initialize submodules, install a trusted local NAR and launch:
 
 ```sh
 git submodule update --init --recursive -- vendor
@@ -102,11 +112,11 @@ Kitsune `1` for another expression or `10` for the rabbit. Drag the figure, use 
 `-` or the wheel to zoom, `0` to reset and Escape to exit. On Linux both the
 resident desktop and `preview` use the system [GTK 3.24](https://docs.gtk.org/gtk3/)
 runtime. Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
-Windows uses USER32 controls and a layered window. Both platforms use native
-menus and dialogs; only the Shell and Balloon are painted as bitmaps.
-An [optional wxWidgets 3.4 settings build](docs/usage.md#wxwidgets-设置窗口)
-uses the same forms in the supervisor process. The default builds do not
-need wxWidgets or a C++ toolchain.
+Windows uses a layered window. All settings, menus, file pickers and
+installation dialogs use wxWidgets. Only the Shell and Balloon are painted
+as bitmaps. Keep `libyassp-wx.so` or `yassp-wx.dll` and its runtime libraries
+with the desktop installation. For command-line or `--headless` use,
+`zig build host` installs the same host without building the UI library.
 Linux Balloon text requires PangoCairo and installed fonts; Windows uses GDI.
 `balloon DIR ID --preview` displays the same static image as PNG export.
 See the [Balloon guide](docs/balloon.md) for choices, input boxes, markers,
@@ -299,6 +309,7 @@ Installed notices are in `share/licenses/yassp/`. The package includes
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), BSD 3-Clause
 for portions incorporated into source code). The ZIP-LZMA decoder comes
 from the public-domain [7-Zip LZMA SDK](https://www.7-zip.org/sdk.html).
+The desktop uses [wxWidgets under the wxWindows Library Licence](https://wxwidgets.org/about/licence/).
 YASSP itself is distributed under the [BSD 3-Clause License](LICENSE).
 
 ## Developer reference

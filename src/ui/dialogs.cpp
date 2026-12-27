@@ -1,0 +1,266 @@
+#include "private.hpp"
+
+#include <wx/display.h>
+#include <wx/msgdlg.h>
+#ifdef __WXGTK3__
+#include <gtk/gtk.h>
+#endif
+
+#include <algorithm>
+#include <climits>
+#include <iterator>
+#include <string_view>
+
+namespace yassp {
+namespace {
+// Neither dialog uses ID_OK. Only the affirmative button (or activation of a
+// prefix row) can produce wxID_YES; the window close action maps to Cancel.
+struct Choice {
+    wxDialog dialog;
+    wxStaticText heading;
+    wxButton cancel, accept;
+
+    bool create(const char *title, const char *prompt, const char *no, const char *yes) {
+        if (!dialog.Create(settingsParent(), wxID_ANY, wxString::FromUTF8(title),
+                           wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) ||
+            !heading.Create(&dialog, wxID_ANY, wxEmptyString) ||
+            !cancel.Create(&dialog, wxID_CANCEL) || !accept.Create(&dialog, wxID_ANY)) return false;
+
+        const auto negative = wxString::FromUTF8(no);
+        const auto positive = wxString::FromUTF8(yes);
+        heading.SetLabelText(wxString::FromUTF8(prompt));
+        cancel.SetLabelText(negative);
+        accept.SetLabelText(positive);
+        if (heading.GetLabelText().empty() || negative.empty() || positive.empty() ||
+            negative == positive || cancel.GetLabelText() != negative || accept.GetLabelText() != positive)
+            return false;
+
+        dialog.SetEscapeId(wxID_CANCEL);
+        dialog.SetAffirmativeId(wxID_NONE);
+        accept.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.EndModal(wxID_YES); });
+        return true;
+    }
+
+    bool layout(wxWindow& content) {
+        const auto *owner = dialog.GetParent();
+        const auto work = dialog.WindowToClientSize(wxDisplay(owner ? owner : &dialog).GetClientArea().GetSize());
+        const int pad = dialog.FromDIP(12);
+        const int width = std::min(work.x, dialog.FromDIP(640));
+        if (heading.GetBestSize().x > width - 2 * pad) heading.Wrap(width - 2 * pad);
+
+        // A shared prefix can reverse meaning at the last word. Stack long
+        // actions and widen to fit; never ellipsize or clip either caption.
+        for (auto *button : {&cancel, &accept}) {
+            const auto text = button->GetTextExtent(button->GetLabelText());
+            auto size = button->GetBestSize();
+            size.IncTo(wxSize(text.x + 2 * pad, text.y + pad));
+            button->SetMinSize(size);
+        }
+        const bool stack = cancel.GetMinSize().x + accept.GetMinSize().x + 3 * pad > width;
+        auto *layout = new wxBoxSizer(wxVERTICAL);
+        dialog.SetSizer(layout);
+        layout->Add(&heading, 0, wxEXPAND | wxALL, pad);
+        content.SetMinSize(dialog.FromDIP(wxSize(240, 100)));
+        layout->Add(&content, 1, wxEXPAND | wxLEFT | wxRIGHT, pad);
+        auto *actions = new wxBoxSizer(stack ? wxVERTICAL : wxHORIZONTAL);
+        layout->Add(actions, 0, wxALIGN_RIGHT | wxALL, pad);
+        actions->Add(&cancel, 0, wxEXPAND);
+        actions->AddSpacer(pad);
+        actions->Add(&accept, 0, wxEXPAND);
+
+        const auto minimum = layout->GetMinSize();
+        if (minimum.x > work.x || minimum.y > work.y) return false;
+        dialog.SetMinClientSize(minimum);
+        dialog.SetClientSize(std::max(width, minimum.x),
+                             std::clamp(dialog.FromDIP(440), minimum.y, work.y));
+        dialog.Centre();
+        return dialog.Layout();
+    }
+};
+
+#ifdef __WXGTK3__
+// Bound Pango's signed layout dimensions even for hundreds of thousands of
+// newlines. A character crossing the boundary belongs to the next layout.
+template<typename Probe>
+constexpr bool checkChunks(std::string_view text, size_t limit, Probe probe) {
+    while (!text.empty()) {
+        size_t n = std::min(limit, text.size());
+        while (n < text.size() && (text[n] & 0xc0) == 0x80) --n;
+        if (!probe(text.substr(0, n))) return false;
+        text.remove_prefix(n);
+    }
+    return true;
+}
+
+static_assert(!checkChunks("abc\xc3\xa9!", 4, [](std::string_view part) { return part != "\xc3\xa9!"; }),
+              "A missing glyph beyond a split UTF-8 character must block consent");
+
+bool covers(wxWindow& control, std::string_view text) {
+    auto *widget = control.GetConnectWidget(); // the text view, not its scroller
+    if (GTK_IS_BUTTON(widget)) widget = gtk_bin_get_child(GTK_BIN(widget));
+    auto *layout = gtk_widget_create_pango_layout(widget, nullptr);
+    if (!layout) return false;
+    const bool complete = checkChunks(text, 4096, [layout](std::string_view part) {
+        pango_layout_set_text(layout, part.data(), static_cast<int>(part.size()));
+        return pango_layout_get_unknown_glyphs_count(layout) == 0;
+    });
+    g_object_unref(layout);
+    return complete;
+}
+#elif defined(__WXMSW__)
+constexpr bool glyphPresent(wchar_t ch, WORD glyph) {
+    return ch == L'\r' || ch == L'\n' || ch == L'\t' || (glyph != 0 && glyph != 0xffff);
+}
+
+static_assert(glyphPresent(L'\r', 0) && glyphPresent(L'\n', 0xffff) && glyphPresent(L'\t', 0));
+static_assert(!glyphPresent(L'A', 0) && !glyphPresent(L'\u6761', 0xffff));
+
+bool covers(HDC dc, const wxString& text) {
+    WORD glyphs[1024];
+    std::wstring_view rest(text.wc_str(), text.size());
+    while (!rest.empty()) {
+        const auto n = std::min(rest.size(), std::size(glyphs));
+        if (GetGlyphIndicesW(dc, rest.data(), static_cast<int>(n), glyphs, GGI_MARK_NONEXISTING_GLYPHS) != n)
+            return false;
+        for (size_t i = 0; i < n; ++i) if (!glyphPresent(rest[i], glyphs[i])) return false;
+        rest.remove_prefix(n);
+    }
+    return true;
+}
+
+// Windows can substitute a missing family. Test the realized font, then
+// apply the same wxFont to the controls whose contents it covers.
+bool selectFont(Choice& choice, wxTextCtrl& view, const wxString& body) {
+    wxClientDC dc(&choice.dialog);
+    const auto hdc = static_cast<HDC>(dc.GetHandle());
+    const auto heading = choice.heading.GetLabelText();
+    const auto decline = choice.cancel.GetLabelText();
+    const auto accept = choice.accept.GetLabelText();
+    for (const auto *face : {L"Segoe UI", L"Microsoft YaHei UI", L"Microsoft YaHei", L"Noto Sans CJK SC",
+                             L"Noto Sans CJK JP", L"Noto Sans CJK TC", L"Yu Gothic UI", L"Meiryo",
+                             L"Microsoft JhengHei", L"SimSun", L"MS Gothic", L"Malgun Gothic",
+                             L"WenQuanYi Zen Hei", L"Source Han Sans SC", L"Arial Unicode MS"}) {
+        wxFont font(wxFontInfo(10).FaceName(face));
+        if (!font.IsOk()) continue;
+        dc.SetFont(font);
+        if (GetCurrentObject(hdc, OBJ_FONT) != reinterpret_cast<HGDIOBJ>(dc.GetFont().GetHFONT())) continue;
+        if (!covers(hdc, heading) || !covers(hdc, decline) || !covers(hdc, accept) || !covers(hdc, body)) continue;
+        wxControl *controls[] = {&choice.heading, &choice.cancel, &choice.accept, &view};
+        for (auto *control : controls) {
+            if (!control->SetFont(font) && control->GetFont() != font) return false;
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+} // namespace
+
+void alert(const char *title, const char *message) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    wxMessageDialog dialog(settingsParent(), wxString::FromUTF8(message), wxString::FromUTF8(title),
+                           wxOK | wxICON_ERROR);
+    dialog.ShowModal();
+} catch (...) {
+    // Alerts are best-effort; the host already reports startup errors on stderr.
+}
+
+int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    const std::string_view source(text, length);
+    if (source.empty() || source.find('\0') != std::string_view::npos) return -1;
+    const auto body = wxString::FromUTF8(text, length);
+    if (body.empty()) return -1;
+    Choice choice;
+    wxTextCtrl view;
+    if (!choice.create(labels->title, labels->heading, labels->decline, labels->accept) ||
+        !view.Create(&choice.dialog, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                     wxTE_MULTILINE | wxTE_READONLY | wxTE_BESTWRAP)) return -1;
+#ifdef __WXGTK3__
+    const bool readable = covers(choice.heading, labels->heading) && covers(choice.cancel, labels->decline) &&
+                          covers(choice.accept, labels->accept) && covers(view, source);
+#else
+    const bool readable = selectFont(choice, view, body);
+    // Native edit counts CRLF as two UTF-16 units, even though wx uses LF.
+    view.SetMaxLength(static_cast<unsigned long>(body.size() * 2));
+#endif
+    if (!readable) {
+        alert(labels->missing_title, labels->missing);
+        return -2;
+    }
+    view.ChangeValue(body);
+    if (view.IsEditable() || view.GetValue() != body || !choice.layout(view)) return -1;
+    view.ShowPosition(0);
+    choice.cancel.SetDefault();
+    choice.cancel.SetFocus();
+    choice.dialog.Bind(wxEVT_ACTIVATE, [&choice](wxActivateEvent& event) {
+        if (!event.GetActive()) choice.cancel.SetFocus();
+        event.Skip();
+    });
+    choice.dialog.Bind(wxEVT_CHAR_HOOK, [&choice, &view](wxKeyEvent& event) {
+        // Keep reading keys from moving focus from Decline to Accept.
+        if (view.HasFocus()) {
+            event.Skip();
+            return;
+        }
+        switch (event.GetKeyCode()) {
+            case WXK_RETURN:
+            case WXK_NUMPAD_ENTER:
+                choice.dialog.EndModal(choice.accept.HasFocus() ? wxID_YES : wxID_CANCEL);
+                return;
+            case WXK_HOME: view.ShowPosition(0); return;
+            case WXK_END: view.ShowPosition(view.GetLastPosition()); return;
+            case WXK_UP: view.ScrollLines(-1); return;
+            case WXK_DOWN: view.ScrollLines(1); return;
+            case WXK_PAGEUP: view.ScrollPages(-1); return;
+            case WXK_PAGEDOWN: view.ScrollPages(1); return;
+            default: event.Skip();
+        }
+    });
+    switch (choice.dialog.ShowModal()) {
+        case wxID_YES: return 1;
+        case wxID_CANCEL: return 0;
+        default: return -1;
+    }
+} catch (...) {
+    return -1;
+}
+
+int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
+           const char *const *paths, size_t count) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    Choice choice;
+    wxListBox list;
+    if (!count || count > INT_MAX || !choice.create(title, heading, cancel, ok) ||
+        !list.Create(&choice.dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                     0, nullptr, wxLB_SINGLE | wxLB_HSCROLL)) return -2;
+#ifdef __WXGTK3__
+    if (!covers(choice.heading, heading) || !covers(choice.cancel, cancel) || !covers(choice.accept, ok)) return -2;
+#endif
+    for (size_t i = 0; i < count; ++i) {
+        const auto path = wxString::FromUTF8(paths[i]);
+        if (path.empty() || list.Append(path) != static_cast<int>(i)) return -2;
+#ifdef __WXGTK3__
+        if (!covers(list, paths[i])) return -2;
+#endif
+    }
+    if (!choice.layout(list)) return -2;
+    list.Bind(wxEVT_LISTBOX_DCLICK, [&choice](wxCommandEvent&) { choice.dialog.EndModal(wxID_YES); });
+    list.SetSelection(0);
+    list.SetFocus();
+    choice.accept.SetDefault();
+    switch (choice.dialog.ShowModal()) {
+        case wxID_YES: return list.GetSelection();
+        case wxID_CANCEL: return -1;
+        default: return -2;
+    }
+} catch (...) {
+    return -2;
+}
+} // namespace yassp

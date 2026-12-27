@@ -1,4 +1,4 @@
-# YASSP v0.2.0 上手指南
+# YASSP 上手指南
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -107,7 +107,7 @@ Y=./zig-out/bin/yassp
 "$Y"
 ```
 
-Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，或把文件拖到可执行文件上。桌面运行时，也可把包拖到角色，或在主角右键菜单选择安装（Linux 文件选择器需要桌面门户）。另一进程的 `--install` 会交给正在管理该目录的实例，成功后刷新菜单。`--ghost` 在安装命令中指定接收追加内容的目标，不启动角色。**重装 Ghost 或安装补充包前请先关闭目标 Ghost**，以免引擎继续把存档写入旧目录。只更换 Shell 或 Balloon 无需先关闭。
+Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，或把文件拖到可执行文件上。桌面运行时，也可把包拖到角色，或在主角右键菜单选择安装。另一进程的 `--install` 会交给正在管理该目录的实例，成功后刷新菜单。`--ghost` 在安装命令中指定接收追加内容的目标，不启动角色。**重装 Ghost 或安装补充包前请先关闭目标 Ghost**，以免引擎继续把存档写入旧目录。只更换 Shell 或 Balloon 无需先关闭。
 
 若包内有 `terms.txt` 或 `terms.md`，桌面安装会在写入前以纯文本显示条款，默认取消。`--install` 不弹窗：先输出条款与 `--accept-terms` 后需要的摘要，返回 `TermsRequired`，不写入包。阅读并同意后，用 `yassp --install --accept-terms 摘要 文件.nar` 安装这一个包；条款变动需重新确认。摘要标识显示的条款，不验证作者身份或包的来源。
 
@@ -116,32 +116,37 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 - 默认把新内容合并进旧目录。`refresh,1` 会移除未列入保留范围的旧文件；`refreshundeletemask` 指定的文件名与既有 `profile` 内容会保留。替换前的目录留在数据根下的 `.yassp-backups`。恢复前先关闭相应 Ghost，检查备份和存档，再手动恢复。备份会占用磁盘空间。
 - 每个归档独立处理，先解到同一数据目录中的临时位置，准备好全部对象后再发布。单个归档内的多对象发布失败时尝试回滚；不要把此机制当作断电恢复或同其他写入程序之间的事务。
 
-## wxWidgets 设置窗口
+## wxWidgets 桌面依赖
 
-默认构建在 Linux 使用 GTK 3、在 Windows 使用 USER32。另可使用 wxWidgets 3.4 构建同一套设置页面。它只替换设置窗口的控件和事件适配器，不替换角色窗口、气球、原生右键菜单或安装确认框。两种构建共用 `.lang` 和同一数据目录中的设置。无需迁移配置。
+设置窗口、右键菜单、文件选择、安装条款、错误提示和 Wine 前缀选择统一使用 wxWidgets。原有 `.lang` 和 `.yassp-settings.json` 无需迁移。Linux 跟随 GTK 主题和缩放，Windows 使用 wxMSW 的系统外观。角色和气球仍在按像素决定鼠标穿透的透明窗口中显示。
 
-Linux 版沿用 GTK 主题和缩放。Windows 默认版采用系统控件颜色；深色桌面下，控件仍可能使用浅色。wxMSW 版向 wxWidgets 请求跟随系统外观。可在「关于」查看当前使用的后端。
+### 本机构建
 
-使用 CMake 3.18 或更新版本、C++17 编译器和与主程序同平台、同架构的 SDK。Linux 还需要 GTK 3 开发包、`pkg-config` 和 wxGTK 3.4（GTK 3 版本，`wx-config` 在 PATH 中）。以下命令从仓库根目录执行：
+桌面版需要 Zig 0.17.1、CMake 3.18 以上、C++17 编译器和目标平台的 wxWidgets 开发包。`zig build` 自动构建并安装界面库。不要只复制 `yassp` 或 `yassp.exe`：同目录的 `libyassp-wx.so` 或 `yassp-wx.dll` 必须匹配主程序。
+
+- **Arch Linux**：`sudo pacman -S --needed base-devel cmake wxwidgets-gtk3`
+- **Ubuntu**：`sudo apt install build-essential cmake pkg-config libgtk-3-dev libwxgtk3.2-dev`
+- **Windows**：安装 C++ 编译器和同架构的 wxMSW 3.4 Unicode Release SDK。将环境变量 `wxWidgets_ROOT_DIR` 指向含 `include/wx` 的目录，`wxWidgets_LIB_DIR` 指向含 `mswu/wx/setup.h`、导入库和运行时 DLL 的目录。不要混用不同编译器或不同架构的库。
+
+Linux 使用基于 GTK 3 的 wxGTK 3.2 或更新版本。用 `wx-config --version` 和 `wx-config --selected-config` 检查当前 SDK。使用桌面门户选择文件时，推荐 wxGTK 3.4；较早版本使用 GTK 文件选择窗口。自行构建时使用系统 wxGTK，GitHub 发布包在 `lib/` 下包含匹配的 wxGTK 运行库。两种方式都需要系统提供 GTK 3.24、PangoCairo 和相应字体。
+
+只需要命令行诊断、`--install` 或 `--headless` 时，可在独立目录执行 `zig build host -p zig-out/host`，无需 wxWidgets SDK 或 CMake。Linux 如还要通过 Wine 运行 x86 DLL，使用 `zig build host wine-wrapper -p zig-out/host`。`zig build test` 也不构建桌面库。此构建方式不会替你安装图形界面，不能用来启动常驻桌面。
+
+### 交叉构建
+
+跨系统或跨架构打包时，先用目标工具链编译 `src/ui`，再用 `-Dwx-bridge` 指定产物；这是提供同一套界面库的另一种构建方式，不是切换后端。以 Linux 构建 Windows x86-64 为例，`WX` 指向已解压的 [wxMSW 3.4.0 MinGW SDK](https://github.com/wxWidgets/wxWidgets/releases/tag/v3.4.0)，包括 Headers、Dev 和 ReleaseDLL：
 
 ```sh
-cmake -S src/settings/wx -B zig-out/wx-build -DCMAKE_BUILD_TYPE=Release
-cmake --build zig-out/wx-build --config Release
-zig build -Dwx-bridge="$PWD/zig-out/wx-build/libyassp-wx.so" -p zig-out/wx
-zig-out/wx/bin/yassp
-```
-
-Windows 使用 wxMSW 3.4 的 Unicode 头文件与对应的动态库开发包。可在 Windows 上用 CMake 指定 `wxWidgets_ROOT_DIR` 和 `wxWidgets_LIB_DIR`。从 Linux 交叉编译 x86-64 版时，以下示例使用与编译器匹配的 [wxWidgets 3.4.0 MinGW 发行包](https://github.com/wxWidgets/wxWidgets/releases/tag/v3.4.0)。`WX` 指向含 `include/wx` 和 `lib/gcc1620_x64_dll` 的 SDK 目录。
-
-```sh
-cmake -S src/settings/wx -B zig-out/wx-msw -DCMAKE_SYSTEM_NAME=Windows \
+cmake -S src/ui -B zig-out/wx-msw -DCMAKE_SYSTEM_NAME=Windows \
   -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release \
   -DwxWidgets_ROOT_DIR="$WX" -DwxWidgets_LIB_DIR="$WX/lib/gcc1620_x64_dll"
 cmake --build zig-out/wx-msw --config Release
-zig build -Dtarget=x86_64-windows-gnu -Dwx-bridge="$PWD/zig-out/wx-msw/yassp-wx.dll" -p zig-out/wx-win
+zig build -Dtarget=x86_64-windows-gnu -p zig-out/win \
+  -Dwx-bridge="$PWD/zig-out/wx-msw/yassp-wx.dll" \
+  -Dwx-runtime-dir="$WX/lib/gcc1620_x64_dll"
 ```
 
-`-Dwx-bridge` 指向构建好的本机库，不是 SDK 目录。Zig 将其安装到主程序旁；还需安装匹配的 wxWidgets 和编译器运行库。上述 MinGW 示例需在 `zig-out/wx-win/bin/` 放置 wxMSW core、wxBase 的 Release DLL，以及该编译器的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`。不要混用不同架构或 Debug 与 Release 版。仅在打开设置时加载这份库，不从 Ghost 或数据目录搜索。缺少依赖时本体会提示设置窗口无法打开；默认构建无需这些文件。
+Windows 便携包需保留匹配的 wxMSW core、wxBase 和 `yassp-wrapper-i386.exe`。用 MSVC 构建的版本需要与目标架构匹配的 [Microsoft Visual C++ v14 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。检查 DLL 依赖时，构建环境需要提供 `dumpbin` 或 `objdump`。MinGW 的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll` 应在工具链的 `bin/`、`PATH` 或指定的运行库目录中。
 
 ## 构建与获取示例
 
@@ -162,7 +167,7 @@ K=zig-out/examples/kitsune/shell/master
 "$Y" balloon zig-out/examples/watersurface 0 --shell "$K" --text '欢迎！' -o scene.png
 ```
 
-- `zig build` 默认安装到 `zig-out/bin/`；也可用 `zig build run -- --help`。交叉构建如 `zig build -Dtarget=x86_64-windows-gnu`。Linux、Windows 的 GNU 目标均有 `x86_64`、`aarch64` 构建配置；交叉编译不代表已验证目标桌面。
+- `zig build` 默认安装到 `zig-out/bin/`；也可用 `zig build run -- --help`。Linux、Windows 的 GNU 目标均有 `x86_64`、`aarch64` 构建配置。交叉构建桌面包时还需[目标界面库](#交叉构建)；只编译宿主可用 `zig build host -Dtarget=x86_64-windows-gnu`。交叉编译不代表已验证目标桌面。
 - `zig build test fuzz-test` 运行单元测试和输入语料测试；`zig build fuzz -- 10000 12345` 用指定轮次和种子运行。`zig build fixtures` 单独生成示例动态库。Linux 另有 `zig build wine`，用途见下文。
 - 普通构建和单元测试不下载示例。可选脚本需要 Python 3.9+。默认获取两套 [Shell](../tests/examples.json) 和四套 [Balloon](../tests/balloons.json)，也可指定单个名称。只提取 GitHub 固定提交归档中的清单文件，逐文件校验 SHA-256，复用通过校验的 `zig-out/examples/` 缓存。Shell 旁生成的 `ghost/master/descript.txt` 供 SSP 离线导出使用，**不含可启动的引擎或词典**。素材授权见 [README](../README.md#shell-credits) 和 [Balloon 指南](balloon.md)。Linux 画文字需要 PangoCairo 和系统字体。
 
@@ -178,7 +183,7 @@ K=zig-out/examples/kitsune/shell/master
 "$Y" render "$K" 0 --unbind 100 --compare kitsune.png -o no-ears.png
 ```
 
-Linux 的常驻桌面和 `preview` 使用系统 GTK 3.24（`libgtk-3.so.0`），可用 `GDK_BACKEND=wayland` 或 `GDK_BACKEND=x11` 选择后端；Windows 使用原生分层窗口与 USER32 控件。设置、菜单、文件选择、Wine 前缀选择和安装条款均由工具包显示，不绘入角色画布。静态预览中，拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
+Linux 的透明角色窗口和 `preview` 使用系统 GTK 3.24（`libgtk-3.so.0`），可用 `GDK_BACKEND=wayland` 或 `GDK_BACKEND=x11` 选择后端；Windows 使用分层窗口。普通控件由 wxWidgets 显示，不绘入角色画布。静态预览中，拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
 
 ### 位图渲染与 GPU
 

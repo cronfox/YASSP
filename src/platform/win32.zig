@@ -1,40 +1,9 @@
-//! Shared USER32 types, text conversion and DirectSSTP message-window ABI.
+//! Shared USER32 types and DirectSSTP message-window ABI.
 const std = @import("std");
 const win = std.os.windows;
 const Handle = win.HANDLE;
 const Wide = [*:0]const u16;
 const Proc = *const fn (usize, u32, usize, isize) callconv(.winapi) isize;
-
-test "Windows native text retains blank lines, tabs and supplementary characters with CRLF" {
-    const text = "约款\r\n\n文\t𠀀\n";
-    var buf: [lineCapacity(text)]u16 = undefined;
-    const actual = try wideLines(&buf, text);
-    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("约款\r\n\r\n文\t𠀀\r\n"), actual);
-}
-
-/// UTF-8 bytes bound UTF-16 units. Allow one more CR per LF and the NUL.
-pub fn lineCapacity(text: []const u8) usize {
-    return text.len + std.mem.countScalar(u8, text, '\n') + 1;
-}
-
-/// Multiline edit controls and CF_UNICODETEXT both use CRLF.
-pub fn wideLines(buf: []u16, text: []const u8) ![:0]u16 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var n: usize = 0;
-    while (lines.next()) |line| {
-        n += try std.unicode.utf8ToUtf16Le(buf[n..], line);
-        if (lines.index != null) {
-            if (line.len == 0 or line[line.len - 1] != '\r') {
-                buf[n] = '\r';
-                n += 1;
-            }
-            buf[n] = '\n';
-            n += 1;
-        }
-    }
-    buf[n] = 0;
-    return buf[0..n :0];
-}
 
 const WindowClass = extern struct {
     style: u32 = 0,

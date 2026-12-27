@@ -7,23 +7,7 @@ pub const version: [:0]const u8 = "YASSP " ++ @import("release").version;
 pub const build: [:0]const u8 = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi) ++
     " · " ++ @tagName(builtin.mode) ++ " · Zig " ++ builtin.zig_version_string;
 
-pub const Backend = enum {
-    x11,
-    wayland,
-    win32,
-    wx_gtk,
-    wx_msw,
-
-    pub fn name(self: Backend) [:0]const u8 {
-        return switch (self) {
-            .x11 => "GTK 3 · X11",
-            .wayland => "GTK 3 · Wayland",
-            .win32 => "Win32",
-            .wx_gtk => "wxWidgets · GTK 3",
-            .wx_msw => "wxWidgets · Win32",
-        };
-    }
-};
+pub const backend: [:0]const u8 = if (builtin.os.tag == .windows) "wxWidgets · Win32" else "wxWidgets · GTK 3";
 
 pub const Action = enum(usize) {
     idle,

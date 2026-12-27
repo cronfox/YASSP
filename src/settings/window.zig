@@ -1,9 +1,11 @@
-//! One modeless controller in the supervisor. Adapters own native control
-//! values and event delivery, never profile commits or navigation policy.
+//! One modeless settings window per supervisor. Widget values are drafts
+//! until Apply or OK, except for the separate developer-mode action.
 const std = @import("std");
 const Settings = @import("../settings.zig");
 const lang = @import("../i18n.zig");
-const Adapter = @import("../platform.zig").Native.Settings;
+const Adapter = @import("wx.zig").Adapter;
+const wx = @import("../ui/wx.zig");
+const files = @import("../ui/files.zig");
 const model = @import("model.zig");
 const Allocator = std.mem.Allocator;
 const checks = [_]lang.Key{ .ghost_menu, .music, .video, .topmost, .trace_shiori };
@@ -14,10 +16,11 @@ pub const Window = struct {
     state: model.State,
     list: model.Languages,
     done: bool = false,
+    import_requested: bool = false,
 
-    pub fn open(a: Allocator, initial: Settings, exe: []const u8) !Window {
+    pub fn open(initial: Settings) !Window {
         var self = Window{
-            .native = if (@import("release").wx) try Adapter.open(a, exe) else try Adapter.open(a),
+            .native = try Adapter.open(),
             .state = .{ .developer = initial.developer },
             .list = .init(lang.choices(), initial.language),
         };
@@ -43,14 +46,12 @@ pub const Window = struct {
         return self.done;
     }
 
-    // GTK handles transient modality itself. USER32 needs explicit suspension
-    // around a nested message pump, including while its chooser is open.
     pub fn suspendDialog(self: *Window) void {
-        if (@hasDecl(Adapter, "suspendDialog")) self.native.suspendDialog();
+        self.native.suspendDialog();
     }
 
     pub fn resumeDialog(self: *Window) void {
-        if (@hasDecl(Adapter, "resumeDialog")) self.native.resumeDialog();
+        self.native.resumeDialog();
     }
 
     fn translate(self: *Window, labels: model.Labels) !void {
@@ -65,8 +66,12 @@ pub const Window = struct {
         try self.native.message(if (self.state.message) |key| labels.text(key) else "");
     }
 
-    pub fn takeImport(self: *Window, a: Allocator) !?[]const u8 {
-        return self.native.takeImport(a);
+    pub fn takeImport(self: *Window, a: Allocator, pulse: wx.Pulse) !?[]const u8 {
+        if (!self.import_requested) return self.native.takeDrop(a);
+        self.import_requested = false;
+        self.suspendDialog();
+        defer self.resumeDialog();
+        return files.choose(a, .language, 0, pulse);
     }
 
     pub fn imported(self: *Window, result: lang.ImportResult) !void {
@@ -111,9 +116,7 @@ pub const Window = struct {
             },
             .copy_info => {
                 // No profile paths, usernames, Ghost names, or playback data.
-                const text: [:0]const u8 = switch (self.native.backend()) {
-                    inline else => |backend| comptime model.version ++ "\n" ++ model.build ++ "\n" ++ backend.name(),
-                };
+                const text = model.version ++ "\n" ++ model.build ++ "\n" ++ model.backend;
                 self.state.message = if (self.native.copy(text)) |_| .copied_info else |_| .copy_failed;
             },
             .project_home, .latest_release, .third_party => {
@@ -139,7 +142,7 @@ pub const Window = struct {
             .cancel => self.done = true,
             .apply, .ok => return try self.apply(action == .ok),
             .language_changed => try self.native.importStatus(""),
-            .import_language => self.native.chooseLanguage() catch try self.imported(.unavailable),
+            .import_language => self.import_requested = true,
             .invalid_drop => try self.imported(.invalid),
             .help => self.native.openUrl(project ++ "/blob/master/docs/usage.md") catch try self.native.importStatus(lang.text(.link_failed)),
             inline .general, .playback, .display, .dialogue, .developer, .about => |which| {

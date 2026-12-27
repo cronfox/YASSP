@@ -62,19 +62,12 @@ test {
     _ = @import("i18n.zig");
     _ = @import("runtime_properties.zig");
     _ = @import("plugin_events.zig");
-    switch (@import("builtin").os.tag) {
-        .linux => {
-            _ = @import("wine.zig");
-            _ = @import("platform/gtk.zig");
-            _ = @import("menu/gtk.zig");
-            _ = @import("terms/gtk.zig");
-            _ = @import("settings/gtk.zig");
-        },
-        .windows => {
-            _ = @import("terms/win32.zig");
-            _ = @import("menu/win32.zig");
-            _ = @import("settings/win32.zig");
-        },
-        else => {},
+    _ = @import("ui/dialogs.zig");
+    _ = @import("ui/files.zig");
+    _ = @import("menu/wx.zig");
+    _ = @import("settings/wx.zig");
+    if (@import("builtin").os.tag == .linux) {
+        _ = @import("wine.zig");
+        _ = @import("platform/gtk.zig");
     }
 }

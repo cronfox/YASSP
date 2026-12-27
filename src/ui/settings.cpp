@@ -1,6 +1,4 @@
-#include "bridge.h"
-
-#include <wx/wx.h>
+#include "private.hpp"
 #include <wx/clipbrd.h>
 #include <wx/display.h>
 #include <wx/dnd.h>
@@ -11,7 +9,7 @@
 #ifdef __WXGTK3__
 #include <gtk/gtk.h>
 #elif defined(__WXMSW__)
-#include <wx/msw/wrapwin.h>
+using yassp::DialogDpi;
 #else
 #error YASSP requires wxGTK 3 or wxMSW
 #endif
@@ -26,7 +24,7 @@
 #include <vector>
 
 namespace {
-class SettingsApp final : public wxApp {
+class DesktopApp final : public wxApp {
 public:
     bool OnInit() override {
         // The supervisor owns the command line, locale and lifetime.
@@ -42,21 +40,14 @@ bool startToolkit() {
     static char name[] = "YASSP";
     static char *argv[] = {name, nullptr};
     int argc = 1;
-    wxApp::SetInstance(new SettingsApp);
+    wxApp::SetInstance(new DesktopApp);
     if (!wxEntryStart(argc, argv)) return false;
     // Never put a modal wx log viewer on top of the host's dialogs.
     delete wxLog::SetActiveTarget(new wxLogStderr);
     return wxTheApp->CallOnInit();
 }
 
-#ifdef __WXMSW__
-struct DialogDpi {
-    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    ~DialogDpi() {
-        if (previous) SetThreadDpiAwarenessContext(previous);
-    }
-};
-#endif
+wxWindow *settingsWindow = nullptr;
 
 struct Page {
     wxPanel *panel;
@@ -286,8 +277,6 @@ struct YasspWxView {
         }
         dialog.Raise();
     }
-
-    uintptr_t handle() { return reinterpret_cast<uintptr_t>(dialog.GetHandle()); }
 
     void enable(int enabled, [[maybe_unused]] unsigned held_keycode) {
         if (!enabled) {
@@ -603,11 +592,9 @@ YasspWxView *create() noexcept {
 #ifdef __WXMSW__
         DialogDpi scope;
 #endif
-        // The library stays loaded. Only views are per-open, never wxApp.
-        static const bool ready = startToolkit();
-        if (!ready) return nullptr;
         auto view = std::make_unique<YasspWxView>();
         if (!view->init()) return nullptr;
+        settingsWindow = &view->dialog;
         return view.release();
     } catch (...) {
         return nullptr;
@@ -618,6 +605,7 @@ void destroy(YasspWxView *view) noexcept {
 #ifdef __WXMSW__
     DialogDpi scope;
 #endif
+    settingsWindow = nullptr;
     delete view;
 }
 
@@ -639,15 +627,32 @@ Result invoke(YasspWxView *view, Args... args) noexcept {
 }
 } // namespace
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v1() {
+wxWindow *yassp::settingsParent() noexcept {
+    return settingsWindow;
+}
+
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v2() {
+    // The first UI in a process can be a popup, installation terms or a
+    // Wine prefix choice, with no settings window open.
+    try {
+#ifdef __WXMSW__
+        DialogDpi scope;
+#endif
+        static const bool ready = startToolkit();
+        if (!ready) return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
     using View = YasspWxView;
     static const YasspWxApi api = {
         create, destroy,
         invoke<&View::page>, invoke<&View::section>, invoke<&View::row>, invoke<&View::finish>,
-        invoke<&View::present>, invoke<&View::handle>, invoke<&View::enable>, invoke<&View::label>,
+        invoke<&View::present>, invoke<&View::enable>, invoke<&View::label>,
         invoke<&View::categories>, invoke<&View::showPage>, invoke<&View::setValue>, invoke<&View::getValue>,
         invoke<&View::languages>, invoke<&View::selectedLanguage>, invoke<&View::poll>, invoke<&View::takeDrop>,
         invoke<&View::copy>, invoke<&View::openUrl>,
+        yassp::alert, yassp::confirm, yassp::prefix, yassp::files,
+        yassp::menu, yassp::menuResult, yassp::menuDestroy,
     };
     return &api;
 }

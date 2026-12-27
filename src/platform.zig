@@ -1,18 +1,12 @@
-//! The toolkit boundary for desktop commands. Neither the supervisor nor
-//! the resident Ghost chooses a different settings or preview workflow.
-const wx = @import("release").wx;
-pub const Native = switch (@import("builtin").os.tag) {
-    .linux => struct {
-        pub const idle: ?*const fn () void = @import("platform/gtk.zig").idle;
-        pub const preview = @import("preview/gtk.zig");
-        pub const Settings = if (wx) @import("settings/wx.zig").Adapter else @import("settings/gtk.zig").Adapter;
-        pub const terms = @import("terms/gtk.zig");
-    },
-    .windows => struct {
-        pub const idle: ?*const fn () void = if (wx) @import("settings/wx.zig").idle else null;
-        pub const preview = @import("preview/win32.zig");
-        pub const Settings = if (wx) @import("settings/wx.zig").Adapter else @import("settings/win32.zig").Adapter;
-        pub const terms = @import("terms/win32.zig");
+//! Only transparent character windows need different presentation adapters.
+const os = @import("builtin").os.tag;
+
+pub const Native = switch (os) {
+    .linux, .windows => struct {
+        pub const preview = if (os == .linux) @import("preview/gtk.zig") else @import("preview/win32.zig");
+        pub const dialogs = @import("ui/dialogs.zig");
+        pub const wx = @import("ui/wx.zig");
+        pub const SettingsWindow = @import("settings/window.zig").Window;
     },
     else => void,
 };

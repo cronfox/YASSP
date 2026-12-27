@@ -6,6 +6,8 @@ const interaction = @import("../interaction.zig");
 const model = @import("../surface/model.zig");
 const win = std.os.windows;
 const user = @import("../platform/win32.zig");
+const menu = @import("../menu/wx.zig");
+const wx = @import("../ui/wx.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const common = @import("common.zig");
@@ -334,31 +336,36 @@ fn appendPath(gpa: std.mem.Allocator, paths: *std.ArrayList(u8), path: []const u
     return true;
 }
 
-fn archiveInput(gpa: std.mem.Allocator, storage: *std.ArrayList(u8), selection: ?[]const u16) !?t.Input {
-    if (!try appendPath(gpa, storage, selection orelse return null)) return null;
-    // The name field can override the dialog's filter.
-    const path = storage.items;
-    if (!std.ascii.endsWithIgnoreCase(path, ".nar") and !std.ascii.endsWithIgnoreCase(path, ".zip")) return null;
-    return .{ .kind = .drop, .text = path };
-}
-
-pub fn alert(message: []const u8) void {
-    if (@import("builtin").is_test) return;
-    const gpa = std.heap.page_allocator;
-    const text = std.unicode.utf8ToUtf16LeAllocZ(gpa, message) catch return;
-    defer gpa.free(text);
-    _ = MessageBoxW(0, text.ptr, wide("YASSP"), 0x10); // MB_ICONERROR
-}
-
 // Sent notifications (including WM_CHAR generated synchronously by an IME)
 // can arrive inside another Win32 call. Only the outer pump enters the driver.
 // The procedure reads only the window's retained DIB, never a borrowed frame.
-const deferred = 0x8000; // WM_APP
+const deferred_char = 0x8000 + 0x0102; // WM_APP + WM_CHAR
 const Signals = struct {
     cursor: win.HCURSOR,
     layer: *const Layer = undefined,
     minimized: bool = false,
+    size_changes: usize = 0,
+    focus_lost: bool = false,
+    capture_changed: bool = false,
+    display_changed: bool = false,
+    close_requested: bool = false,
+    modal: bool = false,
     failed: bool = false,
+
+    fn resize(self: *Signals, minimized: bool) void {
+        // Ignore WM_SIZE from our own repaints. The remaining states always
+        // alternate, so a count retains every transition without a queue.
+        if (minimized == self.minimized) return;
+        self.minimized = minimized;
+        self.size_changes += 1;
+    }
+
+    fn takeSize(self: *Signals) ?t.Input {
+        if (self.size_changes == 0) return null;
+        const minimized = if (self.size_changes % 2 == 1) self.minimized else !self.minimized;
+        self.size_changes -= 1;
+        return .{ .kind = if (minimized) .minimize else .restore };
+    }
 };
 
 fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) isize {
@@ -375,20 +382,34 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
                 const i = @as(usize, @intCast(p.y)) * layer.size.w + @as(usize, @intCast(p.x));
                 return if (layer.pixels[i] >> 24 == 0) -1 else 1;
             },
-            0x0020 => if (@as(u16, @truncate(@as(usize, @bitCast(lp)))) == 1) { // WM_SETCURSOR, HTCLIENT
+            0x0020 => { // WM_SETCURSOR: keep default behavior outside HTCLIENT.
+                if (@as(u16, @truncate(@as(usize, @bitCast(lp)))) != 1)
+                    return user.DefWindowProcW(hwnd, msg, wp, lp);
                 _ = SetCursor(signals.cursor);
                 return 1;
             },
-            user.wm_close, 0x0008, 0x0005, 0x0102, 0x0215, 0x007e => {
-                if (msg == 0x0005) { // WM_SIZE: skip resize notifications caused by our own frames.
-                    if (signals.minimized == (wp == 1)) return 0;
-                    signals.minimized = wp == 1;
-                }
-                if (PostMessageW(hwnd, deferred + msg, wp, lp) == 0) signals.failed = true;
+            user.wm_close => {
+                // A nested menu/file loop could swallow a reposted WM_CLOSE.
+                // Wake its stop pulse and let the outer pump notify the Ghost.
+                signals.close_requested = true;
                 return 0;
             },
-            else => {},
+            0x0233 => { // WM_DROPFILES delivered inside a modal loop
+                DragFinish(wp);
+                return 0;
+            },
+            // Private posted messages can be swallowed by either modal loop.
+            // Retain state here and consume it only from the desktop pump.
+            0x0005 => signals.resize(wp == 1), // WM_SIZE
+            0x0008 => signals.focus_lost = true, // WM_KILLFOCUS
+            0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
+            0x007e => signals.display_changed = true, // WM_DISPLAYCHANGE
+            0x0102 => { // WM_CHAR sent synchronously by an IME
+                if (!signals.modal and PostMessageW(hwnd, deferred_char, wp, lp) == 0) signals.failed = true;
+            },
+            else => return user.DefWindowProcW(hwnd, msg, wp, lp),
         }
+        return 0;
     }
     return user.DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -406,7 +427,6 @@ const Live = struct {
     tracking: bool = false,
     wheel: i32 = 0,
     text_input: bool = false,
-    chooser: @import("../platform/file_win32.zig").Chooser = .{},
     pending_popup: ?@import("../menu.zig").Popup = null,
     menu_keys: [256]bool = @splat(false),
     done: bool = false,
@@ -541,19 +561,33 @@ const Live = struct {
         if (paths.items.len != 0) _ = try self.send(.{ .kind = .drop, .point = .{ .x = point.x, .y = point.y }, .text = paths.items });
     }
 
+    fn notifications(self: *Live) !void {
+        if (self.signals.focus_lost) {
+            self.signals.focus_lost = false;
+            self.keys = .{};
+            try self.cancelMouse();
+            if (!self.done) _ = try self.send(.{ .kind = .focus_lost });
+            if (self.done) return;
+        }
+        if (self.signals.capture_changed) {
+            self.signals.capture_changed = false;
+            if (GetCapture() != self.hwnd) try self.cancelMouse();
+            if (self.done) return;
+        }
+        while (self.signals.takeSize()) |input| {
+            _ = try self.send(input);
+            if (self.done) return;
+        }
+        if (self.signals.display_changed) {
+            self.signals.display_changed = false;
+            try self.redraw();
+        }
+    }
+
     fn handle(self: *Live, msg: *const user.Message) !void {
         const lp: usize = @bitCast(msg.lparam);
         const wp = msg.wparam;
         switch (msg.message) {
-            deferred + user.wm_close => _ = try self.send(.{ .kind = .close }),
-            deferred + 0x0005 => _ = try self.send(.{ .kind = if (wp == 1) .minimize else .restore }),
-            deferred + 0x007e => try self.redraw(), // WM_DISPLAYCHANGE
-            deferred + 0x0008 => { // WM_KILLFOCUS
-                self.keys = .{};
-                try self.cancelMouse();
-                if (!self.done) _ = try self.send(.{ .kind = .focus_lost });
-            },
-            deferred + 0x0215 => if (GetCapture() != self.hwnd) try self.cancelMouse(), // WM_CAPTURECHANGED
             0x0100, 0x0104 => { // WM_KEYDOWN / WM_SYSKEYDOWN
                 if (wp < self.menu_keys.len and self.menu_keys[wp]) {
                     // A held Enter or Escape belongs to the just-closed menu.
@@ -574,7 +608,7 @@ const Live = struct {
                 if (translate and self.text_input) _ = TranslateMessage(msg);
                 if (msg.message == 0x0104) _ = user.DispatchMessageW(msg); // Alt+F4, system menu
             },
-            0x0102, deferred + 0x0102 => if (self.text_input) { // WM_CHAR
+            0x0102, deferred_char => if (self.text_input) { // WM_CHAR
                 var buf: [4]u8 = undefined;
                 const text = self.keys.character(@truncate(wp), &buf) orelse return;
                 for (0..@max(1, @as(u16, @truncate(lp)))) |_| {
@@ -612,25 +646,29 @@ const Live = struct {
         }
     }
 
-    fn showPopup(self: *Live, popup: @import("../menu.zig").Popup) !void {
-        const selected = try @import("../menu/win32.zig").choose(self.gpa, self.hwnd, popup, self.driver);
-        for (&self.menu_keys, 0..) |*key, vk| key.* = GetKeyState(@intCast(vk)) < 0;
-        if (selected) |cmd| {
-            if (cmd.kind == .install) {
-                self.chooser.show(self.hwnd, .archive) catch |err| std.log.warn("{s} ({t})", .{ lang.text(.archive_help), err });
-            } else try self.driver.choose(cmd);
-        }
+    fn stop(context: ?*anyopaque) callconv(.c) c_int {
+        const self: *Live = @ptrCast(@alignCast(context.?));
+        return @intFromBool(self.signals.close_requested or self.signals.failed or self.driver.stopping());
     }
 
-    fn collectArchive(self: *Live) !void {
-        const selection = self.chooser.take(self.gpa) catch |err| {
-            std.log.warn("{s} ({t})", .{ lang.text(.archive_help), err });
-            return;
-        } orelse return;
-        defer self.gpa.free(selection);
-        var storage: std.ArrayList(u8) = .empty;
-        defer storage.deinit(self.gpa);
-        if (try archiveInput(self.gpa, &storage, selection)) |input| _ = try self.send(input);
+    fn showPopup(self: *Live, model_popup: @import("../menu.zig").Popup) !void {
+        var popup: menu.Popup = .{};
+        defer popup.deinit();
+        const pulse: wx.Pulse = .{ .context = self, .stop = stop };
+        self.signals.modal = true;
+        defer self.signals.modal = false;
+        try popup.show(self.gpa, self.hwnd, model_popup, pulse);
+        if (popup.handle == null) return;
+        // Quarantine keys held across either modal loop until a fresh press.
+        defer {
+            for (&self.menu_keys, 0..) |*key, vk| key.* = GetKeyState(@intCast(vk)) < 0;
+        }
+        if (stop(self) != 0) return;
+        try self.cancelMouse();
+        if (self.done or !try popup.dispatch(self.driver)) return;
+        const paths = menu.archive(self.gpa, self.hwnd, pulse) orelse return;
+        defer self.gpa.free(paths);
+        _ = try self.send(.{ .kind = .drop, .text = paths });
     }
 
     fn pump(self: *Live) !void {
@@ -639,6 +677,12 @@ const Live = struct {
         var deadline = user.GetTickCount64() + 16;
         while (!self.done) {
             if (self.signals.failed) return error.PostMessageFailed;
+            if (self.signals.close_requested) {
+                self.signals.close_requested = false;
+                self.pending_popup = null;
+                _ = try self.send(.{ .kind = .close });
+                continue;
+            }
             if (self.pending_popup) |popup| {
                 // A startup menu must not delay the first show or configure
                 // acknowledgement. No new scene tick may retire its snapshot.
@@ -646,10 +690,10 @@ const Live = struct {
                 try self.showPopup(popup);
                 continue;
             }
+            try self.notifications();
+            if (self.done) break;
             const now = user.GetTickCount64();
             if (now >= deadline) {
-                try self.collectArchive();
-                if (self.done) break;
                 try self.tick();
                 if (self.done) break;
                 deadline = user.GetTickCount64() + 16;
@@ -704,7 +748,6 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
         .signals = .{ .cursor = arrow },
     };
     defer state.layer.deinit();
-    defer state.chooser.deinit();
     state.signals.layer = &state.layer;
     _ = setWindowLong(hwnd, 0, @intFromPtr(&state.signals));
     if (user.getWindowLong(hwnd, 0) != @intFromPtr(&state.signals)) return error.WindowCreationFailed;
@@ -725,7 +768,6 @@ const TrackMouse = extern struct {
     hover_time: u32 = 0,
 };
 
-extern "user32" fn MessageBoxW(usize, win.LPCWSTR, win.LPCWSTR, u32) callconv(.winapi) i32;
 extern "user32" fn PostMessageW(usize, u32, usize, isize) callconv(.winapi) i32;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
@@ -833,6 +875,21 @@ test "double-click up is suppressed without losing an independent button or the 
     try std.testing.expectEqual(.up, buttons.release(0, .{}).?.kind);
 }
 
+test "nested menu loops preserve minimize and restore transitions without replaying plain resizes" {
+    var signals: Signals = .{ .cursor = undefined };
+    signals.resize(false);
+    signals.resize(true);
+    signals.resize(true);
+    signals.resize(false);
+    signals.resize(true);
+    try std.testing.expectEqual(.minimize, signals.takeSize().?.kind);
+    try std.testing.expectEqual(.restore, signals.takeSize().?.kind);
+    signals.resize(false);
+    try std.testing.expectEqual(.minimize, signals.takeSize().?.kind);
+    try std.testing.expectEqual(.restore, signals.takeSize().?.kind);
+    try std.testing.expect(signals.takeSize() == null);
+}
+
 test "Windows key events preserve VK, count held keys independently and reset at a fresh press" {
     var keys: Keys = .{};
     const first = keys.down('W', 1);
@@ -853,25 +910,6 @@ test "translated text joins split UTF-16 pairs, never inserts control keys or st
     try std.testing.expect(keys.character(0xd842, &buf) == null);
     try std.testing.expectEqualStrings("か", keys.character('か', &buf) orelse return error.MissingCharacter);
     try std.testing.expect(keys.character(0xdfb7, &buf) == null);
-}
-
-test "installer dialog cancellation and typed non-archives do not become file drops" {
-    const gpa = std.testing.allocator;
-    var storage: std.ArrayList(u8) = .empty;
-    defer storage.deinit(gpa);
-    try std.testing.expect(try archiveInput(gpa, &storage, null) == null);
-    try std.testing.expect(try archiveInput(gpa, &storage, wide("C:\\pack.nar.txt")) == null);
-}
-
-test "installer accepts mixed case archives, preserving full UTF-16 and UNC paths" {
-    const gpa = std.testing.allocator;
-    inline for (.{ "C:\\私のフォルダ\\さくら.NaR", "\\\\server\\share\\My Ghost.ZIP" }) |path| {
-        var storage: std.ArrayList(u8) = .empty;
-        defer storage.deinit(gpa);
-        const input = try archiveInput(gpa, &storage, wide(path)) orelse return error.ExpectedArchive;
-        try std.testing.expectEqual(.drop, input.kind);
-        try std.testing.expectEqualStrings(path, input.text);
-    }
 }
 
 test "file drop joins Windows paths with SOH and rejects SHIORI delimiters" {

@@ -1,50 +1,15 @@
-//! The optional toolkit only handles widgets. It receives a description of
-//! the same pages as GTK and USER32, never a Settings object or profile path.
+//! Map the form schema and widget actions to wxWidgets. Profile changes
+//! and page navigation stay in the supervisor's settings controller.
 const std = @import("std");
 const win = @import("builtin").os.tag == .windows;
-const release = @import("release");
-const c = @import("wx_bridge");
-const Library = @import("../platform/library.zig");
+const wx = @import("../ui/wx.zig");
+const c = wx.c;
 const gtk = @import("../platform/gtk.zig");
-const Chooser = if (win) @import("../platform/file_win32.zig").Chooser else gtk.Chooser;
 const lang = @import("../i18n.zig");
 const model = @import("model.zig");
 const form = @import("form.zig");
 const Allocator = std.mem.Allocator;
 const String = [*:0]const u8;
-const Api = *const c.YasspWxApi;
-
-// wx registers native classes and callbacks for the life of the process.
-// Load once from the installation, never the profile or working directory.
-var loaded: ?Api = null;
-fn load(a: Allocator, exe: []const u8) !Api {
-    if (loaded) |api| return api;
-    const dir = std.fs.path.dirname(exe) orelse return error.MissingExecutableDirectory;
-    const path = try std.fs.path.joinZ(a, &.{ dir, release.wx_name });
-    defer a.free(path);
-    const lib = try Library.open(a, path);
-    errdefer lib.close();
-    const bind = lib.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v1") orelse return error.IncompatibleWxBridge;
-    const api = bind() orelse return error.IncompatibleWxBridge;
-    loaded = api;
-    return api;
-}
-
-/// wxMSW's helper windows outlive the dialog. Clipboard clients can send
-/// synchronous messages even after the data itself has been flushed.
-pub fn idle() void {
-    if (loaded == null) return;
-    const user = @import("../platform/win32.zig");
-    var msg: user.Message = undefined;
-    for (0..8) |_| {
-        if (user.PeekMessageW(&msg, 0, 0, 0, user.pm_remove) == 0) return;
-        if (msg.message == user.wm_quit) {
-            user.PostQuitMessage(@bitCast(@as(u32, @truncate(msg.wparam))));
-            return;
-        }
-        _ = user.DispatchMessageW(&msg);
-    }
-}
 
 fn kind(comptime k: form.Kind) c.YasspWxKind {
     return switch (k) {
@@ -62,14 +27,12 @@ fn kind(comptime k: form.Kind) c.YasspWxKind {
 }
 
 pub const Adapter = struct {
-    api: Api,
+    api: wx.Api,
     view: *c.YasspWxView,
-    chooser: Chooser = .{},
     modal_depth: usize = 0,
 
-    pub fn open(a: Allocator, exe: []const u8) !Adapter {
-        if (!win) try gtk.init();
-        const api = try load(a, exe);
+    pub fn open() !Adapter {
+        const api = try wx.get();
         const view = api.create.?() orelse return error.SettingsDialogFailed;
         errdefer api.destroy.?(view);
         inline for (std.enums.values(model.Page)) |page| {
@@ -89,13 +52,10 @@ pub const Adapter = struct {
             }
         }
         if (api.finish.?(view) == 0) return error.SettingsDialogFailed;
-        if (!win) gtk.parent = @ptrFromInt(api.handle.?(view));
         return .{ .api = api, .view = view };
     }
 
     pub fn deinit(self: *Adapter) void {
-        self.chooser.deinit();
-        if (!win) gtk.parent = null;
         self.api.destroy.?(self.view);
     }
 
@@ -116,10 +76,6 @@ pub const Adapter = struct {
         }
     }
 
-    pub fn backend(_: *Adapter) model.Backend {
-        return if (win) .wx_msw else .wx_gtk;
-    }
-
     fn label(self: *Adapter, id: String, text: [:0]const u8) !void {
         if (self.api.label.?(self.view, id, text.ptr) == 0) return error.SettingsDialogFailed;
     }
@@ -136,7 +92,7 @@ pub const Adapter = struct {
                         .status => continue,
                         .version => model.version,
                         .build => model.build,
-                        .backend => self.backend().name(),
+                        .backend => model.backend,
                         else => labels.text(@field(lang.Key, r.id)),
                     };
                     try self.label(r.id.ptr, text);
@@ -198,39 +154,13 @@ pub const Adapter = struct {
     }
 
     pub fn poll(self: *Adapter) !model.Action {
-        if (!win and self.chooser.dialog != null) {
-            // The chooser is a GtkNativeDialog, not a wx widget. Stop at its
-            // response so the supervisor imports before the next draft action.
-            for (0..64) |_| {
-                if (self.chooser.accepted != null or gtk.api.g_main_context_iteration(null, 0) == 0) break;
-            }
-            return .idle;
-        }
         const id = self.api.poll.?(self.view) orelse return .idle;
         return std.meta.stringToEnum(model.Action, std.mem.span(id)) orelse error.IncompatibleWxBridge;
     }
 
-    fn choosing(self: *const Adapter) bool {
-        return if (win) self.chooser.active() else self.chooser.dialog != null;
-    }
-
-    pub fn chooseLanguage(self: *Adapter) !void {
-        if (self.choosing()) return;
-        self.suspendDialog();
-        errdefer self.resumeDialog();
-        try self.chooser.show(if (win) self.api.handle.?(self.view) else gtk.parent.?, .language);
-    }
-
-    pub fn takeImport(self: *Adapter, a: Allocator) !?[]const u8 {
-        if (!self.choosing()) {
-            const path = self.api.take_drop.?(self.view) orelse return null;
-            return try a.dupe(u8, std.mem.span(path));
-        }
-        defer if (!self.choosing()) self.resumeDialog();
-        if (!win) return self.chooser.take(a);
-        const path = try self.chooser.take(a) orelse return null;
-        defer a.free(path);
-        return try std.unicode.utf16LeToUtf8Alloc(a, path);
+    pub fn takeDrop(self: *Adapter, a: Allocator) !?[]const u8 {
+        const path = self.api.take_drop.?(self.view) orelse return null;
+        return try a.dupe(u8, std.mem.span(path));
     }
 
     pub fn copy(self: *Adapter, text: [:0]const u8) !void {
