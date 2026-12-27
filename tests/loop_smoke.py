@@ -160,21 +160,26 @@ def peers(exe, root):
     """A call and a following directed event may share one supervisor batch."""
     from host_smoke import expect
 
+    # A peer's automatic reply cannot close the recipient. Both interpreters
+    # must run past \- before the host requests a normal shutdown.
     first = install(root, {
+        **SSTP_REPLIES,
         "OnBoot": r"\![call,ghost,Second]\![raiseother,Bob,OnRouted,雪,,42]\e",
-        "OnCommunicate": r"\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\-",
+        "OnCommunicate": r"\-\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\e",
+        "OnClose": FAREWELL,
     })
     second = install_second(root, {
         "OnBoot": r"\e",
         "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra"},
-        "OnDone": r"\-",
+        "OnDone": r"\-\![raiseother,Kitsune,OnCheckReady]\e",
     })
-    run_pair(exe, root)
-    alice, bob = read_events(first), read_events(second)
-    check(bob, "OnRouted", Reference0="雪", Reference1="", Reference2="42")
-    check(alice, "OnCommunicate", Reference0="Bob", Reference1=r"\0Reply\e", Reference2="extra")
-    check(alice, "OnCheckReply", "NOTIFY")
-    check(bob, "OnDone")
+    alice, bob = session(exe, root, first), read_events(second)
+    check(bob, "OnRouted", Reference0="雪", Reference1="", Reference2="42", SecurityLevel="local")
+    check(alice, "OnCommunicate", Reference0="Bob", Reference1=r"\0Reply\e", Reference2="extra",
+          SecurityLevel="external", SenderType="external,communicate")
+    check(alice, "OnCheckReply", "NOTIFY", SecurityLevel="external")
+    check(bob, "OnDone", SecurityLevel="external")
+    check(alice, "OnCheckReady", Sender="Bob", SecurityLevel="external")
     for events in (alice, bob):
         expect("single load and unload", [e["ID"] for e in events if e["ID"] in ("load", "unload")], ["load", "unload"])
 
@@ -228,7 +233,7 @@ def session(exe, root, master):
     env = dict(os.environ, YASSP_HOME=str(root), HOME=str(root.parent), XDG_DATA_HOME=str(root.parent / "xdg"))
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         env.pop(name, None)
-    cmd = [exe, "--headless", "--sstp-listen", "0", "--limit", "2"]
+    cmd = [exe, "--headless", "--sstp-listen", "0", "--limit", "2", "--ghost", "loop"]
     with subprocess.Popen(cmd, cwd=root.parent, env=env, start_new_session=True) as proc:
         try:
             port = listener_port(proc)
