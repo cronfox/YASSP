@@ -5,13 +5,14 @@ const menu = @import("../menu.zig");
 const t = @import("../live_types.zig");
 const wx = @import("../ui/wx.zig");
 const thumbnail = @import("../ui/thumbnail.zig");
+const Site = @import("sites.zig").Site;
 const Allocator = std.mem.Allocator;
 const Row = wx.c.YasspWxMenuRow;
 
 const Actions = struct {
     entries: std.MultiArrayList(struct { command: t.Control, source: thumbnail.Source }) = .empty,
 
-    fn retain(self: *Actions, arena: Allocator, row: menu.Row, dress: ?thumbnail.Source) !c_int {
+    fn retain(self: *Actions, arena: Allocator, row: menu.Row, dress: ?thumbnail.Source, master: ?t.Bytes) !c_int {
         if (self.entries.len >= std.math.maxInt(c_int)) return error.TooManyMenuItems;
         var cmd: t.Control = if (row.enabled) row.action else .{ .kind = .none };
         // As in relay.Input.copy, menu commands have no SakuraScript tail.
@@ -21,6 +22,14 @@ const Actions = struct {
             .switch_ghost, .call_ghost => .{ .path = cmd.value, .ghost = true },
             .shell, .balloon => .{ .path = cmd.value },
             .dress => dress orelse .{},
+            .portal, .recommend => blk: {
+                const root = master orelse break :blk .{};
+                const site = Site.parse(cmd.value) orelse break :blk .{};
+                if (site.banner.len == 0 or std.mem.findScalar(u8, site.banner, ':') != null) break :blk .{};
+                // The thumbnail provider performs its own relative-file and
+                // image budget checks. Remote banner URLs are metadata only.
+                break :blk .{ .path = root, .filename = site.banner };
+            },
             else => .{},
         };
         try self.entries.append(arena, .{ .command = cmd, .source = source });
@@ -29,6 +38,10 @@ const Actions = struct {
 
     fn flatten(self: *Actions, arena: Allocator, a: Allocator, rows: *std.ArrayList(Row), list: menu.List, depth: c_uint) error{ OutOfMemory, TooManyMenuItems }!void {
         const shell = if (list.kind == .dress) try arena.dupe(u8, list.o.shell.path) else null;
+        const master = if ((list.kind == .portal or list.kind == .recommend) and list.o.skin_master != null)
+            try arena.dupe(u8, list.o.skin_master.?)
+        else
+            null;
         for (0..list.len) |i| {
             const row = list.at(i);
             const hint = row.hint();
@@ -41,7 +54,7 @@ const Actions = struct {
                 .length = row.label.len,
                 .hint = hint.ptr,
                 .hint_length = hint.len,
-                .id = if (row.submenu == null) try self.retain(arena, row, dress) else 0,
+                .id = if (row.submenu == null) try self.retain(arena, row, dress, master) else 0,
                 .depth = depth,
                 .divider = @intFromBool(row.divider),
                 .enabled = @intFromBool(row.enabled),
@@ -141,6 +154,103 @@ pub fn archive(a: Allocator, owner: usize, pulse: wx.Pulse) ?[]u8 {
     return paths;
 }
 
+test "site menus never open a browser just because the native driver returned success" {
+    const Boundary = struct {
+        id: c_int,
+        chosen: ?@FieldType(t.Control, "kind") = null,
+        threadlocal var opens: usize = 0;
+
+        fn result(handle: ?*wx.c.YasspWxMenu) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(handle.?));
+            return self.id;
+        }
+
+        fn destroy(_: ?*wx.c.YasspWxMenu) callconv(.c) void {}
+
+        fn open(url: [*c]const u8, mode: c_int) callconv(.c) c_int {
+            if (mode != 1 or !std.mem.eql(u8, std.mem.span(url), "https://a.example/")) unreachable;
+            opens += 1;
+            return 1;
+        }
+
+        fn choose(ctx: *anyopaque, cmd: t.Control) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.chosen = cmd.kind;
+        }
+    };
+    Boundary.opens = 0;
+    var explorer_api: wx.c.YasspExplorerApi = undefined;
+    explorer_api.open = Boundary.open;
+    var api: wx.c.YasspWxApi = undefined;
+    api.explorer = &explorer_api;
+    api.menu_result = Boundary.result;
+    api.menu_destroy = Boundary.destroy;
+    var ended: std.Io.Event = .unset;
+    for ([_]c_int{ 0, 2, 1 }) |id| {
+        var boundary = Boundary{ .id = id };
+        var popup = Popup{ .api = &api, .handle = @ptrCast(&boundary), .arena = .init(std.testing.allocator) };
+        defer popup.deinit();
+        const a = popup.arena.?.allocator();
+        _ = try popup.actions.retain(a, .{ .label = "Web", .action = .{ .kind = .portal, .value = "Web\x01https://a.example/" } }, null, null);
+        _ = try popup.actions.retain(a, .{ .label = "Script", .action = .{ .kind = .recommend, .value = "Script\x01script:\\0Hi" } }, null, null);
+        _ = try popup.dispatch(.{ .context = &boundary, .title = "", .command = Boundary.choose, .update = undefined, .os_change = undefined, .acknowledge = undefined, .ended = &ended, .presented = undefined });
+        try std.testing.expectEqual(0, Boundary.opens);
+        switch (id) {
+            0 => try std.testing.expect(boundary.chosen == null),
+            1 => try std.testing.expectEqual(.portal, boundary.chosen.?),
+            2 => try std.testing.expectEqual(.recommend, boundary.chosen.?),
+            else => unreachable,
+        }
+    }
+    const openWeb = @import("../explorer/window.zig").openWeb;
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    try std.testing.expectError(error.InvalidUrl, openWeb(&explorer_api, scratch.allocator(), "file:///tmp/unsafe"));
+    try openWeb(&explorer_api, scratch.allocator(), "https://a.example/");
+    try std.testing.expectEqual(1, Boundary.opens);
+}
+
+test "site menus retain the selected record and local banner after frame replacement" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var actions: Actions = .{};
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(a);
+    var master = "/ghost/master".*;
+    var data = "One\x01https://one.example/\x01art/one.png\x01\\0Hello\x02Two\x01script:\\0Two\x01https://two.example/banner.png".*;
+    const pack = t.Pack{ .path = "/ghost", .name = "Test" };
+    var model = menu.Popup{ .point = .{}, .options = .{
+        .scope = 1,
+        .io = std.testing.io,
+        .skin_master = &master,
+        .ghost = pack,
+        .shell = pack,
+        .balloon = pack,
+        .ghosts = &.{},
+        .shells = &.{},
+        .balloons = &.{},
+        .dress = &.{},
+        .shell_scale = 100,
+        .balloon_scale = 100,
+        .topmost = false,
+        .resources = &.{.{ .id = "kero.recommendsites", .value = &data }},
+    } };
+    var buffer: menu.Rows = undefined;
+    try actions.flatten(arena.allocator(), a, &rows, model.root(&buffer), 0);
+    @memset(&data, 'x');
+    @memset(&master, 'x');
+    const first = actions.lookup(rows.items[1].id).?;
+    try std.testing.expectEqualStrings("One\x01https://one.example/\x01art/one.png\x01\\0Hello", first.value);
+    const previews = actions.entries.items(.source);
+    try std.testing.expectEqualStrings("/ghost/master", previews[0].path);
+    try std.testing.expectEqualStrings("art/one.png", previews[0].filename);
+    try std.testing.expectEqualStrings("", previews[1].path);
+    const next = actions.lookup(rows.items[2].id).?;
+    try std.testing.expectEqual(1, next.number);
+    try std.testing.expectEqual(1, next.scope);
+    try std.testing.expectEqualStrings("Two\x01script:\\0Two\x01https://two.example/banner.png", next.value);
+}
 test "late submenu activation keeps the original scoped payload and ignores disabled and stale IDs" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);

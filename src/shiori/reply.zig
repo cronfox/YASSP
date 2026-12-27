@@ -38,6 +38,7 @@ const menu_items = std.StaticStringMap(void).initComptime(.{
     .{"duibutton"},
     .{"enableballoonmovebutton"},
     .{"firststaffbutton"},
+    .{"ghostconfigurationbutton"},
     .{"ghostexplorerbutton"},
     .{"ghosthistorybutton"},
     .{"ghostinstallbutton"},

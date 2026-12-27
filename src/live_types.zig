@@ -436,12 +436,13 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend },
     scope: u32 = 0,
     menu_scope: ?u32 = null,
     number: u32 = 0,
     value: Bytes = "",
     args: []const Bytes = &.{},
+    site_serial: u64 = 0,
 };
 pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };

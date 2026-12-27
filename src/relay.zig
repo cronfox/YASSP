@@ -242,7 +242,7 @@ pub const Snapshot = struct {
     input: bool = false,
     editor_serial: u64 = 0,
     topmost: bool = false,
-    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode } = null,
+    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode, serial: u64 = 0 } = null,
     resources: []const t.Resource = &.{},
     shells: []const t.Pack = &.{},
     ghosts: []const t.Pack = &.{},
@@ -351,6 +351,21 @@ test "web consent expires with a peer departure carrying script and Shell refere
     try std.testing.expectEqualStrings("Bye\\e", (try decode(Notice, a, frames.next().?)).script);
 }
 
+// One live native popup per resident. Its one-shot choice must not compete
+// for space with pointer events. The UI may launch only the worker's reply.
+const SiteMailbox = struct {
+    serial: u64 = 0,
+    state: enum { idle, open, processing } = .idle,
+    pending: ?Input = null,
+    accepted: ?[]u8 = null,
+
+    fn invalidate(self: *SiteMailbox, gpa: Allocator) void {
+        if (self.pending) |*item| item.memory.deinit();
+        if (self.accepted) |url| gpa.free(url);
+        self.* = .{ .serial = self.serial +% 1 };
+    }
+};
+
 pub const Bridge = struct {
     io: Io,
     gpa: Allocator,
@@ -389,6 +404,7 @@ pub const Bridge = struct {
     pending_feedback: ?Feedback = null,
     requesting_since: std.atomic.Value(u64) = .init(0),
     selection_source: @import("scene.zig").SelectionSource = .{},
+    site: SiteMailbox = .{},
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,
@@ -410,6 +426,7 @@ pub const Bridge = struct {
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
         if (self.pending_feedback) |*f| f.memory.deinit();
+        self.site.invalidate(self.gpa);
         if (self.pending_display) |*entry| entry.memory.deinit();
         if (self.pending_relations) |*entry| entry.memory.deinit();
         self.os_events.deinit();
@@ -515,7 +532,11 @@ pub const Bridge = struct {
         slot.* = snapshot;
         if (old) |*prev| slot.*.?.inheritResets(prev);
         var obsolete: ?Snapshot = null;
-        if (snapshot.popup != null) {
+        if (slot.*.?.popup) |*opening| {
+            self.site.invalidate(self.gpa);
+            opening.serial = self.site.serial;
+            if (opening.ghost_menu and (self.pending_settings == null or self.pending_settings.?.settings.ghost_menu))
+                self.site.state = .open;
             obsolete = self.pending;
             if (obsolete) |*prev| slot.*.?.inheritResets(prev);
             self.pending = null;
@@ -550,11 +571,45 @@ pub const Bridge = struct {
         return result;
     }
 
+    pub fn revokeSites(self: *Bridge) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.site.invalidate(self.gpa);
+    }
+
+    /// Only Session calls this, after the original choice has reached SHIORI.
+    /// A settings change can revoke the popup while the worker is in the DLL.
+    pub fn acceptSite(self: *Bridge, serial: u64, url: Bytes) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (serial != self.site.serial or self.site.state != .processing or self.closed or self.stop.isSet()) return;
+        self.site.state = .idle;
+        self.site.accepted = try self.gpa.dupe(u8, url);
+    }
+
+    /// Transfer the acknowledgement to the UI exactly once.
+    pub fn takeSite(self: *Bridge) ?[]u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed or self.stop.isSet()) return null;
+        const url = self.site.accepted;
+        self.site.accepted = null;
+        return url;
+    }
+
     pub fn post(self: *Bridge, gesture: Gesture) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
+        if (gesture.control) |cmd| if (cmd.kind == .portal or cmd.kind == .recommend) {
+            if (self.site.state != .open or cmd.site_serial != self.site.serial or self.stop.isSet()) return;
+            self.site.pending = try Input.copy(.init(self.gpa), gesture);
+            self.site.state = .idle;
+            self.wake.set(self.io);
+            return;
+        };
         if (Exit.fromGesture(&gesture)) |exit| {
+            self.site.invalidate(self.gpa);
             // A forced exit must survive both a full FIFO and any pending
             // ordinary exit, which the current dialogue might reject.
             if (self.pending_exit) |prior| {
@@ -629,6 +684,7 @@ pub const Bridge = struct {
             self.mutex.unlock(self.io);
             return;
         }
+        if (!update.settings.ghost_menu) self.site.invalidate(self.gpa);
         var merged = update;
         if (self.pending_settings) |old| {
             if (old.reload_language and std.meta.eql(old.settings.language, update.settings.language))
@@ -742,6 +798,11 @@ pub const Bridge = struct {
                 .memory = .init(self.gpa),
                 .value = .{ .input = .{ .kind = if (minimized) .minimize else .restore } },
             } };
+        }
+        if (self.site.pending) |entry| {
+            self.site.pending = null;
+            self.site.state = .processing;
+            return .{ .input = entry };
         }
         if (self.pending_display) |entry| {
             self.pending_display = null;

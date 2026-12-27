@@ -650,8 +650,9 @@ pub const Stage = struct {
                 data.balloons = try copyList(a, self.info.balloons);
                 data.shells = shells.items;
                 var dress: std.ArrayList(Menu.Dress) = .empty;
-                const mode = properties.dressMode(self.info.shell, scope, &self.outfit.characters);
-                const entries = if (self.ghost_menu and mode == .hidden) &.{} else try self.outfit.wardrobe.menuEntries(a, scope, self.ghost_menu and mode == .auto);
+                const owner = Menu.dressScope(resources, scope);
+                const mode = properties.dressMode(self.info.shell, owner, &self.outfit.characters);
+                const entries = if (self.ghost_menu and mode == .hidden) &.{} else try self.outfit.wardrobe.menuEntries(a, owner, self.ghost_menu and mode == .auto);
                 for (entries) |item| {
                     try dress.append(a, .{
                         .id = item.id,

@@ -36,7 +36,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const Mode = enum { replace, embed, restart, web_reply };
+const Mode = enum { replace, embed, restart, web_reply, menu_resource };
 const DialogueMode = @import("dialogue_mode.zig").Mode;
 const max_depth = 64;
 
@@ -6170,6 +6170,290 @@ test "dialogue mode cannot veto supervisor shutdown" {
     try std.testing.expect(s.done and s.close_by != null);
 }
 
+test "site menus carry a snapshot through the input queue and use the choice reply before fallback" {
+    const Server = struct {
+        calls: usize = 0,
+        chosen: Bytes = "",
+        reply: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (std.mem.find(u8, frame, "ID: sakura.recommendsites\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Junk\x01file:///x\x02First\x01https://a.example/\x01" ++ @as([1100]u8, @splat('a')) ++ "\x02Second\x01https://b.example/\x01banner.png\x01\\0Fallback\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: sakura.portalsites\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Run\x01script:\\0Script\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnRecommendsiteChoice\r\n") != null) {
+                self.chosen = try a.dupe(u8, frame);
+                if (self.reply) return "SHIORI/3.0 200 OK\r\nValue: \\0Reply\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [1]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    const session = &fixture.session;
+    var server: Server = .{};
+    session.client.context = &server;
+    session.client.call = Server.exchange;
+    // Non-coalescible input occupies the only FIFO slot throughout the test.
+    try fixture.bridge.post(.{ .input = .{ .kind = .down } });
+    for ([_]Bytes{ "Fallback", "Reply", "Script" }, 0..) |expected, i| {
+        server.chosen = "";
+        server.reply = i == 1;
+        session.exchanges_left = 128;
+        try session.gesture(a, .{ .at = (i + 1) * 1000, .input = .{ .kind = .up, .button = 1 }, .hit = .{ .part = .shell, .scope = 0 } });
+        {
+            var snapshot = fixture.bridge.take() orelse return error.MissingMenu;
+            defer snapshot.memory.deinit();
+            try std.testing.expect(!session.stage.player.busy and server.chosen.len == 0);
+            const popup = menu.Popup{ .point = .{}, .options = .{
+                .scope = 0,
+                .popup_serial = snapshot.popup.?.serial,
+                .io = std.testing.io,
+                .ghost = snapshot.shell,
+                .shell = snapshot.shell,
+                .balloon = snapshot.balloon,
+                .ghosts = snapshot.ghosts,
+                .shells = snapshot.shells,
+                .balloons = snapshot.balloons,
+                .dress = snapshot.dress,
+                .resources = snapshot.resources,
+                .shell_scale = 100,
+                .balloon_scale = 100,
+                .topmost = false,
+            } };
+            var rows: menu.Rows = undefined;
+            const root = popup.root(&rows);
+            const kind: @FieldType(t.Control, "kind") = if (i == 2) .portal else .recommend;
+            for (root.rows) |row| {
+                if (row.action.kind != kind) continue;
+                const choice = row.submenu.?.at(if (kind == .recommend) 1 else 0);
+                try fixture.bridge.post(.{ .input = .{ .kind = .tick }, .control = choice.action });
+                break;
+            } else return error.MissingSite;
+        }
+        try std.testing.expect(fixture.bridge.takeSite() == null);
+        {
+            var input = fixture.bridge.next().?.input;
+            defer input.memory.deinit();
+            try session.gesture(a, input.value);
+        }
+        if (i != 2) {
+            const accepted = fixture.bridge.takeSite() orelse return error.MissingSiteAcknowledgement;
+            defer fixture.bridge.gpa.free(accepted);
+            try std.testing.expectEqualStrings("https://b.example/", accepted);
+        }
+        try std.testing.expect(fixture.bridge.takeSite() == null);
+        try session.advance(relay.time(std.testing.io));
+        try std.testing.expectEqualStrings(expected, (try session.stage.player.actors(a))[0].text);
+        const refs_text = if (i == 2)
+            "Reference0: Run\r\nReference1: script:\\0Script\r\nReference2: \r\nReference3: portal\r\nReference4: 0\r\nReference5: 0\r\n"
+        else
+            "Reference0: Second\r\nReference1: https://b.example/\r\nReference2: banner.png\r\nReference3: recommend\r\nReference4: 0\r\nReference5: 1\r\n";
+        try std.testing.expect(std.mem.find(u8, server.chosen, refs_text) != null);
+    }
+    var original = fixture.bridge.next().?.input;
+    defer original.memory.deinit();
+    try std.testing.expectEqual(.down, original.value.input.kind);
+    session.stage.ghost_menu = false;
+    const before = server.calls;
+    try session.openMenu(a, .{}, 0);
+    var default = fixture.bridge.take() orelse return error.MissingMenu;
+    defer default.memory.deinit();
+    try std.testing.expectEqual(before, server.calls);
+    try std.testing.expectEqual(0, default.resources.len);
+}
+
+test "site menus discard stale, disabled and cancelled choices without a launch acknowledgement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const bridge = &fixture.bridge;
+    bridge.jobs = .initBuffer(&.{});
+    defer bridge.finish();
+    var choice = t.Control{ .kind = .portal, .value = "Link\x01https://a.example/\x01\x01\\0ShouldNotPlay" };
+    for (0..5) |step| {
+        session.stage.ghost_menu = true;
+        try session.stage.publish(&session.properties, .{}, 0, &.{.{ .id = "sakura.portalsites", .value = choice.value }});
+        var snapshot = bridge.take().?;
+        defer snapshot.memory.deinit();
+        try bridge.post(.{ .input = .{ .kind = .tick }, .control = choice });
+        try std.testing.expect(bridge.next() == null);
+        choice.site_serial = snapshot.popup.?.serial;
+        const click = relay.Gesture{ .input = .{ .kind = .tick }, .control = choice };
+        if (step == 0) continue;
+        try bridge.post(click);
+        if (step == 1) {
+            session.stage.ghost_menu = false;
+            try drainGestures(a, session);
+            try std.testing.expect(!session.stage.player.busy and bridge.takeSite() == null);
+            continue;
+        }
+        if (step == 3) {
+            session.setDialogueMode(.passive, 0);
+            try drainGestures(a, session);
+            try std.testing.expect(!session.stage.player.busy and bridge.takeSite() == null);
+            session.setDialogueMode(.normal, 0);
+            continue;
+        }
+        if (step == 4) {
+            try drainGestures(a, session);
+            try std.testing.expect(session.stage.player.busy);
+        }
+        var settings = bridge.config.settings;
+        settings.ghost_menu = false;
+        bridge.queueSettings(.{ .settings = settings });
+        settings.ghost_menu = true;
+        bridge.queueSettings(.{ .settings = settings });
+        try std.testing.expect(bridge.next().? == .settings);
+        try bridge.post(click);
+        try std.testing.expect(bridge.next() == null and bridge.takeSite() == null);
+    }
+}
+
+test "site menus keep untrusted resources out of local scripts and execute a selected raise on the partner side" {
+    const Server = struct {
+        choice: Bytes = "",
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: sakura.portalsites\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: Run\x01script:\\![raise,OnRun]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: ghostconfigurationbutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\0Not a script\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnRecommendsiteChoice\r\n") != null) self.choice = try a.dupe(u8, frame);
+            if (std.mem.find(u8, frame, "ID: OnRun\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\0Raised\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var server: Server = .{};
+    const session = &fixture.session;
+    session.client.context = &server;
+    session.client.call = Server.exchange;
+    try session.openMenu(a, .{}, 0);
+    var snapshot = fixture.bridge.take() orelse return error.MissingMenu;
+    defer snapshot.memory.deinit();
+    for (snapshot.resources) |r| try std.testing.expect(!is(r.id, "sakura.portalsites"));
+    try std.testing.expect(!session.stage.player.busy);
+    const record = "Run\x01script:\\![raise,OnRun]";
+    try session.stage.publish(&session.properties, .{}, 1, &.{.{ .id = "kero.recommendsites", .value = record }});
+    var partner = fixture.bridge.take().?;
+    defer partner.memory.deinit();
+    const choice = t.Control{ .kind = .recommend, .scope = 1, .value = record, .site_serial = partner.popup.?.serial };
+    try std.testing.expectError(error.NativeMenuOnly, session.control(a, choice));
+    fixture.bridge.jobs = .initBuffer(&.{});
+    defer fixture.bridge.finish();
+    try fixture.bridge.post(.{ .input = .{ .kind = .tick }, .control = choice });
+    try drainGestures(a, session);
+    // The reply to the nested raise can start in the next clock tick.
+    try session.advance(session.stage.player.due);
+    try session.advance(session.stage.player.due);
+    try std.testing.expect(std.mem.find(u8, server.choice, "Reference3: recommend\r\nReference4: 1\r\nReference5: 0\r\n") != null);
+    try std.testing.expectEqualStrings("Raised", (try session.stage.player.actors(a))[0].text);
+}
+
+test "site menus fetch char2 resources and apply bind ownership to rows and changes" {
+    const Server = struct {
+        legacy: bool = false,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: char2.popupmenu.type\r\n") != null or
+                (self.legacy and std.mem.find(u8, frame, "ID: char2.popupmenu.applybindtoself\r\n") != null))
+                return "SHIORI/3.0 200 OK\r\nValue: 0\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: char2.recommendsites\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Two\x01script:\\0Hi\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: char2.recommendbuttoncaption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Custom\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var server: Server = .{};
+    s.client.context = &server;
+    s.client.call = Server.exchange;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup4.name,Hat,Red\nchar2.bindgroup8.name,Cap,Blue\n" });
+    try s.stage.changeShell(a, s.stage.info.shell, 0);
+    for ([_]u32{ 2, 0 }, [_]u32{ 8, 4 }) |scope, id| {
+        server.legacy = scope == 0;
+        // Even after earlier input used most of this tick's callback budget,
+        // char2's visibility, site names and wardrobe ownership must agree.
+        s.exchanges_left = 16;
+        try s.openMenu(a, .{}, 2);
+        var snapshot = fixture.bridge.take() orelse return error.MissingMenu;
+        defer snapshot.memory.deinit();
+        const popup = menu.Popup{ .point = .{}, .options = .{
+            .scope = 2,
+            .io = std.testing.io,
+            .ghost = snapshot.shell,
+            .shell = snapshot.shell,
+            .balloon = snapshot.balloon,
+            .ghosts = snapshot.ghosts,
+            .shells = snapshot.shells,
+            .balloons = snapshot.balloons,
+            .dress = snapshot.dress,
+            .resources = snapshot.resources,
+            .shell_scale = 100,
+            .balloon_scale = 100,
+            .topmost = false,
+        } };
+        var rows: menu.Rows = undefined;
+        const root = popup.root(&rows);
+        for (root.rows) |row| {
+            if (row.action.kind == .recommend) {
+                try std.testing.expectEqualStrings("Custom", row.label);
+                try std.testing.expectEqual(2, row.submenu.?.at(0).action.scope);
+                break;
+            }
+        } else return error.MissingRecommendation;
+        for (root.rows) |row| {
+            if (row.action.kind != .dress) continue;
+            const cmd = row.submenu.?.at(0).action;
+            try std.testing.expectEqual(scope, cmd.scope);
+            try std.testing.expectEqual(id, cmd.number);
+            try s.userControl(a, cmd);
+            var messages = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+            while (messages.next()) |line| {
+                const notice = try relay.decode(relay.Notice, a, line);
+                if (notice.kind != .personal) continue;
+                try std.testing.expectEqual(scope, notice.personal.?.dress.scope);
+                break;
+            } else return error.MissingDressChange;
+            break;
+        } else return error.MissingDress;
+    }
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7361,8 +7645,14 @@ const Session = struct {
     }
 
     fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
-        if (depth > max_depth or self.nesting >= 8 or self.exchanges_left == 0) return error.EventChainLimit;
-        self.exchanges_left -= 1;
+        if (depth > max_depth or self.nesting >= 8) return error.EventChainLimit;
+        // A native popup walks a fixed set of keys, not a script-selected
+        // event chain. Only those top-level reads are outside the causal
+        // count. Response bytes and nested ValueNotify still share limits.
+        if (mode != .menu_resource) {
+            if (self.exchanges_left == 0) return error.EventChainLimit;
+            self.exchanges_left -= 1;
+        }
         self.nesting += 1;
         defer self.nesting -= 1;
         const old_cause = self.cause;
@@ -7388,7 +7678,7 @@ const Session = struct {
         // the SHIORI supplies a communication target or a ValueNotify.
         const private_mail = biff.privateEvent(ev);
         if (!private_mail) for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
-        if (speaks(answer) and !self.done) {
+        if (mode != .menu_resource and speaks(answer) and !self.done) {
             const script = answer.script.?;
             if (answer.target) |target| if (!private_mail and target.len != 0 and !ev.confidential and !privateScript(script) and
                 !privateScript(target) and !privateReferences(answer.extras))
@@ -7863,6 +8153,7 @@ const Session = struct {
         if (old == next) return;
         player.dialogue_mode = next;
         if (next != .normal) {
+            self.bridge.revokeSites();
             self.restore_at = null;
             self.cancelHeadlines();
         }
@@ -7932,7 +8223,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install => return error.NativeMenuOnly,
+            .install, .portal, .recommend => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -8099,20 +8390,16 @@ const Session = struct {
         }
     }
 
+    fn menuResource(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.fire(a, event, .menu_resource, self.cause);
+    }
+
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
         if (!self.stage.ghost_menu) return self.publish(a, point, scope, &.{});
-        var resources: std.ArrayList(t.Resource) = .empty;
-        for (menu.resource_ids) |id| {
-            const answer = try self.send(a, .{ .id = id });
-            if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
-        }
-        if (scope >= 2) for ([_]Bytes{ "visible", "type" }) |key| {
-            const id = try std.fmt.allocPrint(a, "char{d}.popupmenu.{s}", .{ scope, key });
-            const answer = try self.send(a, .{ .id = id });
-            if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
-        };
-        try self.publish(a, point, scope, resources.items);
+        const resources = try menu.query(a, .{ .context = self, .call = menuResource }, scope);
+        try self.publish(a, point, scope, resources);
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
@@ -8197,6 +8484,19 @@ const Session = struct {
             if (pending.generation == previous) pending.generation = self.stage.generation;
         }
         self.stage.player.advance(now);
+    }
+
+    fn chooseSite(self: *Session, a: Allocator, cmd: t.Control) !void {
+        if (self.close_by != null or self.bridge.config.headless or !self.stage.ghost_menu or !self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
+        const site = @import("menu/sites.zig").Site.parse(cmd.value) orelse return;
+        const ev = try site.choice(a, cmd);
+        const reply = try self.send(a, ev);
+        if (!speaks(reply)) {
+            var source = ev;
+            source.external = reply.external;
+            try self.play(a, source, site.script() orelse site.talk, .replace, 0);
+        }
+        if (site.script() == null and !self.done) try self.bridge.acceptSite(cmd.site_serial, site.target);
     }
 
     fn handled(self: *Session, a: Allocator, event: t.Event) !bool {
@@ -8362,7 +8662,10 @@ const Session = struct {
         const now = relay.time(self.io);
         if (g.feedback_only) return self.feedback(a, g);
         if (input.kind != .tick) self.idle_from = now;
-        if (g.control) |cmd| return self.userControl(a, cmd);
+        if (g.control) |cmd| return switch (cmd.kind) {
+            .portal, .recommend => self.chooseSite(a, cmd),
+            else => self.userControl(a, cmd),
+        };
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
         if (interaction.shortcut(&input)) |cmd| return self.userControl(a, cmd);
         if (input.kind == .key or input.kind == .text) {
@@ -8743,6 +9046,7 @@ const Session = struct {
         if (self.done or (self.close_by != null and !(self.switching and msg.kind == .quit))) return;
         self.switching = false;
         self.awaiting_peer = false;
+        self.bridge.revokeSites();
         self.close_by = relay.time(self.io) +| 10000;
         errdefer self.close_by = null;
         if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);

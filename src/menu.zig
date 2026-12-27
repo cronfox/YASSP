@@ -4,6 +4,9 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const lang = @import("i18n.zig");
 const Kind = @FieldType(t.Control, "kind");
+const site_list = @import("menu/sites.zig");
+const Bytes = t.Bytes;
+const eq = std.mem.eql;
 
 pub const Dress = @import("wardrobe.zig").Entry;
 pub const Options = struct {
@@ -18,6 +21,7 @@ pub const Options = struct {
     resources: []const t.Resource,
     io: std.Io,
     skin_master: ?t.Bytes = null,
+    popup_serial: u64 = 0,
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
@@ -35,21 +39,31 @@ const Item = struct {
     value: t.Bytes = "",
     id: Button,
     label: lang.Key,
-    group: enum { install, tools, packages, exit } = .tools,
+    group: enum { install, sites, tools, packages, exit } = .tools,
+    legacy_caption: Bytes = "",
+    opt_in: bool = false,
     brief: bool = false,
     children: []const Item = &.{},
 };
 
 const items = [_]Item{
     .{ .kind = .install, .id = button("ghostinstallbutton"), .label = .menu_install, .group = .install },
+    .{ .kind = .explorer, .value = "check_update", .id = button("updatebutton"), .legacy_caption = "updatebuttoncaption", .label = .menu_update, .group = .install, .opt_in = true },
+    .{ .kind = .explorer, .value = "readme", .id = button("readmebutton"), .legacy_caption = "readmebuttoncaption", .label = .menu_readme, .group = .install, .opt_in = true },
+    .{ .kind = .portal, .id = button("portalrootbutton"), .legacy_caption = "sakura.portalbuttoncaption", .label = .menu_portal, .group = .sites, .brief = true },
+    .{ .kind = .recommend, .id = button("recommendrootbutton"), .label = .menu_recommend, .group = .sites, .brief = true },
     .{ .kind = .shell_scale, .id = button("shellscalerootbutton"), .label = .menu_shell_size },
     .{ .kind = .balloon_scale, .id = button("balloonscalerootbutton"), .label = .menu_balloon_size },
     .{ .id = button("utilityrootbutton"), .label = .menu_functions, .children = &.{
         .{ .kind = .explorer, .value = "calendar", .id = button("calendarbutton"), .label = .menu_calendar },
         .{ .kind = .explorer, .id = button("ghostexplorerbutton"), .label = .menu_explorer },
+        .{ .kind = .explorer, .value = "headline", .id = button("headlinesenserootbutton"), .label = .ex_headline, .opt_in = true },
+        .{ .kind = .explorer, .value = "plugin", .id = button("pluginrootbutton"), .label = .ex_plugin, .opt_in = true },
         .{ .kind = .communicate, .id = button("communicatebutton"), .label = .menu_talk },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
+        .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
+        .{ .kind = .reload, .id = button("switchreloadbutton"), .label = .menu_reload, .opt_in = true },
     } },
     .{ .id = button("configurationrootbutton"), .label = .menu_settings, .children = &.{
         .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
@@ -61,6 +75,8 @@ const items = [_]Item{
     .{ .kind = .shell, .id = button("shellrootbutton"), .label = .menu_shell, .group = .packages },
     .{ .kind = .dress, .id = button("dressuprootbutton"), .label = .menu_dress, .group = .packages, .brief = true },
     .{ .kind = .balloon, .id = button("balloonrootbutton"), .label = .menu_balloon, .group = .packages },
+    // A Ghost can request the caption, never authorize uninstalling itself.
+    .{ .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit, .opt_in = true },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
     .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
 };
@@ -74,25 +90,75 @@ fn buttonIds(comptime entries: []const Item) []const t.Bytes {
 }
 
 const button_ids = buttonIds(&items);
-pub const resource_ids: []const t.Bytes = &[_]t.Bytes{
-    "sakura.popupmenu.visible",   "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type",
-    "leavepassivebutton.caption",
-} ++ button_ids ++ @import("menu/skin.zig").resource_ids;
+const resource_ids = button_ids ++ @import("menu/skin.zig").resource_ids ++ [_]Bytes{
+    "updatebuttoncaption", "readmebuttoncaption", "vanishbuttoncaption", "vanishbuttonvisible",
+};
 
-fn resource(o: *const Options, id: t.Bytes) t.Bytes {
-    for (o.resources) |r| {
+fn resource(resources: []const t.Resource, id: Bytes) Bytes {
+    for (resources) |r| {
         if (std.ascii.eqlIgnoreCase(id, r.id)) return std.mem.trim(u8, r.value, " \t\r\n");
     }
     return "";
 }
 
-fn popup(o: *const Options, scope: u32, comptime suffix: t.Bytes) t.Bytes {
-    var name: [48]u8 = undefined;
-    return resource(o, switch (scope) {
-        0 => "sakura.popupmenu." ++ suffix,
-        1 => "kero.popupmenu." ++ suffix,
-        else => std.fmt.bufPrint(&name, "char{d}.popupmenu." ++ suffix, .{scope}) catch unreachable,
-    });
+fn scopedId(buf: *[64]u8, scope: u32, suffix: Bytes) Bytes {
+    return switch (scope) {
+        0 => std.fmt.bufPrint(buf, "sakura.{s}", .{suffix}) catch unreachable,
+        1 => std.fmt.bufPrint(buf, "kero.{s}", .{suffix}) catch unreachable,
+        else => std.fmt.bufPrint(buf, "char{d}.{s}", .{ scope, suffix }) catch unreachable,
+    };
+}
+
+fn scoped(resources: []const t.Resource, scope: u32, suffix: Bytes) Bytes {
+    var buf: [64]u8 = undefined;
+    return resource(resources, scopedId(&buf, scope, suffix));
+}
+
+fn abbreviated(resources: []const t.Resource, scope: u32) bool {
+    const mode = scoped(resources, scope, "popupmenu.type");
+    if (eq(u8, mode, "0")) return false;
+    if (eq(u8, mode, "1")) return true;
+    return scope != 0;
+}
+
+pub fn dressScope(resources: []const t.Resource, scope: u32) u32 {
+    if (eq(u8, scoped(resources, scope, "popupmenu.applybindtoself"), "0"))
+        return @intFromBool(abbreviated(resources, scope));
+    return scope;
+}
+
+const Query = struct {
+    a: std.mem.Allocator,
+    dispatcher: t.Dispatcher,
+    rows: std.ArrayList(t.Resource) = .empty,
+
+    fn fetch(self: *Query, id: Bytes, sites: bool) !void {
+        const answer = try self.dispatcher.send(self.a, .{ .id = id });
+        const value = answer.value orelse return;
+        // Do not turn an externally supplied response into a local script.
+        if (sites and answer.external) return;
+        if (value.len == 0 or value.len > @as(usize, if (sites) site_list.max_bytes else 1024)) return;
+        try self.rows.append(self.a, .{ .id = try self.a.dupe(u8, id), .value = value });
+    }
+};
+
+pub fn query(a: std.mem.Allocator, dispatcher: t.Dispatcher, scope: u32) ![]const t.Resource {
+    var q = Query{ .a = a, .dispatcher = dispatcher };
+    var buf: [64]u8 = undefined;
+    try q.fetch("leavepassivebutton.caption", false);
+    try q.fetch(scopedId(&buf, scope, "popupmenu.visible"), false);
+    if (eq(u8, scoped(q.rows.items, scope, "popupmenu.visible"), "0")) return q.rows.items;
+    for ([_]Bytes{ "popupmenu.type", "popupmenu.applybindtoself", "recommendbuttoncaption" }) |key|
+        try q.fetch(scopedId(&buf, scope, key), false);
+    if (scope >= 2) for ([_]Bytes{ "recommendsites.caption", "recommendsites.visible" }) |key|
+        try q.fetch(scopedId(&buf, scope, key), false);
+    try q.fetch(scopedId(&buf, scope, "recommendsites"), true);
+    if (scope == 0) {
+        try q.fetch("sakura.portalbuttoncaption", false);
+        try q.fetch("sakura.portalsites", true);
+    }
+    for (resource_ids) |id| try q.fetch(id, false);
+    return q.rows.items;
 }
 
 const scales = [_]u32{ 300, 200, 166, 150, 133, 125, 100, 80, 75, 66, 50, 33, 25 };
@@ -118,7 +184,7 @@ pub const Row = struct {
     pub fn hint(self: Row) t.Bytes {
         return switch (self.action.kind) {
             .settings => "Ctrl+,",
-            .explorer => if (std.mem.eql(u8, self.action.value, "calendar")) "Ctrl+D" else "Ctrl+E",
+            .explorer => if (eq(u8, self.action.value, "calendar")) "Ctrl+D" else if (self.action.value.len == 0) "Ctrl+E" else "",
             .close => "Ctrl+W",
             .quit => "Ctrl+Q",
             .force_quit => "Ctrl+Shift+Q",
@@ -128,7 +194,11 @@ pub const Row = struct {
 };
 
 // One row per caption/visible pair and two host-owned escape actions.
-pub const Rows = [button_ids.len / 2 + 2]Row;
+pub const Rows = struct {
+    commands: [button_ids.len / 2 + 2]Row,
+    portals: site_list.Entries,
+    recommendations: site_list.Entries,
+};
 
 pub const Popup = struct {
     point: t.Point,
@@ -143,14 +213,21 @@ pub const List = struct {
     o: *const Options,
     len: usize,
     rows: []const Row = &.{},
+    sites: ?*const site_list.Entries = null,
     kind: Kind = .none,
+    dress_scope: u32 = 0,
 
-    fn choices(o: *const Options, kind: Kind) ?List {
+    fn choices(o: *const Options, kind: Kind, storage: *Rows) ?List {
         const len = switch (kind) {
             .switch_ghost, .call_ghost => o.ghosts.len,
             .shell => o.shells.len,
             .balloon => o.balloons.len,
-            .dress => o.dress.len,
+            .dress => return .{ .o = o, .kind = kind, .len = o.dress.len, .dress_scope = dressScope(o.resources, o.scope) },
+            .portal, .recommend => {
+                const entries = if (kind == .portal) &storage.portals else &storage.recommendations;
+                const value = scoped(o.resources, o.scope, if (kind == .portal) "portalsites" else "recommendsites");
+                return .{ .o = o, .kind = kind, .len = site_list.collect(entries, value), .sites = entries };
+            },
             .shell_scale, .balloon_scale => scales.len,
             else => return null,
         };
@@ -167,7 +244,15 @@ pub const List = struct {
                 const current = if (self.kind == .shell_scale) o.shell_scale else o.balloon_scale;
                 return .{ .action = action, .label = percentages[i], .checked = action.number == current };
             },
+            .portal, .recommend => {
+                const entry = self.sites.?[i];
+                action.number = @intCast(i);
+                action.site_serial = o.popup_serial;
+                action.value = entry.raw;
+                return .{ .action = action, .label = entry.label };
+            },
             .dress => {
+                action.scope = self.dress_scope;
                 const dress = o.dress[i];
                 action.number = dress.id;
                 return .{ .action = action, .label = dress.name, .checked = dress.enabled };
@@ -202,7 +287,7 @@ pub const List = struct {
 };
 
 fn menuScope(o: *const Options) ?u32 {
-    const mode = popup(o, o.scope, "type");
+    const mode = scoped(o.resources, o.scope, "popupmenu.type");
     if (std.mem.eql(u8, mode, "0")) return 0;
     if (std.mem.eql(u8, mode, "1")) return 1;
     return null;
@@ -213,30 +298,48 @@ fn rootList(buffer: *Rows, o: *const Options) List {
     // remove the user's way out of a restricted dialogue.
     var n: usize = 0;
     if (o.dialogue_mode != .normal) {
-        const caption = resource(o, "leavepassivebutton.caption");
-        buffer[n] = .{
+        const leave_caption = resource(o.resources, "leavepassivebutton.caption");
+        buffer.commands[n] = .{
             .action = .{ .kind = .leave_dialogue, .scope = o.scope },
-            .label = if (caption.len == 0) lang.text(.menu_leave_dialogue) else caption,
+            .label = if (leave_caption.len == 0) lang.text(.menu_leave_dialogue) else leave_caption,
             .mnemonic = true,
         };
         n += 1;
         if (o.dialogue_mode == .passive) {
-            buffer[n] = .{ .action = .{ .kind = .force_quit, .scope = o.scope }, .label = lang.text(.menu_force_quit) };
+            buffer.commands[n] = .{ .action = .{ .kind = .force_quit, .scope = o.scope, .menu_scope = menuScope(o) }, .label = lang.text(.menu_force_quit) };
             n += 1;
         }
     }
-    if (!std.mem.eql(u8, popup(o, o.scope, "visible"), "0")) {
-        const mode = popup(o, o.scope, "type");
-        const brief = if (mode.len == 0) o.scope != 0 else std.mem.eql(u8, mode, "1");
-        var space: []Row = buffer[n..];
-        const commands = commandList(&space, o, &items, brief);
-        if (n != 0 and commands.len != 0) buffer[n].divider = true;
+    if (!eq(u8, scoped(o.resources, o.scope, "popupmenu.visible"), "0")) {
+        var space: []Row = buffer.commands[n..];
+        const commands = commandList(buffer, &space, o, &items, abbreviated(o.resources, o.scope));
+        if (n != 0 and commands.len != 0) buffer.commands[n].divider = true;
         n += commands.len;
     }
-    return .{ .o = o, .len = n, .rows = buffer[0..n] };
+    return .{ .o = o, .len = n, .rows = buffer.commands[0..n] };
 }
 
-fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: bool) List {
+fn caption(o: *const Options, item: Item) ?Bytes {
+    const r = o.resources;
+    var visible = resource(r, item.id.visible);
+    var label = resource(r, item.id.caption);
+    if (item.kind == .recommend) {
+        const legacy = scoped(r, o.scope, "recommendbuttoncaption");
+        if (legacy.len != 0 and (o.scope != 0 or label.len == 0)) label = legacy;
+        if (o.scope >= 2) {
+            const local = scoped(r, o.scope, "recommendsites.caption");
+            if (local.len != 0) label = local;
+            if (eq(u8, scoped(r, o.scope, "recommendsites.visible"), "0")) return null;
+        }
+    }
+    if (item.label == .menu_vanish and visible.len == 0) visible = resource(r, "vanishbuttonvisible");
+    if (eq(u8, visible, "0")) return null;
+    if (label.len == 0 and item.legacy_caption.len != 0) label = resource(r, item.legacy_caption);
+    if (item.opt_in and !eq(u8, visible, "1") and (label.len == 0 or item.label == .menu_vanish)) return null;
+    return if (label.len != 0) label else lang.text(item.label);
+}
+
+fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []const Item, brief: bool) List {
     // Reserve a contiguous block before building any submenus in the same buffer.
     const buffer = space.*[0..entries.len];
     space.* = space.*[entries.len..];
@@ -246,17 +349,17 @@ fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: b
         if (brief and !item.brief) continue;
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
         if ((item.kind == .settings or item.kind == .ghost_options) and o.scope != 0) continue;
-        if (std.mem.eql(u8, resource(o, item.id.visible), "0")) continue;
+        if (item.kind == .portal and o.scope != 0) continue;
+        const label = caption(o, item) orelse continue;
         const submenu = if (item.children.len != 0)
-            commandList(space, o, item.children, false)
+            commandList(storage, space, o, item.children, false)
         else
-            List.choices(o, item.kind);
+            List.choices(o, item.kind, storage);
         if (submenu) |sub| if (sub.len == 0) continue;
-        const override = resource(o, item.id.caption);
         buffer[len] = .{
-            .label = if (override.len != 0) override else lang.text(item.label),
+            .label = label,
             .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
-            .enabled = if (submenu) |sub| sub.available() else true,
+            .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
             .checked = item.kind == .topmost and o.topmost,
             .submenu = submenu,
             .mnemonic = true,
@@ -323,6 +426,97 @@ test "dialogue modes keep an escape even on a hidden partner menu and limit user
     try std.testing.expectEqualStrings("Ctrl+Shift+Q", find(hidden, .force_quit).?.hint());
     o.dialogue_mode = .normal;
     try std.testing.expectEqual(0, rootList(&rows, &o).len);
+}
+
+test "site menus validate targets, count visible choices and keep per-character captions" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "sakura.portalsites", .value = "No link\x02\x01https://example.org\x02Unsafe\x01file:///tmp/a\x02A&B\x01https://a.example/\x02Bad\x01script:\x02Next\x01script:\\![raise,OnGo]" },
+        .{ .id = "sakura.portalbuttoncaption", .value = "Old" },
+        .{ .id = "portalrootbutton.caption", .value = "&Links" },
+        .{ .id = "sakura.recommendsites", .value = "Bad\x01https://user:pass@a.example/\x02Bad\x01javascript:alert(1)\x02Bad\x01https://a.example/\x01\x01talk\x01extra" },
+        .{ .id = "kero.recommendsites", .value = "Kero\x01script:OK" },
+        .{ .id = "kero.recommendbuttoncaption", .value = "&Kero" },
+        .{ .id = "char2.recommendsites", .value = "Two\x01script:OK" },
+        .{ .id = "char2.recommendsites.caption", .value = "&Two" },
+        .{ .id = "recommendrootbutton.caption", .value = "Shared" },
+    };
+    const main = rootList(&rows, &o);
+    try std.testing.expect(find(main, .recommend) == null);
+    const portal = byLabel(main, "&Links").?;
+    try std.testing.expect(portal.mnemonic);
+    const sites = portal.submenu.?;
+    try std.testing.expectEqual(2, sites.len);
+    try std.testing.expectEqualStrings("A&B", sites.at(0).label);
+    try std.testing.expect(!sites.at(0).mnemonic);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .portal, .number = 1, .value = "Next\x01script:\\![raise,OnGo]" }, sites.at(1).action);
+
+    for ([_]t.Bytes{ "&Kero", "&Two" }, 1..) |label, scope| {
+        o.scope = @intCast(scope);
+        const partner = rootList(&rows, &o);
+        try std.testing.expect(find(partner, .portal) == null);
+        const row = byLabel(partner, label).?.submenu.?.at(0);
+        try std.testing.expectEqualStrings(label[1..], row.label);
+        try std.testing.expectEqual(scope, row.action.scope);
+    }
+    o.resources = &.{
+        .{ .id = "char2.recommendsites", .value = "Hidden\x01script:OK" },
+        .{ .id = "char2.recommendsites.visible", .value = "0" },
+    };
+    try std.testing.expect(find(rootList(&rows, &o), .recommend) == null);
+}
+
+test "site menus use scoped titles before shared defaults and route optional commands" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 2;
+    o.resources = &.{
+        .{ .id = "char2.popupmenu.type", .value = "0" },
+        .{ .id = "char2.recommendsites", .value = "Two\x01script:OK" },
+        .{ .id = "char2.recommendbuttoncaption", .value = "Second" },
+        .{ .id = "recommendrootbutton.caption", .value = "Shared" },
+        .{ .id = "pluginrootbutton.caption", .value = "Extensions" },
+        .{ .id = "headlinesenserootbutton.caption", .value = "News" },
+        .{ .id = "leavepassivebutton.caption", .value = "Resume" },
+        .{ .id = "resetballoonpositionbutton.caption", .value = "Balloon only" },
+        .{ .id = "switchreloadbutton.caption", .value = "Restart" },
+    };
+    const root = rootList(&rows, &o);
+    try std.testing.expectEqualStrings("Second", find(root, .recommend).?.label);
+    const tools = byLabel(root, lang.text(.menu_functions)).?.submenu.?;
+    try std.testing.expectEqualStrings("plugin", byLabel(tools, "Extensions").?.action.value);
+    try std.testing.expectEqualStrings("headline", byLabel(tools, "News").?.action.value);
+    try std.testing.expect(byLabel(tools, "Resume") == null);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .reset, .scope = 2, .value = "balloon" }, byLabel(tools, "Balloon only").?.action);
+    try std.testing.expectEqual(.reload, byLabel(tools, "Restart").?.action.kind);
+    o.dialogue_mode = .passive;
+    try std.testing.expectEqual(.leave_dialogue, byLabel(rootList(&rows, &o), "Resume").?.action.kind);
+}
+
+test "site menus resolve modern and legacy Ghost commands without allowing removal" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "readmebuttoncaption", .value = "About me" },
+        .{ .id = "updatebuttoncaption", .value = "Check" },
+        .{ .id = "vanishbuttonvisible", .value = "1" },
+        .{ .id = "vanishbutton.caption", .value = "Remove" },
+    };
+    const main = rootList(&rows, &o);
+    try std.testing.expectEqualStrings("readme", byLabel(main, "About me").?.action.value);
+    try std.testing.expectEqualStrings("check_update", byLabel(main, "Check").?.action.value);
+    try std.testing.expect(!byLabel(main, "Remove").?.enabled);
+    o.resources = &.{
+        .{ .id = "readmebuttoncaption", .value = "About me" },
+        .{ .id = "readmebutton.visible", .value = "0" },
+        .{ .id = "vanishbuttonvisible", .value = "1" },
+        .{ .id = "vanishbutton.visible", .value = "0" },
+        .{ .id = "vanishbutton.caption", .value = "Remove" },
+    };
+    const hidden = rootList(&rows, &o);
+    try std.testing.expect(byLabel(hidden, "About me") == null);
+    try std.testing.expect(byLabel(hidden, "Remove") == null);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

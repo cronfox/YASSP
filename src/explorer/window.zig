@@ -22,6 +22,13 @@ fn z(a: Allocator, s: Bytes) !String {
     return (try a.dupeSentinel(u8, s, 0)).ptr;
 }
 
+const Target = enum { folder, web, ics };
+
+pub fn openWeb(bridge: Api, a: Allocator, target: Bytes) !void {
+    if (!model.webAddress(target)) return error.InvalidUrl;
+    if (bridge.open.?(try z(a, target), @backingInt(Target.web)) == 0) return error.OpenFailed;
+}
+
 pub fn label(key: [*c]const u8) callconv(.c) [*c]const u8 {
     const name = std.mem.span(key);
     return lang.text(std.meta.stringToEnum(lang.Key, name) orelse return key).ptr;
@@ -165,8 +172,8 @@ pub const Window = struct {
         return try a.dupe(u8, std.mem.span(value));
     }
 
-    pub fn open(self: Window, a: Allocator, target: Bytes, mode: enum { folder, web, ics }) !void {
-        if (mode == .web and !model.webAddress(target)) return error.InvalidUrl;
+    pub fn open(self: Window, a: Allocator, target: Bytes, mode: Target) !void {
+        if (mode == .web) return openWeb(self.bridge, a, target);
         if (self.bridge.open.?(try z(a, target), @backingInt(mode)) == 0) return error.OpenFailed;
     }
 

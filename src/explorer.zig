@@ -172,7 +172,7 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
         .author = "Author",
         .homeurl = "https://example.org/",
     } };
-    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .check = undefined, .reserve = undefined };
+    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .check = undefined, .check_dialogue = undefined, .reserve = undefined };
     const job = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .shell, &.{&row});
     defer job.destroy();
     try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
@@ -199,6 +199,35 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
     try testing.expectEqualStrings("https://example.org/", ghost_job.packages[0].address);
 }
 
+// A popup refers to its original resident, never to a new selection if that
+// resident closes before the manager has rebuilt the page.
+const PopupAction = struct {
+    owner: model.Id,
+    action: Action,
+
+    fn resolve(self: PopupAction, owner: ?model.Id, rows: []const Row) !*const Row {
+        if (owner == null or !std.mem.eql(u8, &self.owner, &owner.?)) return error.StaleSelection;
+        for (rows) |*row| {
+            if (row.current and row.allows(self.action)) return row;
+        }
+        return error.StaleSelection;
+    }
+};
+
+test "site menus never transfer readme or check requests to a different or disabled Ghost" {
+    const first: model.Id = @splat(1);
+    const other: model.Id = @splat(2);
+    const rows = [_]Row{
+        .{ .entry = .{ .pack = .{ .path = "a", .name = "same" } }, .key = "a", .actions = model.bit(c.YEX_CHECK) },
+        .{ .entry = .{ .pack = .{ .path = "b", .name = "same" } }, .key = "b", .current = true, .actions = model.bit(c.YEX_README) },
+    };
+    const readme = PopupAction{ .owner = first, .action = c.YEX_README };
+    try testing.expectEqualStrings("b", (try readme.resolve(first, &rows)).key);
+    try testing.expectError(error.StaleSelection, readme.resolve(other, &rows));
+    const check = PopupAction{ .owner = first, .action = c.YEX_CHECK };
+    try testing.expectError(error.StaleSelection, check.resolve(first, &rows));
+}
+
 pub const Manager = struct {
     io: Io,
     gpa: Allocator,
@@ -208,6 +237,7 @@ pub const Manager = struct {
     memory: Arena,
     rows: []const Row = &.{},
     owner: ?model.Id = null,
+    popup_action: ?PopupAction = null,
     foreign: Bytes = "",
     view: ?views.Window = null,
     kind: model.Kind = .ghost,
@@ -242,6 +272,7 @@ pub const Manager = struct {
         defer view.deinit();
         self.view = null;
         self.owner = null;
+        self.popup_action = null;
         self.clearForeign();
         self.rows = &.{};
         _ = self.memory.reset(.free_all);
@@ -263,6 +294,12 @@ pub const Manager = struct {
         self.clearForeign();
         self.owner = owner;
         self.kind = std.meta.stringToEnum(model.Kind, target) orelse .ghost;
+        self.popup_action = null;
+        if (owner) |id| {
+            if (std.mem.eql(u8, target, "readme")) self.popup_action = .{ .owner = id, .action = c.YEX_README };
+            // Running Ghosts are protected: only offer a confirmed check.
+            if (std.mem.eql(u8, target, "check_update")) self.popup_action = .{ .owner = id, .action = c.YEX_CHECK };
+        }
         self.startup = startup;
         self.dirty = true;
         self.raise = true;
@@ -349,6 +386,14 @@ pub const Manager = struct {
             self.schedules.reading = &.{};
         }
         const view = self.view orelse return null;
+        if (self.popup_action) |popup| {
+            self.popup_action = null;
+            if (self.job != null or self.kind != .ghost) return error.StaleSelection;
+            const row = try popup.resolve(self.owner, self.rows);
+            try row.verify(self.io, a);
+            const effect = try self.execute(a, popup.action, &.{row}, guard) orelse return null;
+            return .{ .effect = effect };
+        }
         const event = try view.poll() orelse return null;
         if (event.action == c.YEX_CLOSE) {
             self.close();

@@ -562,6 +562,7 @@ pub const Desktop = struct {
         return .{
             .scope = opening.scope,
             .dialogue_mode = opening.dialogue_mode,
+            .popup_serial = opening.serial,
             .io = self.bridge.io,
             .skin_master = if (opening.ghost_menu) data.scene.master else null,
             .ghost = self.pack,
@@ -714,6 +715,13 @@ pub const Desktop = struct {
         }
     }
 
+    fn openSite(self: *Desktop, url: t.Bytes) !void {
+        var scratch = Arena.init(self.bridge.gpa);
+        defer scratch.deinit();
+        const api = try @import("ui/wx.zig").get();
+        try @import("explorer/window.zig").openWeb(api.explorer, scratch.allocator(), url);
+    }
+
     fn osChange(context: *anyopaque, change: os_events.Change) !void {
         const self: *Desktop = @ptrCast(@alignCast(context));
         if (self.bridge.ended.isSet()) return;
@@ -761,6 +769,10 @@ pub const Desktop = struct {
                 result.activate = true;
             }
             self.sound_windows.tick(&bridge.sound, bridge.io, &bridge.wake, self.pack.name);
+            if (bridge.takeSite()) |url| {
+                defer bridge.gpa.free(url);
+                self.openSite(url) catch |err| std.log.warn("cannot open selected site: {t}", .{err});
+            }
             try self.sync(input, &result);
         }
         const data = if (self.current) |*s| s else return if (bridge.ended.isSet()) .{ .done = true } else error.MissingDesktopFrame;
