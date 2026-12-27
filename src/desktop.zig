@@ -652,6 +652,8 @@ pub const Desktop = struct {
             .skin_master = if (opening.ghost_menu) data.scene.master else null,
             .diagnostics_available = @import("ui/wx.zig").diagnostics() != null,
             .script_log_available = @import("ui/wx.zig").scriptInspector() != null,
+            .developer = opening.developer,
+            .render_policy = data.scene.render_policy,
             .ghost = self.pack,
             .shell = data.shell,
             .balloon = data.balloon,

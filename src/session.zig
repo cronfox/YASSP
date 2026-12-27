@@ -2190,6 +2190,163 @@ test "appearance language announcement cannot speak at startup but a live change
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+test "Shell render switches keep animated poses and later wardrobe changes across rejected numeric and property surfaces" {
+    const testing = std.testing;
+    const io = testing.io;
+    const sm = @import("surface/model.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const red: sm.Pixel = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const blue: sm.Pixel = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    for ([_]u32{ 0, 7, 8 }) |id| {
+        const bitmap = try sm.Bitmap.init(a, if (id == 0) 4 else 1, 1);
+        @memset(bitmap.pixels, if (id == 0) blue else red);
+        try tmp.dir.writeFile(io, .{ .sub_path = try a.print("surface{d}.png", .{id}), .data = try @import("surface/image.zig").encode(a, bitmap) });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation2.interval,runonce
+        \\animation2.pattern0,overlay,7,0,0,0
+        \\animation2.pattern1,overlay,7,20,1,0
+        \\animation4.interval,bind
+        \\animation4.pattern0,overlay,8,0,3,0
+        \\}
+    });
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    f.ghost.alpha = "full";
+    const s = &f.session;
+    const stage = &s.stage;
+    try stage.activate(a, 0);
+    _ = try stage.setRenderPolicy(.{ .defined_only = true });
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var first = f.bridge.take().?;
+    defer first.memory.deinit();
+    const before = try renderer.draw(io, testing.allocator, a, first.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, blue, blue, blue }, before.frames[0].bitmap.?.pixels);
+
+    try stage.start("\\s[7]\\![set,property,currentghost.scope(0).surface.num,8]\\_w[100]", false, 1);
+    try s.advance(1);
+    try testing.expectEqual(0, stage.player.surface(0).?);
+    try testing.expectEqualStrings("", try f.bridge.poll(a));
+    try testing.expect(stage.outfit.motion.running(0, "2"));
+    try s.advance(20);
+    try s.userControl(a, .{ .kind = .dress, .number = 4 });
+    try stage.publish(&s.properties, null, 0, &.{});
+    var second = f.bridge.take().?;
+    defer second.memory.deinit();
+    const after = try renderer.draw(io, testing.allocator, a, second.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ blue, red, blue, red }, after.frames[0].bitmap.?.pixels);
+
+    try stage.start("\\s[-1]", false, 21);
+    try s.advance(21);
+    try testing.expectEqual(-1, stage.player.surface(0).?);
+    _ = try stage.setRenderPolicy(.{});
+    try stage.start("\\s[7]", false, 22);
+    try s.advance(22);
+    try testing.expectEqual(7, stage.player.surface(0).?);
+}
+
+test "Shell render switches exclude raw alias targets without forgetting their measured size on restore" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const pixels = try @import("surface/model.zig").Bitmap.init(a, 7, 3);
+    @memset(pixels.pixels, .{ .r = 0, .g = 0, .b = 255, .a = 255 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface7.png", .data = try @import("surface/image.zig").encode(a, pixels) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "sakura.surface.alias\n{\nPart,[7]\n}\n" });
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    stage.applySettings(&.{ .settings = .{ .developer = true } });
+    const toggle = t.Control{ .kind = .defined_only, .value = stage.info.shell.path };
+    const part = t.Control{ .kind = .surface, .value = "Part" };
+    try std.testing.expectEqual(7, (try stage.dimensions(0, 7)).x);
+    try s.userControl(a, toggle);
+    try std.testing.expectEqual(0, (try stage.dimensions(0, 7)).x);
+    try std.testing.expect(!try s.control(a, part));
+    try std.testing.expectEqual(0, stage.player.surface(0).?);
+    try s.userControl(a, toggle);
+    try std.testing.expect(try s.control(a, part));
+    try std.testing.expectEqual(7, stage.player.surface(0).?);
+    try std.testing.expectEqual(7, (try stage.dimensions(0, 7)).x);
+}
+
+test "Shell render switches persist per Ghost and Shell without canceling script movement" {
+    const io = std.testing.io;
+    const personal = @import("settings/personal.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "night");
+    const night: t.Pack = .{ .path = try tmp.dir.realPathFileAlloc(io, "night", a), .name = "Night" };
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    const day = stage.info.shell;
+    const poses = t.Control{ .kind = .defined_only, .value = day.path };
+    const movement = t.Control{ .kind = .ignore_seriko_move, .value = day.path };
+    try s.userControl(a, poses);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+    stage.applySettings(&.{ .settings = .{ .developer = true } });
+    try stage.start("\\![moveasync,--X=33]", false, 0);
+    try s.advance(0);
+    try s.userControl(a, poses);
+    try s.userControl(a, movement);
+    var changes = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    for (0..2) |_| {
+        const notice = try relay.decode(relay.Notice, a, changes.next() orelse return error.MissingChoice);
+        try personal.remember(io, a, day.path, day.path, notice.personal.?, .{});
+    }
+    try stage.publish(&s.properties, .{}, 0, &.{});
+    var live = f.bridge.take().?;
+    defer live.memory.deinit();
+    try std.testing.expect(live.scene.render_policy.defined_only and live.scene.render_policy.ignore_seriko_move);
+    try std.testing.expectEqual(1, live.scene.moves.len);
+
+    try stage.changeShell(a, night, 1);
+    try s.userControl(a, movement);
+    try std.testing.expect(!stage.outfit.render_policy.defined_only and !stage.outfit.render_policy.ignore_seriko_move);
+    try s.userControl(a, .{ .kind = .ignore_seriko_move, .value = night.path });
+    try stage.changeShell(a, day, 2);
+    try std.testing.expect(stage.outfit.render_policy.defined_only and stage.outfit.render_policy.ignore_seriko_move);
+    try s.userControl(a, movement);
+    try std.testing.expect(!stage.outfit.render_policy.ignore_seriko_move);
+    try stage.changeShell(a, night, 3);
+    try std.testing.expect(!stage.outfit.render_policy.defined_only and stage.outfit.render_policy.ignore_seriko_move);
+
+    f.bridge.config.personal = try personal.load(io, a, day.path, day.path, .{});
+    var restarted = try Stage.init(&f.bridge, &f.ghost);
+    defer restarted.deinit();
+    try std.testing.expect(restarted.outfit.render_policy.defined_only and restarted.outfit.render_policy.ignore_seriko_move);
+    try restarted.changeShell(a, night, 0);
+    try std.testing.expect(!restarted.outfit.render_policy.defined_only and !restarted.outfit.render_policy.ignore_seriko_move);
+    f.bridge.config.personal = try personal.load(io, a, day.path, "other", .{});
+    var other = try Stage.init(&f.bridge, &f.ghost);
+    defer other.deinit();
+    try std.testing.expect(!other.outfit.render_policy.defined_only and !other.outfit.render_policy.ignore_seriko_move);
+}
+
 test "appearance user shell switch waits for the old shell to finish speaking before persisting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11516,6 +11673,7 @@ test "resident reload keeps visible pixels and hits through a broken refresh wit
     var pixels = [_]@import("surface/model.zig").Pixel{.{ .r = 10, .g = 30, .b = 60, .a = 255 }};
     const png = try image.encode(a, .{ .width = 1, .height = 1, .pixels = &pixels });
     const base = "name,Day\nseriko.use_self_alpha,1\n";
+    _ = try stage.setRenderPolicy(.{ .ignore_seriko_move = true });
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = base });
     try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = png });
     try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,Old\n}\n" });
@@ -11537,7 +11695,8 @@ test "resident reload keeps visible pixels and hits through a broken refresh wit
     try stage.publish(&session.properties, null, 0, &.{});
     var policy = fixture.bridge.take().?;
     defer policy.memory.deinit();
-    const refreshed = try renderer.draw(io, gpa, a, policy.scene);
+    defer fixture.bridge.selection_source.detach(io);
+    const refreshed = try fixture.bridge.selection_source.draw(&renderer, io, gpa, a, policy.scene);
     try std.testing.expectEqual(.top, refreshed.frames[0].desktop_alignment);
     try std.testing.expectEqual(id, refreshed.frames[0].bitmap_id);
     try std.testing.expectEqualStrings("Old", refreshed.hit(.{}, .{}).region.name);
@@ -11547,6 +11706,9 @@ test "resident reload keeps visible pixels and hits through a broken refresh wit
     try stage.publish(&session.properties, null, 0, &.{});
     var broken = fixture.bridge.take().?;
     defer broken.memory.deinit();
+    try std.testing.expect(broken.scene.render_policy.ignore_seriko_move);
+    const area = try fixture.bridge.selection_source.initial(io, gpa, broken.scene, 0, .{ .defaults = false, .render_policy = broken.scene.render_policy }, .{ .name = "Old" });
+    try std.testing.expectEqual(@import("surface/model.zig").Clip{ .left = 0, .top = 0, .right = 1, .bottom = 1 }, area.?);
     const retained = try renderer.draw(io, gpa, a, broken.scene);
     try std.testing.expectEqual(id, retained.frames[0].bitmap_id);
     try std.testing.expectEqualStrings("Old", retained.hit(.{}, .{}).region.name);
@@ -12698,6 +12860,7 @@ const Session = struct {
                 if (!balloon and is(pair[1], ".surface.num")) {
                     const id = std.fmt.parseInt(i32, c.args[3], 10) catch return;
                     if (self.stage.player.surface(scope) == id) return;
+                    if (self.stage.poseFilter()) |shell| if (id >= 0 and !shell.hasDefinition(@intCast(id))) return;
                     try self.stage.player.setSurface(scope, id);
                     try self.pose(a, scope);
                     return;
@@ -13096,6 +13259,15 @@ const Session = struct {
                 }
                 return self.bridge.signal(a, .{ .kind = .open_address_bar, .address = address });
             },
+            inline .defined_only, .ignore_seriko_move => |kind| {
+                const stage = &self.stage;
+                if (kind == .defined_only and !stage.developer) return;
+                if (!library.samePath(cmd.value, stage.info.shell.path)) return;
+                var policy = stage.outfit.render_policy;
+                const flag = &@field(policy, @tagName(kind));
+                flag.* = !flag.*;
+                return self.persist(a, .{ .shell_render = try stage.setRenderPolicy(policy) });
+            },
             else => {},
         }
         if (cmd.kind == .shell or cmd.kind == .balloon) {
@@ -13214,7 +13386,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -13348,7 +13520,7 @@ const Session = struct {
             },
             .surface => {
                 if (c.value.len > 0) {
-                    const id = try surface.resolveAlias(self.io, a, stage.info.shell.path, c.scope, c.value) orelse return false;
+                    const id = try surface.resolveAlias(self.io, a, stage.info.shell.path, c.scope, c.value, stage.outfit.render_policy.defined_only) orelse return false;
                     const signed = std.math.cast(i32, id) orelse return false;
                     try stage.player.setSurface(c.scope, signed);
                 }
@@ -14911,7 +15083,7 @@ const Session = struct {
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
-            const effect = stage.player.step(now) catch |err| {
+            const effect = stage.player.stepWithSurfaces(now, stage.poseFilter()) catch |err| {
                 stage.dirty = true;
                 self.hover = null;
                 return err;

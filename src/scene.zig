@@ -255,6 +255,7 @@ const Picture = struct {
     pool: std.heap.ArenaAllocator,
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
+    movement: sm.Offset,
     shell_alignment: ?t.DesktopAlignment,
     base: SurfaceBase,
     variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
@@ -287,9 +288,20 @@ const Picture = struct {
             .pool = pool,
             .metadata = metadata,
             .canvas = canvas,
+            .movement = .{ .x = metadata.layout.x, .y = metadata.layout.y },
             .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
             .base = base,
         };
+    }
+
+    // SERIKO move is the compositor's final translation. A retained frame
+    // needs only its geometry recomposed, never new pixels or file access.
+    fn position(self: *const Picture, meta: *shell.Metadata, ignore: bool) void {
+        const move: sm.Offset = if (ignore) .{} else self.movement;
+        meta.left = meta.left - meta.layout.x + move.x;
+        meta.top = meta.top - meta.layout.y + move.y;
+        meta.layout.x = move.x;
+        meta.layout.y = move.y;
     }
 
     fn clearAnnotation(self: *Picture, gpa: Allocator) void {
@@ -366,6 +378,7 @@ const Request = struct {
         const selection: sm.Selection = .{
             // Wardrobe and Motion already supplied the live state.
             .defaults = false,
+            .render_policy = scene.render_policy,
             .scope = actor.scope,
             .binds = try a.dupe(u32, actor.binds),
             .unbinds = try a.dupe(u32, actor.unbinds),
@@ -385,7 +398,8 @@ const Request = struct {
 
     fn matches(self: *const Request, scene: t.Scene, actor: *const t.Actor) bool {
         const s = self.selection;
-        if (self.id != actor.surface or self.alpha != shell.alphaMode(scene.alpha orelse "0") or
+        if (self.shell_revision != scene.shell_revision or !std.meta.eql(s.render_policy, scene.render_policy) or
+            self.id != actor.surface or self.alpha != shell.alphaMode(scene.alpha orelse "0") or
             self.paint_black != scene.paint_black or self.no_move != scene.no_move or
             !std.mem.eql(u32, s.binds, actor.binds) or !std.mem.eql(u32, s.unbinds, actor.unbinds) or
             s.frames.len != actor.frames.len) return false;
@@ -394,6 +408,13 @@ const Request = struct {
     }
 
     fn resolve(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool) !?Picture {
+        return resolvePose(io, gpa, scene, requested, layers, retain) catch |err| switch (err) {
+            error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => if (retain) null else return err,
+            else => return err,
+        };
+    }
+
+    fn resolvePose(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool) !?Picture {
         var selection = layers;
         var id = requested;
         var unshifted: ?[]sm.Frame = null;
@@ -470,6 +491,14 @@ const Slot = struct {
         if (self.picture) |*picture| picture.deinit(gpa);
     }
 
+    // A missing request retains the last legal picture. Check the resolved
+    // pose, not the requested ID: even the 0/10 fallback may be a raw image.
+    fn canRetain(self: *const Slot, key: *const Request, scene: t.Scene) bool {
+        if (!std.mem.eql(u8, key.path, scene.shell)) return false;
+        const meta = if (self.picture) |*picture| picture.metadata else return true;
+        return !scene.render_policy.defined_only or meta.surface.?.defined;
+    }
+
     fn update(self: *Slot, io: Io, gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !void {
         self.seen = true;
         if (scene.shell_locked) return;
@@ -477,11 +506,11 @@ const Slot = struct {
         self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
         self.alpha = actor.alpha;
         if (self.request) |*key| {
-            if (!std.mem.eql(u8, key.path, scene.shell)) {
+            if (!self.canRetain(key, scene)) {
                 self.deinit(gpa);
                 self.request = null;
                 self.picture = null;
-            } else if (key.shell_revision == scene.shell_revision and key.matches(scene, actor)) return;
+            } else if (key.matches(scene, actor)) return;
         }
         if (actor.surface < 0) return;
         var next = try Request.init(gpa, scene, actor);
@@ -489,13 +518,16 @@ const Slot = struct {
         // Keep a same-Shell picture and hit map together until the replacement
         // has decoded. Remember a broken request too: retry on a new revision
         // or pose, not once per glyph. Launch and cross-Shell errors propagate.
-        const replacement = Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null) catch |err| switch (err) {
-            error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => if (self.picture != null) null else return err,
-            else => return err,
-        };
-        if (replacement) |picture| {
+        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null)) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
+        } else if (self.picture) |*retained| {
+            retained.position(retained.metadata, scene.render_policy.ignore_seriko_move);
+            if (retained.canvas.x != retained.metadata.left or retained.canvas.y != retained.metadata.top) {
+                retained.canvas.x = retained.metadata.left;
+                retained.canvas.y = retained.metadata.top;
+                retained.clearAnnotation(gpa);
+            }
         }
         if (self.request) |*key| key.pool.deinit();
         self.request = next;
@@ -545,8 +577,12 @@ pub const SelectionSource = struct {
         const renderer = self.current orelse return null;
         const slot = renderer.slots.getPtr(layers.scope) orelse return null;
         const key = if (slot.request) |*r| r else return null;
-        if (key.shell_revision != scene.shell_revision or !std.mem.eql(u8, key.path, scene.shell)) return null;
+        if (!slot.canRetain(key, scene)) return null;
         const picture = if (slot.picture) |*p| p else return null;
+        // Do not mutate the display when a script asks for selection
+        // geometry before the next UI tick (or under a repaint lock).
+        var meta = picture.metadata.*;
+        picture.position(&meta, scene.render_policy.ignore_seriko_move);
         return .{
             .exact = key.matches(scene, &.{
                 .surface = @intCast(id),
@@ -555,7 +591,7 @@ pub const SelectionSource = struct {
                 .unbinds = layers.unbinds,
                 .frames = layers.frames,
             }),
-            .area = query.area(picture.metadata),
+            .area = query.area(&meta),
         };
     }
 
@@ -806,6 +842,7 @@ pub const Renderer = struct {
             if (actor.selection) |selection| {
                 request_scene.shell = selection.shell;
                 request_scene.shell_revision = selection.revision;
+                request_scene.render_policy = selection.render_policy;
             }
             try slot.update(io, gpa, request_scene, actor);
 
@@ -2390,6 +2427,134 @@ test "scene anchors dialogue to the base when signed animation expansion exhaust
     try testing.expectEqualStrings("Dot", below.hit(.{}, .{ .y = 10000 }).region.name);
     try testing.expectEqual(t.Point{ .x = -28, .y = 1040012 }, below.frames[1].origin);
     try testing.expectEqual(64, below.frames[1].bitmap.?.width);
+}
+
+test "Shell render switches filter only root poses and preserve locked pixels, binds and overlay movement" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\collision0,0,0,4,4,Body
+        \\animation1.interval,never
+        \\animation1.pattern0,move,0,0,12,-5
+        \\animation2.interval,never
+        \\animation2.pattern0,overlay,3,0,1,0
+        \\animation4.interval,bind
+        \\animation4.pattern0,overlay,3,0,0,1
+        \\}
+    });
+    try swatch(a, tmp.dir, "surface0.png", 4, 4, blue);
+    try swatch(a, tmp.dir, "surface3.png", 1, 1, red);
+    try swatch(a, tmp.dir, "surface10.png", 2, 2, red);
+    var actors = [_]t.Actor{ .{ .surface = 3 }, .{ .scope = 1, .surface = 99 } };
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    const raw = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(1, raw.frames[0].bitmap.?.width);
+    try testing.expectEqual(2, raw.frames[2].bitmap.?.width);
+
+    scene.shell_locked = true;
+    scene.render_policy.defined_only = true;
+    const held = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(1, held.frames[0].bitmap.?.width);
+    scene.shell_locked = false;
+    const filtered = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(4, filtered.frames[0].bitmap.?.width);
+    try testing.expectEqual(null, filtered.frames[2].bitmap);
+
+    actors[0] = .{ .binds = &.{4}, .frames = &.{
+        .{ .animation = 1, .pattern = 0 },
+        .{ .animation = 2, .pattern = 0, .offset = .{ .x = 1 } },
+    } };
+    const moving = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = 12, .y = -5 }, moving.frames[0].origin);
+    scene.render_policy.ignore_seriko_move = true;
+    const still = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(t.Point{}, still.frames[0].origin);
+    try testing.expectEqualStrings("Body", still.hit(.{}, .{}).region.name);
+    const bitmap = still.frames[0].bitmap.?;
+    try testing.expectEqual(blue, bitmap.at(1, 0).*);
+    try testing.expectEqual(red, bitmap.at(2, 0).*);
+    try testing.expectEqual(red, bitmap.at(0, 1).*);
+    scene.render_policy.ignore_seriko_move = false;
+    try testing.expectEqual(moving.frames[0].origin, (try renderer.draw(io, gpa, a, scene)).frames[0].origin);
+    actors[0] = .{ .surface = 3 };
+    try testing.expectEqual(4, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+    scene.render_policy.defined_only = false;
+    try testing.expectEqual(1, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+
+    // An unrelated option change must not drop the last legal pose when
+    // the current request is missing and the scope has no startup fallback.
+    actors[1] = .{ .scope = 2, .surface = 0 };
+    _ = try renderer.draw(io, gpa, a, scene);
+    actors[1].surface = 99;
+    _ = try renderer.draw(io, gpa, a, scene);
+    scene.render_policy.defined_only = true;
+    const retained = try renderer.draw(io, gpa, a, scene);
+    try testing.expect(retained.frames[2].bitmap != null);
+    try testing.expectEqual(4, retained.frames[2].bitmap.?.width);
+}
+
+test "Shell render switches reposition retained SERIKO pixels and selection geometry only after unlock" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface5
+        \\{
+        \\element0,overlay,part.png,-2,-1
+        \\collision0,-1,0,2,3,Head
+        \\animation1.interval,never
+        \\animation1.pattern0,move,0,0,10,-5
+        \\}
+    });
+    try swatch(a, tmp.dir, "part.png", 5, 5, red);
+    var actors = [_]t.Actor{.{ .scope = 2, .surface = 5, .frames = &.{.{ .animation = 1, .pattern = 0 }} }};
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var source: SelectionSource = .{};
+    defer source.detach(io);
+    const moved = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = 8, .y = -6 }, moved.frames[0].origin);
+    actors[0] = .{ .scope = 2, .surface = 99 };
+    _ = try source.draw(&renderer, io, gpa, a, scene);
+    scene.render_policy.ignore_seriko_move = true;
+    scene.shell_locked = true;
+    const locked = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = 8, .y = -6 }, locked.frames[0].origin);
+    scene.shell_locked = false;
+    const expected = sm.Clip{ .left = -1, .top = 0, .right = 2, .bottom = 3 };
+    const initial = try source.initial(io, gpa, scene, 99, .{ .scope = 2, .render_policy = scene.render_policy }, .{ .name = "Head" });
+    try testing.expectEqual(expected, initial orelse return error.MissingSelection);
+    const still = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = -2, .y = -1 }, still.frames[0].origin);
+    try testing.expectEqual(red, still.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expectEqualStrings("Head", still.hit(.{ .scope = 2 }, .{ .x = 1, .y = 1 }).region.name);
+    scene.render_policy.ignore_seriko_move = false;
+    const restored = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = 8, .y = -6 }, restored.frames[0].origin);
 }
 
 test "scene rejects extreme SERIKO move origins before caching even when dialogue and zoom change later" {

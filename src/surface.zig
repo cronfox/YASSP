@@ -155,7 +155,7 @@ pub fn readDefinitions(io: Io, arena: Allocator, dir: Bytes) !model.Shell {
 
 /// Resolve explicit aliases without decoding any images. Repeated entries
 /// in a candidate list retain their weighting; missing IDs are not targets.
-pub fn resolveAlias(io: Io, arena: Allocator, dir: Bytes, scope: u32, name: Bytes) !?u32 {
+pub fn resolveAlias(io: Io, arena: Allocator, dir: Bytes, scope: u32, name: Bytes, defined_only: bool) !?u32 {
     const definitions = try readDefinitions(io, arena, dir);
     var aliases = std.mem.reverseIterator(definitions.aliases);
     while (aliases.next()) |alias| {
@@ -168,7 +168,8 @@ pub fn resolveAlias(io: Io, arena: Allocator, dir: Bytes, scope: u32, name: Byte
             const digits = std.mem.trim(u8, token, " \t");
             if (std.mem.findScalar(u8, digits, '_') != null) continue;
             const id = std.fmt.parseInt(u32, digits, 10) catch continue;
-            if (!definitions.surfaces.contains(id)) continue;
+            const candidate = definitions.surfaces.getPtr(id) orelse continue;
+            if (defined_only and !candidate.defined) continue;
             count += 1;
             if (count == 2) {
                 var seed: u64 = undefined;
@@ -678,11 +679,12 @@ test "shell aliases select only defined surfaces in their own scope" {
         \\Wave,[3]
         \\}
     });
-    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 0, "Wave"));
-    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 1, "Wave"));
-    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 2, "Smile"));
-    try testing.expectEqual(@as(?u32, null), try resolveAlias(io, a, root, 2, "Wave"));
-    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 2, "Legacy"));
+    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 0, "Wave", false));
+    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 1, "Wave", true));
+    try testing.expectEqual(@as(?u32, 3), try resolveAlias(io, a, root, 2, "Smile", true));
+    try testing.expectEqual(@as(?u32, null), try resolveAlias(io, a, root, 2, "Wave", false));
+    try testing.expectEqual(@as(?u32, 7), try resolveAlias(io, a, root, 2, "Legacy", false));
+    try testing.expectEqual(@as(?u32, null), try resolveAlias(io, a, root, 2, "Legacy", true));
 }
 
 test "preview owns only its final pixels after the shell arena is released" {

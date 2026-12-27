@@ -37,12 +37,13 @@ const Selection = struct {
             .pose = stage.player.surface(scope) orelse -1,
             .layers = .{
                 .scope = scope,
+                .render_policy = stage.outfit.render_policy,
                 .defaults = false,
                 .binds = actor.binds,
                 .unbinds = actor.unbinds,
                 .frames = try stage.outfit.motion.frames(a, scope),
             },
-            .view = .{ .epoch = epoch, .shell = try a.dupe(u8, stage.info.shell.path), .revision = stage.shell_revision },
+            .view = .{ .epoch = epoch, .shell = try a.dupe(u8, stage.info.shell.path), .revision = stage.shell_revision, .render_policy = stage.outfit.render_policy },
             .memory = memory,
         };
     }
@@ -61,6 +62,7 @@ const Selection = struct {
             .actors = &.{},
             .shell = self.view.shell,
             .shell_revision = self.view.revision,
+            .render_policy = self.view.render_policy,
             .balloon = "",
             .alpha = stage.g.alpha,
             .paint_black = stage.g.paint_black,

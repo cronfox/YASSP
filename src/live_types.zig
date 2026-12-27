@@ -249,6 +249,7 @@ pub const EditorPosition = struct { left: ?i32 = null, top: ?i32 = null };
 pub const CollisionMode = enum { off, outline, names };
 pub const ShellSelection = struct {
     epoch: u64,
+    render_policy: sm.RenderPolicy = .{},
     rect: ?sm.Clip = null,
     shell: Bytes,
     revision: u64,
@@ -308,6 +309,7 @@ pub const Scene = struct {
     shell: Bytes,
     balloon: Bytes,
     shell_revision: u64 = 0,
+    render_policy: sm.RenderPolicy = .{},
     shell_locked: bool = false,
     balloon_locked: bool = false,
     autoscroll: bool = true,
@@ -514,7 +516,7 @@ pub const RecentKey = struct {
 
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move },
     recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,

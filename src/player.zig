@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
 const Settings = @import("settings.zig");
+const Shell = @import("surface/model.zig").Shell;
 const BalloonCaptions = @import("balloon/captions.zig");
 
 const max_input = 256 * 1024;
@@ -1173,7 +1174,7 @@ pub const Player = struct {
         if (token.legacy_choice) try p.write("\n", null);
     }
 
-    fn command(p: *Player, token: *const sakura.Token) !?t.Effect {
+    fn command(p: *Player, token: *const sakura.Token, defined_only: ?*const Shell) !?t.Effect {
         const s = &p.scopes[p.current];
         const name = token.name;
         const args = token.args;
@@ -1192,6 +1193,7 @@ pub const Player = struct {
                 return .{ .control = .{ .kind = .surface, .scope = s.id, .value = first, .args = args } };
             };
             if (id < -1 or (s.pose == id and (id == -1 or p.external))) return null;
+            if (defined_only) |shell| if (id >= 0 and !shell.hasDefinition(@intCast(id))) return null;
             try p.setSurface(s.id, id);
             return .{ .control = .{ .kind = .surface, .scope = s.id, .number = @bitCast(id), .args = args } };
         } else if (is(name, "b")) {
@@ -1376,6 +1378,11 @@ pub const Player = struct {
     /// Run until an effect, a clock barrier or a page wait. A large script
     /// without any waits still yields periodically to the resident event loop.
     pub fn step(p: *Player, now: u64) !?t.Effect {
+        return p.stepWithSurfaces(now, null);
+    }
+
+    // Borrow only for this step: a yielded effect may replace the Shell.
+    pub fn stepWithSurfaces(p: *Player, now: u64, defined_only: ?*const Shell) !?t.Effect {
         errdefer p.stop();
         switch (p.sync_wait.poll()) {
             .inactive => {},
@@ -1418,7 +1425,7 @@ pub const Player = struct {
             }
             program.pc += 1;
             if (visible == null and token.kind == .command) {
-                if (try p.command(token)) |effect| return effect;
+                if (try p.command(token, defined_only)) |effect| return effect;
             }
         }
         return null;

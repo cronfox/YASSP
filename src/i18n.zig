@@ -42,6 +42,8 @@ pub const Key = enum {
     menu_balloon_correction,
     menu_quiet,
     menu_minimize,
+    menu_ignore_seriko_move,
+    menu_defined_only,
     menu_reset,
     menu_settings,
     menu_functions,

@@ -109,6 +109,11 @@ pub const Shell = struct {
     aliases: []const Alias = &.{},
 
     pub const Alias = struct { scope: u32, name: Bytes, candidates: Bytes };
+
+    pub fn hasDefinition(self: *const Shell, id: u32) bool {
+        const pose = self.surfaces.getPtr(id) orelse return false;
+        return pose.defined;
+    }
 };
 pub const Offset = struct {
     x: i32 = 0,
@@ -128,7 +133,12 @@ pub const Frame = struct {
     pattern: ?u32,
     offset: Offset = .{},
 };
+pub const RenderPolicy = struct {
+    defined_only: bool = false,
+    ignore_seriko_move: bool = false,
+};
 pub const Selection = struct {
+    render_policy: RenderPolicy = .{},
     frames: []const Frame = &.{},
     binds: []const u32 = &.{},
     unbinds: []const u32 = &.{},

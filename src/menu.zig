@@ -88,6 +88,8 @@ pub const Options = struct {
     drag: t.DragPolicy = .{},
     quiet: bool = false,
     can_minimize: bool = false,
+    developer: bool = false,
+    render_policy: @import("surface/model.zig").RenderPolicy = .{},
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -153,6 +155,8 @@ const items = [_]Item{
         } },
         .{ .kind = .balloon_correction, .id = button("enableballoonmovebutton"), .label = .menu_balloon_correction },
         .{ .kind = .quiet, .id = button("switchquietbutton"), .label = .menu_quiet },
+        .{ .kind = .ignore_seriko_move, .id = button("switchignoreserikomovebutton"), .label = .menu_ignore_seriko_move },
+        .{ .kind = .defined_only, .id = button("definedsurfaceonlybutton"), .label = .menu_defined_only },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -286,7 +290,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .quiet, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
+            .topmost, .quiet, .defined_only, .ignore_seriko_move, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -496,6 +500,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
     for (entries) |item| {
         if (brief and !item.brief) continue;
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
+        if (item.kind == .defined_only and !o.developer) continue;
         if (o.scope != 0) switch (item.kind) {
             .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode, .language, .charset => continue,
             else => {},
@@ -523,10 +528,9 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
         if (item.kind == .check_biff) action.number = o.mail.serial;
         if (item.kind == .close or item.kind == .quit) action.menu_scope = menuScope(o);
-        if (item.kind == .shell_movement) {
+        if (item.kind == .shell_movement or item.kind == .defined_only or item.kind == .ignore_seriko_move)
             action.value = o.shell.path;
-            action.number = @backingInt(item.movement);
-        }
+        if (item.kind == .shell_movement) action.number = @backingInt(item.movement);
         const checked = switch (item.kind) {
             .topmost => o.topmost,
             .voice_synthesis => synthesis,
@@ -535,6 +539,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .shell_movement => item.movement == o.drag.movement,
             .balloon_correction => o.drag.balloon_correction,
             .quiet => o.quiet,
+            inline .defined_only, .ignore_seriko_move => |kind| @field(o.render_policy, @tagName(kind)),
             else => false,
         };
         buffer[len] = .{
@@ -907,6 +912,31 @@ test "movement menu follows Ghost captions, visibility and the invoking Shell" {
     try std.testing.expect(byLabel(options, "Offset").?.checked);
 }
 
+test "Shell render switches honor Ghost captions and visibility, including unchecked rows" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "switchignoreserikomovebutton.caption", .value = "Stay still" },
+        .{ .id = "definedsurfaceonlybutton.caption", .value = "Poses" },
+    };
+    const normal = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    const movement = byLabel(normal, "Stay still") orelse return error.MissingMovementSwitch;
+    try std.testing.expect(movement.checkable() and !movement.checked);
+    try std.testing.expectEqualStrings(o.shell.path, movement.action.value);
+    try std.testing.expect(byLabel(normal, "Poses") == null);
+    o.developer = true;
+    o.render_policy = .{ .defined_only = true, .ignore_seriko_move = true };
+    const developer = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(byLabel(developer, "Poses").?.checked);
+    try std.testing.expect(byLabel(developer, "Stay still").?.checked);
+    o.resources = &.{
+        .{ .id = "definedsurfaceonlybutton.visible", .value = "0" },
+        .{ .id = "switchignoreserikomovebutton.visible", .value = "0" },
+    };
+    const hidden = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(find(hidden, .defined_only) == null and find(hidden, .ignore_seriko_move) == null);
+}
+
 test "partner menu keeps non-settings commands only when full and respects popup visibility" {
     var rows: Rows = undefined;
     var model = Popup{ .point = .{}, .options = test_options };
@@ -1104,6 +1134,7 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "enableballoonmovebutton.visible", .value = "0" },
         .{ .id = "switchquietbutton.visible", .value = "0" },
         .{ .id = "hidebutton.visible", .value = "0" },
+        .{ .id = "switchignoreserikomovebutton.visible", .value = "0" },
     };
     const partner = rootList(&rows, &o);
     try std.testing.expect(find(partner, .window_state) == null);

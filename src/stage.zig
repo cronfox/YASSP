@@ -51,6 +51,7 @@ const Outfit = struct {
     pool: Arena,
     definitions: sm.Shell,
     ids: t.SurfaceLists,
+    render_policy: sm.RenderPolicy = .{},
     descriptor: Bytes,
     pointer_state: pointer.State = .{},
     wardrobe_pool: Arena,
@@ -221,6 +222,7 @@ pub const Stage = struct {
     dress: std.ArrayList(Dress) = .empty,
     movement_edits: std.ArrayList(preferences.ShellMovement) = .empty,
     drag: t.DragPolicy = .{},
+    render_edits: std.ArrayList(preferences.ShellRender) = .empty,
     outfit: Outfit,
     ghost_cursors: pointer.Defaults = @splat(null),
     balloon_cursors: pointer.Defaults = @splat(null),
@@ -233,6 +235,7 @@ pub const Stage = struct {
     language: lang.Code,
     encoding: ?charset.Fallback,
     quiet: bool,
+    developer: bool,
     show_taskbar: bool,
     talk_options: t.TalkOptions,
     display: relay.Display,
@@ -287,6 +290,7 @@ pub const Stage = struct {
         info.surfaces = outfit.ids;
         info.balloon_ids = try lists.balloon(bridge.io, bridge.gpa, info.balloon.path);
         outfit.wardrobe.restore(info.shell.path, personal.dress);
+        outfit.render_policy = preferences.ShellRender.findIn(personal.shell_render, info.shell.path) orelse .{};
         var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
         player.configure(settings);
         var stage = Stage{
@@ -298,6 +302,7 @@ pub const Stage = struct {
             .language = settings.language,
             .encoding = g.encoding,
             .quiet = personal.quiet,
+            .developer = settings.developer,
             .show_taskbar = settings.show_taskbar,
             .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
@@ -352,6 +357,7 @@ pub const Stage = struct {
         self.display_revision = settings.display_revision;
         self.ghost_menu = settings.ghost_menu;
         self.language = settings.language;
+        self.developer = settings.developer;
         if (self.show_taskbar != settings.show_taskbar) {
             self.show_taskbar = settings.show_taskbar;
             self.dirty = true;
@@ -425,6 +431,7 @@ pub const Stage = struct {
             const choices = if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items;
             if (fresh) |*outfit| {
                 outfit.wardrobe.restore(info.shell.path, choices);
+                outfit.render_policy = self.outfit.render_policy;
             } else {
                 wardrobe = try Wardrobe.init(wardrobe_pool.allocator(), text);
                 wardrobe.restore(info.shell.path, choices);
@@ -611,9 +618,34 @@ pub const Stage = struct {
         self.dirty = true;
     }
 
+    pub fn poseFilter(self: *const Stage) ?*const sm.Shell {
+        return if (self.outfit.render_policy.defined_only) &self.outfit.definitions else null;
+    }
+
+    pub fn setRenderPolicy(self: *Stage, policy: sm.RenderPolicy) !preferences.ShellRender {
+        const path = self.info.shell.path;
+        const entry = for (self.render_edits.items) |*item| {
+            if (library.samePath(item.shell, path)) break item;
+        } else blk: {
+            // Catalog refreshes and Shell changes can retire the menu's path.
+            const a = self.dress_pool.allocator();
+            const owned = try a.dupe(u8, path);
+            const item = try self.render_edits.addOne(a);
+            item.shell = owned;
+            break :blk item;
+        };
+        entry.policy = policy;
+        self.outfit.render_policy = policy;
+        self.outfit.dimensions.clearRetainingCapacity();
+        self.dirty = true;
+        return entry.*;
+    }
+
     pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
         var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack, self.g.balloon_descriptor);
         fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
+        fresh.render_policy = preferences.ShellRender.findIn(self.render_edits.items, pack.path) orelse
+            preferences.ShellRender.findIn(self.bridge.config.personal.shell_render, pack.path) orelse .{};
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
         self.balloon_metrics = .{};
@@ -660,6 +692,7 @@ pub const Stage = struct {
         var actor: t.Actor = .{ .scope = scope };
         try self.outfit.wardrobe.apply(a, &actor);
         const view = surface.renderWithOptions(self.bridge.io, a, self.info.shell.path, @intCast(id), .{
+            .render_policy = self.outfit.render_policy,
             .scope = scope,
             .defaults = false,
             .binds = actor.binds,
@@ -808,6 +841,7 @@ pub const Stage = struct {
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
         data.scene.drag = self.drag;
+        data.scene.render_policy = self.outfit.render_policy;
         data.scene.shell_locked = self.player.shell_lock != .unlocked;
         data.scene.balloon_locked = self.player.balloon_lock != .unlocked;
         data.scene.autoscroll = self.player.autoscroll;
@@ -847,6 +881,7 @@ pub const Stage = struct {
                 .scope = scope,
                 .ghost_menu = self.ghost_menu,
                 .dialogue_mode = self.player.dialogue_mode,
+                .developer = self.developer,
                 .quiet = self.quiet,
                 .can_minimize = self.canMinimize(),
                 .talk = self.talk_options,

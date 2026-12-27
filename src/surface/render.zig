@@ -301,6 +301,7 @@ const Plan = struct {
     base: ?Step = null,
     move_x: i32 = 0,
     move_y: i32 = 0,
+    ignore_move: bool,
 
     fn build(budget: *Budget, s: model.Surface, selection: model.Selection, nested: bool, bind_offsets: *BindOffsets) !Plan {
         const arena = budget.allocator();
@@ -322,7 +323,8 @@ const Plan = struct {
                 try frames.put(arena, frame.animation, .{ .patterns = patterns[j..][0..1], .offset = frame.offset });
             }
         }
-        if (frames.count() == 0 and selection.binds.len == 0) return .{};
+        var plan: Plan = .{ .ignore_move = selection.render_policy.ignore_seriko_move };
+        if (frames.count() == 0 and selection.binds.len == 0) return plan;
         var tracks: std.ArrayList(Track) = .empty;
         var stop_others = false;
         for (s.animations) |*a| {
@@ -363,7 +365,6 @@ const Plan = struct {
                 }
             }
         }
-        var plan: Plan = .{};
         // A component consisting of an insertion cycle has no normal root.
         // Start it at its first remaining track in paint order.
         for ([_]Track.State{ .normal, .reserved }) |state| {
@@ -402,6 +403,7 @@ const Plan = struct {
             if (isBase(p, dress)) {
                 self.base = step;
             } else if (move) {
+                if (self.ignore_move) continue;
                 const delta = try offset.plus(p.x, p.y);
                 self.move_x = delta.x;
                 self.move_y = delta.y;
@@ -428,6 +430,8 @@ const Composer = struct {
     bind_offsets: BindOffsets = .empty,
 
     fn render(self: *Composer, id: u32) !Layer {
+        // Raw image IDs remain available to every nested pattern and bind.
+        if (self.selection.render_policy.defined_only and !self.shell.hasDefinition(id)) return error.SurfaceNotFound;
         // SSP reserves negative coordinates even in inactive animations.
         // Padding individual parts here would enlarge their masks.
         var scan: Scan = .{};

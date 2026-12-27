@@ -13,6 +13,15 @@ const testing = std.testing;
 pub const Position = struct { scope: u32, anchor: ?t.Point = null, drag: ?t.Point = null };
 pub const ShellMovement = struct { shell: Bytes, mode: t.Movement };
 pub const Dress = struct { shell: Bytes, scope: u32, id: u32, category: Bytes, name: Bytes, selected: bool, clear_category: bool = false };
+pub const ShellRender = struct {
+    shell: Bytes,
+    policy: @import("../surface/model.zig").RenderPolicy,
+
+    pub fn findIn(entries: []const ShellRender, path: Bytes) ?@FieldType(ShellRender, "policy") {
+        for (entries) |entry| if (same(entry.shell, path)) return entry.policy;
+        return null;
+    }
+};
 pub const Pins = struct {
     topmost: bool = false,
     shell_scale: bool = false,
@@ -84,6 +93,7 @@ pub const Personal = struct {
     movements: []const ShellMovement = &.{},
     balloon_correction: bool = true,
     dress: []const Dress = &.{},
+    shell_render: []const ShellRender = &.{},
     pinned: Pins = .{},
     wine_prefix: Bytes = "",
     talk: t.TalkOptions = .{},
@@ -158,6 +168,7 @@ pub const Change = union(enum) {
     reset_shell_positions,
     dress: Dress, // explicit user choice, not dependencies
     talk: t.TalkOptions,
+    shell_render: ShellRender,
 };
 
 const file_name = ".yassp-ghosts.json";
@@ -595,6 +606,14 @@ fn update(a: Allocator, choices: *Personal, change: Change) !void {
             if (value.drag) |point| positions[idx].drag = point;
             choices.positions = positions;
         },
+        .shell_render => |value| {
+            var list: std.ArrayList(ShellRender) = .empty;
+            for (choices.shell_render) |existing| {
+                if (!same(existing.shell, value.shell)) try list.append(a, existing);
+            }
+            if (value.policy.defined_only or value.policy.ignore_seriko_move) try list.append(a, value);
+            choices.shell_render = list.items;
+        },
         .dress => |value| {
             // Replaying in selection order preserves exclusive groups. Values
             // pulled in implicitly by addid are never recorded as user choices.
@@ -705,6 +724,9 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
                 const movements = try a.dupe(ShellMovement, record.choices.movements);
                 for (movements) |*item| item.shell = try movedShell(a, source, destination, item.shell);
                 next.choices.movements = movements;
+                const rendering = try a.dupe(ShellRender, record.choices.shell_render);
+                for (rendering) |*item| item.shell = try movedShell(a, source, destination, item.shell);
+                next.choices.shell_render = rendering;
             }
         } else if (same(record.choices.balloon, source)) {
             next.choices.balloon = destination;
@@ -742,6 +764,7 @@ test "moving a Ghost carries its per-Shell selections and forgets a previous occ
     try configure(io, a, base, from, .{ .values = .{ .balloon_scale = 150 } }, "/wine/source");
     try remember(io, a, base, from, .{ .shell = red }, .{});
     try remember(io, a, base, from, .{ .shell_movement = .{ .shell = red, .mode = .free } }, .{});
+    try remember(io, a, base, from, .{ .shell_render = .{ .shell = red, .policy = .{ .defined_only = true } } }, .{});
     try remember(io, a, base, from, .{ .dress = .{ .shell = red, .scope = 0, .id = 1, .category = "cap", .name = "red", .selected = true } }, .{});
     try moved(io, a, base, from, to, true);
     const saved = try load(io, a, base, to, .{});
@@ -753,6 +776,7 @@ test "moving a Ghost carries its per-Shell selections and forgets a previous occ
     try testing.expectEqualStrings(saved.shell, saved.dress[0].shell);
     try testing.expectEqual(.free, saved.movementFor(saved.shell));
     try testing.expectEqual(.ghost, saved.movementFor(red));
+    try testing.expect(ShellRender.findIn(saved.shell_render, saved.shell).?.defined_only);
     try testing.expectEqualStrings("", (try load(io, a, base, from, .{})).shell);
 }
 
