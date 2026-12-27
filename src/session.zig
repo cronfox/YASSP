@@ -360,6 +360,154 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try std.testing.expectEqual(110, stage.display.balloon_scale);
 }
 
+test "first-run prompts share the balloon with choices and F2 follows the Ghost's reply" {
+    const Peer = struct {
+        const Turn = struct {
+            id: Bytes,
+            notify: bool = false,
+            opening: ?Bytes = null,
+            fields: Bytes = "",
+            script: ?Bytes = null,
+        };
+        const turns = [_]Turn{
+            .{ .id = "OnFirstBoot", .fields = "BaseID: OnBoot\r\n", .script = "Welcome" },
+            .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Name?\\q[Skip,skip]\\![set,choicetimeout,0]\\![open,inputbox,OnAlias,-1]" },
+            .{ .id = "OnSecondChange", .notify = true, .opening = "opening(input)", .fields = "Reference3: 0\r\n", .script = "Ignored" },
+            .{ .id = "OnAlias", .fields = "Reference0: 青\r\nReference1: \r\n", .script = "Saved" },
+            .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Code?\\q[Skip,skip,step2,\"\\![close,inputbox,OnCode]\"]\\![set,balloontimeout,0]\\![open,passwordinput,OnCode,-1]" },
+            .{ .id = "OnChoiceSelectEx", .opening = "opening(input)", .fields = "Reference0: Skip\r\nReference1: skip\r\nReference2: step2\r\nReference3: \\![close,inputbox,OnCode]\r\n", .script = "\\![close,inputbox,OnCode]\\![raise,OnReady]" },
+            .{ .id = "OnReady", .script = "\\q[More,OnMore]\\![set,choicetimeout,125]" },
+            .{ .id = "OnMore", .script = "\\![open,inputbox,task,-1]\\![close,inputbox,other]" },
+            .{ .id = "OnUserInputCancel", .fields = "Reference0: task\r\nReference1: close\r\nReference2: \r\n" },
+            .{ .id = "OnKeyPress", .fields = "Reference0: f2\r\nReference1: 113\r\n" },
+            .{ .id = "OnKeyPress", .fields = "Reference0: f2\r\nReference1: 113\r\n", .script = "\\![open,communicatebox,--limit=0]" },
+            .{ .id = "OnSecondChange", .notify = true, .opening = "opening(communicate)", .fields = "Reference3: 0\r\n" },
+            .{ .id = "OnCommunicate", .fields = "Reference0: user\r\nReference1: 你好\r\n", .script = "\\q[Continue,OnContinue]" },
+            .{ .id = "OnContinue", .script = "\\![open,passwordinput,OnCode,-1]" },
+            .{ .id = "OnCode", .fields = "Reference0: 星\r\nReference1: \r\n", .script = "星\\![set,balloontimeout,25]" },
+            .{ .id = "OnBalloonTimeout", .fields = "Reference0: 星\\![set,balloontimeout,25]\r\n", .script = "Finished" },
+        };
+        next: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate")) return empty;
+            if (self.next == turns.len) return error.UnexpectedEvent;
+            const turn = turns[self.next];
+            // Do not retain or print requests, even on a failed assertion.
+            try std.testing.expect(is(id, turn.id));
+            try std.testing.expect(is(msg.method.?, if (turn.notify) "NOTIFY" else "GET"));
+            try std.testing.expect(std.mem.find(u8, raw, turn.fields) != null);
+            const status = msg.get("Status") orelse return error.MissingStatus;
+            if (turn.opening) |flag| {
+                try std.testing.expect(std.mem.find(u8, status, flag) != null);
+            } else try std.testing.expect(std.mem.find(u8, status, "opening(") == null);
+            self.next += 1;
+            const script = turn.script orelse return empty;
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{script});
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .empty,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" }, .first = true },
+            .settings = .{ .text_speed = 0, .choice_timeout = 3 },
+        },
+    };
+    defer bridge.deinit();
+    var peer: Peer = .{};
+    var s: Session = .{
+        .io = io,
+        .gpa = gpa,
+        .exe = "",
+        .lifetime = a,
+        .bridge = &bridge,
+        .channel = undefined,
+        .client = .{ .charset = g.charset, .context = &peer, .call = Peer.call },
+        .stage = try Stage.init(&bridge, &g),
+        .peers = .init(gpa),
+        .observer = .init(gpa),
+    };
+    defer s.deinit();
+    const stage = &s.stage;
+    const enter: relay.Gesture = .{ .input = .{ .kind = .key, .vk = 13 } };
+    const f2: relay.Gesture = .{ .input = .{ .kind = .key, .vk = 113 } };
+    const type_code: relay.Gesture = .{ .input = .{ .kind = .text, .text = "星" } };
+    try lifecycle.boot(a, s.dispatcher(), stage.info);
+    try s.advance(stage.player.due);
+    try s.timeEvent(a, stage.player.due, "OnSecondChange");
+    try s.advance(stage.player.due);
+    try std.testing.expect(stage.prompt.active() and stage.player.choices() and s.timeout_at == null);
+    try s.timeEvent(a, stage.player.due, "OnSecondChange");
+    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "青" } });
+    try s.gesture(a, enter);
+    try s.advance(stage.player.due);
+    try std.testing.expect(!stage.prompt.active() and !stage.player.choices());
+    try s.timeEvent(a, stage.player.due, "OnSecondChange");
+    try s.advance(stage.player.due);
+    try std.testing.expectEqual(stage.player.due + 3000, s.timeout_at);
+    try s.gesture(a, type_code);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var view = bridge.take() orelse return error.MissingFrame;
+    defer view.memory.deinit();
+    const actor = view.scene.actors[0];
+    try std.testing.expect(view.input and std.mem.startsWith(u8, actor.text, "Code?Skip"));
+    try std.testing.expect(std.mem.find(u8, actor.text, "星") == null);
+    const label = actor.spans[actor.spans.len - 1].label orelse return error.MissingChoice;
+    var click: relay.Gesture = .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = label }, .generation = view.generation };
+    try s.gesture(a, click);
+    try s.advance(stage.player.due);
+    try s.advance(stage.player.due); // The raise can start a new script on a later tick.
+    try std.testing.expect(!stage.prompt.active() and stage.player.choices());
+    try std.testing.expectEqual(stage.player.due + 125, s.timeout_at);
+    try s.gesture(a, click); // A queued release from the previous question must not pick More.
+    try std.testing.expect(!stage.player.busy);
+    click.generation = stage.generation;
+    try s.gesture(a, click);
+    try s.advance(stage.player.due);
+    try std.testing.expect(stage.prompt.active());
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 27 } });
+    try s.gesture(a, f2);
+    try std.testing.expect(!stage.prompt.active());
+    try s.gesture(a, f2);
+    try s.advance(stage.player.due);
+    try s.timeEvent(a, stage.player.due, "OnSecondChange");
+    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "你好" } });
+    try s.gesture(a, enter);
+    try s.advance(stage.player.due);
+    try std.testing.expect(!stage.prompt.active() and stage.player.choices());
+    click.generation = stage.generation;
+    try s.gesture(a, click);
+    try s.advance(stage.player.due);
+    stage.info.others = &.{"Listener"};
+    try s.gesture(a, type_code);
+    try s.gesture(a, enter);
+    try s.advance(stage.player.due);
+    try std.testing.expectEqual(stage.player.due + 25, s.timeout_at);
+    try s.expireBalloon(a);
+    try s.advance(stage.player.due);
+    try std.testing.expectEqual(Peer.turns.len, peer.next);
+    try std.testing.expect((try bridge.poll(a)).len == 0);
+}
+
 test "move waits for its own result; async motion survives new speech and signals only once" {
     const Capture = struct {
         arena: Allocator,
@@ -1024,6 +1172,8 @@ const Session = struct {
     passive: bool = false,
     minimized: bool = false,
     timeout_at: ?u64 = null,
+    // A timeout repeats the original script, which may echo masked input.
+    confidential_talk: bool = false,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     done: bool = false,
@@ -1100,9 +1250,24 @@ const Session = struct {
 
     fn status(self: *Session, a: Allocator) !Bytes {
         const flags = try self.stage.player.status(a);
-        if (!self.passive and !self.minimized) return flags;
-        const extra: Bytes = if (self.passive and self.minimized) "passive,minimizing" else if (self.passive) "passive" else "minimizing";
-        return if (flags.len == 0) extra else std.mem.join(a, ",", &.{ flags, extra });
+        const opening: Bytes = switch (self.stage.prompt.mode) {
+            .input => "opening(input)",
+            .communicate => "opening(communicate)",
+            .teach => "opening(teach)",
+            .closed, .awaiting_teach => "",
+        };
+        var parts: [4]Bytes = undefined;
+        var n: usize = 0;
+        for ([_]Bytes{ flags, opening, if (self.passive) "passive" else "", if (self.minimized) "minimizing" else "" }) |part| {
+            if (part.len == 0) continue;
+            parts[n] = part;
+            n += 1;
+        }
+        return switch (n) {
+            0 => "",
+            1 => parts[0],
+            else => std.mem.join(a, ",", parts[0..n]),
+        };
     }
 
     fn send(self: *Session, a: Allocator, event: t.Event) anyerror!t.Answer {
@@ -1163,6 +1328,7 @@ const Session = struct {
         if (mode == .replace) {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
+            self.confidential_talk = ev.confidential;
             self.hover = null;
             self.timeout_at = null;
             self.restore_at = null;
@@ -1517,7 +1683,7 @@ const Session = struct {
         const ev = try self.stage.prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
         const answer = try self.send(a, ev);
         if (!speaks(answer) and is(ev.id, "OnUserInputCancel") and ev.refs.len > 1 and is(ev.refs[1] orelse "", "timeout"))
-            _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs });
+            _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs, .confidential = ev.confidential });
     }
 
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
@@ -1663,6 +1829,7 @@ const Session = struct {
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
         self.cancelHeadlines();
         try self.stage.start(script, true, relay.time(self.io));
+        self.confidential_talk = false;
         self.timeout_at = null;
         self.restore_at = null;
         self.depth = 0;
@@ -1942,6 +2109,20 @@ const Session = struct {
         _ = try self.send(a, ev);
     }
 
+    fn expireBalloon(self: *Session, a: Allocator) !void {
+        const player = &self.stage.player;
+        const choices = player.choices();
+        const original = try a.dupe(u8, player.source);
+        const external = player.external;
+        try self.interrupt(a);
+        _ = try self.send(a, .{
+            .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
+            .refs = if (choices) &.{original} else &.{ original, "0" },
+            .external = external,
+            .confidential = self.confidential_talk,
+        });
+    }
+
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         try self.resumeHeadlines(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
@@ -1949,14 +2130,7 @@ const Session = struct {
             hover.at = null;
             if (self.stage.player.link(hover.scope, hover.label)) |link| _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, true)));
         };
-        if (self.timeout_at) |due| if (now >= due) {
-            const player = &self.stage.player;
-            const choices = player.choices();
-            const original = try a.dupe(u8, player.source);
-            const external = player.external;
-            try self.interrupt(a);
-            _ = try self.send(a, .{ .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout", .refs = if (choices) &.{original} else &.{ original, "0" }, .external = external });
-        };
+        if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
         if (self.restore_at) |due| if (now >= due) {
             self.restore_at = null;
             const ids = self.stage.player.surfaces();

@@ -87,7 +87,8 @@ pub const Prompt = struct {
             } else if (is(u8, opt.name, "placeholder")) {
                 hint = value;
             } else if (is(u8, opt.name, "limit")) {
-                self.limit = std.fmt.parseUnsigned(usize, value, 10) catch continue;
+                const limit = std.fmt.parseInt(isize, value, 10) catch continue;
+                self.limit = if (limit > 0) @intCast(limit) else std.math.maxInt(usize);
             } else if (is(u8, opt.name, "option")) {
                 if (is(u8, value, "noclose")) self.noclose = true;
                 if (is(u8, value, "noclear")) self.noclear = true;

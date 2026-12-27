@@ -67,7 +67,7 @@
 | `timecritical` | 在 `\t` 临界段内 | 支持。根据播放器的临界状态报告 | 否（SSP 扩展） |
 | `nouserbreak` | 禁止用户打断，规范示例为 `\![enter,nouserbreak]` | 部分。可报告此状态；播放器切换状态用的是 `nouserbreakmode`，不是示例中的 `nouserbreak` | 否（SSP 扩展） |
 | `online` | 正在网络通信 | 未实现。仅解析，不从网络活动生成 | 否（SSP 扩展） |
-| `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 未实现此状态。前三类输入框可以打开，也会影响能否说话，但不写入 `opening(...)` | 否（SSP 扩展） |
+| `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 支持前三类，密码框与普通输入框都报告 `opening(input)`；可与 `choosing` 同时出现。不报告 `dialog` 或多个并行输入框 | 否（SSP 扩展） |
 | `balloon(ID组)` | `角色ID=气球ID`，多组用 `/` 分隔，如 `balloon(0=2/1=0)` | 支持。列出可见气球及当前等待点击的气球；报告 ID 时清除最低位，如 `3` 报为 `2` | 否（SSP 扩展） |
 
 依据：[播放器状态](../src/player.zig)、[会话状态与计时](../src/session.zig)、[Linux 窗口](../src/preview/gtk.zig)、[Windows 窗口](../src/preview/win32.zig)。
