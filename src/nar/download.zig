@@ -67,11 +67,11 @@ pub const Job = struct {
         switch (self.request.kind) {
             .path => unreachable,
             .nar => {
-                const body = try http.packageWithStatus(self.io, a, url, 64 << 20, &self.request.status);
+                const response = try http.packageWithStatus(self.io, a, url, 64 << 20, &self.request.status);
                 errdefer self.request.notePartial(self.io, file, self.path);
-                try file.writeStreamingAll(self.io, body);
+                try file.writeStreamingAll(self.io, response.body);
             },
-            .feed => try register(self.io, a, file, url, try http.package(self.io, a, url, 4 << 20)),
+            .feed => try register(self.io, a, file, url, try http.packageWithStatus(self.io, a, url, 4 << 20, &self.request.status)),
             .homeurl => try collect(self.io, self.gpa, a, file, url),
         }
     }
@@ -85,9 +85,10 @@ pub const Job = struct {
     }
 };
 
-fn register(io: Io, a: Allocator, file: Io.File, url: Bytes, raw: Bytes) !void {
-    const base = try http.parse(url);
-    const data = if (std.mem.startsWith(u8, raw, "\u{feff}")) raw[3..] else raw;
+fn register(io: Io, a: Allocator, file: Io.File, url: Bytes, response: http.Response) !void {
+    // Relative links belong to the final document, not the subscription URL.
+    const base = try http.parse(response.url);
+    const data = std.mem.cutPrefix(u8, response.body, "\u{feff}") orelse response.body;
     const xml = try @import("../charset.zig").decode(a, data, try feed.encoding(data));
     const site = try feed.publishingSite(a, xml, base) orelse url;
     // Do not copy XML titles into line-based control files. The address is
@@ -240,8 +241,8 @@ test "script install creates a validated RSS package and preserves final approva
     {
         const file = try tmp.dir.createFile(io, "feed.nar", .{ .exclusive = true });
         defer file.close(io);
-        try testing.expectError(error.InvalidFeed, register(io, a, file, url, "<html>oops</html>"));
-        try register(io, a, file, url, "<rss><channel><title>Example</title></channel></rss>");
+        try testing.expectError(error.InvalidFeed, register(io, a, file, url, .{ .url = url, .body = "<html>oops</html>" }));
+        try register(io, a, file, url, .{ .url = url, .body = "<rss><channel><title>Example</title></channel></rss>" });
     }
     const Review = struct {
         fn decline(_: Allocator, result: n.Result) !bool {
@@ -255,6 +256,58 @@ test "script install creates a validated RSS package and preserves final approva
     const result = try nar.install(io, testing.allocator, a, base, path, .{}, &feedback);
     try testing.expect(!result.items[0].replaced);
     try testing.expectEqualStrings(url, try @import("../explorer/headline.zig").address(io, a, result.items[0].path));
+}
+
+test "registered feed resolves relative site links after redirect but keeps its subscribed URL" {
+    const headline = @import("../explorer/headline.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const server = struct {
+        const feed_xml = "<feed><link rel='alternate' href='home'/><entry><title>One</title><link href='article'/></entry></feed>";
+
+        fn serve(listener: *Io.net.Server) !void {
+            for ([_]Bytes{
+                "302 Found\r\nLocation: /news/feed.xml\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: " ++ std.fmt.comptimePrint("{d}", .{feed_xml.len}) ++ "\r\n\r\n" ++ feed_xml,
+            }) |reply| {
+                const stream = try listener.accept(testing.io);
+                defer stream.close(testing.io);
+                var buf: [1024]u8 = undefined;
+                var reader = stream.reader(testing.io, &buf);
+                while ((try reader.interface.takeDelimiterExclusive('\n')).len > 1) {}
+                var writer = stream.writer(testing.io, &.{});
+                try writer.interface.writeAll("HTTP/1.1 ");
+                try writer.interface.writeAll(reply);
+            }
+        }
+    };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var task = try io.concurrent(server.serve, .{&listener});
+    defer _ = task.cancel(io) catch {};
+    const origin = try a.print("http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    const endpoint = try a.print("{s}/feed.xml", .{origin});
+    const job = try Job.start(io, testing.allocator, base, @splat('f'), 0, 0, .{ .kind = .feed, .value = endpoint });
+    defer job.destroy();
+    try job.task.await(io);
+    try task.await(io);
+
+    var feedback: nar.Feedback = .{};
+    const installed = try nar.install(io, testing.allocator, a, base, job.path, .{}, &feedback);
+    const sensor = try headline.sensor(io, a, installed.items[0].path);
+    try testing.expectEqualStrings(endpoint, sensor.address);
+    const dir = try Io.Dir.openDirAbsolute(io, sensor.root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const result = try headline.readRss(io, a, dir, sensor, try http.parse(try a.print("{s}/news/feed.xml", .{origin})), server.feed_xml);
+    const sequence = try headline.events(a, result);
+    try testing.expectEqualStrings("OnRSSComplete", sequence[0].id);
+    try testing.expectEqualStrings(try a.print("{s}/news/home", .{origin}), sequence[0].refs[1].?);
 }
 
 test "registered feeds report the publishing site in OnRSSComplete without changing the download address" {
@@ -302,7 +355,7 @@ test "registered feeds report the publishing site in OnRSSComplete without chang
         {
             const file = try tmp.dir.createFile(io, "feed.nar", .{ .exclusive = true });
             defer file.close(io);
-            try register(io, a, file, endpoint, case.xml);
+            try register(io, a, file, endpoint, .{ .url = endpoint, .body = case.xml });
         }
         var feedback: nar.Feedback = .{};
         const installed = try nar.install(io, testing.allocator, a, base, path, .{}, &feedback);

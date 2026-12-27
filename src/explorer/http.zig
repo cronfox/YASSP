@@ -93,12 +93,12 @@ pub const Proxy = struct {
 
 pub fn package(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
     var ignored: u16 = undefined;
-    return packageWithStatus(io, a, url, max_bytes, &ignored);
+    return (try packageWithStatus(io, a, url, max_bytes, &ignored)).body;
 }
 
-pub fn packageWithStatus(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: *u16) !Bytes {
+pub fn packageWithStatus(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: *u16) !Response {
     status.* = 0;
-    return (try downloadWithin(io, a, url, max_bytes, .fromSeconds(30), .{ .status = status, .same_origin = true })).body;
+    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30), .{ .status = status, .same_origin = true });
 }
 
 pub fn get(io: Io, a: Allocator, url: Bytes, max_bytes: usize, proxy: ?Proxy) !Bytes {
