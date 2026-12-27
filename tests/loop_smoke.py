@@ -131,32 +131,43 @@ def guarded(exe, root):
     check(events, "OnCheckReady", "NOTIFY", Reference0="recovered")
 
 
-def peers(exe, root):
-    """A call and a following directed event may share one supervisor batch."""
-    from host_smoke import TIMEOUT, expect, stop_session
-
-    first = install(root, {
-        "OnBoot": r"\![call,ghost,Second]\![raiseother,Bob,OnRouted,雪,,42]\e",
-        "OnCommunicate": r"\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\-",
-    })
-    second = install(root.parent / "second", {
-        "OnBoot": r"\e",
-        "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra"},
-        "OnDone": r"\-",
-    })
+def install_second(root, replies):
+    second = install(root.parent / "second", replies)
     second_path = root / "ghost/second"
     second.parents[1].rename(second_path)
     second = second_path / "ghost/master"
     desc = second / "descript.txt"
     desc.write_text(desc.read_text().replace("name,Loop", "name,Second").replace("sakura.name,Kitsune", "sakura.name,Bob"))
-    env = dict(os.environ, YASSP_HOME=str(root))
+    return second
+
+
+def run_pair(exe, root):
+    from host_smoke import TIMEOUT, expect, stop_session
+
+    env = dict(os.environ, YASSP_HOME=str(root), HOME=str(root.parent))
     with subprocess.Popen([exe, "--headless", "--sstp-listen", "none", "--ghost", "loop"],
                           cwd=root.parent, env=env, start_new_session=True) as proc:
         try:
-            expect("cross-Ghost close", proc.wait(timeout=TIMEOUT), 0)
+            expect("cross-Ghost exit", proc.wait(timeout=TIMEOUT), 0)
         except BaseException:
             stop_session(proc)
             raise
+
+
+def peers(exe, root):
+    """A call and a following directed event may share one supervisor batch."""
+    from host_smoke import expect
+
+    first = install(root, {
+        "OnBoot": r"\![call,ghost,Second]\![raiseother,Bob,OnRouted,雪,,42]\e",
+        "OnCommunicate": r"\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\-",
+    })
+    second = install_second(root, {
+        "OnBoot": r"\e",
+        "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra"},
+        "OnDone": r"\-",
+    })
+    run_pair(exe, root)
     alice, bob = read_events(first), read_events(second)
     check(bob, "OnRouted", Reference0="雪", Reference1="", Reference2="42")
     check(alice, "OnCommunicate", Reference0="Bob", Reference1=r"\0Reply\e", Reference2="extra")
@@ -164,6 +175,33 @@ def peers(exe, root):
     check(bob, "OnDone")
     for events in (alice, bob):
         expect("single load and unload", [e["ID"] for e in events if e["ID"] in ("load", "unload")], ["load", "unload"])
+
+
+def cached_switch(exe, root):
+    """Return to an opt-in cached Ghost; its original SHIORI must still be alive."""
+    from host_smoke import expect
+
+    first = install(root, {
+        "OnBoot": r"\![change,ghost,Second]" + FORBIDDEN,
+        "OnGhostChanged": r"\![notify,OnCheckRestored]\-",
+    })
+    with (first / "descript.txt").open("a", encoding="utf-8") as desc:
+        desc.write("shiori.cache,1\n")
+    returning = r"\![change,ghost,Loop]" + FORBIDDEN
+    second = install_second(root, {"OnBoot": returning})
+    run_pair(exe, root)
+    alice, bob = read_events(first), read_events(second)
+    lifecycle = {"load", "OnInitialize", "OnBoot", "OnCacheSuspend", "OnCacheRestore", "OnGhostChanged",
+                 "OnCheckRestored", "OnCheckForbidden", "OnDestroy", "unload"}
+    expect("cached transitions", [e["ID"] for e in alice if e["ID"] in lifecycle], [
+        "load", "OnInitialize", "OnBoot", "OnCacheSuspend", "OnCacheRestore", "OnGhostChanged",
+        "OnCheckRestored", "OnDestroy", "unload",
+    ])
+    expect("ordinary transitions", [e["ID"] for e in bob if e["ID"] in lifecycle], [
+        "load", "OnInitialize", "OnBoot", "OnDestroy", "unload",
+    ])
+    check(alice, "OnGhostChanged", Reference0="Bob", Reference1=returning, Reference2="Second",
+          Reference3=str(second.parents[1]), Reference7="master")
 
 
 def sequence(events):
@@ -314,7 +352,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, properties, guarded, peers):
+        for case in (playback, properties, guarded, peers, cached_switch):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")
