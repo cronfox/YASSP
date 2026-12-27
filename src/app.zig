@@ -45,6 +45,7 @@ const recycle = @import("recycle_bin.zig");
 const dialogs = @import("system_dialog.zig");
 const chat = @import("ui/messenger.zig");
 const messenger = @import("messenger.zig");
+const upgrade = @import("baseware_update.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -940,6 +941,8 @@ const App = struct {
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
     pending_update: ?package_update.Pending = null,
+    pending_upgrade: ?upgrade.Pending = null,
+    upgrade_retry_at: u64 = 0,
     reserved_packages: []const Bytes = &.{},
     download: ?*Download = null,
     monitor: media.Monitor = .{},
@@ -1208,6 +1211,10 @@ const App = struct {
         if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
         self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, balloon, reload, started) catch |err| std.log.warn("usage: {t}", .{err});
+        // A cancelled launch, failed worker or merely requested download must
+        // not consume the next successful boot's version transition.
+        if (!is(choices.baseware_version, upgrade.current))
+            personal.recordBaseware(self.io, a, self.base, g.root, upgrade.current) catch |err| std.log.warn("baseware history: {t}", .{err});
     }
 
     fn remembered(packs: []const t.Pack, path: Bytes) ?t.Pack {
@@ -1349,7 +1356,7 @@ const App = struct {
         }
     }
 
-    fn finishAll(self: *App, a: Allocator, scope: u32, menu_scope: ?u32) void {
+    fn finishAll(self: *App, a: Allocator, scope: u32, menu_scope: ?u32, reason: enum { quit, upgrade }) void {
         // A picker can be servicing this request inside its modal loop.
         // The outer loop owns the parent and destroys it after the picker returns.
         self.quitting = true;
@@ -1358,7 +1365,7 @@ const App = struct {
             peer.clearReplacement(self.gpa);
             if ((peer.closing and !switching) or peer.disconnected) continue;
             peer.closing = true;
-            peer.send(a, .{ .kind = .quit, .scope = scope, .menu_scope = menu_scope }) catch {};
+            peer.send(a, .{ .kind = if (reason == .upgrade) .baseware_updating else .quit, .scope = scope, .menu_scope = menu_scope }) catch {};
         }
     }
 
@@ -1860,10 +1867,12 @@ const App = struct {
         owner: ?model.Id = null,
         prompt_owner: ?model.Id = null,
         help_owner: ?model.Id = null,
+        deadline: ?u64 = null,
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
             if (self.failure != null or self.app.quitting or self.app.count == 0) return 1;
+            if (self.deadline) |until| if (relay.time(self.app.io) >= until) return 1;
             var pool = Arena.init(self.app.gpa);
             defer pool.deinit();
             const a = pool.allocator();
@@ -2320,6 +2329,10 @@ const App = struct {
                 if (!same_names) try self.publish(net, null);
                 try self.sendPeers(a);
             },
+            .request_upgrade => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting and self.pending_upgrade == null) {
+                const now = relay.time(self.io);
+                if (now >= self.upgrade_retry_at) self.pending_upgrade = .{ .owner = inst.id, .scope = msg.scope, .expires = now +| 30_000 };
+            },
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
@@ -2373,7 +2386,7 @@ const App = struct {
             .close, .quit, .force_quit => {
                 if (msg.kind != .close or self.count == 1) {
                     if (!shutdownForExit(net, a, msg, self.instances[0..self.count])) return false;
-                    self.finishAll(a, msg.scope, msg.menu_scope);
+                    self.finishAll(a, msg.scope, msg.menu_scope, .quit);
                 } else if (!inst.closing) {
                     try inst.send(a, msg);
                     inst.closing = true;
@@ -2563,7 +2576,7 @@ const App = struct {
         if (net.done.isSet() and !self.quitting) {
             net.shutdown();
             if (net.failure()) |err| return err;
-            self.finishAll(a, 0, null);
+            self.finishAll(a, 0, null, .quit);
         }
         if (try self.guard.activated(self.io)) self.activated(a) catch |err| std.log.warn("activation: {t}", .{err});
         var active = false;
@@ -2583,7 +2596,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -2881,6 +2894,8 @@ const App = struct {
         defer if (!borrowed) view.deinit();
         var modal = Modal{ .app = self, .net = net, .owner = owner.id };
         view.pulse = .{ .context = &modal, .stop = Modal.stop };
+        self.beginPrompt();
+        defer self.endPrompt();
         try plan.confirm(a, view);
         if (modal.failure) |err| return err;
         if (self.quitting or self.residentIndex(owner.id) == null) return error.GhostStopped;
@@ -3384,6 +3399,29 @@ const App = struct {
         } else inst.send(a, .{ .kind = .voice_enable }) catch |err| std.log.warn("voice enable: {t}", .{err});
     }
 
+    fn pumpUpgrade(self: *App, net: *Network, a: Allocator) !void {
+        const request = self.pending_upgrade orelse return;
+        // Keep the slot occupied throughout the nested wx loop. No other
+        // resident can replace the owner or queue a second prompt on decline.
+        defer self.pending_upgrade = null;
+        if (ui == void or self.residentIndex(request.owner) == null or relay.time(self.io) >= request.expires) return;
+        defer self.upgrade_retry_at = relay.time(self.io) +| 30_000;
+        if (self.manager.job != null) return error.PackageBusy;
+        const borrowed = self.manager.view != null;
+        var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
+        defer if (!borrowed) view.deinit();
+        const deadline = relay.time(self.io) +| 15 * 60 * 1000;
+        var modal = Modal{ .app = self, .net = net, .owner = request.owner, .deadline = deadline };
+        view.pulse = .{ .context = &modal, .stop = Modal.stop };
+        self.beginPrompt();
+        defer self.endPrompt();
+        const ready = try upgrade.offer(a, upgrade.current, view);
+        if (modal.failure) |err| return err;
+        if (!ready or self.quitting or self.manager.job != null or self.residentIndex(request.owner) == null or relay.time(self.io) >= deadline) return;
+        net.shutdown();
+        self.finishAll(a, request.scope, null, .upgrade);
+    }
+
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         // Settings, Ghost options and Explorer already pump wx. Standalone
         // readers, charts and inspectors share one bounded pump.
@@ -3416,6 +3454,12 @@ const App = struct {
                 alert(lang.text(.messenger_unavailable));
             };
         if (!self.quitting and self.count != 0 and !self.opts.headless) try self.pumpDialog(net, a);
+        if (!self.quitting and self.count != 0 and !self.opts.headless)
+            self.pumpUpgrade(net, a) catch |err| switch (err) {
+                error.OpenFailed => alert(lang.text(.link_failed)),
+                error.PackageBusy, error.DialogUnavailable => self.explorerError(a, err),
+                else => return err,
+            };
     }
 
     fn drive(self: *App) !void {
@@ -4153,6 +4197,34 @@ test "script update queues only a direct request and never authorizes a successo
     inst.id = @splat('b');
     try app.startUpdate(&net, a, pending);
     try std.testing.expect(app.manager.job == null);
+}
+
+test "baseware upgrade consent expires with the requesting resident and cannot be queued during shutdown" {
+    var app: App = undefined;
+    app.io = std.testing.io;
+    app.opts = .{};
+    app.quitting = false;
+    app.pending_upgrade = null;
+    app.upgrade_retry_at = 0;
+    app.manager.job = null;
+    var net: Network = undefined;
+    var inst: Instance = undefined;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    app.instances[0] = &inst;
+    app.count = 1;
+    const a = std.testing.allocator;
+    const request = relay.Notice{ .kind = .request_upgrade };
+    _ = try app.message(&net, a, 0, request);
+    try std.testing.expect(app.pending_upgrade != null);
+    inst.id = @splat('b');
+    try app.pumpUpgrade(&net, a);
+    try std.testing.expect(!app.quitting and app.pending_upgrade == null);
+    app.upgrade_retry_at = 0;
+    app.quitting = true;
+    _ = try app.message(&net, a, 0, request);
+    try std.testing.expect(app.pending_upgrade == null);
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

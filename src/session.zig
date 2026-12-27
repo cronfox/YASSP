@@ -24,6 +24,7 @@ const surface = @import("surface.zig");
 const events = @import("events.zig");
 const lifecycle = @import("lifecycle.zig");
 const ghost_peers = @import("ghost_peers.zig");
+const upgrade = @import("baseware_update.zig");
 const directives = @import("directives.zig");
 const peer_calls = @import("peer_calls.zig");
 const translate = @import("translate.zig");
@@ -1374,6 +1375,200 @@ test "CP932 link callbacks keep ID fallback and omit unencodable captions and li
         try std.testing.expectEqualStrings("selected", (try s.stage.player.actors(a))[0].text);
         try std.testing.expect(s.stage.player.external);
     }
+}
+
+test "baseware upgrade requests require one direct local desktop talk and never inherit a relay, timer or notification" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const request = "\\![update,platform]";
+    const Reply = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnRelay\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: " ++ request ++ "\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnRestricted\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: " ++ request ++ "\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    session.client.call = Reply.exchange;
+    const local: t.Event = .{ .id = "OnTalk" };
+    try session.play(a, local, "\\![update,platform,extra]\\![update,ghost+platform]", .replace, 0);
+    try session.advance(session.stage.player.due);
+    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = request } });
+    try session.advance(session.stage.player.due);
+    _ = try session.send(a, .{ .id = "OnRestricted" });
+    try session.advance(session.stage.player.due);
+    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnRelay", .sender_type = "external,raise" } });
+    try session.advance(session.stage.player.due);
+    try session.restricted(a, request ++ "\\![raise,OnRelay]", false, 0, false);
+    try session.advance(session.stage.player.due);
+    try session.play(a, local, "\\![timerraise,50,1,OnRelay]", .replace, 0);
+    try session.advance(session.stage.player.due);
+    try session.directive(a, (try session.timers.pop(session.gpa, a, std.math.maxInt(u64))).?, 0);
+    try session.advance(session.stage.player.due);
+    fixture.bridge.config.headless = true;
+    try session.play(a, local, request, .replace, 0);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    fixture.bridge.config.headless = false;
+    try session.play(a, local, "\\1" ++ request ++ request ++ "after", .replace, 0);
+    try session.advance(session.stage.player.due);
+    const message = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_upgrade, message.kind);
+    try std.testing.expectEqual(1, message.scope);
+    try std.testing.expectEqualStrings("after", (try session.stage.player.actors(a))[1].text);
+}
+
+test "baseware upgrade follows the same talk across pages but never repeats a spent request" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const player = &s.stage.player;
+    try s.play(a, .{ .id = "OnTalk" }, "Ready?\\x\\![update,platform]Next\\x\\![update,platform]Done", .replace, 0);
+    try s.advance(player.due);
+    try std.testing.expect(player.waiting);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const enter = t.Input{ .kind = .key, .vk = 13 };
+    try s.gesture(a, .{ .input = enter, .generation = s.stage.generation });
+    try s.advance(player.due);
+    try std.testing.expectEqualStrings("Next", (try player.actors(a))[0].text);
+    try std.testing.expectEqual(.request_upgrade, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try s.gesture(a, .{ .input = enter, .generation = s.stage.generation });
+    try s.advance(player.due);
+    try std.testing.expectEqualStrings("Done", (try player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "baseware upgrade belongs to the resumed parent, not an embed or its replacement root" {
+    const Reply = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnIntro\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: intro\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnProbe\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\1\\![update,platform]ask\\x\\1\\![update,platform]child\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const player = &s.stage.player;
+    s.client.call = Reply.exchange;
+    const source: t.Event = .{ .id = "OnTalk" };
+    try s.play(a, source, "\\![embed,OnIntro]\\![update,platform]parent", .replace, 0);
+    try s.advance(player.due);
+    try std.testing.expectEqualStrings("introparent", (try player.actors(a))[0].text);
+    try std.testing.expectEqual(.request_upgrade, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+
+    for ([_]Bytes{ "embed", "embedrestart" }) |verb| {
+        const script = try std.fmt.allocPrint(a, "\\![{s},OnProbe]\\0\\![update,platform]parent", .{verb});
+        try s.play(a, source, script, .replace, 0);
+        try s.advance(player.due);
+        try std.testing.expect(player.waiting);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+        try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 32 }, .generation = s.stage.generation });
+        try s.advance(player.due);
+        try std.testing.expectEqualStrings("child", (try player.actors(a))[1].text);
+        const report = try fixture.bridge.poll(a);
+        if (is(verb, "embed")) {
+            const message = try relay.decode(relay.Notice, a, report);
+            try std.testing.expectEqual(.request_upgrade, message.kind);
+            try std.testing.expectEqual(0, message.scope);
+        } else try std.testing.expectEqualStrings("", report);
+    }
+}
+
+test "baseware upgrade delivers old and new version pairs and falls back only without talk in both SHIORI dialects" {
+    const release = @import("release");
+    const Capture = struct {
+        legacy: bool,
+        reply: Bytes,
+        events: std.ArrayList(Bytes) = .empty,
+        arena: Allocator,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const req = try @import("protocol.zig").parse(a, frame);
+            const id = req.get(if (self.legacy) "Event" else "ID") orelse "";
+            const special = is(id, "OnBasewareUpdating") or is(id, "OnBasewareUpdated");
+            if (special or is(id, "OnClose") or is(id, "OnCloseAll") or is(id, "OnBoot") or is(id, "OnFirstBoot")) {
+                try self.events.append(self.arena, try self.arena.dupe(u8, id));
+                try std.testing.expectEqualStrings(if (self.legacy) "GET Sentence" else "GET", req.method.?);
+                if (special) {
+                    try std.testing.expectEqualStrings(release.version, req.get("Reference0").?);
+                    try std.testing.expectEqualStrings(release.version ++ ".0", req.get("Reference1").?);
+                    try std.testing.expect(req.get("Reference2") == null);
+                    return self.reply;
+                }
+                if (is(id, "OnBoot")) try std.testing.expectEqualStrings("Day", req.get("Reference0").?);
+                if (is(id, "OnClose") or is(id, "OnCloseAll")) {
+                    try std.testing.expectEqualStrings("user", req.get("Reference0").?);
+                    try std.testing.expectEqualStrings("2", req.get("Reference1").?);
+                    try std.testing.expectEqualStrings("2", req.get("Reference2").?);
+                }
+            }
+            return if (self.legacy) "SHIORI/2.5 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ false, true }) |legacy| for (0..4) |scenario| {
+        var pool = Arena.init(std.testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const session = &fixture.session;
+        const prefix: Bytes = if (legacy) "SHIORI/2.5 200 OK\r\nSentence: " else "SHIORI/3.0 200 OK\r\nValue: ";
+        var capture = Capture{
+            .legacy = legacy,
+            .arena = a,
+            .reply = switch (scenario) {
+                0 => try std.mem.concat(a, u8, &.{ prefix, "handled\\e\r\n\r\n" }),
+                1 => try std.mem.concat(a, u8, &.{ prefix, "\r\n\r\n" }),
+                2 => "SHIORI/3.0 400 Bad Request\r\n\r\n",
+                else => "SHIORI/3.0 204 No Content\r\n\r\n",
+            },
+        };
+        session.client = .{ .charset = "CP932", .legacy = if (legacy) "2.5" else null, .context = &capture, .call = Capture.exchange };
+        session.stage.info.legacy = legacy;
+        session.stage.info.first = scenario == 3;
+        fixture.bridge.config.personal.baseware_version = "0.0.1";
+        try session.startup();
+        if (scenario == 0) try std.testing.expectEqualStrings("handled", (try session.stage.player.actors(a))[0].text);
+        try session.notice(a, .{ .kind = .baseware_updating, .scope = 2 });
+        if (scenario == 0) {
+            try std.testing.expect(session.stage.player.busy and !session.done);
+            try session.advance(session.stage.player.due);
+            try std.testing.expectEqualStrings("handled", (try session.stage.player.actors(a))[0].text);
+        }
+        try std.testing.expect(session.done);
+        try std.testing.expectEqualStrings(switch (scenario) {
+            0 => "OnBasewareUpdated,OnBasewareUpdating",
+            3 => "OnFirstBoot,OnBoot,OnBasewareUpdating,OnCloseAll,OnClose",
+            else => "OnBasewareUpdated,OnBoot,OnBasewareUpdating,OnCloseAll,OnClose",
+        }, try std.mem.join(a, ",", capture.events.items));
+    };
 }
 
 test "resident system samples keep CP932 startup callbacks alive with unencodable OS metadata" {
@@ -12571,6 +12766,7 @@ const Session = struct {
     web_root: ?u64 = null,
     bin_allowed: ?u64 = null,
     bin_pending: ?struct { generation: u64, at: u64 } = null,
+    upgrade_generation: ?u64 = null,
     web_caller_confidential: bool = false,
     asset_requests: assets.PendingList = .{},
     peers: Arena,
@@ -12768,7 +12964,7 @@ const Session = struct {
 
     fn boot(self: *Session, a: Allocator) !void {
         const generation = self.stage.generation;
-        try lifecycle.boot(a, self.dispatcher(), self.stage.info);
+        try upgrade.boot(a, self.dispatcher(), self.stage.info, self.bridge.config.personal.baseware_version);
         if (self.stage.info.origin) |origin| {
             const speaking = self.stage.generation != generation and self.stage.player.busy;
             self.boot_pending = origin.kind == .call and speaking;
@@ -13280,6 +13476,7 @@ const Session = struct {
             // invalidate both unused eligibility and pending consent.
             self.bin_allowed = null;
             self.bin_pending = null;
+            self.upgrade_generation = null;
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
@@ -13317,8 +13514,10 @@ const Session = struct {
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
         // A locally trusted peer response is not this Ghost's own request.
-        self.bin_allowed = if (!talk.web_reply and !confidential and !talk.external and talk.depth == 0 and
-            self.nesting == 1 and talk.event != null and is(talk.event.?.sender_type, "internal")) self.stage.generation else null;
+        const direct_local = !talk.web_reply and !confidential and !talk.external and talk.depth == 0 and
+            talk.event != null and is(talk.event.?.sender_type, "internal") and !biff.privateEvent(talk.event.?);
+        self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
+        self.upgrade_generation = if (direct_local) self.stage.generation else null;
         self.bin_pending = null;
         self.web_root = if (talk.web_reply) self.stage.generation else null;
         self.sstp_talk = false;
@@ -14160,6 +14359,15 @@ const Session = struct {
                 self.bin_pending = .{ .generation = stage.generation, .at = now };
                 return true;
             },
+            .request_upgrade => {
+                // Session.depth bounds the causal chain, not the active program.
+                // Only the original root can spend this grant after an embed.
+                if (stage.player.external or stage.player.biff or stage.player.depth != 1 or self.upgrade_generation != stage.generation or
+                    self.bridge.config.headless or self.close_by != null) return false;
+                self.upgrade_generation = null;
+                try self.bridge.signal(a, .{ .kind = .request_upgrade, .scope = c.scope });
+                return true;
+            },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
                 if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..])) |failure| {
@@ -14480,6 +14688,7 @@ const Session = struct {
         const previous = self.stage.generation;
         self.stage.generation +%= 1;
         if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
+        if (self.upgrade_generation == previous) self.upgrade_generation = self.stage.generation;
         if (self.pending_shell) |*pending| {
             if (pending.generation == previous) pending.generation = self.stage.generation;
         }
@@ -15219,7 +15428,7 @@ const Session = struct {
                 _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, names) });
             },
             .peer_declined => self.awaiting_peer = false,
-            .close, .quit, .switch_ghost, .reload => try self.close(a, msg),
+            .close, .quit, .baseware_updating, .switch_ghost, .reload => try self.close(a, msg),
             .cache_restore => {
                 if (!self.cached) return error.GhostNotCached;
                 self.cached = false;
@@ -15250,7 +15459,7 @@ const Session = struct {
     }
 
     fn close(self: *Session, a: Allocator, msg: relay.Notice) !void {
-        if (self.done or (self.close_by != null and !(self.switching and msg.kind == .quit))) return;
+        if (self.done or (self.close_by != null and !(self.switching and (msg.kind == .quit or msg.kind == .baseware_updating)))) return;
         self.switching = false;
         self.parking = false;
         self.awaiting_peer = false;
@@ -15296,7 +15505,9 @@ const Session = struct {
             self.done = true;
             return;
         }
-        if (!self.switching or (try ghost_peers.requested(a, self.dispatcher(), msg)).status == 204)
+        if (msg.kind == .baseware_updating)
+            try upgrade.closing(a, self.dispatcher(), msg.scope)
+        else if (!self.switching or (try ghost_peers.requested(a, self.dispatcher(), msg)).status == 204)
             try lifecycle.close(a, self.dispatcher(), msg.kind == .quit, msg.scope, msg.menu_scope, if (is(msg.reason, "system")) "system" else "user");
         self.done = !self.stage.player.busy;
         if (self.switching) {

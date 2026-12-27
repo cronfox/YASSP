@@ -157,7 +157,35 @@ pub fn build(b: *Build) void {
             .imports = &.{.{ .name = "yassp", .module = core }},
         }),
     });
-    if (target.result.os.tag == .windows) main.subsystem = .windows;
+    if (target.result.os.tag == .windows) {
+        main.subsystem = .windows;
+        // OnBasewareUpdating/Updated Reference1 is the file version shown by
+        // Explorer. YASSP has no separate build counter, so revision is zero.
+        const version_info = b.fmt(
+            \\1 VERSIONINFO
+            \\FILEVERSION {0d},{1d},{2d},0
+            \\PRODUCTVERSION {0d},{1d},{2d},0
+            \\FILEOS 0x40004
+            \\FILETYPE 1
+            \\BEGIN
+            \\    BLOCK "StringFileInfo"
+            \\    BEGIN
+            \\        BLOCK "040904B0"
+            \\        BEGIN
+            \\            VALUE "FileVersion", "{0d}.{1d}.{2d}.0"
+            \\            VALUE "ProductVersion", "{3s}"
+            \\            VALUE "ProductName", "YASSP"
+            \\        END
+            \\    END
+            \\    BLOCK "VarFileInfo"
+            \\    BEGIN
+            \\        VALUE "Translation", 0x409, 1200
+            \\    END
+            \\END
+            \\
+        , .{ semver.major, semver.minor, semver.patch, version });
+        main.root_module.addWin32ResourceFile(.{ .file = b.addWriteFiles().add("yassp-version.rc", version_info) });
+    }
     host.dependOn(&b.addInstallArtifact(main, .{}).step);
     const utf = encoding.builder.dependency("utf", .{ .target = target, .optimize = optimize, .dispatch = @as(?bool, false) });
     const arch = utf.builder.dependency("arch", .{ .target = target, .optimize = optimize });

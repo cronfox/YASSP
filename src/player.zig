@@ -1546,6 +1546,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "reset") and is(subject, "position")) {
         c.kind = .reset;
         c.value = "";
+    } else if (is(verb, "update") and is(subject, "platform") and args.len == 2) {
+        c.kind = .request_upgrade;
     } else if (is(verb, "updatebymyself") or is(verb, "updateother") or (is(verb, "update") and !is(subject, "platform"))) {
         c.kind = .package_update;
     } else if (is(verb, "biff") and (args.len == 1 or (args.len == 2 and subject.len != 0))) {

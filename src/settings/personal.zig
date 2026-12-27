@@ -97,6 +97,7 @@ pub const Personal = struct {
     shell_render: []const ShellRender = &.{},
     pinned: Pins = .{},
     wine_prefix: Bytes = "",
+    baseware_version: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
     encoding: Bytes = "",
@@ -655,6 +656,17 @@ pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes, change: Change, 
         inline .topmost, .shell_scale, .balloon_scale => |_, tag| @field(choices.revision, @tagName(tag)) = @field(revision, @tagName(tag)),
         else => {},
     }
+    try store(io, a, base, data, index, .{ .root = root, .choices = choices });
+}
+
+/// Supervisor only, after a successful boot. Re-read the record so a Wine
+/// prefix chosen during startup is not replaced by the earlier snapshot.
+pub fn recordBaseware(io: Io, a: Allocator, base: Bytes, root: Bytes, version: Bytes) !void {
+    if (root.len == 0) return error.InvalidGhostPreferences;
+    const data = try records(io, a, base);
+    const index = find(data, root);
+    var choices: Personal = if (index) |i| data[i].choices else .{};
+    choices.baseware_version = version;
     try store(io, a, base, data, index, .{ .root = root, .choices = choices });
 }
 

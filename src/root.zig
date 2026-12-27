@@ -54,6 +54,7 @@ test {
     _ = @import("nar/commit.zig");
     _ = @import("nar/events.zig");
     _ = @import("lifecycle.zig");
+    _ = @import("baseware_update.zig");
     _ = @import("interaction.zig");
     _ = @import("translate.zig");
     _ = @import("prompt.zig");

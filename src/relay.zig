@@ -44,7 +44,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating },
     address: ?AddressBar = null,
     recent: ?t.RecentKey = null,
     package_uuid: ?[24]u8 = null,
@@ -555,12 +555,12 @@ pub const Bridge = struct {
     pub fn deferForMessenger(self: *Bridge, notice: ?*const Notice, raw: Bytes) !bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.deferred.closing and (notice == null or notice.?.kind != .quit)) return error.GhostStopped;
+        if (self.deferred.closing and (notice == null or (notice.?.kind != .quit and notice.?.kind != .baseware_updating))) return error.GhostStopped;
         if (self.pending_message == null and !self.message_active and !self.deferred.busy()) return false;
         if (self.closed or self.stop.isSet()) return error.GhostStopped;
         const msg = notice orelse return error.PackageBusy;
         switch (msg.kind) {
-            .close, .quit, .switch_ghost, .reload => {
+            .close, .quit, .baseware_updating, .switch_ghost, .reload => {
                 // A farewell always fits and supersedes unplayed work. The
                 // active SHIORI call retains its own input until it returns.
                 self.deferred.discard(self.gpa);
@@ -1144,7 +1144,15 @@ test "local messenger bounds deferred peer traffic and always admits a pending q
     try std.testing.expectEqual(.close, bridge.next().?.exit.kind);
     try std.testing.expect(bridge.next().? == .release_packages);
     try std.testing.expect(bridge.next().? == .reset_declined);
-    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .quit }, "{\"kind\":\"quit\"}"));
+    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .switch_ghost }, "{\"kind\":\"switch_ghost\"}"));
+    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .baseware_updating }, "{\"kind\":\"baseware_updating\"}"));
+    {
+        const upgrade = (bridge.next() orelse return error.MissingUpgrade).deferred;
+        defer bridge.releaseDeferred(upgrade);
+        try std.testing.expectEqualStrings("{\"kind\":\"baseware_updating\"}", upgrade);
+        // A quit arriving while the handoff is in progress must not block.
+        try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .quit }, "{\"kind\":\"quit\"}"));
+    }
     const end = (bridge.next() orelse return error.MissingQuit).deferred;
     defer bridge.releaseDeferred(end);
     try std.testing.expectEqualStrings("{\"kind\":\"quit\"}", end);
