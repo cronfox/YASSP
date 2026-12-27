@@ -458,16 +458,11 @@ pub fn appearance(io: Io, a: Allocator, original: *const Ghost, master: ?Bytes, 
         result.profile_descriptor = decoded.profile();
     }
     const ghost = Descriptor.parse(result.balloon_descriptor);
-    var skin = Descriptor.parse(shell_text);
-    // Only the Shell overrides borrow storage outside this descriptor.
-    inline for (.{ "sakura.name", "sakura.name2", "kero.name" }) |field| {
-        if (@field(skin, field)) |value| @field(skin, field) = try a.dupe(u8, value);
-    }
-    try applyDisplay(a, &result, ghost, skin);
+    try applyDisplay(a, &result, ghost, Descriptor.parse(shell_text), if (master != null) .shell else .ghost);
     return result;
 }
 
-fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descriptor) !void {
+fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descriptor, source: enum { launch, ghost, shell }) !void {
     const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
     const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
     result.name = try displayName(a, ghost.name orelse return error.MissingGhostName);
@@ -479,12 +474,22 @@ fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descripto
         .uuid_base = ghost.uuid_base,
     });
     result.descriptor_sakura = if (ghost.@"sakura.name") |value| try displayName(a, value) else result.name;
-    result.sakura = if (override and skin.@"sakura.name" != null) try displayName(a, skin.@"sakura.name".?) else result.descriptor_sakura;
-    result.kero = try displayName(a, (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
-    result.selfname2 = try displayName(a, (if (override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse "");
+    // Only launch establishes a SHIORI identity from the default Shell.
+    // Live Shell names and aliases belong to the outfit's Characters.
+    const launch_override = source == .launch and override;
+    if (source == .shell) {
+        // The previous appearance arena is about to be retired.
+        result.sakura = try a.dupe(u8, result.sakura);
+        result.kero = try a.dupe(u8, result.kero);
+    } else {
+        result.sakura = if (launch_override and skin.@"sakura.name" != null) try displayName(a, skin.@"sakura.name".?) else result.descriptor_sakura;
+        result.kero = try displayName(a, (if (launch_override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
+    }
+    result.selfname2 = try displayName(a, (if (launch_override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse "");
     result.default_surface = try std.fmt.parseInt(u32, skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0", 10);
     const second = skin.@"kero.seriko.defaultsurface" orelse ghost.@"kero.seriko.defaultsurface";
-    result.partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (result.kero.len > 0) 10 else null;
+    const has_partner = ghost.@"kero.name" != null or (override and skin.@"kero.name" != null);
+    result.partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (has_partner) 10 else null;
     result.alpha = ghost.@"seriko.use_self_alpha";
     result.paint_black = ghost.paintBlack();
     result.no_move = eql(no_move, "1") or eql(no_move, "true");
@@ -558,7 +563,7 @@ pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghos
         .startup_default = if (use_saved) automatic else null,
         .load_charset = link.load_charset,
     };
-    try applyDisplay(arena, &result, names, skin);
+    try applyDisplay(arena, &result, names, skin, .launch);
     return result;
 }
 

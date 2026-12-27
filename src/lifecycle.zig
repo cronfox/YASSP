@@ -164,6 +164,10 @@ pub fn balloonChanged(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     try balloonInfo(a, d, info);
 }
 
+pub fn changing(a: Allocator, d: t.Dispatcher, current: t.Pack, next: t.Pack) !t.Answer {
+    return d.send(a, .{ .id = "OnShellChanging", .refs = &fields(d.charset, .{ next.name, current.name, next.path }) });
+}
+
 pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     if (!info.legacy) try shellInfo(a, d, info);
     _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &fields(info.charset, .{ info.shell.name, info.name, info.shell.path }) });

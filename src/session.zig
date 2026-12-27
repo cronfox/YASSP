@@ -2418,6 +2418,7 @@ const AppearancePeer = struct {
         reply: Bytes = "",
     };
     turns: []const Turn,
+    legacy: bool = false,
 
     fn attach(self: *@This(), session: *Session) void {
         session.client.context = self;
@@ -2427,13 +2428,13 @@ const AppearancePeer = struct {
     fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const msg = try @import("protocol.zig").parse(a, frame);
-        const id = msg.get("ID") orelse return error.MissingEvent;
-        const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+        const id = msg.get(if (self.legacy) "Event" else "ID") orelse return error.MissingEvent;
+        const empty = if (self.legacy) "SHIORI/2.6 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
         if (is(id, "OnTranslate")) return empty;
         if (self.turns.len == 0) return error.UnexpectedShioriRequest;
         const turn = self.turns[0];
         try std.testing.expectEqualStrings(turn.id, id);
-        try std.testing.expectEqualStrings(if (turn.notify) "NOTIFY" else "GET", msg.method.?);
+        try std.testing.expectEqualStrings(if (self.legacy) "GET Sentence" else if (turn.notify) "NOTIFY" else "GET", msg.method.?);
         for (turn.refs, 0..) |value, i| {
             try std.testing.expectEqualStrings(value, msg.get(try a.print("Reference{d}", .{i})) orelse return error.MissingReference);
         }
@@ -3054,6 +3055,42 @@ test "appearance user shell switch waits for the old shell to finish speaking be
     try s.advance(s.stage.player.due);
     try std.testing.expectEqualStrings(night, s.stage.info.shell.path);
     try std.testing.expectEqualStrings(night, (try explorerEdit(a, &f.bridge)).shell);
+    try std.testing.expectEqual(0, peer.turns.len);
+}
+
+test "appearance Shift_JIS Shell switches keep each representable OnShellChanging field" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    s.client.charset = "Shift_JIS";
+    s.client.legacy = "2.6";
+    s.stage.info.charset = s.client.charset;
+    s.stage.info.legacy = true;
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.createDirPath(io, "shell/한");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/한/descript.txt", .data = "charset,UTF-8\nname,한\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const other = try tmp.dir.realPathFileAlloc(io, "shell/한", a);
+    var peer = AppearancePeer{ .legacy = true, .turns = &.{
+        .{ .id = "OnShellChanging", .refs = &.{ "", "Day", "" } },
+        .{ .id = "OnShellChanged", .refs = &.{ "", "Test", "" } },
+        .{ .id = "OnShellChanging", .refs = &.{ "Night", "", night } },
+        .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
+    } };
+    peer.attach(s);
+    for ([_]Bytes{ other, night }) |path| {
+        _ = try f.run(a, .{ .kind = .shell, .path = path });
+        try std.testing.expectEqualStrings(path, s.stage.info.shell.path);
+        try std.testing.expectEqualStrings(path, (try explorerEdit(a, &f.bridge)).shell);
+    }
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
@@ -4246,6 +4283,50 @@ test "selfname2 follows even a hidden Shell in OnShellChanged without replacing 
     try std.testing.expectEqualStrings("表%selfname", (try s.variables(a, false, null)).selfname2);
     try s.stage.changeShell(a, library.match(s.stage.info.shells, "Plain").?, 0);
     try std.testing.expectEqualStrings("A::A", try translate.expand(a, "%selfname:%selfname2:%property[currentghost.sakuraname]", try s.variables(a, false, null)));
+}
+
+test "Shell descriptor reload keeps character names and aliases separate from the published Ghost identity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    // A is the launch identity, distinct from the master descriptor's link name.
+    f.ghost.balloon_descriptor = "name,Test\nsakura.name,Original\n";
+    f.ghost.descriptor_sakura = "Original";
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\nsakura.name,Shadow\nsakura.name2,Moon\nkero.name,Star\n" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    try s.stage.changeShell(a, library.match(s.stage.info.shells, "Night").?, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Pair\nsakura.name,B\nkero.name,C\n" });
+
+    const identity = "%property[activeghostlist.current.sakuraname]:%property[currentghost.keroname]";
+    const characters = "%selfname:%selfname2:%property[currentghost.scope(1).name]";
+    for ([_]struct { Bytes, Bytes, Bytes, Bytes, Bytes }{
+        .{ "shell", "Test", "A", "", "Original" },
+        .{ "ghost", "Pair", "B", "C", "B" },
+        .{ "shell", "Pair", "B", "C", "B" },
+    }) |row| {
+        const selection, const name, const primary, const partner, const link = row;
+        try s.stage.start(try a.print("\\![reload,descript,{s}]", .{selection}), false, 0);
+        try s.advance(0);
+        const vars = try s.variables(a, false, null);
+        try std.testing.expectEqualStrings("Shadow:Moon:Star", try translate.expand(a, characters, vars));
+        try std.testing.expectEqualStrings(try a.print("{s}:{s}", .{ primary, partner }), try translate.expand(a, identity, vars));
+        var packets = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+        while (packets.next()) |packet| {
+            const notice = try relay.decode(relay.Notice, a, packet);
+            if (notice.kind != .descriptors_changed) continue;
+            for ([_]Bytes{ name, primary, partner, link }, notice.others) |want, got|
+                try std.testing.expectEqualStrings(want, got);
+            break;
+        } else return error.MissingIdentity;
+    }
 }
 
 test "selfname2 respects Ghost override changes and clears removed aliases on descriptor reload" {
@@ -15453,7 +15534,7 @@ const Session = struct {
             }
         }
         if (raise) {
-            const answer = try self.send(a, .{ .id = "OnShellChanging", .refs = &.{ pack.name, info.shell.name, pack.path } });
+            const answer = try lifecycle.changing(a, self.dispatcher(), info.shell, pack);
             if (speaks(answer)) {
                 // Playback is interruptible. Catalog refreshes may replace
                 // every borrowed Pack before the last line has been shown.
