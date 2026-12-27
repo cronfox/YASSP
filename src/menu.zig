@@ -121,7 +121,7 @@ const Item = struct {
 const items = [_]Item{
     .{ .kind = .install, .id = button("ghostinstallbutton"), .label = .menu_install, .group = .install },
     .{ .kind = .explorer, .value = "check_update", .id = button("updatebutton"), .legacy_caption = "updatebuttoncaption", .label = .menu_update, .group = .install, .opt_in = true },
-    .{ .kind = .explorer, .value = "readme", .id = button("readmebutton"), .legacy_caption = "readmebuttoncaption", .label = .menu_readme, .group = .install, .opt_in = true },
+    .{ .kind = .package_readme, .id = button("readmebutton"), .legacy_caption = "readmebuttoncaption", .label = .menu_readme, .group = .install, .opt_in = true },
     .{ .kind = .portal, .id = button("portalrootbutton"), .legacy_caption = "sakura.portalbuttoncaption", .label = .menu_portal, .group = .sites, .brief = true },
     .{ .kind = .recommend, .id = button("recommendrootbutton"), .label = .menu_recommend, .group = .sites, .brief = true },
     .{ .kind = .check_biff, .id = button("biffbutton"), .label = .menu_biff, .children = &.{
@@ -550,6 +550,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
     space.* = space.*[entries.len..];
     var len: usize = 0;
     var last: ?@FieldType(Item, "group") = null;
+    var installed: ?bool = null;
     for (entries) |item| {
         if (brief and !item.brief) continue;
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
@@ -563,10 +564,16 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (item.kind == .ghost_terms and !std.mem.eql(u8, resource(o.resources, "yassp.terms"), "1")) continue;
         const synthesis = item.kind == .voice_synthesis and std.mem.eql(u8, resource(o.resources, "yassp.synthesis"), "1");
         const label = caption(o, item, synthesis) orelse continue;
-        if (item.kind == .vanish_ghost) {
-            for (o.ghosts) |pack| {
-                if (@import("library.zig").samePath(pack.path, o.ghost.path)) break;
-            } else continue;
+        var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
+        if (item.kind == .package_readme or item.kind == .vanish_ghost) {
+            if (o.ghost.path.len == 0) continue;
+            // Explorer needs a current catalog row. A namesake is not the owner.
+            if (installed == null) installed = for (o.ghosts) |pack| {
+                if (library.samePath(pack.path, o.ghost.path)) break true;
+            } else false;
+            if (item.kind == .vanish_ghost and !installed.?) continue;
+            if (item.kind == .package_readme and installed.?)
+                action = .{ .kind = .explorer, .scope = o.scope, .value = "readme" };
         }
         if (item.kind == .check_biff and o.mail.names.len == 0) continue;
         if (item.kind == .keep_temporary and !o.temporary) continue;
@@ -579,7 +586,6 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             break :blk sub;
         } else if (item.recent) |category| List.historyList(o, item.kind, category) else List.choices(o, item.kind, storage);
         if (submenu) |sub| if (sub.len == 0) continue;
-        var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
         if (item.kind == .check_biff) action.number = o.mail.serial;
         // A stale selection requests the chosen state, not a second toggle.
         if (item.kind == .manager_proxy) action.number = @intFromBool(o.manager_proxy == false);
@@ -773,7 +779,7 @@ test "site menus resolve modern and legacy commands including the confirmed remo
         .{ .id = "vanishbutton.caption", .value = "Remove" },
     };
     const main = rootList(&rows, &o);
-    try std.testing.expectEqualStrings("readme", byLabel(main, "About me").?.action.value);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .value = "readme" }, byLabel(main, "About me").?.action);
     try std.testing.expectEqualStrings("check_update", byLabel(main, "Check").?.action.value);
     const remove = byLabel(main, "Remove").?;
     try std.testing.expect(remove.enabled);
@@ -788,6 +794,24 @@ test "site menus resolve modern and legacy commands including the confirmed remo
     const hidden = rootList(&rows, &o);
     try std.testing.expect(byLabel(hidden, "About me") == null);
     try std.testing.expect(byLabel(hidden, "Remove") == null);
+}
+
+test "loose Ghost README never follows an installed namesake or a hidden or ownerless button" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.ghost.path = "/outside/current";
+    const resources = [_]t.Resource{
+        .{ .id = "readmebuttoncaption", .value = "About me" },
+        .{ .id = "readmebutton.visible", .value = "0" },
+    };
+    o.resources = resources[0..1];
+    const readme = byLabel(rootList(&rows, &o), "About me") orelse return error.MissingReadme;
+    try std.testing.expectEqualDeep(t.Control{ .kind = .package_readme }, readme.action);
+    o.resources = &resources;
+    try std.testing.expect(byLabel(rootList(&rows, &o), "About me") == null);
+    o.resources = resources[0..1];
+    o.ghost.path = "";
+    try std.testing.expect(byLabel(rootList(&rows, &o), "About me") == null);
 }
 
 test "vanish menu respects legacy and owner-draw resources and never targets a loose Ghost" {

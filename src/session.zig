@@ -11253,6 +11253,35 @@ test "statistics commands stay local and AI resources use numbered GETs without 
     try std.testing.expectError(error.GhostStopped, session.graphValue(a, query));
 }
 
+test "loose Ghost README opens the invoking resident from a full partner popup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var ui = MenuDesktop.init(&fixture.bridge, .{ .name = fixture.ghost.name, .path = fixture.ghost.root });
+    defer ui.deinit();
+    try s.stage.publish(&s.properties, .{}, 2, &.{
+        .{ .id = "char2.popupmenu.type", .value = "0" },
+        .{ .id = "readmebutton.caption", .value = "About this Ghost" },
+    });
+    const popup = (try MenuDesktop.update(&ui, menu_tick)).popup orelse return error.MissingPopup;
+    var rows: menu.Rows = undefined;
+    const action = for (popup.root(&rows).rows) |row| {
+        if (row.enabled and is(row.label, "About this Ghost")) break row.action;
+    } else return error.MissingReadme;
+    try s.gesture(a, .{ .input = menu_tick, .control = action });
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_readme, notice.kind);
+    try std.testing.expectEqual(2, notice.scope);
+    try std.testing.expectEqualStrings("", notice.reason);
+    try std.testing.expectEqualStrings("", notice.target);
+}
+
 test "script documents preserve page and package names only for local interactive playback" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16583,7 +16612,7 @@ const Session = struct {
                 } else try self.bridge.signal(a, switch (c.kind) {
                     .settings => .{ .kind = .open_settings, .target = c.value },
                     .settings_help => .{ .kind = .open_help, .target = c.value },
-                    .package_readme => .{ .kind = .open_readme, .reason = c.value, .target = if (c.args.len == 4) c.args[3] else "" },
+                    .package_readme => .{ .kind = .open_readme, .scope = c.scope, .reason = c.value, .target = if (c.args.len == 4) c.args[3] else "" },
                     .ghost_terms => .{ .kind = .open_ghost_terms },
                     else => unreachable,
                 });
