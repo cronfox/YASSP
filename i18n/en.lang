@@ -44,6 +44,7 @@ menu_raise_talk=&Whenever speaking
 menu_raise_except_updates=&Except during updates
 menu_raise_never=&Never
 menu_lower_after_talk=Send to &back after speaking
+menu_manager_proxy=Use a pro&xy for Explorer downloads
 menu_reset=&Reset position
 menu_functions=&Functions
 menu_explorer=&Explorer…

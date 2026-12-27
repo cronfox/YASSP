@@ -48,6 +48,9 @@ pub const Job = struct {
     progress: events.Channel = .{},
     options: events.Options = .{},
     action: Action,
+    // Immutable launch-environment storage outlives every job. Only a
+    // confirmed Explorer selection may supply this snapshot.
+    proxy: ?@import("http.zig").Proxy = null,
     memory: Arena,
     thread: std.Thread,
     done: std.atomic.Value(bool) = .init(false),
@@ -174,16 +177,16 @@ pub const Job = struct {
         switch (self.action) {
             .check, .update => {
                 if (progress.channel != null) progress.begin(self.io, if (p.kind == .ghost) p.name else self.owner_name, p.path);
-                return update.run(self.io, a, self.base, p.path, stat.inode, p.address, progress);
+                return update.run(self.io, a, self.base, p.path, stat.inode, p.address, progress, self.proxy);
             },
             .create => |req| {
                 try publish.create(self.io, a, p.path, self.kind, req.mode, req.output);
                 return 1;
             },
             .dump => |req| return req.run(self.io, a, self.memory.child_allocator, p.path, &self.stop),
-            .calendar => |sensor| return calendar.fetchAddress(self.io, a, self.base, p.path, sensor.url),
+            .calendar => |sensor| return calendar.fetchAddress(self.io, a, self.base, p.path, sensor.url, self.proxy),
             .headline => |sensor| {
-                const result = try headline.readSensor(self.io, a, self.exe, sensor);
+                const result = try headline.readSensor(self.io, a, self.exe, sensor, self.proxy);
                 self.headline_result = result;
                 self.speech = .{ .kind = .headline, .headline_depth = self.headline_depth, .events = try headline.events(a, result), .fallback = try headline.fallback(a, result) };
                 return result.items.len;

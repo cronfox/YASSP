@@ -1027,7 +1027,7 @@ const App = struct {
         if (!library.samePath(path, cached.g.root)) return false;
         self.cached = null;
         const started = relay.time(self.io);
-        cached.send(a, .{ .kind = .cache_restore, .origin = origin, .activity = self.activity.view() }) catch |err| {
+        cached.send(a, .{ .kind = .cache_restore, .origin = origin, .activity = self.activity.view(), .manager_proxy = self.manager.proxyState() }) catch |err| {
             cached.destroy(self.gpa) catch |shutdown_err| std.log.warn("cached Ghost teardown: {t}", .{shutdown_err});
             // A dead parked engine is a cache miss, not a failed switch.
             // Fall through to normal checked startup for the requested pack.
@@ -1229,6 +1229,7 @@ const App = struct {
         config.bin_snapshot = self.bin.current;
         inst.bin_history = .{ .previous = config.bin_snapshot };
         config.direct_enabled = !self.opts.headless and self.opts.direct != .off;
+        config.manager_proxy = self.manager.proxyState();
         self.inventory.apply(&config.identity);
         self.status_source.opening(self.io, self.gpa, self.exe);
         const started = relay.time(self.io);
@@ -2226,6 +2227,12 @@ const App = struct {
         if (!try context.run(a, request, host)) inst.desktop_after = relay.time(self.io) +| 10_000;
     }
 
+    fn syncManagerProxy(self: *const App, a: Allocator, inst: *Instance) void {
+        if (inst.closing or inst.disconnected) return;
+        const enabled = self.manager.proxyState() orelse return;
+        inst.send(a, .{ .kind = .manager_proxy, .manager_proxy = enabled }) catch |err| std.log.warn("Explorer menu: {t}", .{err});
+    }
+
     fn message(self: *App, net: *Network, a: Allocator, i: usize, msg: relay.Notice) !bool {
         const inst = self.instances[i];
         switch (msg.kind) {
@@ -2250,6 +2257,11 @@ const App = struct {
                     inst.closing = true;
             },
             .install => if (!self.quitting and !inst.closing and !inst.disconnected) self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .manager_proxy => {
+                if (self.opts.headless or self.quitting or inst.closing or inst.disconnected or msg.trigger != .manual) return false;
+                if (!self.manager.setProxy(msg.manager_proxy orelse return false)) return false;
+                for (self.instances[0..self.count]) |resident| self.syncManagerProxy(a, resident);
+            },
             .open_address_bar, .purge_ghost_cache, .reload_info, .update_fmo => {
                 if (self.opts.headless or self.quitting or inst.closing or inst.disconnected) return false;
                 // A notice can arrive in another dialog's modal pulse. Defer
@@ -2542,6 +2554,8 @@ const App = struct {
                 inst.clearReplacement(self.gpa);
                 inst.closing = false;
                 self.manager.dirty = true;
+                // The farewell excluded this resident from menu broadcasts.
+                self.syncManagerProxy(a, inst);
             },
             .reload, .switch_ghost, .call_ghost => {
                 if (inst.closing or self.quitting) return false;
@@ -2738,7 +2752,7 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 switch (msg.kind) {
-                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo => if (relay.endedReport(report)) continue,
+                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -3946,6 +3960,88 @@ test "FMO refresh restores private Ninix discovery for live instances without re
     try testing.expectError(error.FileNotFound, locator.discover(a, object));
 }
 
+test "manager proxy resynchronizes a cancelled switch and a restored resident without changing the route" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("YASSP_HTTP_PROXY", "http://127.0.0.1:3128");
+
+    // File-backed private IPC: exercise the actual supervisor delivery and
+    // decode what each resident received, without a child or a proxy server.
+    {
+        const replies = try tmp.dir.createFile(io, "replies", .{});
+        defer replies.close(io);
+        for (0..4) |_| try ipc.send(io, replies, .response, "");
+    }
+    const replies = try tmp.dir.openFile(io, "replies", .{});
+    defer replies.close(io);
+    const first = try tmp.dir.createFile(io, "first", .{});
+    defer first.close(io);
+    const second = try tmp.dir.createFile(io, "second", .{});
+    defer second.close(io);
+    var residents: [2]Instance = undefined;
+    for (&residents, [_]Io.File{ first, second }, 0..) |*inst, input, i| {
+        inst.io = io;
+        inst.id = @splat(@intCast(i));
+        inst.g = .{ .root = base, .name = "Test", .sakura = "A", .kero = "B", .dll = "", .shell = "", .default_surface = 0, .charset = "UTF-8", .alpha = null };
+        inst.replacement_key = null;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+        inst.client.child.id = null;
+        inst.client.child.stdin = input;
+        inst.client.child.stdout = replies;
+    }
+    var net: Network = undefined;
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.gpa = a;
+    app.opts = .{};
+    app.quitting = false;
+    app.activity = .{};
+    defer app.activity.deinit(a);
+    app.manager = try .init(io, a, base, "");
+    defer app.manager.deinit();
+    app.manager.proxy = @import("explorer/http.zig").Proxy.fromEnvironment(&env);
+    app.instances[0] = &residents[0];
+    app.instances[1] = &residents[1];
+    app.count = 2;
+
+    const switching = &residents[0];
+    switching.closing = true;
+    switching.replacement = .{ .name = "", .path = try a.dupe(u8, "replacement") };
+    _ = try app.message(&net, a, 1, .{ .kind = .manager_proxy, .manager_proxy = true });
+    try testing.expectEqual(0, (try first.stat(io)).size);
+    _ = try app.message(&net, a, 0, .{ .kind = .switch_cancelled });
+    try testing.expect(!switching.closing and switching.replacement == null);
+    try testing.expect(app.manager.activeProxy() != null);
+    const inbox = try tmp.dir.openFile(io, "first", .{});
+    defer inbox.close(io);
+    const resumed = try ipc.receive(io, a, inbox) orelse return error.MissingProxyRefresh;
+    try testing.expectEqual(.signal, resumed.kind);
+    const update = try relay.decode(relay.Notice, a, resumed.payload);
+    try testing.expect(update.kind == .manager_proxy and update.manager_proxy.?);
+
+    switching.closing = true;
+    app.cached = switching;
+    app.instances[0] = &residents[1];
+    app.count = 1;
+    _ = try app.message(&net, a, 0, .{ .kind = .manager_proxy, .manager_proxy = false });
+    try testing.expect(try app.restore(a, base, null, null));
+    defer switching.closeTray();
+    const restored = try ipc.receive(io, a, inbox) orelse return error.MissingCacheRestore;
+    const restore = try relay.decode(relay.Notice, a, restored.payload);
+    try testing.expect(restore.kind == .cache_restore and restore.manager_proxy == false);
+    try testing.expect(app.manager.activeProxy() == null);
+}
+
 test "package menu releases only a parked resident and tolerates an empty cache" {
     const gpa = std.testing.allocator;
     var app: App = undefined;
@@ -4767,6 +4863,7 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     var app: App = undefined;
     app.gpa = gpa;
     app.quitting = false;
+    app.manager.proxy = null;
     app.instances[0] = &child;
     var net: Network = undefined;
 
@@ -5125,6 +5222,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     defer app.manager.deinit();
     defer app.status_source.close(io);
     defer if (app.pending_update) |*pending| pending.memory.deinit();
+    app.manager.proxy = @import("explorer/http.zig").Proxy.fromEnvironment(env);
     defer app.pickers.deinit();
     defer app.bin.close();
     defer app.closeGhostOptions();

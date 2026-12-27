@@ -676,6 +676,7 @@ pub const Desktop = struct {
             .quiet = opening.quiet,
             .can_minimize = opening.can_minimize,
             .talk_window = data.talk_window,
+            .manager_proxy = opening.manager_proxy,
         };
     }
 

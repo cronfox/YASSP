@@ -45,14 +45,14 @@ const Manifest = struct {
     format: Format,
     data: Bytes,
 
-    fn get(io: Io, a: Allocator, prefix: Bytes, progress: *Progress) !Manifest {
+    fn get(io: Io, a: Allocator, prefix: Bytes, progress: *Progress, proxy: ?http.Proxy) !Manifest {
         progress.file = "updates2.dau";
         const dau = try std.mem.concat(a, u8, &.{ prefix, progress.file });
-        const data = http.getWithStatus(io, a, dau, max_manifest, &progress.status) catch |err| switch (err) {
+        const data = http.getWithStatus(io, a, dau, max_manifest, &progress.status, proxy) catch |err| switch (err) {
             error.NotFound => {
                 progress.file = "updates.txt";
                 const txt = try std.mem.concat(a, u8, &.{ prefix, progress.file });
-                return .{ .format = .txt, .data = try http.getWithStatus(io, a, txt, max_manifest, &progress.status) };
+                return .{ .format = .txt, .data = try http.getWithStatus(io, a, txt, max_manifest, &progress.status, proxy) };
             },
             else => return err,
         };
@@ -108,6 +108,7 @@ const Changes = struct {
     allocator: Allocator,
     progress: *Progress,
     encoding: charset.Fallback = .automatic,
+    proxy: ?http.Proxy,
     superseded: ?Format = null,
     downloads: std.ArrayList(Download) = .empty,
     removals: std.ArrayList(*const Record) = .empty,
@@ -121,7 +122,7 @@ const Changes = struct {
         // Only the fixed download list participates in transfer numbering.
         progress.download(io, index, changes.downloads.items.len);
         try progress.checkpoint(io);
-        const body = try http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status);
+        const body = try http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status, changes.proxy);
         if (record.size) |size| if (body.len != size) return error.SizeMismatch;
         const actual = std.fmt.bytesToHex(Md5.hashResult(body), .lower);
         if (!progress.compare(io, record.md5, &actual)) return error.HashMismatch;
@@ -279,19 +280,19 @@ fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode,
     };
 }
 
-pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode, url: Bytes, progress: *Progress) !usize {
+pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode, url: Bytes, progress: *Progress, proxy: ?http.Proxy) !usize {
     const kind = progress.kind;
     const dest = try tree.destination(a, base, root, kind);
     if (std.mem.findAny(u8, url, "?#") != null) return error.InvalidUrl;
     const prefix = if (std.mem.endsWith(u8, url, "/")) url else try std.mem.concat(a, u8, &.{ url, "/" });
-    var changes: Changes = .{ .allocator = a, .progress = progress };
+    var changes: Changes = .{ .allocator = a, .progress = progress, .proxy = proxy };
     const manifest = blk: {
         const dir = try tree.openRoot(io, a, base, dest, inode);
         defer dir.close(io);
         var files: tree.Inventory = .{ .a = a };
         try files.scan(io, dir, "", 0);
         try progress.checkpoint(io);
-        const remote = try Manifest.get(io, a, prefix, progress);
+        const remote = try Manifest.get(io, a, prefix, progress, proxy);
         try changes.plan(io, a, dir, prefix, remote, &files);
         break :blk remote;
     };

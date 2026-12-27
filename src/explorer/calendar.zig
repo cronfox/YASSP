@@ -77,8 +77,8 @@ const Sensor = struct {
 
 /// Request only the URL shown to the user. Check the current installation
 /// again after networking, but never use a replacement URL for the request.
-pub fn fetchAddress(io: Io, a: Allocator, base: Bytes, root: Bytes, url: Bytes) !usize {
-    const body = try http.get(io, a, url, ical.max_bytes);
+pub fn fetchAddress(io: Io, a: Allocator, base: Bytes, root: Bytes, url: Bytes, proxy: ?http.Proxy) !usize {
+    const body = try http.get(io, a, url, ical.max_bytes, proxy);
     return finishFetch(io, a, base, root, url, body);
 }
 

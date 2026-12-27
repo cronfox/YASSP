@@ -134,7 +134,7 @@ pub fn address(io: Io, a: Allocator, root: Bytes) !Bytes {
 }
 
 pub fn read(io: Io, a: Allocator, exe: Bytes, root: Bytes) !Result {
-    return readSensor(io, a, exe, try sensor(io, a, root));
+    return readSensor(io, a, exe, try sensor(io, a, root), null);
 }
 
 fn checkedRoot(io: Io, s: Sensor) !Io.Dir {
@@ -153,9 +153,9 @@ fn checkedRoot(io: Io, s: Sensor) !Io.Dir {
     return dir;
 }
 
-pub fn readSensor(io: Io, a: Allocator, exe: Bytes, s: Sensor) !Result {
+pub fn readSensor(io: Io, a: Allocator, exe: Bytes, s: Sensor, proxy: ?http.Proxy) !Result {
     (try checkedRoot(io, s)).close(io);
-    const response = try http.download(io, a, s.address, max_bytes);
+    const response = try http.download(io, a, s.address, max_bytes, proxy);
     const dir = try checkedRoot(io, s);
     defer dir.close(io);
     const base = try http.parse(response.url);
@@ -475,7 +475,7 @@ test "Explorer headline consent uses feed rather than website, pins descriptor a
     try testing.expectEqualStrings("OnRSSBegin", (try begin(a, s))[0].id);
     try testing.expectEqualStrings("can't analyze", (try failure(a, s.rss, error.InvalidFeed))[1].refs[0].?);
     var task = try io.concurrent(Fixture.serve, .{ io, &server });
-    const result = readSensor(io, a, "", s) catch |err| {
+    const result = readSensor(io, a, "", s, null) catch |err| {
         _ = task.cancel(io) catch {};
         return err;
     };
@@ -492,7 +492,7 @@ test "Explorer headline consent uses feed rather than website, pins descriptor a
     try testing.expect(mem.endsWith(u8, try fallback(a, result), "日 & 月 \\\\![raise,OnBad]\\%username\\e"));
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Other\ntype,rss\nurl,https://news.example/\nfeed,file:///tmp/x" });
     try testing.expectError(error.InvalidUrl, address(io, a, root));
-    try testing.expectError(error.StaleSensor, readSensor(io, a, "", s));
+    try testing.expectError(error.StaleSensor, readSensor(io, a, "", s, null));
 }
 
 test "Explorer headline detects replaced native module before contacting the site" {

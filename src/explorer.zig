@@ -13,6 +13,7 @@ const views = @import("explorer/window.zig");
 const catalog = @import("explorer/catalog.zig");
 const files = @import("explorer/files.zig");
 const jobs = @import("explorer/jobs.zig");
+const http = @import("explorer/http.zig");
 const update_request = @import("explorer/update/request.zig");
 const publishing = @import("explorer/publish.zig");
 const calendar = @import("explorer/calendar.zig");
@@ -252,6 +253,22 @@ pub const Manager = struct {
     rescan: bool = false,
     job: ?*jobs.Job = null,
     wine_prefix: ?Bytes = null,
+    proxy: ?http.Proxy = null,
+    proxy_enabled: bool = false,
+
+    pub fn proxyState(self: *const Manager) ?bool {
+        return if (self.proxy != null) self.proxy_enabled else null;
+    }
+
+    pub fn setProxy(self: *Manager, enabled: bool) bool {
+        if (self.proxy == null or self.proxy_enabled == enabled) return false;
+        self.proxy_enabled = enabled;
+        return true;
+    }
+
+    pub fn activeProxy(self: *const Manager) ?http.Proxy {
+        return if (self.proxy_enabled) self.proxy else null;
+    }
 
     pub fn init(io: Io, gpa: Allocator, base: Bytes, exe: Bytes) !Manager {
         return .{ .io = io, .gpa = gpa, .base = base, .exe = exe, .store = try .init(io, gpa, base), .memory = .init(gpa) };
@@ -614,6 +631,7 @@ pub const Manager = struct {
                 if (self.kind == .calendar_plugin) {
                     const url = try calendar.address(self.io, memory, path);
                     if (!try view.confirm(a, .ex_confirm_network, url)) return null;
+                    job.proxy = self.activeProxy();
                     const begin = try job.startCalendar(a, selected[0].entry.pack.name, url);
                     self.job = job;
                     self.dirty = true;
@@ -645,6 +663,9 @@ pub const Manager = struct {
             try guard.reserve(guard.context, a, roots);
         }
         errdefer if (needs_lease) guard.reserve(guard.context, a, &.{}) catch |err| std.log.warn("release packages: {t}", .{err});
+        // Only this manual confirmation path snapshots the supervisor's
+        // route. Script-initiated sensor jobs never inherit it.
+        if (work != .create) job.proxy = self.activeProxy();
         job.action = work;
         if (work == .create) try guard.creating(guard.context, a, job);
         try job.start();

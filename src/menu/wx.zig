@@ -197,6 +197,43 @@ fn archive(a: Allocator, owner: usize, pulse: wx.Pulse) ?[]u8 {
     return paths;
 }
 
+test "manager proxy native checkmark and action follow the refreshed supervisor state" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pack: t.Pack = .{ .path = "/ghost", .name = "Test" };
+    var model = menu.Popup{ .point = .{}, .options = .{
+        .scope = 0,
+        .io = std.testing.io,
+        .ghost = pack,
+        .shell = pack,
+        .balloon = pack,
+        .ghosts = &.{},
+        .shells = &.{},
+        .balloons = &.{},
+        .dress = &.{},
+        .resources = &.{},
+        .shell_scale = 100,
+        .balloon_scale = 100,
+        .topmost = false,
+    } };
+    for ([_]bool{ false, true, false }) |enabled| {
+        model.options.manager_proxy = enabled;
+        var storage: menu.Rows = undefined;
+        var actions: Actions = .{};
+        var rows: std.ArrayList(Row) = .empty;
+        try actions.flatten(a, a, &rows, model.root(&storage), 0);
+        for (rows.items) |row| {
+            const command = actions.lookup(row.id) orelse continue;
+            if (command.kind != .manager_proxy) continue;
+            try std.testing.expect(row.enabled != 0 and row.checkable != 0);
+            try std.testing.expectEqual(enabled, row.checked != 0);
+            try std.testing.expectEqual(@as(u32, @intFromBool(!enabled)), command.number);
+            break;
+        } else return error.MissingProxySwitch;
+    }
+}
+
 test "site menus never open a browser just because the native driver returned success" {
     const Boundary = struct {
         id: c_int,

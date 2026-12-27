@@ -52,6 +52,7 @@ pub const Key = enum {
     menu_raise_except_updates,
     menu_raise_never,
     menu_lower_after_talk,
+    menu_manager_proxy,
     menu_reset,
     menu_settings,
     menu_functions,

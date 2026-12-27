@@ -6539,6 +6539,35 @@ test "dialogue deadlines reject expired choices and restore only the latest talk
     try std.testing.expectEqualStrings("OnSurfaceRestore:0:-1;OnBalloonClose:pinned\\![set,balloontimeout,0]:;", peer.events.items);
 }
 
+test "manager proxy switch only accepts native gestures and reflects the supervisor decision" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const enable: t.Control = .{ .kind = .manager_proxy, .number = 1 };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, enable));
+    try s.userControl(a, enable);
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+    try s.notice(a, .{ .kind = .manager_proxy, .manager_proxy = false });
+    try s.userControl(a, enable);
+    const selected = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expect(selected.kind == .manager_proxy and selected.manager_proxy.?);
+    try std.testing.expect(selected.personal == null and selected.target.len == 0 and selected.event == null);
+    try s.notice(a, selected);
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var view = f.bridge.take() orelse return error.MissingMenu;
+    defer view.memory.deinit();
+    try std.testing.expect(view.popup.?.manager_proxy.?);
+    s.stage.player.dialogue_mode = .passive;
+    try s.userControl(a, .{ .kind = .manager_proxy });
+    try std.testing.expectEqualStrings("", try f.bridge.poll(a));
+}
+
 test "legacy dialogue switches preserve the 2.x wire, skip blocked minutes and survive reopening" {
     const Peer = struct {
         ai: usize = 0,
@@ -8448,6 +8477,11 @@ test "Ghost lifecycle aliases and options distinguish script, menu, cancellation
     try s.userControl(a, .{ .kind = .shell_scale, .number = 139 });
     try std.testing.expectEqual(139, s.stage.display.shell_scale);
     _ = try s.bridge.poll(a);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .manager_proxy, .manager_proxy = true } });
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var resumed = fixture.bridge.take() orelse return error.MissingMenu;
+    defer resumed.memory.deinit();
+    try std.testing.expect(resumed.popup.?.manager_proxy == true);
     _ = try s.send(a, .{ .id = "OnPrivate", .confidential = true });
     try s.advance(s.stage.player.due);
     try std.testing.expectEqualStrings("", try s.bridge.poll(a));
@@ -13492,7 +13526,7 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqual(-1, hidden.scene.actors[0].surface);
     try std.testing.expectEqual(-1, hidden.scene.actors[0].balloon);
     try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .frame = .{ .kind = .script, .payload = "remote" } }));
-    const restore: relay.Notice = .{ .kind = .cache_restore, .activity = .{ .ghost = &.{
+    const restore: relay.Notice = .{ .kind = .cache_restore, .manager_proxy = false, .activity = .{ .ghost = &.{
         .{ .pack = .{ .name = "Other", .path = "/other" }, .boots = 1 },
         .{ .pack = .{ .name = "Test", .path = fixture.ghost.root }, .boots = 3 },
     } } };
@@ -13505,6 +13539,10 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqual(100, s.stage.display.shell_scale);
     try s.userControl(a, .{ .kind = .shell_scale, .number = 125 });
     try std.testing.expectEqual(125, s.stage.display.shell_scale);
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var restored = fixture.bridge.take() orelse return error.MissingMenu;
+    defer restored.memory.deinit();
+    try std.testing.expect(restored.popup.?.manager_proxy == false);
     try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
 }
 
@@ -15007,6 +15045,11 @@ const Session = struct {
             } else entry.memory.deinit();
             return;
         }
+        if (cmd.kind == .manager_proxy) {
+            if (self.bridge.config.headless or self.close_by != null or self.done or self.stage.manager_proxy == null) return;
+            try self.bridge.signal(a, .{ .kind = .manager_proxy, .manager_proxy = cmd.number == 1 });
+            return;
+        }
         if (cmd.kind == .talk_ghost or cmd.kind == .compatible_mode) {
             if (self.close_by != null) return;
             var talk = self.stage.talk_options;
@@ -15214,7 +15257,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
             .package_update => {
                 // Neither an inline frame nor a root installed by a nested
                 // raise/restart, peer, timer or ValueNotify can ask for consent.
@@ -16373,8 +16416,10 @@ const Session = struct {
             },
             .peer_declined => self.awaiting_peer = false,
             .close, .quit, .baseware_updating, .switch_ghost, .reload => try self.close(a, msg),
+            .manager_proxy => self.stage.manager_proxy = msg.manager_proxy,
             .cache_restore => {
                 if (!self.cached) return error.GhostNotCached;
+                self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
                 self.stage.player.reading.enabled = self.synthesis != null;
                 self.close_by = null;

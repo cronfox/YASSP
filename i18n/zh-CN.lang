@@ -44,6 +44,7 @@ menu_raise_talk=说话时总是前置(&W)
 menu_raise_except_updates=更新时除外(&E)
 menu_raise_never=从不前置(&N)
 menu_lower_after_talk=说完后退到后面(&B)
+menu_manager_proxy=资源管理器下载时使用代理(&X)
 menu_reset=重置位置(&R)
 menu_functions=功能(&F)
 menu_explorer=管理器(&E)…

@@ -92,6 +92,7 @@ pub const Options = struct {
     developer: bool = false,
     render_policy: @import("surface/model.zig").RenderPolicy = .{},
     talk_window: t.TalkWindow = .{},
+    manager_proxy: ?bool = null,
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -169,6 +170,7 @@ const items = [_]Item{
         .{ .kind = .ignore_seriko_move, .id = button("switchignoreserikomovebutton"), .label = .menu_ignore_seriko_move },
         .{ .kind = .defined_only, .id = button("definedsurfaceonlybutton"), .label = .menu_defined_only },
         .{ .kind = .ghost_options, .value = "reset_display", .id = button("resettodefaultbutton"), .label = .menu_reset_display },
+        .{ .kind = .manager_proxy, .id = button("switchproxybutton"), .label = .menu_manager_proxy },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -311,7 +313,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .talk_window, .quiet, .defined_only, .ignore_seriko_move, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
+            .topmost, .talk_window, .quiet, .defined_only, .ignore_seriko_move, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode, .manager_proxy => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -534,7 +536,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
         if (item.kind == .defined_only and !o.developer) continue;
         if (o.scope != 0) switch (item.kind) {
-            .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode, .language, .charset => continue,
+            .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode, .language, .charset, .manager_proxy => continue,
             else => {},
         };
         if (item.kind == .system_info and !o.diagnostics_available) continue;
@@ -559,6 +561,8 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (submenu) |sub| if (sub.len == 0) continue;
         var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
         if (item.kind == .check_biff) action.number = o.mail.serial;
+        // A stale selection requests the chosen state, not a second toggle.
+        if (item.kind == .manager_proxy) action.number = @intFromBool(o.manager_proxy == false);
         if (item.kind == .query_sntp) action.site_serial = o.popup_serial;
         if (item.kind == .close or item.kind == .quit or item.kind == .request_upgrade) action.menu_scope = menuScope(o);
         if (item.kind == .shell_movement or item.kind == .defined_only or item.kind == .ignore_seriko_move)
@@ -569,6 +573,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .voice_synthesis => synthesis,
             .talk_ghost => o.talk.talk_ghost,
             .compatible_mode => o.talk.compatible_mode,
+            .manager_proxy => o.manager_proxy orelse false,
             .talk_window => if (std.mem.eql(u8, item.value, "lower")) o.talk_window.lower else std.mem.eql(u8, item.value, @tagName(o.talk_window.raise)),
             .shell_movement => item.movement == o.drag.movement,
             .balloon_correction => o.drag.balloon_correction,
@@ -583,6 +588,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
                 .none => false,
                 .window_state => o.can_minimize,
                 .update_fmo => o.direct_enabled,
+                .manager_proxy => o.manager_proxy != null,
                 else => true,
             },
             .checked = checked,
@@ -779,6 +785,28 @@ test "vanish menu respects legacy and owner-draw resources and never targets a l
     o.resources = &.{};
     o.ghost.path = "/outside/current";
     try std.testing.expect(find(rootList(&rows, &o), .vanish_ghost) == null);
+}
+
+test "manager proxy menu cannot be enabled by a Ghost caption without host configuration" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    const resources = [_]t.Resource{
+        .{ .id = "switchproxybutton.caption", .value = "Gateway" },
+        .{ .id = "switchproxybutton.visible", .value = "0" },
+    };
+    o.resources = resources[0..1];
+    const settings = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    const proxy = byLabel(settings, "Gateway") orelse return error.MissingProxySwitch;
+    try std.testing.expect(proxy.checkable() and !proxy.checked and !proxy.enabled);
+    o.manager_proxy = false;
+    const off = byLabel(byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?, "Gateway").?;
+    try std.testing.expect(off.enabled and !off.checked and off.action.number == 1);
+    o.manager_proxy = true;
+    const on = byLabel(byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?, "Gateway").?;
+    try std.testing.expect(on.enabled and on.checked and on.action.number == 0);
+    o.resources = &resources;
+    const hidden = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(byLabel(hidden, "Gateway") == null);
 }
 
 test "legacy dialogue switches honor separate captions, visibility and check marks" {

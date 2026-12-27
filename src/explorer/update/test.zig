@@ -22,7 +22,8 @@ fn serve(server: *std.Io.net.Server, pages: []const Page) !void {
         var reader = stream.reader(io, &buf);
         const request = try reader.interface.takeDelimiterExclusive('\n');
         const body = for (pages) |page| {
-            const route = std.mem.cutPrefix(u8, request, "GET /demo/") orelse break null;
+            const prefix = if (std.mem.startsWith(u8, page[0], "http://")) "GET " else "GET /demo/";
+            const route = std.mem.cutPrefix(u8, request, prefix) orelse continue;
             const relative = std.mem.cutSuffix(u8, route, " HTTP/1.1\r") orelse break null;
             if (std.mem.eql(u8, relative, page[0])) break page[1];
         } else null;
@@ -74,7 +75,7 @@ const Fixture = struct {
         var task = try io.concurrent(serve, .{ &listener, pages });
         defer _ = task.cancel(io) catch {};
         var progress: Progress = .{ .kind = .ghost, .check = check };
-        return run(io, a, base, root, inode, url, &progress);
+        return run(io, a, base, root, inode, url, &progress, null);
     }
 
     fn events(f: *Fixture, action: jobs.Action, pages: []const Page, kind: @import("../../nar/types.zig").Kind) ![]const Event {
@@ -328,7 +329,7 @@ test "script update recovery ignores obsolete local manifests even when a remote
     defer _ = task.cancel(io) catch {};
     const a = f.arena.allocator();
     var progress: Progress = .{ .kind = .ghost, .options = .{ .source = .script, .recovery = true } };
-    const count = try run(io, a, try f.tmp.dir.realPathFileAlloc(io, ".", a), try f.tmp.dir.realPathFileAlloc(io, location, a), (try f.tmp.dir.statFile(io, location, .{})).inode, try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}), &progress);
+    const count = try run(io, a, try f.tmp.dir.realPathFileAlloc(io, ".", a), try f.tmp.dir.realPathFileAlloc(io, location, a), (try f.tmp.dir.statFile(io, location, .{})).inode, try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}), &progress, null);
     try testing.expectEqual(1, count);
     try f.expect("read me.txt", "new");
     try f.expect("old.txt", "old");
@@ -512,6 +513,42 @@ test "Explorer lifecycle check-only never announces payload transfers and report
     try testing.expectEqualStrings("Demo\x01ghost\x01NG\x01404\x01updates.txt", fail[2].refs[0].?);
 }
 
+test "manager proxy update job uses the confirmed route for both manifest formats and hashed payloads" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var origin = try addr.listen(io, .{});
+    defer origin.deinit(io);
+    var gateway = try addr.listen(io, .{});
+    defer gateway.deinit(io);
+    const url = try a.print("http://127.0.0.1:{d}/demo", .{origin.socket.address.getPort()});
+    const root = try f.tmp.dir.realPathFileAlloc(io, location, a);
+    const row: model.Row = .{
+        .key = root,
+        .entry = .{ .pack = .{ .name = "Demo", .path = root }, .inode = @bitCast((try f.tmp.dir.statFile(io, location, .{})).inode), .homeurl = url },
+    };
+    var direct = try io.concurrent(serve, .{ &origin, &[_]Page{.{ "updates2.dau", "wrong route" }} });
+    defer _ = direct.cancel(io) catch {};
+    const pages = [_]Page{
+        .{ try a.print("{s}/updates.txt", .{url}), "charset,UTF-8\r\nfile,read%20me.txt" ++ new },
+        .{ try a.print("{s}/read%20me.txt", .{url}), "new" },
+    };
+    var proxy = try io.concurrent(serve, .{ &gateway, &pages });
+    defer _ = proxy.cancel(io) catch {};
+    const base = try f.tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("YASSP_HTTP_PROXY", try a.print("http://127.0.0.1:{d}", .{gateway.socket.address.getPort()}));
+    const job = try jobs.Job.prepare(io, testing.allocator, base, "", null, "", .ghost, &.{&row});
+    defer job.destroy();
+    job.action = .update;
+    job.proxy = @import("../http.zig").Proxy.fromEnvironment(&env);
+    try job.start();
+    job.thread.join();
+    if (job.failure) |err| return err;
+    try f.expect("read me.txt", "new");
+}
+
 test "manual update checks without payload downloads or writes; fallback and encoded paths round trip" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -574,9 +611,9 @@ test "manual update rejects stale or wrong kind targets, traversal, aliases, pri
     const root = try f.tmp.dir.realPathFileAlloc(io, location, a);
     const inode = (try f.tmp.dir.statFile(io, location, .{})).inode;
     var progress: Progress = .{ .kind = .ghost };
-    try testing.expectError(error.InstallConflict, run(io, a, base, root, inode ^ 1, "http://127.0.0.1/", &progress));
+    try testing.expectError(error.InstallConflict, run(io, a, base, root, inode ^ 1, "http://127.0.0.1/", &progress, null));
     progress.kind = .balloon;
-    try testing.expectError(error.UnsafePath, run(io, a, base, root, inode, "http://127.0.0.1/", &progress));
+    try testing.expectError(error.UnsafePath, run(io, a, base, root, inode, "http://127.0.0.1/", &progress, null));
     for ([_]Bytes{ "../escape", "ghost/master/PrOfIlE/save", "ghost/master/yaya_variable.cfg", "shell/.git/config", "AUX.txt", "Read%20Me.txt", "a" ++ old ++ "A/b", "dup" ++ old ++ "dup" }) |path| {
         const manifest = try std.mem.concat(a, u8, &.{ path, new });
         try testing.expectError(error.UnsafePath, f.update(false, &.{.{ "updates2.dau", manifest }}));

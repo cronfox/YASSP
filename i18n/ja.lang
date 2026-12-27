@@ -44,6 +44,7 @@ menu_raise_talk=喋る時は常時(&W)
 menu_raise_except_updates=更新時以外(&E)
 menu_raise_never=常に出て来ない(&N)
 menu_lower_after_talk=喋り終わると裏へ沈む(&B)
+menu_manager_proxy=エクスプローラのダウンロードでプロキシを使用(&X)
 menu_reset=位置を戻す(&R)
 menu_functions=機能(&F)
 menu_explorer=エクスプローラ(&E)…

@@ -117,7 +117,7 @@ test "script headline pins the installed RSS feed across consent and refuses den
     try testing.expectEqualStrings("OnRSSBegin", begin[0].id);
     try testing.expectEqualStrings("OnHeadlinesenseBegin", begin[1].id);
     try tmp.dir.writeFile(io, .{ .sub_path = desc, .data = text ++ "-changed" });
-    try testing.expectError(error.StaleSensor, headline.readSensor(io, a, "", sensor));
+    try testing.expectError(error.StaleSensor, headline.readSensor(io, a, "", sensor, null));
     const failure = try headline.failure(a, sensor.rss, error.StaleSensor);
     try testing.expectEqualStrings("OnRSSFailure", failure[0].id);
     try testing.expectEqualStrings("OnHeadlinesenseFailure", failure[1].id);
