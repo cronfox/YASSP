@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const screen = @import("screen.zig");
+const ghost_peers = @import("ghost_peers.zig");
 const library = @import("library.zig");
 const Guard = @import("instance.zig").Guard;
 const ghost = @import("ghost.zig");
@@ -67,6 +68,155 @@ test "unattended transport limits are explicit and ghost lists stop at flags" {
     const shortcut = try Options.parse(a, &.{ "--profile", profile, "--ghost", "a", "b" });
     try std.testing.expectEqualStrings(profile, shortcut.profile.?);
     try std.testing.expectEqualStrings("b", shortcut.roots[1]);
+}
+
+test "Ghost lifecycle supervisor resolves aliases against installed and available Ghosts, not launch history" {
+    const packs = [_]t.Pack{
+        .{ .name = "One", .path = "/one" },
+        .{ .name = "Two", .path = "/two" },
+        .{ .name = "Three", .path = "/three" },
+    };
+    var app: App = undefined;
+    app.io = std.testing.io;
+    app.inventory.ghosts = &packs;
+    app.manager.job = null;
+    app.manager.view = null;
+    app.manager.store.data = .{};
+    app.last_installed_ghost = "";
+    var source: Instance = undefined;
+    source.g.root = "/two";
+    var other: Instance = undefined;
+    other.g.root = "/three";
+    app.instances[0] = &source;
+    app.instances[1] = &other;
+    app.count = 2;
+    const change = relay.Notice{ .kind = .switch_ghost, .target = "sequential", .trigger = .script };
+    try std.testing.expectEqualStrings("/one", app.destination(&source, change).?.path);
+    const random = relay.Notice{ .kind = .call_ghost, .target = "random", .trigger = .script };
+    try std.testing.expectEqualStrings("/one", app.destination(&source, random).?.path);
+    const last = relay.Notice{ .kind = .call_ghost, .target = "lastinstalled", .trigger = .script };
+    try std.testing.expect(app.destination(&source, last) == null);
+    app.last_installed_ghost = "/one";
+    try std.testing.expectEqualStrings("/one", app.destination(&source, last).?.path);
+    app.inventory.ghosts = packs[1..];
+    try std.testing.expect(app.destination(&source, last) == null);
+    try std.testing.expect(app.destination(&source, random) == null);
+    try std.testing.expect(app.destination(&source, .{ .kind = .switch_ghost, .target = "/not-installed" }) == null);
+}
+
+test "Ghost lifecycle sequential change follows stable Explorer display order and update rank" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    inline for (.{ "a", "b", "c", "d" }, .{ "Alpha", "Charlie", "Bravo", "bravo" }) |folder, name| {
+        const root = "ghost/" ++ folder ++ "/ghost/master";
+        try tmp.dir.createDirPath(io, root);
+        try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/descript.txt", .data = "name," ++ name ++ "\n" });
+    }
+    var app: App = undefined;
+    app.io = io;
+    app.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    app.inventory.ghosts = try library.list(io, a, app.base, .ghost);
+    app.manager.view = null;
+    app.manager.store.data = .{};
+    var source: Instance = undefined;
+    const change = relay.Notice{ .kind = .switch_ghost, .trigger = .script, .target = "sequential" };
+    const ordered = [_]Bytes{ "a", "c", "d", "b" };
+    const ranked = [_]Bytes{ "b", "d", "a", "c" };
+    for ([_][]const Bytes{ &ordered, &ranked }, 0..) |folders, pass| {
+        if (pass == 1) app.manager.store.data.results = &.{
+            .{ .path = app.inventory.ghosts[1].path, .status = .checked, .count = 1 },
+            .{ .path = app.inventory.ghosts[3].path, .status = .failed },
+        };
+        const context = model.Context{ .io = io, .base = app.base, .preferences = app.manager.store.data, .owner = null, .active = &.{} };
+        const rows = try context.list(a, .ghost);
+        for (folders, rows, 0..) |folder, row, index| {
+            try std.testing.expectEqualStrings(folder, row.entry.pack.folder);
+            source.g.root = row.entry.pack.path;
+            try std.testing.expectEqualStrings(folders[(index + 1) % folders.len], app.destination(&source, change).?.folder);
+        }
+    }
+}
+
+test "Ghost lifecycle sequential switches follow persisted Explorer sort column, direction and favorites" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    inline for (.{ "a", "b", "c" }, .{ "Alpha", "Charlie", "Bravo" }, .{ "Wayne", "Yuki", "Zoe" }) |folder, name, author| {
+        const root = "ghost/" ++ folder ++ "/ghost/master";
+        try tmp.dir.createDirPath(io, root);
+        try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/descript.txt", .data = "name," ++ name ++ "\ncraftman," ++ author ++ "\n" });
+    }
+    var app: App = undefined;
+    app.io = io;
+    app.gpa = std.testing.allocator;
+    app.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    app.inventory.ghosts = try library.list(io, a, app.base, .ghost);
+    app.count = 0;
+    app.manager.view = null;
+    const Store = @import("explorer/profile.zig").Store;
+    const columns = comptime blk: {
+        var widths: Bytes = "";
+        for (0..9) |_| widths = widths ++ " 0 85 185 130 145 265 120 115 115 172 172 170";
+        break :blk widths;
+    };
+    const head = "1 60 15 1024 768 ";
+    const change = relay.Notice{ .kind = .switch_ghost, .trigger = .script, .target = "sequential" };
+    var source: Instance = undefined;
+    for ([_]struct { layout: Bytes, start: usize, next: Bytes }{
+        .{ .layout = head ++ "1 1 0 1" ++ columns, .start = 2, .next = "Alpha" },
+        .{ .layout = head ++ "1 1 0 1" ++ columns, .start = 0, .next = "Charlie" },
+        .{ .layout = head ++ "3 0 0 1" ++ columns, .start = 0, .next = "Charlie" },
+        .{ .layout = head ++ "4 1 0 1" ++ columns, .start = 2, .next = "Charlie" },
+        .{ .layout = head ++ "1 0 1 1" ++ columns, .start = 0, .next = "Charlie" },
+        .{ .layout = head ++ "1 1 0 1", .start = 2, .next = "Charlie" },
+    }) |case| {
+        var settings = try Store.init(io, app.gpa, app.base);
+        defer settings.deinit();
+        try settings.save(.{ .layout = case.layout, .favorites = &.{ app.inventory.ghosts[0].path, app.inventory.ghosts[1].path } });
+        app.manager.store = try Store.init(io, app.gpa, app.base);
+        defer app.manager.store.deinit();
+        source.g.root = app.inventory.ghosts[case.start].path;
+        try std.testing.expectEqualStrings(case.next, app.destination(&source, change).?.name);
+    }
+}
+
+test "Ghost lifecycle lastinstalled survives a real catalog refresh but not removal" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/new/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/new/ghost/master/descript.txt", .data = "name,Newest\nsakura.name,B\n" });
+    var controller: App = undefined;
+    controller.io = io;
+    controller.gpa = std.testing.allocator;
+    controller.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    controller.manager = try .init(io, controller.gpa, controller.base, "");
+    defer controller.manager.deinit();
+    controller.catalog = .init(controller.gpa);
+    defer controller.catalog.deinit();
+    controller.count = 0;
+    controller.last_installed = .{};
+    controller.last_installed_ghost = "";
+    const installed = try tmp.dir.realPathFileAlloc(io, "ghost/new", a);
+    try controller.refresh(a, .{ .items = &.{.{ .kind = .ghost, .name = "Newest", .path = installed, .replaced = false }} });
+    try controller.refresh(a, .{ .items = &.{} });
+    var source: Instance = undefined;
+    source.g.root = "/other";
+    const change = relay.Notice{ .kind = .switch_ghost, .trigger = .script, .target = "lastinstalled" };
+    try std.testing.expectEqualStrings("B", controller.destination(&source, change).?.sakura);
+    try tmp.dir.deleteFile(io, "ghost/new/ghost/master/descript.txt");
+    try controller.refresh(a, .{ .items = &.{} });
+    try std.testing.expect(controller.destination(&source, change) == null);
 }
 
 const Options = struct {
@@ -222,6 +372,7 @@ const Instance = struct {
     username: ?Bytes = null,
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
+    caller: ?model.Id = null,
     playback: media.History,
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
@@ -233,7 +384,13 @@ const Instance = struct {
     closing: bool = false,
     disconnected: bool = false,
 
+    fn clearReplacement(self: *Instance, gpa: Allocator) void {
+        if (self.replacement) |pack| gpa.free(pack.path);
+        self.replacement = null;
+    }
+
     fn destroy(self: *Instance, gpa: Allocator) void {
+        self.clearReplacement(gpa);
         self.client.close(self.io);
         if (self.dialog_dir) |path| gpa.free(path);
         self.arena.deinit();
@@ -251,7 +408,7 @@ const Instance = struct {
         return frame.payload;
     }
 
-    fn send(self: *Instance, a: Allocator, msg: relay.Notice) !void {
+    pub fn send(self: *Instance, a: Allocator, msg: relay.Notice) !void {
         _ = try self.call(a, .signal, try relay.encode(a, msg));
     }
 
@@ -302,6 +459,7 @@ const App = struct {
     catalog: Arena,
     last_installed: @import("appearance.zig").Installed = .{},
     inventory: t.Inventory,
+    last_installed_ghost: Bytes = "",
     selected: ?t.Pack,
     env: *const std.process.Environ.Map,
     ghost_window: ?GhostOptions = null,
@@ -342,11 +500,71 @@ const App = struct {
         return profiles;
     }
 
-    fn open(self: *App, pack: t.Pack, caller: ?Bytes, previous: ?Bytes, reload: bool) !void {
+    fn residentAt(self: *const App, path: Bytes) ?*Instance {
+        for (self.instances[0..self.count]) |inst| if (library.samePath(inst.g.root, path)) return inst;
+        return null;
+    }
+
+    fn sequential(self: *const App, current: Bytes) ?t.Pack {
+        const manager = &self.manager;
+        const prefs = manager.store.data;
+        const layout = if (manager.view) |view| view.layoutState() orelse prefs.layout else prefs.layout;
+        const order = model.GhostOrder.fromLayout(layout);
+        if (!order.needsRows()) return order.next(self.inventory.ghosts, current, prefs);
+
+        // Additional columns such as author and install date live only in
+        // Explorer's descriptor inventory. Reuse an open page when current.
+        var pool = Arena.init(self.gpa);
+        defer pool.deinit();
+        const rows = if (manager.view != null and manager.kind == .ghost and !manager.dirty)
+            manager.rows
+        else blk: {
+            var active: [max_ghosts]model.Active = undefined;
+            for (self.instances[0..self.count], 0..) |inst, i| active[i] = .{
+                .id = inst.id,
+                .name = inst.g.name,
+                .root = inst.g.root,
+                .state = .{ .shell = "", .balloon = "" },
+                .replacement = if (inst.replacement) |pack| pack.path else "",
+            };
+            const context = model.Context{ .io = self.io, .base = self.base, .preferences = prefs, .active = active[0..self.count], .owner = null, .last = current };
+            break :blk context.list(pool.allocator(), .ghost) catch |err| {
+                std.log.warn("sequential Ghost order: {t}", .{err});
+                return null;
+            };
+        };
+        const target = order.next(rows, current, prefs) orelse return null;
+        return remembered(self.inventory.ghosts, target.path);
+    }
+
+    fn destination(self: *const App, source: *const Instance, msg: relay.Notice) ?t.Pack {
+        if (msg.kind == .reload) return .{ .path = source.g.root, .name = source.g.name };
+        if (msg.trigger == .manual) return remembered(self.inventory.ghosts, msg.target);
+        if (is(msg.target, "lastinstalled")) return remembered(self.inventory.ghosts, self.last_installed_ghost);
+        if (is(msg.target, "sequential") and msg.kind == .switch_ghost) return self.sequential(source.g.root);
+        if (is(msg.target, "random")) {
+            // Reservoir sampling without copying the catalog or selecting a
+            // resident which cannot be called a second time.
+            var seed: u64 = undefined;
+            self.io.random(std.mem.asBytes(&seed));
+            var prng = std.Random.DefaultPrng.init(seed);
+            var chosen: ?t.Pack = null;
+            var count: usize = 0;
+            for (self.inventory.ghosts) |pack| {
+                if (self.residentAt(pack.path) != null or self.manager.reserved(pack.path)) continue;
+                count += 1;
+                if (prng.random().uintLessThan(usize, count) == 0) chosen = pack;
+            }
+            return chosen;
+        }
+        return library.match(self.inventory.ghosts, msg.target);
+    }
+
+    fn open(self: *App, pack: t.Pack, caller: ?model.Id, origin: ?t.GhostOrigin, reload: bool) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
-        for (self.instances[0..self.count]) |live| if (is(live.g.root, pack.path)) return live.send(a, .{ .kind = .activate });
+        if (self.residentAt(pack.path)) |live| return live.send(a, .{ .kind = .activate });
         if (self.manager.reserved(pack.path)) return error.PackageBusy;
         if (self.count == max_ghosts) return error.TooManyGhosts;
         const inst = try self.gpa.create(Instance);
@@ -364,6 +582,7 @@ const App = struct {
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
         inst.replacement = null;
+        inst.caller = caller;
         inst.closing = false;
         inst.disconnected = false;
         const shells = try library.list(self.io, a, g.root, .shell);
@@ -375,6 +594,10 @@ const App = struct {
         // must not select a different item by name or open an external path.
         const shell = remembered(shells, choices.shell) orelse remembered(shells, g.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
         const first = try library.first(self.io, a, self.base, g.root);
+        const halted = library.lastHalt(self.io, a, self.base) catch |err| blk: {
+            std.log.warn("Ghost halt history: {t}", .{err});
+            break :blk null;
+        };
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
         const balloons = self.inventory.balloons;
         const preferred = if (declared) |name| library.match(balloons, name) else null;
@@ -416,8 +639,8 @@ const App = struct {
             .active = try self.activeGhosts(a, null),
             .updates = self.manager.store.data.results,
             .metadata = inst.metadata,
-            .previous = previous,
-            .caller = caller,
+            .origin = origin,
+            .halted = halted,
             .reload = reload,
         } };
         self.inventory.apply(&config.identity);
@@ -429,6 +652,7 @@ const App = struct {
         self.count += 1;
         self.geometry_dirty = true;
         self.manager.dirty = true;
+        if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
     }
 
@@ -519,15 +743,16 @@ const App = struct {
         }
     }
 
-    fn finishAll(self: *App, a: Allocator, scope: u32) void {
+    fn finishAll(self: *App, a: Allocator, scope: u32, menu_scope: ?u32) void {
         // A picker can be servicing this request inside its modal loop.
         // The outer loop owns the parent and destroys it after the picker returns.
         self.quitting = true;
         for (self.instances[0..self.count]) |peer| {
-            peer.replacement = null;
-            if (peer.closing or peer.disconnected) continue;
+            const switching = peer.replacement != null;
+            peer.clearReplacement(self.gpa);
+            if ((peer.closing and !switching) or peer.disconnected) continue;
             peer.closing = true;
-            peer.send(a, .{ .kind = .quit, .scope = scope }) catch {};
+            peer.send(a, .{ .kind = .quit, .scope = scope, .menu_scope = menu_scope }) catch {};
         }
     }
 
@@ -554,6 +779,13 @@ const App = struct {
         const inventory = try library.inventory(self.io, fresh.allocator(), self.base);
         const frame = if (self.count == 0) "" else try relay.encode(a, relay.Notice{ .kind = .refresh, .result = result, .inventory = &inventory, .updates = self.manager.store.data.results });
         self.last_installed = try self.last_installed.updated(fresh.allocator(), result);
+        var last = self.last_installed_ghost;
+        for (result.items) |item| {
+            if (item.kind == .ghost) last = item.path;
+        }
+        // Borrow the new catalog, never the install transaction or a path
+        // from a previous session. A removed package invalidates the alias.
+        self.last_installed_ghost = if (remembered(inventory.ghosts, last)) |pack| pack.path else "";
         self.catalog.deinit();
         self.catalog = fresh;
         self.inventory = inventory;
@@ -633,15 +865,15 @@ const App = struct {
         // Publication has succeeded. A broken notification recipient cannot
         // turn it into a failed transaction or cause a second installation.
         self.refresh(a, result) catch |err| std.log.warn("installed; refresh: {t}", .{err});
-        var destination = receiver;
+        var recipient = receiver;
         if (feedback.recipient) |name| {
             receiver.send(a, .{ .kind = .install_reroute, .item = feedback.item }) catch {};
             for (self.instances[0..self.count]) |inst| if (is(name, inst.g.root)) {
-                destination = inst;
+                recipient = inst;
                 break;
             };
         }
-        destination.send(a, .{ .kind = .install_success, .result = result }) catch |err| std.log.warn("OnInstallComplete: {t}", .{err});
+        recipient.send(a, .{ .kind = .install_success, .result = result }) catch |err| std.log.warn("OnInstallComplete: {t}", .{err});
         return result;
     }
 
@@ -1004,22 +1236,51 @@ const App = struct {
             },
             .close, .quit => {
                 if (msg.kind == .quit or self.count == 1) {
-                    self.finishAll(a, msg.scope);
+                    self.finishAll(a, msg.scope, msg.menu_scope);
                 } else if (!inst.closing) {
                     try inst.send(a, msg);
                     inst.closing = true;
                 }
             },
+            .peer_boot => {
+                if (self.quitting) return false;
+                const event = msg.event orelse return false;
+                if (!is(event.id, if (inst.caller != null) "OnOtherGhostBooted" else "OnOtherGhostChanged")) return false;
+                ghost_peers.announce(a, self.instances[0..self.count], inst.id, inst.caller, event) catch |err| std.log.warn("Ghost startup notification: {t}", .{err});
+                inst.caller = null;
+            },
+            .switch_cancelled => {
+                if (self.quitting or inst.replacement == null) return false;
+                inst.clearReplacement(self.gpa);
+                inst.closing = false;
+                self.manager.dirty = true;
+            },
             .reload, .switch_ghost, .call_ghost => {
                 if (inst.closing or self.quitting) return false;
-                const next = if (msg.kind == .reload)
-                    t.Pack{ .path = inst.g.root, .name = inst.g.name }
-                else
-                    library.match(self.inventory.ghosts, msg.target) orelse return false;
+                var pending = msg.waitsForPeer();
+                defer if (pending and !inst.closing)
+                    inst.send(a, .{ .kind = .peer_declined }) catch |err| std.log.warn("resume Ghost: {t}", .{err});
+                const next = self.destination(inst, msg) orelse return false;
                 if (self.manager.reserved(next.path)) return false;
+                if (self.residentAt(next.path)) |live| {
+                    if (live != inst or msg.kind == .call_ghost) {
+                        if (!live.closing and !live.disconnected) try live.send(a, .{ .kind = .activate });
+                        return false;
+                    }
+                }
+                var request = msg;
+                request.destination = next;
                 if (msg.kind == .call_ghost) {
+                    if (self.count == max_ghosts) return false;
+                    // The call event itself resumes playback. Never send a
+                    // second acknowledgement after the next request starts.
+                    pending = false;
+                    const script = if (msg.trigger == .script) msg.script else inst.call(a, .signal, try relay.encode(a, request)) catch |err| {
+                        std.log.warn("OnGhostCalling: {t}", .{err});
+                        return false;
+                    };
                     const before = self.count;
-                    self.open(next, inst.g.sakura, null, false) catch |err| {
+                    self.open(next, inst.id, .{ .kind = .call, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script }, false) catch |err| {
                         std.log.warn("cannot call {s}: {t}", .{ next.name, err });
                         return false;
                     };
@@ -1030,11 +1291,19 @@ const App = struct {
                     // The same batch may address the just-started Ghost.
                     return false;
                 }
-                try inst.send(a, .{ .kind = if (is(next.path, inst.g.root)) .reload else .switch_ghost, .target = next.sakura });
-                inst.replacement = .{ .name = "", .path = try inst.arena.allocator().dupe(u8, next.path) };
+                if (library.samePath(next.path, inst.g.root)) request.kind = .reload;
+                const path = try self.gpa.dupe(u8, next.path);
+                inst.send(a, request) catch |err| {
+                    self.gpa.free(path);
+                    std.log.warn("change Ghost: {t}", .{err});
+                    return false;
+                };
+                inst.replacement = .{ .name = "", .path = path };
                 inst.closing = true;
             },
             .stopped, .failed => {
+                if (msg.kind == .failed and !self.quitting)
+                    library.recordHalt(self.io, self.base, inst.g.name) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
                 if (msg.kind == .failed and self.opts.limit != null and self.count > 1 and !self.quitting) {
                     // A bounded diagnostic exchange must still address the dead
                     // endpoint (503), not silently send the next packet to a peer.
@@ -1047,21 +1316,30 @@ const App = struct {
                 if (msg.kind == .failed and !self.quitting) self.failed = true;
                 if (!self.quitting) try self.publish(net, inst);
                 const next = inst.replacement;
-                var prev: ?Bytes = null;
+                var prev: ?t.GhostOrigin = null;
                 var reload = false;
                 var path: Bytes = "";
                 if (next) |replacement| {
-                    reload = is(replacement.path, inst.g.root);
-                    if (!reload) prev = try a.dupe(u8, inst.g.sakura);
+                    reload = library.samePath(replacement.path, inst.g.root);
+                    if (!reload) prev = .{
+                        .kind = .change,
+                        .sakura = try a.dupe(u8, inst.g.sakura),
+                        .name = try a.dupe(u8, inst.g.name),
+                        .path = try a.dupe(u8, inst.g.root),
+                        .script = msg.script,
+                        .shell = msg.shell,
+                    };
                     path = try a.dupe(u8, replacement.path);
+                } else if (!self.quitting and self.count > 1) {
+                    const event = try ghost_peers.closed(a, inst.g.sakura, inst.g.name, msg);
+                    ghost_peers.announce(a, self.instances[0..self.count], inst.id, null, event) catch |err| std.log.warn("Ghost close notification: {t}", .{err});
                 }
-                const old_path = if (next != null and !reload) try a.dupe(u8, inst.g.root) else null;
                 const attached = self.manager.owner != null and is(&self.manager.owner.?, &inst.id);
                 self.remove(i);
                 if (next != null) {
                     self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
                         std.log.err("change Ghost: {t}", .{err});
-                        if (old_path) |old| self.open(.{ .name = "", .path = old }, null, null, true) catch {
+                        if (prev) |old| self.open(.{ .name = "", .path = old.path }, null, null, true) catch {
                             self.failed = true;
                         } else self.failed = true;
                     };
@@ -1085,7 +1363,7 @@ const App = struct {
         if (net.done.isSet() and !self.quitting) {
             net.shutdown();
             if (net.failure()) |err| return err;
-            self.finishAll(a, 0);
+            self.finishAll(a, 0, null);
         }
         if (try self.guard.activated(self.io)) self.activated(a) catch |err| std.log.warn("activation: {t}", .{err});
         var active = false;
@@ -1298,20 +1576,16 @@ const App = struct {
                 _ = try inst.manage(a, command);
                 self.manager.dirty = true;
             },
-            .start, .call => |paths| {
-                const caller = if (effect == .call) self.instances[index orelse return error.GhostStopped].g.sakura else null;
-                const before = self.count;
+            .start => |paths| {
                 for (paths) |path| {
                     const pack = remembered(self.inventory.ghosts, path) orelse return error.StaleSelection;
-                    self.open(pack, caller, null, false) catch |err| {
-                        self.explorerError(a, err);
-                        continue;
-                    };
+                    self.open(pack, null, null, false) catch |err| self.explorerError(a, err);
                 }
                 if (self.count == 0) return error.NoGhostStarted;
-                if (effect == .call and before != self.count) {
-                    try self.publish(net, null);
-                    try self.sendPeers(a);
+            },
+            .call => |paths| {
+                for (paths) |path| {
+                    _ = try self.message(net, a, index orelse return error.GhostStopped, .{ .kind = .call_ghost, .target = path });
                 }
             },
             .switch_ghost => |path| {

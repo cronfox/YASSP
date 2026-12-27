@@ -32,7 +32,7 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot },
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -41,6 +41,11 @@ pub const Notice = struct {
     windows: ?[]const screen.Window = null,
     window_groups: []const screen.Group = &.{},
     relations: ?screen.Relations = null,
+    trigger: enum { manual, automatic, script } = .manual,
+    destination: ?t.Pack = null,
+    menu_scope: ?u32 = null,
+    script: Bytes = "",
+    shell: Bytes = "",
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -60,6 +65,11 @@ pub const Notice = struct {
     ids: [2]i32 = .{ -1, -1 },
     scope: u32 = 0,
     depth: u8 = 0,
+
+    pub fn waitsForPeer(self: *const Notice) bool {
+        return (self.kind == .switch_ghost and self.trigger != .manual) or
+            (self.kind == .call_ghost and self.trigger == .automatic);
+    }
 };
 
 /// Validate the final path (including a save extension) before delivery, not
@@ -195,10 +205,11 @@ pub const SettingsUpdate = struct {
 const Exit = struct {
     kind: @FieldType(t.Control, "kind"),
     scope: u32,
+    menu_scope: ?u32 = null,
 
     fn fromGesture(g: *const Gesture) ?Exit {
         if (g.control) |cmd| return switch (cmd.kind) {
-            .close, .quit => .{ .kind = cmd.kind, .scope = cmd.scope },
+            .close, .quit => .{ .kind = cmd.kind, .scope = cmd.scope, .menu_scope = cmd.menu_scope },
             else => null,
         };
         const scope = g.input.window.scope;
@@ -212,7 +223,7 @@ const Exit = struct {
     }
 
     pub fn control(self: Exit) t.Control {
-        return .{ .kind = self.kind, .scope = self.scope };
+        return .{ .kind = self.kind, .scope = self.scope, .menu_scope = self.menu_scope };
     }
 };
 
@@ -312,8 +323,32 @@ test "a frozen picture outlives the script that supplied its filename and scalin
 const stopped_notice = "{\"kind\":\"stopped\"}\n";
 const failed_notice = "{\"kind\":\"failed\"}\n";
 
+const draining_notice = "{\"kind\":\"draining\"}\n";
+
 pub fn endedReport(report: Bytes) bool {
-    return std.mem.endsWith(u8, report, stopped_notice) or std.mem.endsWith(u8, report, failed_notice);
+    if (std.mem.endsWith(u8, report, stopped_notice) or std.mem.endsWith(u8, report, failed_notice) or std.mem.endsWith(u8, report, draining_notice)) return true;
+    // A successful departure can include public script and Shell data.
+    // Only the last newline-delimited notice belongs to the terminal slot.
+    const trimmed = std.mem.trimEnd(u8, report, "\n");
+    const start = if (std.mem.findScalarLast(u8, trimmed, '\n')) |i| i + 1 else 0;
+    return std.mem.startsWith(u8, trimmed[start..], "{\"kind\":\"stopped\",");
+}
+
+test "web consent expires with a peer departure carrying script and Shell references" {
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .empty };
+    defer bridge.deinit();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try bridge.signal(a, .{ .kind = .web_permission, .scope = 7 });
+    try std.testing.expect(!endedReport(bridge.outbox.items));
+    bridge.final_report = try encode(bridge.gpa, Notice{ .kind = .stopped, .script = "Bye\\e", .shell = "Light" });
+    bridge.finish();
+    const report = try bridge.poll(a);
+    try std.testing.expect(endedReport(report));
+    var frames = std.mem.tokenizeScalar(u8, report, '\n');
+    try std.testing.expectEqual(.web_permission, (try decode(Notice, a, frames.next().?)).kind);
+    try std.testing.expectEqualStrings("Bye\\e", (try decode(Notice, a, frames.next().?)).script);
 }
 
 pub const Bridge = struct {
@@ -357,6 +392,9 @@ pub const Bridge = struct {
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,
     outbox: std.ArrayList(u8) = .empty,
+    // Written once before ended is set. The supervisor must not see a
+    // stopped report while OnDestroy or backend shutdown is still pending.
+    final_report: Bytes = "",
     open_settings: std.atomic.Value(bool) = .init(false),
     explorer_changed: std.atomic.Value(bool) = .init(false),
     sound: @import("sound/engine.zig").Engine = .{},
@@ -375,6 +413,7 @@ pub const Bridge = struct {
         if (self.pending_relations) |*entry| entry.memory.deinit();
         self.os_events.deinit();
         self.outbox.deinit(self.gpa);
+        self.gpa.free(self.final_report);
     }
 
     pub fn signal(self: *Bridge, a: Allocator, message: Notice) !void {
@@ -431,7 +470,6 @@ pub const Bridge = struct {
     pub fn poll(self: *Bridge, a: Allocator) !Bytes {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const suffix: Bytes = if (!self.ended.isSet()) "" else if (self.failure != null) failed_notice else stopped_notice;
         const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
         const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
         const consumed: Bytes = switch (self.calendar.consumed.swap(.none, .acq_rel)) {
@@ -439,6 +477,18 @@ pub const Bridge = struct {
             .taken => "{\"kind\":\"calendar\"}\n",
             .cancelled => "{\"kind\":\"calendar\",\"calendar_cancelled\":true}\n",
         };
+        // A full batch can leave no room for a farewell. Mark it as
+        // draining so the supervisor does not open stale consent dialogs.
+        const suffix: Bytes = if (!self.ended.isSet())
+            ""
+        else if (self.failure != null)
+            failed_notice
+        else if (self.final_report.len == 0)
+            stopped_notice
+        else if (self.final_report.len + self.outbox.items.len + prefix.len + changed.len + consumed.len > ipc.max_payload)
+            draining_notice
+        else
+            self.final_report;
         if (self.report_count) |count| {
             const report = try encode(a, Notice{ .kind = .geometry, .windows = self.window_report[0..count] });
             if (report.len + self.outbox.items.len + 1 + prefix.len + changed.len + consumed.len + suffix.len <= ipc.max_payload) {

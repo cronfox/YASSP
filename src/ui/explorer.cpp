@@ -851,15 +851,18 @@ struct YasspExplorer {
             if (rows[i].matches(words)) order.push_back(i);
         }
         const unsigned col = layout.sort;
-        std::sort(order.begin(), order.end(), [this, col](size_t i, size_t j) {
-            const auto& a = rows[i];
-            const auto& b = rows[j];
-            if (col == Name && kind == Ghost && a.rank != b.rank) return a.rank > b.rank;
-            const int compare = col == Favorite ? int(a.favorite) - int(b.favorite) :
-                                                 a.cells[col].CmpNoCase(b.cells[col]);
-            if (!compare) return i < j;
-            return layout.descending ? compare > 0 : compare < 0;
-        });
+        // The model supplies the default Ghost order used by sequential change.
+        if (kind != Ghost || col != Name || layout.descending) {
+            std::sort(order.begin(), order.end(), [this, col](size_t i, size_t j) {
+                const auto& a = rows[i];
+                const auto& b = rows[j];
+                if (col == Name && kind == Ghost && a.rank != b.rank) return a.rank > b.rank;
+                const int compare = col == Favorite ? int(a.favorite) - int(b.favorite) :
+                                                     a.cells[col].CmpNoCase(b.cells[col]);
+                if (!compare) return i < j;
+                return layout.descending ? compare > 0 : compare < 0;
+            });
+        }
         model->Reset(static_cast<unsigned>(order.size()));
         wxDataViewItemArray selected;
         for (unsigned pos = 0; pos < order.size(); ++pos) {

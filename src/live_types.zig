@@ -219,6 +219,7 @@ pub const Link = struct {
     legacy: bool = false,
     external: bool = false,
     biff: bool = false,
+    confidential: bool = false,
 };
 pub const max_scopes = 16;
 pub const BalloonPosition = struct {
@@ -435,12 +436,21 @@ pub const Driver = struct {
 pub const Control = struct {
     kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode },
     scope: u32 = 0,
+    menu_scope: ?u32 = null,
     number: u32 = 0,
     value: Bytes = "",
     args: []const Bytes = &.{},
 };
 pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };
+pub const GhostOrigin = struct {
+    kind: enum { call, change },
+    sakura: Bytes,
+    name: Bytes,
+    path: Bytes,
+    shell: Bytes = "",
+    script: Bytes = "",
+};
 pub const Identity = struct {
     charset: Bytes = "UTF-8",
     root: Bytes = "",
@@ -467,8 +477,8 @@ pub const Identity = struct {
     first: bool = false,
     legacy: bool = false,
     reload: bool = false,
-    previous: ?Bytes = null,
-    caller: ?Bytes = null,
+    origin: ?GhostOrigin = null,
+    halted: ?Bytes = null,
 };
 pub const Clock = struct {
     uptime_hours: u64 = 0,

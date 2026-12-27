@@ -177,6 +177,7 @@ pub const List = struct {
                     else => unreachable,
                 };
                 action.value = pack.path;
+                if (self.kind == .switch_ghost) action.menu_scope = menuScope(o);
                 const active = std.mem.eql(u8, pack.path, current.path);
                 return .{
                     .action = action,
@@ -196,6 +197,13 @@ pub const List = struct {
         return self.len != 0;
     }
 };
+
+fn menuScope(o: *const Options) ?u32 {
+    const mode = popup(o, o.scope, "type");
+    if (std.mem.eql(u8, mode, "0")) return 0;
+    if (std.mem.eql(u8, mode, "1")) return 1;
+    return null;
+}
 
 fn rootList(buffer: *Rows, o: *const Options) List {
     if (std.mem.eql(u8, popup(o, o.scope, "visible"), "0")) return .{ .o = o, .len = 0 };
@@ -223,7 +231,7 @@ fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: b
         const override = resource(o, item.id.caption);
         buffer[len] = .{
             .label = if (override.len != 0) override else lang.text(item.label),
-            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value },
+            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
             .enabled = if (submenu) |sub| sub.available() else true,
             .checked = item.kind == .topmost and o.topmost,
             .submenu = submenu,
@@ -313,6 +321,9 @@ test "partner menu keeps non-settings commands only when full and respects popup
     const partner = model.root(&rows);
     try std.testing.expect(find(partner, .settings) == null);
     try std.testing.expect(find(partner, .install) != null);
+    const exit = find(partner, .close).?.action;
+    try std.testing.expectEqual(0, exit.menu_scope.?);
+    try std.testing.expectEqual(1, exit.scope);
     const options = byLabel(partner, lang.text(.menu_settings)).?.submenu.?;
     try std.testing.expect(find(options, .settings) == null);
     try std.testing.expectEqual(1, find(options, .topmost).?.action.scope);

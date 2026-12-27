@@ -30,6 +30,7 @@ pub fn select(a: Allocator, link: t.Link) !Selection {
             .id = link.id,
             .refs = try linkRefs(a, link, true),
             .external = link.external,
+            .confidential = link.confidential,
         } };
     }
     const prefix = "script:";
@@ -45,11 +46,13 @@ pub fn select(a: Allocator, link: t.Link) !Selection {
             .id = if (link.anchor) "OnAnchorSelectEx" else "OnChoiceSelectEx",
             .refs = refs,
             .external = link.external,
+            .confidential = link.confidential,
         },
         .fallback = .{
             .id = if (link.anchor) "OnAnchorSelect" else "OnChoiceSelect",
             .refs = refs[1..2],
             .external = link.external,
+            .confidential = link.confidential,
         },
     };
 }
@@ -65,6 +68,7 @@ pub fn hover(a: Allocator, link: ?t.Link, anchor: bool, stationary: bool) !t.Eve
             (if (target.anchor) "OnAnchorEnter" else "OnChoiceEnter"),
         .refs = try linkRefs(a, target, false),
         .external = target.external,
+        .confidential = target.confidential,
     };
 }
 

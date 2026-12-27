@@ -16,6 +16,7 @@ const library = @import("library.zig");
 const surface = @import("surface.zig");
 const events = @import("events.zig");
 const lifecycle = @import("lifecycle.zig");
+const ghost_peers = @import("ghost_peers.zig");
 const directives = @import("directives.zig");
 const translate = @import("translate.zig");
 const sakura = @import("sakura.zig");
@@ -2268,7 +2269,7 @@ test "resident archive keeps restarted and reflected password scripts out of pee
     s.stage.info.others = &.{"Other"};
     try s.stage.start("\\![embedrestart,OnBackup]", false, 0);
     try s.advance(0);
-    try std.testing.expect(s.confidential_talk);
+    try std.testing.expect(s.stage.player.confidential);
     try s.expireBalloon(a);
     try std.testing.expect(capture.timeout_received);
     try std.testing.expectEqualStrings("timeout", s.stage.player.source);
@@ -3695,7 +3696,7 @@ test "resident web sync plays each progress reply before the next one and before
     try s.scheduled(a, now);
     try s.advance(now);
     try std.testing.expectEqualStrings(expected ++ "Fnext", (try s.stage.player.actors(a))[0].text);
-    try std.testing.expect(!s.stage.player.external and !s.confidential_talk and s.depth == 0);
+    try std.testing.expect(!s.stage.player.external and !s.stage.player.confidential and s.depth == 0);
 }
 
 test "dialogue dismissal preserves source progress and callback playback across SSTP and pages" {
@@ -5177,6 +5178,437 @@ test "selectmode keeps scope and program lifetime separate and rejects stale or 
     try std.testing.expectEqual(null, fresh.scene.actors[1].selection.?.rect);
 }
 
+test "Ghost lifecycle reports a called startup only after its final page and never after interruption" {
+    const Resident = struct {
+        id: [32]u8,
+        closing: bool = false,
+        disconnected: bool = false,
+        fixture: ExplorerTest = undefined,
+        completed: usize = 0,
+        booted: usize = 0,
+        called: usize = 0,
+        changed: usize = 0,
+        closed: usize = 0,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnGhostCalled") or is(id, "OnGhostChanged")) {
+                self.called += 1;
+                try std.testing.expectEqualStrings("Twin", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("bye", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("Caller", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("/caller", msg.get("Reference3").?);
+                try std.testing.expectEqualStrings("Day", msg.get("Reference7").?);
+            } else if (is(id, "OnBoot")) {
+                return "SHIORI/3.0 200 OK\r\nValue: Hi\\xthere\\e\r\n\r\n";
+            } else if (is(id, "OnGhostCallComplete") or is(id, "OnOtherGhostBooted") or is(id, "OnOtherGhostClosed")) {
+                if (is(id, "OnGhostCallComplete")) self.completed += 1 else if (is(id, "OnOtherGhostBooted")) self.booted += 1 else self.closed += 1;
+                try std.testing.expectEqualStrings("A", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("Hi\\xthere\\e", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("Test", msg.get("Reference2").?);
+                try std.testing.expect(msg.get("Reference3") == null);
+                try std.testing.expectEqualStrings("Day", msg.get("Reference7").?);
+            } else if (is(id, "OnOtherGhostChanged")) {
+                self.changed += 1;
+                try std.testing.expectEqualStrings("Twin", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("A", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("bye", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("Hi\\xthere\\e", msg.get("Reference3").?);
+                try std.testing.expectEqualStrings("Caller", msg.get("Reference4").?);
+                try std.testing.expectEqualStrings("Test", msg.get("Reference5").?);
+                try std.testing.expect(msg.get("Reference6") == null);
+                try std.testing.expectEqualStrings("Night", msg.get("Reference14").?);
+                try std.testing.expectEqualStrings("Day", msg.get("Reference15").?);
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+
+        pub fn send(self: *@This(), a: Allocator, msg: relay.Notice) !void {
+            const wire = try relay.encode(a, msg);
+            const notice = try relay.decode(relay.Notice, a, wire);
+            _ = try self.fixture.session.handle(a, .{ .signal = &notice });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var caller = Resident{ .id = @splat('1') };
+    var subject = Resident{ .id = @splat('2') };
+    var witness = Resident{ .id = @splat('3') };
+    const residents = [_]*Resident{ &caller, &subject, &witness };
+    var initialized: usize = 0;
+    defer for (residents[0..initialized]) |r| r.fixture.deinit();
+    for (residents) |r| {
+        try r.fixture.init(a, tmp.dir);
+        initialized += 1;
+        r.fixture.session.client.context = r;
+        r.fixture.session.client.call = Resident.exchange;
+    }
+    const peers = @import("ghost_peers.zig");
+    const s = &subject.fixture.session;
+    s.stage.info.origin = .{ .kind = .call, .sakura = "Twin", .name = "Caller", .path = "/caller", .shell = "Night", .script = "bye" };
+    try s.startup();
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.player.waiting);
+    try std.testing.expectEqualStrings("", try s.bridge.poll(a));
+    s.turnPage(900);
+    try s.advance(900);
+    const report = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqual(.peer_boot, report.kind);
+    try peers.announce(a, &residents, subject.id, caller.id, report.event.?);
+    try std.testing.expectEqual(1, subject.called);
+    try std.testing.expectEqual(1, caller.completed);
+    try std.testing.expectEqual(1, witness.booted);
+    try std.testing.expectEqual(0, caller.booted + witness.completed + subject.completed + subject.booted);
+    try s.advance(1000);
+    try std.testing.expectEqualStrings("", try s.bridge.poll(a));
+    try s.reportDeparture();
+    s.bridge.jobs = .empty;
+    s.bridge.finish();
+    const final = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqual(.stopped, final.kind);
+    try peers.announce(a, &residents, subject.id, null, try peers.closed(a, "A", "Test", final));
+    try std.testing.expectEqual(1, caller.closed);
+    try std.testing.expectEqual(1, witness.closed);
+    try std.testing.expectEqual(0, subject.closed);
+
+    const other = &witness.fixture.session;
+    other.stage.info.origin = s.stage.info.origin;
+    try other.startup();
+    try other.advance(other.stage.player.due);
+    try other.interrupt(a);
+    try other.stage.start("unrelated", false, 0);
+    try other.advance(100);
+    try std.testing.expectEqualStrings("", try other.bridge.poll(a));
+    const next = &caller.fixture.session;
+    next.stage.info.origin = s.stage.info.origin;
+    next.stage.info.origin.?.kind = .change;
+    try next.startup();
+    const changed = try relay.decode(relay.Notice, a, try next.bridge.poll(a));
+    try peers.announce(a, &[_]*Resident{ &caller, &witness }, caller.id, null, changed.event.?);
+    try std.testing.expectEqual(1, witness.changed);
+    try std.testing.expectEqual(0, caller.changed);
+}
+
+test "Ghost lifecycle aliases and options distinguish script, menu, cancellation and private replies" {
+    const Capture = struct {
+        manual: bool = false,
+        calls: usize = 0,
+        changes: usize = 0,
+        closes: usize = 0,
+        fallback: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnGhostCalling") or is(id, "OnGhostChanging")) {
+                try std.testing.expectEqualStrings("B", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings(if (self.manual) "manual" else "automatic", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("Second", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("/second", msg.get("Reference3").?);
+                if (is(id, "OnGhostCalling")) {
+                    self.calls += 1;
+                    return "SHIORI/3.0 200 OK\r\nValue: Come\\e\r\n\r\n";
+                }
+                self.changes += 1;
+                if (!self.fallback) return "SHIORI/3.0 200 OK\r\nValue: Bye\\_w[500]\\e\r\n\r\n";
+            } else if (is(id, "OnClose")) {
+                self.closes += 1;
+                try std.testing.expectEqualStrings("0", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("1", msg.get("Reference2").?);
+            } else if (is(id, "OnPrivate")) {
+                return "SHIORI/3.0 200 OK\r\nValue: secret\\![call,ghost,Second]\\![raiseother,Second,OnSecret,secret]\\e\r\nReference0: Second\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var capture = Capture{};
+    s.client.context = &capture;
+    s.client.call = Capture.exchange;
+    const second: t.Pack = .{ .sakura = "B", .name = "Second", .path = "/second" };
+    for ([_]Bytes{ "\\+", "\\_+", "\\![change,ghost,lastinstalled]", "\\![call,ghost,random]" }, [_]Bytes{ "random", "sequential", "lastinstalled", "random" }, 0..) |script, target, i| {
+        try s.stage.start(script, false, 0);
+        try s.advance(100);
+        const request = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+        try std.testing.expectEqual(if (i == 3) @as(@FieldType(relay.Notice, "kind"), .call_ghost) else .switch_ghost, request.kind);
+        try std.testing.expectEqualStrings(target, request.target);
+        try std.testing.expectEqual(.script, request.trigger);
+        try std.testing.expectEqualStrings(script, request.script);
+        if (request.kind == .switch_ghost) try s.notice(a, .{ .kind = .peer_declined });
+        try s.stage.start(script, true, 0);
+        try s.advance(100);
+        try std.testing.expectEqualStrings("", try s.bridge.poll(a));
+    }
+    try s.stage.start("\\![call,ghost,Second,--option=raise-event]", false, 0);
+    try s.advance(100);
+    var request = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqual(.automatic, request.trigger);
+    request.destination = second;
+    try std.testing.expectEqualStrings("Come\\e", try s.handle(a, .{ .signal = &request }));
+    try std.testing.expectEqual(1, capture.calls);
+    try s.userControl(a, .{ .kind = .switch_ghost, .scope = 1, .menu_scope = 0, .value = second.path });
+    var menu_request = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqual(.manual, menu_request.trigger);
+    menu_request.destination = second;
+    capture.manual = true;
+    _ = try s.handle(a, .{ .signal = &menu_request });
+    try s.advance(s.stage.player.due);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = s.stage.generation });
+    try std.testing.expect(!s.done and s.close_by == null);
+    try std.testing.expectEqual(.switch_cancelled, (try relay.decode(relay.Notice, a, try s.bridge.poll(a))).kind);
+    _ = try s.send(a, .{ .id = "OnPrivate", .confidential = true });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("", try s.bridge.poll(a));
+    try s.reportDeparture();
+    try std.testing.expect(std.mem.find(u8, s.bridge.final_report, "secret") == null);
+    capture.fallback = true;
+    _ = try s.handle(a, .{ .signal = &menu_request });
+    try std.testing.expect(s.done);
+    try std.testing.expectEqual(2, capture.changes);
+    try std.testing.expectEqual(1, capture.closes);
+}
+
+test "Ghost lifecycle silent switch snapshots the initiating script without running OnClose or trailing commands" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const script = "switch\\_+\\![call,ghost,Next]\\-";
+    try s.stage.start(script, false, 0);
+    try s.advance(0);
+    try std.testing.expect(!s.done);
+    const switch_request = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqual(.switch_ghost, switch_request.kind);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .peer_declined } });
+    try s.advance(0);
+    try std.testing.expect(s.done);
+    try std.testing.expectEqual(.call_ghost, (try relay.decode(relay.Notice, a, try s.bridge.poll(a))).kind);
+
+    var target: ExplorerTest = undefined;
+    try target.init(a, tmp.dir);
+    defer target.deinit();
+    target.session.client.call = struct {
+        fn reject(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            return error.UnexpectedEvent;
+        }
+    }.reject;
+    _ = try target.session.handle(a, .{ .signal = &switch_request });
+    try std.testing.expect(target.session.done);
+    try target.session.reportDeparture();
+    const final = try relay.decode(relay.Notice, a, target.bridge.final_report);
+    try std.testing.expectEqualStrings(script, final.script);
+}
+
+test "Ghost lifecycle private choices retain confidentiality after a public continuation and a hover" {
+    const Private = struct {
+        fn exchange(_: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnCode")) {
+                try std.testing.expect(is("secret", msg.get("Reference0").?));
+                return "SHIORI/3.0 200 OK\r\nValue: \\q[OK,\"script:secret\\![call,ghost,B]\"]\\q[More,private]\\e\r\n\r\n";
+            }
+            if (is(id, "OnChoiceEnter")) return "SHIORI/3.0 200 OK\r\nValue: \\Csecret\\e\r\n\r\n";
+            if (is(id, "OnChoiceSelect")) return "SHIORI/3.0 200 OK\r\nValue: secret\\![call,ghost,B]\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for (0..2) |index| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        s.client.call = Private.exchange;
+        try s.stage.start("\\![open,passwordinput,OnCode,-1]", false, 0);
+        try s.advance(0);
+        try s.gesture(a, .{ .editor_serial = s.stage.prompt.serial, .input = .{ .kind = .text, .text = "secret" } });
+        try s.gesture(a, .{ .editor_serial = s.stage.prompt.serial, .input = .{ .kind = .key, .vk = 13 } });
+        try s.advance(s.stage.player.due);
+        try s.play(a, .{ .id = "OnContinue" }, "\\Cpublic\\e", .replace, 0);
+        try s.advance(s.stage.player.due);
+        s.stage.info.others = &.{"B"};
+        const hit = t.Hit{ .part = .balloon, .label = @intCast(index), .link_revision = s.stage.player.linkRevision(0), .choice_revision = s.stage.player.link(0, @intCast(index)).?.revision };
+        try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = s.stage.generation });
+        try s.advance(s.stage.player.due);
+        try std.testing.expect((try s.bridge.poll(a)).len == 0);
+        try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = s.stage.generation });
+        try s.advance(s.stage.player.due);
+        try std.testing.expect(is("secret\\![call,ghost,B]", std.mem.trimEnd(u8, s.stage.player.source, "\\e")));
+        try std.testing.expect((try s.bridge.poll(a)).len == 0);
+        try s.reportDeparture();
+        try std.testing.expect(std.mem.find(u8, s.bridge.final_report, "secret") == null);
+    }
+}
+
+test "Ghost lifecycle unknown and valid raised calls serialize before the script closes" {
+    const Handler = struct {
+        calls: usize = 0,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            try std.testing.expectEqualStrings("OnGhostCalling", msg.get("ID").?);
+            try std.testing.expectEqualStrings("B", msg.get("Reference0").?);
+            try std.testing.expectEqualStrings("automatic", msg.get("Reference1").?);
+            self.calls += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var handler = Handler{};
+    s.client.context = &handler;
+    s.client.call = Handler.exchange;
+    try s.stage.start("\\![call,ghost,unknown,--option=raise-event]\\![call,ghost,Second,--option=raise-event]\\-", false, 0);
+    try s.advance(0);
+    try s.advance(100);
+    try std.testing.expect(!s.done);
+    const missing = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqualStrings("unknown", missing.target);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .peer_declined } });
+    try s.advance(100);
+    try std.testing.expect(!s.done);
+    var request = try relay.decode(relay.Notice, a, try s.bridge.poll(a));
+    try std.testing.expectEqualStrings("Second", request.target);
+    request.destination = .{ .name = "Second", .sakura = "B", .path = "/b" };
+    _ = try s.handle(a, .{ .signal = &request });
+    try std.testing.expectEqual(1, handler.calls);
+    try s.advance(200);
+    try std.testing.expect(s.done);
+}
+
+test "Ghost lifecycle unrepresentable scripts do not abort a Shift_JIS recipient or shift other references" {
+    const Capture = struct {
+        received: u32 = 0,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnGhostCalled") or is(id, "OnGhostChanged") or is(id, "OnOtherGhostClosed")) {
+                self.received += 1;
+                try std.testing.expectEqualStrings("Caller", msg.get("Reference0").?);
+                try std.testing.expect(msg.get("Reference1") == null);
+                try std.testing.expectEqualStrings("First", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("Day", msg.get("Reference7").?);
+            } else if (is(id, "OnOtherGhostChanged")) {
+                self.received += 1;
+                try std.testing.expect(msg.get("Reference2") == null);
+                try std.testing.expectEqualStrings("OK", msg.get("Reference3").?);
+                try std.testing.expectEqualStrings("Day", msg.get("Reference15").?);
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var capture = Capture{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "Shift_JIS", .context = &capture, .call = Capture.exchange };
+    const source = "hello\u{1f600}";
+    s.stage.info.origin = .{ .kind = .call, .sakura = "Caller", .name = "First", .path = "/first", .script = source };
+    try s.startup();
+    s.stage.info.origin.?.kind = .change;
+    try lifecycle.boot(a, s.dispatcher(), s.stage.info);
+    try s.notice(a, .{ .kind = .event, .event = try ghost_peers.booted(a, s.stage.info, "OK") });
+    try s.notice(a, .{ .kind = .event, .event = try ghost_peers.closed(a, "Caller", "First", .{ .kind = .stopped, .script = source, .shell = "Day" }) });
+    try std.testing.expectEqual(4, capture.received);
+}
+
+test "Ghost lifecycle installation interrupts boot and a later balloon timeout retains public closing text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(arena, raw);
+            if (is(msg.get("ID") orelse "", "OnGhostCalled")) return "SHIORI/3.0 200 OK\r\nValue: wait\\xboot\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    s.stage.info.origin = .{ .kind = .call, .sakura = "Caller", .name = "First", .path = "/first" };
+    try s.startup();
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.player.waiting);
+    try s.notice(a, .{ .kind = .install_error, .reason = "unsupported", .target = "InvalidPackage" });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectEqualStrings("", try s.bridge.poll(a));
+    try s.play(a, .{ .id = "OnTalk" }, "last public\\e", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try s.expireBalloon(a);
+    try std.testing.expectEqualStrings("", s.stage.player.source);
+    try s.close(a, .{ .kind = .close });
+    try s.reportDeparture();
+    const final = try relay.decode(relay.Notice, a, s.bridge.final_report);
+    try std.testing.expectEqualStrings("last public\\e", final.script);
+}
+
+test "Ghost lifecycle silent manual switch never exports speech from before the switch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]bool{ false, true }) |expired| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        try s.play(a, .{ .id = "OnTalk" }, "previous dialogue\\e", .replace, 0);
+        try s.advance(s.stage.player.due);
+        if (expired) try s.expireBalloon(a);
+        try s.notice(a, .{ .kind = .switch_ghost, .destination = .{ .path = "/next", .name = "Next", .sakura = "B" } });
+        try std.testing.expect(s.done);
+        try s.reportDeparture();
+        const final = try relay.decode(relay.Notice, a, s.bridge.final_report);
+        try std.testing.expectEqualStrings("", final.script);
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5614,7 +6046,7 @@ test "calendar sensor read reaches resident SHIORI as private external data, not
     const msg = try relay.decode(relay.Notice, a, try relay.encode(a, .{ .kind = .calendar, .event = event, .calendar_generation = 1 }));
     try fixture.bridge.queueCalendar(msg.event.?, msg.calendar_until, msg.calendar_generation.?);
     try fixture.session.scheduled(a, 0);
-    try std.testing.expect(fixture.session.stage.player.external and fixture.session.confidential_talk);
+    try std.testing.expect(fixture.session.stage.player.external and fixture.session.stage.player.confidential);
     try fixture.session.advance(fixture.session.stage.player.due);
     try std.testing.expectEqualStrings("read", (try fixture.session.stage.player.actors(a))[0].text);
     const ack = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
@@ -5683,7 +6115,7 @@ test "calendar sensor serializes concurrent appointment reads and reminders with
         try session.advance(player.due);
         try session.advance(player.due);
         try std.testing.expectEqualStrings("second", (try player.actors(a))[0].text);
-        try std.testing.expect(player.external and session.confidential_talk);
+        try std.testing.expect(player.external and player.confidential);
         try fixture.bridge.queueCalendar(try items[0].notification(a, .remind), 1, 1);
         try session.scheduled(a, start + 4000);
         try std.testing.expectEqual(2, fixture.appointments);
@@ -6081,10 +6513,11 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         std.log.err("{s} session: {t}", .{ g.name, err });
         bridge.signal(lifetime, .{ .kind = .failed }) catch {};
     };
+    self.reportDeparture() catch |err| std.log.warn("Ghost departure: {t}", .{err});
     if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -6139,8 +6572,6 @@ const Session = struct {
     connectivity: @import("platform/connectivity.zig").History = .{},
     timeout_at: ?u64 = null,
     sstp_talk: bool = false,
-    // Dismissal callbacks repeat the script, which may echo masked input.
-    confidential_talk: bool = false,
     pending_biff: ?struct {
         memory: Arena,
         checks: biff.Pending,
@@ -6150,6 +6581,11 @@ const Session = struct {
     // Stack-scoped, unlike the current page: a nested handler can replace
     // that page while its caller still has ValueNotify commands to process.
     confidential_context: bool = false,
+    saved_public: Bytes = "",
+    boot_pending: bool = false,
+    awaiting_peer: bool = false,
+    switching: bool = false,
+    switch_script: ?Bytes = null,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     done: bool = false,
@@ -6187,6 +6623,7 @@ const Session = struct {
         self.peers.deinit();
         self.observer.deinit();
         self.gpa.free(self.username);
+        self.gpa.free(self.saved_public);
         self.gpa.free(self.pointer.region.name);
         self.stroke.name.deinit(self.gpa);
     }
@@ -6197,7 +6634,8 @@ const Session = struct {
 
     fn dispatch(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
         const self: *Session = @ptrCast(@alignCast(ctx));
-        return self.fire(a, event, .replace, self.cause);
+        const input = if (event.base != null and is(event.base.?, "OnBoot")) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
+        return self.fire(a, input, .replace, self.cause);
     }
 
     fn mailProvider(self: *Session) biff.Provider {
@@ -6237,7 +6675,13 @@ const Session = struct {
                 self.bridge.public_username_json = try relay.encode(self.lifetime, value);
         }
         if (!self.bridge.config.headless) try self.connectivity.poll(self.io, a, self.dispatcher(), true);
+        const generation = self.stage.generation;
         try lifecycle.boot(a, self.dispatcher(), self.stage.info);
+        if (self.stage.info.origin) |origin| {
+            const speaking = self.stage.generation != generation and self.stage.player.busy;
+            self.boot_pending = origin.kind == .call and speaking;
+            if (!self.boot_pending) try self.reportBoot(a, if (speaking) self.publicScript() else "");
+        }
         // Layout consumes defaults once, at the first visible Shell. Run
         // the ordinary bounded playback pass before exposing that frame,
         // so leading OnBoot commands apply even on a fast display thread.
@@ -6258,6 +6702,36 @@ const Session = struct {
             };
         }
         try self.stage.publish(&self.properties, popup, scope, resources);
+    }
+
+    fn publicScript(self: *const Session) Bytes {
+        const player = &self.stage.player;
+        if (player.confidential or player.external or std.mem.findAny(u8, player.source, "\r\n\x00") != null) return "";
+        return player.source;
+    }
+
+    // Only keep a copy when clearing or replacing a public script with
+    // non-shareable material. Ordinary speech already owns its source.
+    fn savePublic(self: *Session) !void {
+        const script = self.publicScript();
+        if (script.len == 0) return;
+        const copy = try self.gpa.dupe(u8, script);
+        self.gpa.free(self.saved_public);
+        self.saved_public = copy;
+    }
+
+    fn reportBoot(self: *Session, a: Allocator, script: Bytes) !void {
+        try self.bridge.signal(a, .{ .kind = .peer_boot, .event = try ghost_peers.booted(a, self.stage.info, script) });
+    }
+
+    fn reportDeparture(self: *Session) !void {
+        if (self.reload) return;
+        const current = self.publicScript();
+        self.bridge.final_report = try relay.encode(self.gpa, relay.Notice{
+            .kind = .stopped,
+            .shell = self.stage.info.shell.name,
+            .script = if (self.switching) self.switch_script orelse current else if (current.len != 0) current else self.saved_public,
+        });
     }
 
     fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
@@ -6416,30 +6890,35 @@ const Session = struct {
                 null)
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
-        const now = relay.time(self.io);
         const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
-            try self.finishTalk(a, true);
-            try self.stage.start(script, state.external, now);
+            try self.replaceTalk(a, script, state.external, private);
             self.web_root = if (mode == .web_reply) self.stage.generation else null;
-            self.confidential_talk = private;
             self.stage.player.biff = biff.privateEvent(ev);
             self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
-            self.hover = null;
-            self.timeout_at = null;
-            // Only visible speech replaces the last restoration deadline.
-            // A timeout handler may play commands alone (even just \e).
-            if (!self.confidential_talk and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
+            if (!private and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
-            self.web_caller = .{ .depth = self.depth, .confidential = self.confidential_talk };
-            self.confidential_talk = true;
+            self.web_caller = .{ .depth = self.depth, .confidential = self.stage.player.confidential };
+            self.stage.player.confidential = true;
         } else {
             try self.stage.player.embed(script, state.external, mode == .restart);
-            self.confidential_talk = self.confidential_talk or private;
+            if (self.stage.player.busy and script.len != 0)
+                self.stage.player.confidential = self.stage.player.confidential or private;
         }
         self.depth = depth;
+    }
+
+    fn replaceTalk(self: *Session, a: Allocator, script: Bytes, external: bool, confidential: bool) !void {
+        try self.finishTalk(a, true);
+        if (external or confidential) try self.savePublic();
+        try self.stage.start(script, external, relay.time(self.io));
+        self.stage.player.confidential = confidential;
+        self.sstp_talk = false;
+        self.hover = null;
+        self.timeout_at = null;
+        // A silent timeout handler must not postpone surface restoration.
     }
 
     fn observe(self: *Session, a: Allocator, ev: t.Event, script: Bytes, external: bool, depth: u8) !void {
@@ -6464,6 +6943,10 @@ const Session = struct {
             self.calendar_speaking = false;
             self.calendar_resume = null;
             self.cancelBiff();
+        }
+        if (self.boot_pending) {
+            self.boot_pending = false;
+            if (!interrupted) try self.reportBoot(a, self.publicScript());
         }
         var event = self.talk orelse return;
         defer {
@@ -6497,6 +6980,9 @@ const Session = struct {
     }
 
     fn restricted(self: *Session, a: Allocator, script: Bytes, external: bool, depth: u8, confidential: bool) anyerror!void {
+        const prior_private = self.confidential_context;
+        self.confidential_context = prior_private or confidential;
+        defer self.confidential_context = prior_private;
         if (script.len > 256 * 1024) return error.ScriptLimit;
         for (try sakura.parse(a, script)) |token| {
             if (token.kind != .command or !is(token.name, "!") or !directives.allowedNotify(token.args)) continue;
@@ -6779,6 +7265,23 @@ const Session = struct {
         }
     }
 
+    fn requestGhost(self: *Session, a: Allocator, cmd: t.Control, manual: bool) !void {
+        if (self.close_by != null) return;
+        const raise = cmd.args.len > 3 and is(cmd.args[3], "--option=raise-event");
+        const request = relay.Notice{
+            .kind = if (cmd.kind == .switch_ghost) .switch_ghost else .call_ghost,
+            .target = cmd.value,
+            .scope = cmd.scope,
+            .menu_scope = cmd.menu_scope,
+            .trigger = if (manual) .manual else if (raise) .automatic else .script,
+            .script = if (!manual and !raise) self.publicScript() else "",
+        };
+        try self.bridge.signal(a, request);
+        // Keep the caller alive until the supervisor either requests its
+        // event or declines the target. A menu action cannot lift this wait.
+        if (request.waitsForPeer()) self.awaiting_peer = true;
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
@@ -6791,6 +7294,7 @@ const Session = struct {
             _ = try self.control(a, .{ .kind = .reset, .value = "shell" });
             return self.persist(a, .reset_shell_positions);
         }
+        if (cmd.kind == .switch_ghost or cmd.kind == .call_ghost) return self.requestGhost(a, cmd, true);
         if (!try self.control(a, cmd)) return;
         const stage = &self.stage;
         const change: Change = switch (cmd.kind) {
@@ -6879,16 +7383,18 @@ const Session = struct {
                 return true;
             },
             .close_input => stage.prompt.closeBox(self.gpa, c),
-            .close, .quit, .reload, .switch_ghost, .call_ghost => {
+            .switch_ghost, .call_ghost => {
+                if (stage.player.external or stage.player.confidential) return false;
+                try self.requestGhost(a, c, false);
+            },
+            .close, .quit, .reload => {
                 if (self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = switch (c.kind) {
                     .close => .close,
                     .quit => .quit,
                     .reload => .reload,
-                    .switch_ghost => .switch_ghost,
-                    .call_ghost => .call_ghost,
                     else => unreachable,
-                }, .target = c.value, .scope = c.scope });
+                }, .target = c.value, .scope = c.scope, .menu_scope = c.menu_scope });
             },
             .surface => {
                 if (c.value.len > 0) {
@@ -7003,12 +7509,18 @@ const Session = struct {
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
+        if (self.switching) {
+            try self.bridge.signal(a, .{ .kind = .switch_cancelled });
+            self.switching = false;
+            self.close_by = null;
+        }
         self.bridge.sound.stop(self.io, self.gpa);
         try self.dismissBalloon(a);
     }
 
     fn dismissBalloon(self: *Session, a: Allocator) !void {
         try self.finishTalk(a, true);
+        try self.savePublic();
         self.stage.clear();
         self.hover = null;
         self.timeout_at = null;
@@ -7037,7 +7549,7 @@ const Session = struct {
             .id = if (!player.busy) "OnBalloonClose" else if (self.sstp_talk) "OnSSTPBreak" else "OnBalloonBreak",
             .refs = if (player.busy) &.{ script, try a.print("{d}", .{scope}), try a.print("{d}", .{player.position()}) } else &.{script},
             .external = player.external,
-            .confidential = self.confidential_talk,
+            .confidential = player.confidential,
         }, player.biff);
         const restored = !player.busy and player.keep_balloon and !player.choices() and self.restore_at == null;
         try self.interrupt(a);
@@ -7046,7 +7558,7 @@ const Session = struct {
     }
 
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link, g: relay.Gesture) !bool {
-        const confidential = self.confidential_talk;
+        const confidential = link.confidential;
         // A public \C continuation can leave a private choice on the page.
         const private = link.biff;
         if (target.script) |script| {
@@ -7197,9 +7709,9 @@ const Session = struct {
             if (self.stage.player.critical) break :shell "";
             break :shell try self.tooltipValue(a, try interaction.tooltip(a, hit));
         } else balloon: {
-            if (self.stage.player.critical or self.confidential_talk) break :balloon "";
+            if (self.stage.player.critical) break :balloon "";
             const link = self.stage.player.link(hit.scope, hit.label orelse break :balloon "") orelse break :balloon "";
-            if (link.anchor) break :balloon "";
+            if (link.anchor or link.confidential) break :balloon "";
             const value = try self.tooltipValue(a, try detached(a, try interaction.choiceTooltip(a, try self.callbackLink(link))));
             if (!self.currentBalloon(g)) return;
             break :balloon value;
@@ -7423,15 +7935,15 @@ const Session = struct {
             self.hover = null;
             var leave = try interaction.hover(a, null, h.anchor, false);
             leave.external = h.external;
-            leave.confidential = self.confidential_talk;
+            leave.confidential = h.confidential;
             _ = try self.send(a, biff.protect(leave, h.biff));
         };
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential };
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
-                    enter.confidential = self.confidential_talk;
+                    enter.confidential = link.confidential;
                     _ = try self.send(a, try detached(a, biff.protect(enter, link.biff)));
                 } else self.hover.?.at = now +| 500;
             }
@@ -7479,14 +7991,7 @@ const Session = struct {
         // parsed as commands, even when the receiving Ghost has no handler.
         const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
-        self.cancelHeadlines();
-        self.cancelBiff();
-        try self.stage.start(script, true, relay.time(self.io));
-        self.confidential_talk = false;
-        self.sstp_talk = false;
-        self.hover = null;
-        self.timeout_at = null;
-        self.restore_at = null;
+        try self.replaceTalk(a, script, true, false);
         self.depth = 0;
     }
 
@@ -7571,7 +8076,10 @@ const Session = struct {
                 if (msg.kind == .talk_before and self.listen_talk != .before) return;
                 if (msg.kind == .talk_after and self.listen_talk != .after) return;
                 if (msg.kind == .surface and !self.listen_surface) return;
-                if (msg.event) |event| _ = try self.fire(a, event, .replace, msg.depth);
+                if (msg.event) |event| {
+                    const input = if (msg.kind == .event) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
+                    _ = try self.fire(a, input, .replace, msg.depth);
+                }
             },
             .peers => {
                 const old = self.stage.info;
@@ -7598,15 +8106,19 @@ const Session = struct {
                 if (unchanged) return;
                 _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, names) });
             },
+            .peer_declined => self.awaiting_peer = false,
             .close, .quit, .switch_ghost, .reload => try self.close(a, msg),
             else => {},
         }
     }
 
     fn close(self: *Session, a: Allocator, msg: relay.Notice) !void {
-        if (self.close_by != null or self.done) return;
+        if (self.done or (self.close_by != null and !(self.switching and msg.kind == .quit))) return;
+        self.switching = false;
+        self.awaiting_peer = false;
         self.close_by = relay.time(self.io) +| 10000;
-        self.bridge.sound.beginShutdown(self.io, self.gpa);
+        errdefer self.close_by = null;
+        if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.archives.cancel();
         self.web.deinit();
         self.reload = msg.kind == .reload;
@@ -7620,15 +8132,21 @@ const Session = struct {
             self.done = true;
             return;
         }
-        if (msg.kind == .switch_ghost) {
-            const answer = try self.send(a, .{ .id = "OnGhostChanging", .base = "OnClose", .refs = &.{ msg.target, "manual" } });
-            if (answer.status != 204) {
-                self.done = !self.stage.player.busy;
-                return;
-            }
+        self.switching = msg.kind == .switch_ghost;
+        errdefer self.switching = false;
+        if (self.switching and msg.trigger == .script) {
+            self.switch_script = try self.lifetime.dupe(u8, msg.script);
+            self.done = true;
+            return;
         }
-        try lifecycle.close(a, self.dispatcher(), msg.kind == .quit, msg.scope, "user");
+        if (!self.switching or (try ghost_peers.requested(a, self.dispatcher(), msg)).status == 204)
+            try lifecycle.close(a, self.dispatcher(), msg.kind == .quit, msg.scope, msg.menu_scope, if (is(msg.reason, "system")) "system" else "user");
         self.done = !self.stage.player.busy;
+        if (self.switching) {
+            // A silent switch has no transition script. Neither an old
+            // balloon nor the E12 closing snapshot belongs to E5/E11.
+            if (self.done) self.switch_script = "" else self.close_by = std.math.maxInt(u64);
+        }
     }
 
     /// Read only the current interpreter state, including sparse scopes. The
@@ -7802,6 +8320,14 @@ const Session = struct {
         const frame = switch (command) {
             .signal => |msg| {
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
+                if (msg.kind == .call_ghost) {
+                    if (self.close_by != null or self.done) return error.GhostStopped;
+                    if (msg.waitsForPeer()) self.awaiting_peer = false;
+                    const answer = try ghost_peers.requested(a, self.dispatcher(), msg.*);
+                    // The request arena must own the response before the
+                    // interpreter resumes and replaces its current program.
+                    return if (speaks(answer)) try a.dupe(u8, self.publicScript()) else "";
+                }
                 try self.notice(a, msg.*);
                 return "";
             },
@@ -7865,6 +8391,7 @@ const Session = struct {
         const original = try a.dupe(u8, player.source);
         const external = player.external;
         const private = player.biff;
+        const confidential = player.confidential;
         const due = self.timeout_at.?;
         try self.dismissBalloon(a);
         self.restore_at = due +| 15000;
@@ -7872,7 +8399,7 @@ const Session = struct {
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
             .external = external,
-            .confidential = self.confidential_talk,
+            .confidential = confidential,
         }, private));
     }
 
@@ -7897,7 +8424,7 @@ const Session = struct {
         if (self.stage.player.critical) return;
         const link = self.currentLink(hover.scope, hover.label, hover.revision, hover.choice_revision) orelse return;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
-        event.confidential = self.confidential_talk;
+        event.confidential = link.confidential;
         _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
     }
 
@@ -8003,7 +8530,7 @@ const Session = struct {
             return;
         };
         for (0..64) |_| {
-            if (!stage.player.busy or self.done or self.webBlocked() or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
+            if (!stage.player.busy or self.done or self.awaiting_peer or self.webBlocked() or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
@@ -8016,10 +8543,10 @@ const Session = struct {
             const resumed = callback and stage.player.web_parent == null and stage.player.busy;
             if (resumed) {
                 self.depth = self.web_caller.depth;
-                self.confidential_talk = self.web_caller.confidential;
+                stage.player.confidential = self.web_caller.confidential;
             }
             const prior_private = self.confidential_context;
-            self.confidential_context = self.confidential_talk;
+            self.confidential_context = stage.player.confidential;
             defer self.confidential_context = prior_private;
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
@@ -8052,7 +8579,7 @@ const Session = struct {
                     self.done = true;
                 },
                 .sound => |token| {
-                    if (try self.sound(a, token, self.depth, self.confidential_talk)) |serial| stage.waiting = .{ .sound = serial };
+                    if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
                 },
                 .directive => |d| if (!stage.player.biff) try self.directive(a, d, self.depth),
                 .sync_wait => |request| {
@@ -8087,7 +8614,7 @@ const Session = struct {
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
         if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
-        if (player.busy and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
+        if (player.busy and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
@@ -8105,6 +8632,7 @@ const Session = struct {
     fn playback(self: *Session) void {
         self.advance(relay.time(self.io)) catch |err| {
             std.log.warn("playback: {t}", .{err});
+            self.boot_pending = false;
             self.cancelHeadlines();
             self.cancelBiff();
             self.stage.player.stop();
@@ -8125,7 +8653,7 @@ const Session = struct {
             // Reset before inspecting the queue: writers publishing during
             // this pass must wake the following wait, never the previous one.
             bridge.wake.reset();
-            if (bridge.stop.isSet() and self.close_by == null) try self.close(a, .{ .kind = .quit });
+            if (bridge.stop.isSet() and (self.close_by == null or self.switching)) try self.close(a, .{ .kind = .quit, .reason = "system" });
             const job = bridge.next();
             if (job) |item| switch (item) {
                 .exit => |exit| self.userControl(a, exit.control()) catch |err| std.log.warn("exit: {t}", .{err}),

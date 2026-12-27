@@ -111,6 +111,153 @@ pub const Row = struct {
     }
 };
 
+fn resultRank(result: profile.Result) u8 {
+    return switch (result.status) {
+        .checked => if (result.count != 0) 2 else 0,
+        .failed => 1,
+        .updated => 0,
+    };
+}
+
+/// The ordering fields in the versioned layout written by ui/explorer.cpp.
+/// An incomplete layout, like one rejected by the widget, uses the defaults.
+pub const GhostOrder = struct {
+    const Column = enum(u8) { favorite, name, status, author, path, group, sakura, kero, installed, updated, result };
+    column: Column = .name,
+    descending: bool = false,
+    favorites: bool = false,
+
+    fn integer(tokens: *std.mem.TokenIterator(u8, .any), min: i64, max: i64) !i64 {
+        const raw = tokens.next() orelse return error.InvalidLayout;
+        const value = try std.fmt.parseInt(i64, raw, 10);
+        if (value < min or value > max) return error.InvalidLayout;
+        return value;
+    }
+
+    fn read(layout: Bytes) !GhostOrder {
+        var tokens = std.mem.tokenizeAny(u8, layout, " \t\r\n");
+        _ = try integer(&tokens, 1, 1);
+        for (0..2) |_| _ = try integer(&tokens, -100000, 100000);
+        for (0..2) |_| _ = try integer(&tokens, 1, 32768);
+        const column_count = @typeInfo(Column).@"enum".field_names.len;
+        const order = GhostOrder{
+            .column = @fromBackingInt(@intCast(try integer(&tokens, 0, column_count - 1))),
+            .descending = try integer(&tokens, 0, 1) != 0,
+            .favorites = try integer(&tokens, 0, 1) != 0,
+        };
+        _ = try integer(&tokens, 0, 1);
+        for (0..@typeInfo(Kind).@"enum".field_names.len) |_| {
+            const hidden = try integer(&tokens, 0, std.math.maxInt(u32));
+            if (hidden & 2 != 0) return error.InvalidLayout;
+            for (0..column_count) |_| _ = try integer(&tokens, 24, 4096);
+        }
+        return order;
+    }
+
+    pub fn fromLayout(layout: Bytes) GhostOrder {
+        return read(layout) catch .{};
+    }
+
+    pub fn needsRows(self: GhostOrder) bool {
+        return switch (self.column) {
+            .status, .author, .group, .installed, .updated, .result => true,
+            else => false,
+        };
+    }
+
+    fn packAt(items: anytype, i: usize) t.Pack {
+        return if (@TypeOf(items[i]) == Row) items[i].entry.pack else items[i];
+    }
+
+    fn key(self: GhostOrder, items: anytype, index: usize, prefs: profile.Data) GhostKey {
+        const pack = packAt(items, index);
+        const row: ?*const Row = if (@TypeOf(items[index]) == Row) &items[index] else null;
+        const rank = if (row) |r| r.rank else for (prefs.results) |result| {
+            if (same(result.path, pack.path)) break resultRank(result);
+        } else 0;
+        var value = GhostKey{ .name = pack.name, .rank = rank, .index = index };
+        switch (self.column) {
+            .name => {},
+            .favorite => value.number = @intFromBool(prefs.favorite(pack.path)),
+            .path => value.text = pack.path,
+            .sakura => value.text = pack.sakura,
+            .kero => value.text = pack.kero,
+            else => if (row) |r| switch (self.column) {
+                .author => value.text = r.entry.author,
+                .status => value.text = r.status,
+                .result => value.text = r.result,
+                .group => value.text = if (r.entry.group.len == 0) lang.text(.ex_base_group) else r.entry.group,
+                .installed => value.number = r.entry.installed,
+                .updated => value.number = r.entry.updated,
+                else => unreachable,
+            } else unreachable,
+        }
+        return value;
+    }
+
+    /// Use the same stable tie-breaks as the widget without copying or
+    /// reordering the installed catalog. Hidden entries are not candidates.
+    pub fn next(self: GhostOrder, items: anytype, current: Bytes, prefs: profile.Data) ?t.Pack {
+        const origin = for (0..items.len) |i| {
+            if (same(packAt(items, i).path, current)) break self.key(items, i, prefs);
+        } else null;
+        var first: ?GhostKey = null;
+        var successor: ?GhostKey = null;
+        for (0..items.len) |i| {
+            if (origin != null and origin.?.index == i) continue;
+            if (self.favorites and !prefs.favorite(packAt(items, i).path)) continue;
+            const candidate = self.key(items, i, prefs);
+            if (first == null or candidate.before(first.?, self)) first = candidate;
+            if (origin != null and origin.?.before(candidate, self) and
+                (successor == null or candidate.before(successor.?, self))) successor = candidate;
+        }
+        const choice = successor orelse first orelse return null;
+        return packAt(items, choice.index);
+    }
+};
+
+const GhostKey = struct {
+    rank: u8,
+    name: Bytes,
+    index: usize = 0,
+    number: i64 = 0,
+    text: Bytes = "",
+
+    fn fold(ch: u21) u21 {
+        if (ch < 128) return std.ascii.toLower(@intCast(ch));
+        return if (ch <= 0xffff) std.os.windows.toUpperWtf16(@intCast(ch)) else ch;
+    }
+
+    fn compare(lhs: Bytes, rhs: Bytes) std.math.Order {
+        var left = std.unicode.Utf8View.initUnchecked(lhs).iterator();
+        var right = std.unicode.Utf8View.initUnchecked(rhs).iterator();
+        while (left.nextCodepoint()) |l| {
+            const r = right.nextCodepoint() orelse return .gt;
+            const result = std.math.order(fold(l), fold(r));
+            if (result != .eq) return result;
+        }
+        return if (right.nextCodepoint() != null) .lt else .eq;
+    }
+
+    fn before(lhs: GhostKey, rhs: GhostKey, order: GhostOrder) bool {
+        // The widget sorts non-name columns over the model's stable default
+        // order. Descending never reverses rank groups or equal-name ties.
+        if (order.column != .name) {
+            if (lhs.number != rhs.number) return (lhs.number < rhs.number) != order.descending;
+            const primary = compare(lhs.text, rhs.text);
+            if (primary != .eq) return (primary == .lt) != order.descending;
+        }
+        if (lhs.rank != rhs.rank) return lhs.rank > rhs.rank;
+        const names = compare(lhs.name, rhs.name);
+        if (names != .eq) return (names == .lt) != (order.column == .name and order.descending);
+        return lhs.index < rhs.index;
+    }
+
+    fn rowBefore(_: void, lhs: Row, rhs: Row) bool {
+        return before(.{ .rank = lhs.rank, .name = lhs.entry.pack.name }, .{ .rank = rhs.rank, .name = rhs.entry.pack.name }, .{});
+    }
+};
+
 pub const Context = struct {
     io: Io,
     base: Bytes,
@@ -161,11 +308,7 @@ pub const Context = struct {
         if (same(p.path, self.preferences.priority)) try row.mark(a, .ex_preferred);
         for (self.preferences.results) |item_result| {
             if (!same(item_result.path, p.path)) continue;
-            row.rank = switch (item_result.status) {
-                .checked => if (item_result.count != 0) 2 else 0,
-                .failed => 1,
-                .updated => 0,
-            };
+            row.rank = resultRank(item_result);
             row.result = switch (item_result.status) {
                 .failed => try std.fmt.allocPrint(a, "{s}: {s}", .{ lang.text(.ex_failed), item_result.reason }),
                 .updated, .checked => if (item_result.count == 0) lang.text(.ex_ready) else try std.fmt.allocPrint(a, "{s}: {d}", .{
@@ -268,6 +411,7 @@ pub const Context = struct {
         const packages = try catalog.list(self.io, a, self.base, kind.package(), root);
         try rows.ensureTotalCapacity(a, packages.len);
         for (packages) |item| rows.appendAssumeCapacity(try self.describe(a, kind, item, packages.len));
+        if (kind == .ghost) std.mem.sort(Row, rows.items, {}, GhostKey.rowBefore);
         if (kind == .language) for (lang.choices()) |*choice| {
             for (rows.items) |row| {
                 if (row.locale != null and std.meta.eql(choice.code, row.locale.?)) break;

@@ -521,6 +521,44 @@ test {
 // NUL cannot be a path byte, even for folders containing line breaks.
 const state_file = ".yassp-state";
 
+test "Ghost lifecycle halt metadata survives a resident crash only until a successful restart" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try testing.expect(try lastHalt(io, a, root) == null);
+    try recordHalt(io, root, "Last");
+    try testing.expectEqualStrings("Last", (try lastHalt(io, a, root)).?);
+    try recordHalt(io, root, null);
+    try testing.expect(try lastHalt(io, a, root) == null);
+}
+
+const halt_file = ".yassp-halt";
+
+pub fn lastHalt(io: Io, a: Allocator, base: Bytes) !?Bytes {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    const name = readRegular(io, a, dir, halt_file) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (name.len != 0 and std.unicode.utf8ValidateSlice(name) and std.mem.findAny(u8, name, "\x00\r\n") == null) return name;
+    a.free(name);
+    return null;
+}
+
+pub fn recordHalt(io: Io, base: Bytes, name: ?Bytes) !void {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    var file = try dir.createFileAtomic(io, halt_file, .{ .replace = true });
+    defer file.deinit(io);
+    if (name) |value| try file.file.writeStreamingAll(io, value);
+    try file.replace(io);
+}
+
 fn history(io: Io, a: Allocator, dir: Io.Dir) !Bytes {
     const bytes = readRegular(io, a, dir, state_file) catch |err| switch (err) {
         error.FileNotFound, error.InvalidFileType, error.FileTooBig, error.EndOfStream => return "",

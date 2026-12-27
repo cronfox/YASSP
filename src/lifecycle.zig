@@ -164,28 +164,22 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     if (info.first) {
         // Reference0 counts vanishes, not launches. YASSP has no vanish action.
         special = .{ .id = "OnFirstBoot", .refs = &.{"0"} };
-    } else if (info.previous orelse info.caller) |sender| {
-        refs[0] = sender;
-        for (info.installed) |pack| {
-            if (!std.mem.eql(u8, pack.sakura, sender)) continue;
-            refs[2] = pack.name;
-            refs[3] = pack.path;
-            break;
-        }
-        refs[7] = info.shell.name;
-        special = .{ .id = if (info.previous != null) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
+    } else if (info.origin) |sender| {
+        refs = .{ sender.sakura, sender.script, sender.name, sender.path, null, null, null, info.shell.name };
+        special = .{ .id = if (sender.kind == .change) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
     }
     if (special) |*event| {
         event.base = "OnBoot";
         if ((try d.send(a, event.*)).status != 204) return;
     }
-    _ = try d.send(a, .{ .id = "OnBoot", .refs = &.{info.shell.name} });
+    _ = try d.send(a, .{ .id = "OnBoot", .refs = if (info.halted) |name| &.{ info.shell.name, null, null, null, null, null, "halt", name } else &.{info.shell.name} });
 }
 
-pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, reason: Bytes) !void {
+pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, menu_scope: ?u32, reason: Bytes) !void {
     var buffer: [10]u8 = undefined;
+    var menu: [10]u8 = undefined;
     const owner = try std.fmt.bufPrint(&buffer, "{d}", .{scope});
-    const refs = [_]?Bytes{ reason, owner, owner };
+    const refs = [_]?Bytes{ reason, if (menu_scope) |id| try std.fmt.bufPrint(&menu, "{d}", .{id}) else owner, owner };
     if (all) {
         // SSP 2.9.53 also sends OnClose when an unknown OnCloseAll returns
         // Bad Request. Do not extend that exception to startup events.
@@ -360,19 +354,20 @@ test "first boot uses vanish count and falls back to the selected shell only on 
     try std.testing.expectError(error.UnexpectedEvent, boot(std.testing.allocator, failing.dispatcher(), info));
 }
 
-test "change and call retain sparse slots through reference 7 even for a caller outside the library" {
+test "change and call preserve the actual caller even with duplicate names and outside the library" {
     var info = example;
     var trace = Trace{ .expected = &.{
-        .{ .id = "OnGhostChanged", .base = "OnBoot", .refs = &.{ "Star", null, "Solo", "/solo", null, null, null, "summer" } },
-        .{ .id = "OnBoot", .refs = &.{"summer"} },
-        .{ .id = "OnGhostCalled", .base = "OnBoot", .refs = &.{ "Guest", null, null, null, null, null, null, "summer" } },
+        .{ .id = "OnGhostChanged", .base = "OnBoot", .refs = &.{ "Star", "Goodbye", "Double", "/double", null, null, null, "summer" } },
+        .{ .id = "OnBoot", .refs = &.{ "summer", null, null, null, null, null, "halt", "Last" } },
+        .{ .id = "OnGhostCalled", .base = "OnBoot", .refs = &.{ "Guest", "", "Visitor", "/outside", null, null, null, "summer" } },
         .{ .id = "OnBoot", .refs = &.{"summer"} },
         .{ .id = "OnBoot", .refs = &.{"summer"} },
     } };
-    info.previous = "Star";
+    info.halted = "Last";
+    info.origin = .{ .kind = .change, .sakura = "Star", .name = "Double", .path = "/double", .script = "Goodbye" };
     try boot(std.testing.allocator, trace.dispatcher(), info);
-    info.previous = null;
-    info.caller = "Guest";
+    info.halted = null;
+    info.origin = .{ .kind = .call, .sakura = "Guest", .name = "Visitor", .path = "/outside" };
     try boot(std.testing.allocator, trace.dispatcher(), info);
     try boot(std.testing.allocator, trace.dispatcher(), example);
     try trace.end();
@@ -385,12 +380,12 @@ test "quit-all sends OnClose immediately after 204 or 400, preserving reason and
     };
     for ([_]u16{ 204, 400 }) |status| {
         var trace = Trace{ .expected = &events, .status = status };
-        try close(std.testing.allocator, trace.dispatcher(), true, 12, "system");
+        try close(std.testing.allocator, trace.dispatcher(), true, 12, null, "system");
         try trace.end();
     }
     for ([_]u16{ 200, 500 }) |status| {
         var trace = Trace{ .expected = events[0..1], .status = status };
-        try close(std.testing.allocator, trace.dispatcher(), true, 12, "system");
+        try close(std.testing.allocator, trace.dispatcher(), true, 12, null, "system");
         try trace.end();
     }
 }
@@ -399,7 +394,7 @@ test "individual close sends only OnClose and leaves OnDestroy to teardown" {
     var trace = Trace{ .expected = &.{
         .{ .id = "OnClose", .refs = &.{ "user", "0", "0" } },
     } };
-    try close(std.testing.allocator, trace.dispatcher(), false, 0, "user");
+    try close(std.testing.allocator, trace.dispatcher(), false, 0, null, "user");
     try trace.end();
     trace.expected = &.{
         .{ .id = "OnDestroy", .notify = true },

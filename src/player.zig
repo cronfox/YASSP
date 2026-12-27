@@ -684,6 +684,8 @@ pub const Player = struct {
     shell_lock: RepaintLock = .unlocked,
     balloon_lock: RepaintLock = .unlocked,
     autoscroll: bool = true,
+    // Links may outlive the talk that created them through a \C continuation.
+    confidential: bool = false,
 
     revision: u64 = 0,
     busy: bool = false,
@@ -942,6 +944,7 @@ pub const Player = struct {
         p.busy = true;
         p.external = external;
         p.biff = false;
+        p.confidential = false;
         p.due = now;
         p.epoch = now;
         p.timing = p.preferences;
@@ -1046,6 +1049,7 @@ pub const Player = struct {
                 .legacy = token.legacy_choice,
                 .external = p.external,
                 .biff = p.biff,
+                .confidential = p.confidential,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1141,6 +1145,9 @@ pub const Player = struct {
                 return .close;
             }
             if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
+            if (is(name, "+") or is(name, "_+")) {
+                return .{ .control = .{ .kind = .switch_ghost, .scope = s.id, .value = if (name.len == 1) "random" else "sequential" } };
+            }
             if (is(name, "i")) return animation(s.id, args, first);
             if (is(name, "v")) return .{ .control = .{ .kind = .window_state, .value = "stayontop" } };
             if (s.id < 2 and (is(name, "4") or is(name, "5"))) return .{ .control = .{
