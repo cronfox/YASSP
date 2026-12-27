@@ -207,6 +207,12 @@ fn render(view: View, gpa: std.mem.Allocator, pixels: []u32, rects: *std.ArrayLi
     while (runs.next()) |rect| try rects.append(gpa, rect);
 }
 
+fn inputRects(bitmap: model.Bitmap, gpa: std.mem.Allocator, rects: *std.ArrayList(Rect)) !void {
+    rects.clearRetainingCapacity();
+    var runs: common.InputRuns = .{ .pixels = bitmap.pixels, .width = bitmap.width };
+    while (runs.next()) |rect| try rects.append(gpa, rect);
+}
+
 fn diagnosticStream() ?std.Io.File {
     // Probe before GTK can reuse a closed fd 2 for its display connection.
     const stderr = std.Io.File.stderr();
@@ -922,7 +928,7 @@ const Pump = struct {
                     const area = self.bounds(try self.monitor(null));
                     w.move(area.place(area.center(), size));
                 }
-                try w.present(.{ .image = image, .size = size });
+                try w.present(.{ .image = image, .size = size }, null);
                 w.show();
                 w.visible = true;
             },
@@ -961,6 +967,7 @@ const Window = struct {
     surface: ?Handle = null,
     uploaded: u64 = 0,
     region: ?Handle = null,
+    input_region: ?Handle = null,
     rects: std.ArrayList(Rect) = .empty,
     zoom: Zoom = .{},
     wheel: f32 = 0,
@@ -971,6 +978,7 @@ const Window = struct {
     buttons: Buttons = .{},
     touch: bool = false,
     press: Sample = .{},
+    selecting: bool = false,
     pending: PendingDrag = .{},
     has_pointer: bool = false,
     animation: ?Handle = null,
@@ -1029,6 +1037,7 @@ const Window = struct {
         self.focus(false);
         gtk.api.gtk_widget_destroy(self.widget);
         if (self.region) |region| self.api.cairo_region_destroy(region);
+        if (self.input_region) |region| self.api.cairo_region_destroy(region);
         if (self.surface) |surface| self.api.cairo_surface_destroy(surface);
         self.rects.deinit(self.pump.gpa);
     }
@@ -1158,7 +1167,7 @@ const Window = struct {
     fn showAnchor(self: *Window) !void {
         if (self.visible or !self.mapped) {
             var pixel = [_]model.Pixel{.{ .r = 0, .g = 0, .b = 0, .a = 0 }};
-            try self.present(.{ .image = .{ .width = 1, .height = 1, .pixels = &pixel }, .size = .{ .w = 1, .h = 1 } });
+            try self.present(.{ .image = .{ .width = 1, .height = 1, .pixels = &pixel }, .size = .{ .w = 1, .h = 1 } }, null);
             self.show();
         }
     }
@@ -1198,6 +1207,7 @@ const Window = struct {
     }
 
     fn apply(self: *Window, frame: t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
+        self.selecting = frame.select_epoch != null;
         const moved = !self.visible or !std.meta.eql(self.at, frame.position);
         self.at = frame.position;
         self.surface_base = frame.surface_base;
@@ -1205,7 +1215,7 @@ const Window = struct {
         const size = Size.from(image);
         const resized = !std.meta.eql(self.size, size);
         if (!self.visible or (repaint and (frame.bitmap_id == 0 or self.uploaded != frame.bitmap_id))) {
-            try self.present(.{ .image = image, .size = size });
+            try self.present(.{ .image = image, .size = size }, frame.input_bitmap);
             self.uploaded = frame.bitmap_id;
         }
         if (self.subsurface()) {
@@ -1233,7 +1243,7 @@ const Window = struct {
 
     // The next driver callback can invalidate the entire input frame. Keep
     // only the converted Cairo buffer and the exact nonzero-alpha region.
-    fn present(self: *Window, view: View) !void {
+    fn present(self: *Window, view: View, input: ?model.Bitmap) !void {
         const api = self.api;
         const size = view.size;
         if (!std.meta.eql(size, self.size)) {
@@ -1255,6 +1265,13 @@ const Window = struct {
         if (self.region) |old| api.cairo_region_destroy(old);
         self.region = api.cairo_region_create_rectangles(self.rects.items.ptr, @intCast(self.rects.items.len));
         if (api.cairo_region_status(self.region.?) != 0) return error.ImageRegionFailed;
+        if (self.input_region) |old| api.cairo_region_destroy(old);
+        self.input_region = null;
+        if (input) |bitmap| {
+            try inputRects(bitmap, self.pump.gpa, &self.rects);
+            self.input_region = api.cairo_region_create_rectangles(self.rects.items.ptr, @intCast(self.rects.items.len));
+            if (api.cairo_region_status(self.input_region.?) != 0) return error.ImageRegionFailed;
+        }
         // Do not wait for draw: an empty X11 bounding region can prevent
         // the next expose entirely, even if the next frame is opaque.
         self.applyShape();
@@ -1265,7 +1282,7 @@ const Window = struct {
         const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
         const region = self.region orelse return;
         self.api.gdk_window_set_opaque_region(native, null);
-        self.api.gdk_window_input_shape_combine_region(native, region, 0, 0);
+        self.api.gdk_window_input_shape_combine_region(native, self.input_region orelse region, 0, 0);
         // X11 without a compositor also needs the bounding shape.
         if (self.pump.x11) self.api.gdk_window_shape_combine_region(native, region, 0, 0);
     }
@@ -1293,7 +1310,7 @@ const Window = struct {
             const old: Rect = .{ .x = p.x, .y = p.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
             self.move(self.pump.bounds(try self.pump.monitor(null)).place(old.center(), size));
         }
-        try self.present(.{ .image = image, .size = size });
+        try self.present(.{ .image = image, .size = size }, null);
     }
 
     fn send(self: *Window, input: t.Input) !void {
@@ -1466,7 +1483,7 @@ const Window = struct {
                     next.mouse.header.time == e.header.time and next.mouse.button == e.button) return;
             }
         }
-        const double = e.header.kind == .double_press and self.buttons.acceptsDouble(b);
+        const double = !self.selecting and e.header.kind == .double_press and self.buttons.acceptsDouble(b);
         try self.send(.{ .kind = if (double) .double_click else .down, .button = b, .point = point });
     }
 
@@ -1511,7 +1528,7 @@ const Window = struct {
                 const captured = self.buttons.down != 0;
                 const id = self.id;
                 try self.cancelDrag();
-                if (captured and pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
+                if ((captured or self.selecting) and pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
                 return false;
             },
             else => {},
@@ -1785,6 +1802,20 @@ test "modified punctuation follows the layout rather than the unshifted zoom key
     try std.testing.expectEqual(4, zoom.quarters);
     try std.testing.expectEqual(5, zoom.resize(size, zoomKey('+').?).?.w);
     try std.testing.expectEqual(4, zoom.resize(size, zoomKey('-').?).?.w);
+}
+
+test "collisionmode GTK input runs omit painted holes but include faint source pixels" {
+    var src: [6]model.Pixel = @splat(.{ .r = 255, .g = 0, .b = 0, .a = 0 });
+    src[2].a = 1;
+    src[3].a = 255;
+    src[4].a = 16;
+    var rects: std.ArrayList(Rect) = .empty;
+    defer rects.deinit(std.testing.allocator);
+    try inputRects(.{ .width = 3, .height = 2, .pixels = &src }, std.testing.allocator, &rects);
+    try std.testing.expectEqualSlices(Rect, &.{
+        .{ .x = 2, .y = 0, .w = 1, .h = 1 },
+        .{ .x = 0, .y = 1, .w = 2, .h = 1 },
+    }, rects.items);
 }
 
 test "Cairo output premultiplies straight RGBA and shapes in logical pixels without changing the source" {

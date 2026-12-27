@@ -229,6 +229,13 @@ pub const BalloonPosition = struct {
     locked: bool = false,
 };
 pub const EditorPosition = struct { left: ?i32 = null, top: ?i32 = null };
+pub const CollisionMode = enum { off, outline, names };
+pub const ShellSelection = struct {
+    epoch: u64,
+    rect: ?sm.Clip = null,
+    shell: Bytes,
+    revision: u64,
+};
 pub const Actor = struct {
     scope: u32 = 0,
     surface: i32 = 0,
@@ -247,6 +254,7 @@ pub const Actor = struct {
     binds: []const u32 = &.{},
     unbinds: []const u32 = &.{},
     frames: []const sm.Frame = &.{},
+    selection: ?ShellSelection = null,
     balloon_position: BalloonPosition = .{},
     scaling: @import("scaling.zig").Axes = .{},
     desktop_alignment: ?DesktopAlignment = null,
@@ -267,6 +275,7 @@ pub const Actor = struct {
 };
 pub const Scene = struct {
     actors: []const Actor,
+    collision_mode: CollisionMode = .off,
     moves: []const @import("window_move.zig").Request = &.{},
     ghost_descriptor: Bytes = "",
     master: Bytes = "",
@@ -291,6 +300,9 @@ pub const Hit = struct {
     region: Region = .{},
     editor: enum { none, field, ok, cancel } = .none,
     editor_serial: u64 = 0,
+    // The reported pointer can be outside a captured window. Only the
+    // rectangle endpoint is constrained to the frozen logical canvas.
+    selection: ?struct { epoch: u64, endpoint: Point } = null,
     label: ?u32 = null,
     link_revision: u64 = 0,
     choice_revision: u64 = 0,
@@ -327,6 +339,10 @@ pub const Frame = struct {
     // A nonzero ID names immutable pixels across scene arenas. Zero means
     // the native adapter must upload again, even at the same address.
     bitmap_id: u64 = 0,
+    select_epoch: ?u64 = null,
+    // Native input follows these unmarked pixels when diagnostic ink
+    // changes the visible alpha. Null means use the presented bitmap.
+    input_bitmap: ?sm.Bitmap = null,
     origin: Point = .{},
     alternate: ?Point = null,
     // The opposite artwork can have different scaled dimensions (width, height).
@@ -416,7 +432,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode },
     scope: u32 = 0,
     number: u32 = 0,
     value: Bytes = "",

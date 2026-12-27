@@ -152,31 +152,39 @@ fn argb(p: model.Pixel) u32 {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-// Walk the actual output alpha, including faint edges. No extra mask or
-// per-pixel resampling is needed to build the native region.
-pub const Runs = struct {
-    pixels: []const u32,
-    width: u32,
-    x: u32 = 0,
-    y: i32 = 0,
+// Both native ARGB output and unmarked RGBA input include faint edges.
+pub const Runs = AlphaRuns(u32);
+pub const InputRuns = AlphaRuns(model.Pixel);
 
-    pub fn next(self: *Runs) ?Rect {
-        while (self.pixels.len != 0) {
-            const row = self.pixels[0..self.width];
-            while (self.x < self.width and row[self.x] >> 24 == 0) self.x += 1;
-            if (self.x < self.width) {
-                const start = self.x;
-                self.x += 1;
-                while (self.x < self.width and row[self.x] >> 24 != 0) self.x += 1;
-                return .{ .x = @intCast(start), .y = self.y, .w = @intCast(self.x - start), .h = 1 };
-            }
-            self.pixels = self.pixels[self.width..];
-            self.x = 0;
-            self.y += 1;
+fn AlphaRuns(comptime Pixel: type) type {
+    return struct {
+        pixels: []const Pixel,
+        width: u32,
+        x: u32 = 0,
+        y: i32 = 0,
+
+        fn visible(p: Pixel) bool {
+            return if (Pixel == u32) p >> 24 != 0 else p.a != 0;
         }
-        return null;
-    }
-};
+
+        pub fn next(self: *@This()) ?Rect {
+            while (self.pixels.len != 0) {
+                const row = self.pixels[0..self.width];
+                while (self.x < self.width and !visible(row[self.x])) self.x += 1;
+                if (self.x < self.width) {
+                    const start = self.x;
+                    self.x += 1;
+                    while (self.x < self.width and visible(row[self.x])) self.x += 1;
+                    return .{ .x = @intCast(start), .y = self.y, .w = @intCast(self.x - start), .h = 1 };
+                }
+                self.pixels = self.pixels[self.width..];
+                self.x = 0;
+                self.y += 1;
+            }
+            return null;
+        }
+    };
+}
 
 // Both previews use the center of a destination pixel. GTK historically
 // truncates the step to 16.16 first, whereas Win32 keeps the exact ratio.

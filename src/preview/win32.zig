@@ -195,6 +195,10 @@ const RegionData = extern struct {
     bounds: Rect = undefined,
     rects: [1024]Rect = undefined,
 
+    fn appendRun(self: *RegionData, run: common.Rect) void {
+        self.append(clipRun(Rect.from(run)));
+    }
+
     fn append(self: *RegionData, r: Rect) void {
         if (self.count == 0) self.bounds = r;
         self.bounds.left = @min(self.bounds.left, r.left);
@@ -227,7 +231,7 @@ fn shape(hwnd: usize, runs: *common.Runs) !void {
     errdefer _ = DeleteObject(region);
     var data: RegionData = .{};
     while (runs.next()) |r| {
-        data.append(clipRun(Rect.from(r)));
+        data.appendRun(r);
         if (data.count == data.rects.len) try data.flush(region);
     }
     try data.flush(region);
@@ -241,7 +245,9 @@ fn present(hwnd: usize, image: model.Bitmap, size: Size) !void {
     const info = try MonitorInfo.query(MonitorFromWindow(hwnd, 2)); // MONITOR_DEFAULTTONEAREST
     var layer = try Layer.init();
     defer layer.deinit();
-    try layer.draw(hwnd, image, size, info.work.area().place(rect.area().center(), size));
+    const view = View{ .image = image, .size = size };
+    _ = view.paint(try layer.buffer(size));
+    try layer.upload(hwnd, info.work.area().place(rect.area().center(), size));
 }
 
 // Keep one selected DIB across typewriter and animation frames. Only the
@@ -277,16 +283,61 @@ const Layer = struct {
         self.size = size;
     }
 
-    fn draw(self: *Layer, hwnd: usize, image: model.Bitmap, size: Size, position: Point) !void {
+    fn buffer(self: *Layer, size: Size) ![]u32 {
         if (!std.meta.eql(self.size, size)) try self.resize(size);
-        const view: View = .{ .image = image, .size = size };
-        var runs = view.paint(self.pixels[0 .. size.w * size.h]);
+        return self.pixels[0 .. size.w * size.h];
+    }
+
+    fn upload(self: *Layer, hwnd: usize, position: Point) !void {
+        const size = self.size;
+        var runs: common.Runs = .{ .pixels = self.pixels[0 .. size.w * size.h], .width = size.w };
         try shape(hwnd, &runs);
         const native = NativeSize{ .width = @intCast(size.w), .height = @intCast(size.h) };
         const origin = Point{ .x = 0, .y = 0 };
         const blend = [4]u8{ 0, 0, 255, 1 }; // AC_SRC_OVER, full opacity, AC_SRC_ALPHA
         if (UpdateLayeredWindow(hwnd, null, &position, &native, self.dc, &origin, 0, &blend, 2) == 0)
             return error.LayeredWindowUpdateFailed;
+    }
+};
+
+// HTTRANSPARENT only searches windows on this thread. Extra ink outside
+// the Shell must therefore live on a separate mouse-transparent layered
+// popup. Partition, rather than blend twice over a semitransparent edge.
+fn firstSpill(pixels: []const u32, input: ?model.Bitmap) ?usize {
+    const source = input orelse return null;
+    for (pixels, source.pixels, 0..) |pixel, original, i| {
+        if (original.a == 0 and pixel >> 24 != 0) return i;
+    }
+    return null;
+}
+
+fn splitSpill(pixels: []u32, input: model.Bitmap, ink: []u32, start: usize) void {
+    @memset(ink[0..start], 0);
+    for (pixels[start..], input.pixels[start..], ink[start..]) |*pixel, original, *extra| {
+        extra.* = if (original.a == 0) pixel.* else 0;
+        if (original.a == 0) pixel.* = 0;
+    }
+}
+
+const CollisionInk = struct {
+    hwnd: usize,
+    layer: Layer,
+    position: t.Point = .{},
+
+    fn init(owner: *Part) !CollisionInk {
+        const class = owner.app.class;
+        // LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW. An owned popup
+        // follows its Shell's minimize/topmost state and has no driver ID.
+        const style = 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080;
+        const hwnd = CreateWindowExW(style, class.name, null, 0x80000000, 0, 0, 1, 1, owner.hwnd, null, class.instance, null);
+        if (hwnd == 0) return error.WindowCreationFailed;
+        errdefer _ = user.DestroyWindow(hwnd);
+        return .{ .hwnd = hwnd, .layer = try Layer.init() };
+    }
+
+    fn deinit(self: *CollisionInk) void {
+        _ = user.DestroyWindow(self.hwnd);
+        self.layer.deinit();
     }
 };
 
@@ -577,6 +628,7 @@ const Part = struct {
     app: *Live,
     hwnd: usize,
     layer: Layer,
+    collision_ink: ?CollisionInk = null,
     signals: Signals,
     keys: Keys = .{},
     mouse: Mouse = .{},
@@ -615,12 +667,18 @@ const Part = struct {
         if (user.getWindowLong(hwnd, 0) != @intFromPtr(&self.signals)) return error.WindowCreationFailed;
     }
 
+    fn clearInk(self: *Part) void {
+        if (self.collision_ink) |*ink| ink.deinit();
+        self.collision_ink = null;
+    }
+
     fn deinit(self: *Part) void {
         self.clearTip();
         if (self.custom) |cursor| {
             if (self.tracking) _ = SetCursor(self.app.arrow);
             _ = DestroyCursor(cursor);
         }
+        self.clearInk();
         _ = setWindowLong(self.hwnd, 0, 0);
         _ = user.DestroyWindow(self.hwnd);
         self.layer.deinit();
@@ -685,6 +743,7 @@ const Part = struct {
         if (self.signals.minimized or self.app.minimized()) return;
         const frame = self.frame;
         const image = frame.bitmap orelse {
+            self.clearInk();
             // A hidden frame has no native position. In particular, moving a
             // layered HWND after SW_HIDE can remap the old pixels under Wine.
             if (!self.signals.visible) return;
@@ -708,7 +767,17 @@ const Part = struct {
         self.signals.applying = true;
         defer self.signals.applying = false;
         self.signals.display_changed = false;
-        try self.layer.draw(self.hwnd, image, size, .{ .x = target.x, .y = target.y });
+        const pixels = try self.layer.buffer(size);
+        const view = View{ .image = image, .size = size };
+        _ = view.paint(pixels);
+        if (firstSpill(pixels, frame.input_bitmap)) |start| {
+            if (self.collision_ink == null) self.collision_ink = try CollisionInk.init(self);
+            const ink = &self.collision_ink.?;
+            splitSpill(pixels, frame.input_bitmap.?, try ink.layer.buffer(size), start);
+        } else self.clearInk();
+
+        const position: Point = .{ .x = target.x, .y = target.y };
+        try self.layer.upload(self.hwnd, position);
         self.uploaded = frame.bitmap_id;
         self.signals.position = target;
         if (showing) {
@@ -717,11 +786,17 @@ const Part = struct {
             _ = ShowWindow(self.hwnd, if (activate) 5 else 4); // SW_SHOW / SW_SHOWNOACTIVATE
             try self.syncTopmost();
         }
+        if (self.collision_ink) |*ink| {
+            try ink.layer.upload(ink.hwnd, position);
+            ink.position = target;
+            if (IsWindowVisible(ink.hwnd) == 0) _ = ShowWindow(ink.hwnd, 8); // SW_SHOWNA
+        }
     }
 
     fn needsMove(self: *const Part) bool {
-        return self.signals.visible and !self.signals.minimized and self.signals.pending_move == null and
-            !std.meta.eql(self.frame.position, self.signals.position);
+        if (!self.signals.visible or self.signals.minimized or self.signals.pending_move != null) return false;
+        if (!std.meta.eql(self.frame.position, self.signals.position)) return true;
+        return if (self.collision_ink) |ink| !std.meta.eql(self.frame.position, ink.position) else false;
     }
 
     fn observe(self: *Part, snapshot: *geometry.Storage) !bool {
@@ -771,7 +846,7 @@ const Part = struct {
                 _ = SetCapture(self.hwnd);
                 if (GetCapture() != self.hwnd) return error.MouseCaptureFailed;
             }
-            const double = event.kind == .double_click and self.mouse.buttons.acceptsDouble(button);
+            const double = self.frame.select_epoch == null and event.kind == .double_click and self.mouse.buttons.acceptsDouble(button);
             const draggable = try self.send(.{ .kind = if (double) .double_click else .down, .button = button, .point = point, .touch = touch });
             self.mouse.press(button, double, screen, point, draggable);
             return;
@@ -835,14 +910,17 @@ const Part = struct {
             self.signals.focus_lost = null;
             self.keys = .{};
             try self.cancelMouse();
-            if (!self.app.done and self.app.byHandle(next) == null) _ = try self.send(.{ .kind = .focus_lost });
+            if (!self.app.done and (self.frame.select_epoch != null or self.app.byHandle(next) == null)) _ = try self.send(.{ .kind = .focus_lost });
             if (self.app.done) return;
         }
         if (self.signals.capture_changed) {
             self.signals.capture_changed = false;
             // ReleaseCapture sends this notification for our own completed
             // gestures too. Only cancel a grab that was actually interrupted.
-            if (self.mouse.buttons.down != 0 and GetCapture() != self.hwnd) try self.cancelMouse();
+            if (self.mouse.buttons.down != 0 and GetCapture() != self.hwnd) {
+                try self.cancelMouse();
+                if (!self.app.done and self.frame.select_epoch != null) _ = try self.send(.{ .kind = .focus_lost });
+            }
             if (self.app.done) return;
         }
         while (self.signals.takeSize()) |input| {
@@ -955,20 +1033,25 @@ fn moveWindows(parts: []const *Part) !void {
         for (parts) |part| part.signals.applying = false;
     }
     const flags = 0x0215; // NOSIZE | NOZORDER | NOACTIVATE | NOOWNERZORDER
-    if (parts.len == 1) {
+    if (parts.len == 1 and parts[0].collision_ink == null) {
         const pos = parts[0].frame.position;
         if (SetWindowPos(parts[0].hwnd, 0, pos.x, pos.y, 0, 0, flags) == 0) return error.WindowPositionFailed;
     } else {
-        var batch = BeginDeferWindowPos(@intCast(parts.len)) orelse return error.WindowPositionFailed;
+        var count = parts.len;
+        for (parts) |part| count += @intFromBool(part.collision_ink != null);
+        var batch = BeginDeferWindowPos(@intCast(count)) orelse return error.WindowPositionFailed;
         for (parts) |part| {
             const pos = part.frame.position;
             // On failure DeferWindowPos destroys the entire batch.
             batch = DeferWindowPos(batch, part.hwnd, 0, pos.x, pos.y, 0, 0, flags) orelse return error.WindowPositionFailed;
+            if (part.collision_ink) |ink|
+                batch = DeferWindowPos(batch, ink.hwnd, 0, pos.x, pos.y, 0, 0, flags) orelse return error.WindowPositionFailed;
         }
         if (EndDeferWindowPos(batch) == 0) return error.WindowPositionFailed;
     }
     for (parts) |part| {
         part.signals.position = part.frame.position;
+        if (part.collision_ink) |*ink| ink.position = part.frame.position;
         part.signals.observed = null;
     }
 }
@@ -1054,7 +1137,10 @@ const Live = struct {
             return;
         }
         // Keep hidden handles but never retain pixels from a retired frame.
-        for (self.windows()) |*part| part.frame.bitmap = null;
+        for (self.windows()) |*part| {
+            part.frame.bitmap = null;
+            part.frame.input_bitmap = null;
+        }
         for (frames, 0..) |frame, i| {
             const part = self.byId(frame.id) orelse blk: {
                 try self.add(frame.id.scope);
@@ -1498,6 +1584,45 @@ test "GUI launch skips absent and invalid standard handles but keeps redirected 
     try std.testing.expect(diagnosticHandle(win.INVALID_HANDLE_VALUE) == null);
     const redirected: win.HANDLE = @ptrFromInt(0x100);
     try std.testing.expectEqual(redirected, diagnosticHandle(redirected) orelse return error.RedirectionLost);
+}
+
+test "collisionmode Windows preserves narrow Wine strokes and keeps diagnostic holes transparent to native hits" {
+    var original: [18]model.Pixel = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    original[1].a = 255;
+    original[10].a = 255;
+    original[17].a = 1;
+    const source = model.Bitmap{ .width = 9, .height = 2, .pixels = &original };
+    var dib = [_]u32{
+        0, 0xffffffff, 0xff0000ff, 0x80000040, 0, 0, 0, 0xffffffff, 0,
+        0, 0xffffffff, 0xff0000ff, 0,          0, 0, 0, 0,          0x01000000,
+    };
+    const annotated = dib;
+    var ink: [18]u32 = @splat(0xffffffff);
+    const start = firstSpill(&dib, source) orelse return error.MissingInk;
+    splitSpill(&dib, source, &ink, start);
+    original[17].a = 0; // neither retained DIB borrows the retired frame
+    try std.testing.expectEqualSlices(u32, &.{
+        0, 0xffffffff, 0, 0, 0, 0, 0, 0, 0,
+        0, 0xffffffff, 0, 0, 0, 0, 0, 0, 0x01000000,
+    }, &dib);
+    for (dib, ink, annotated) |shell_pixel, extra, visible| {
+        try std.testing.expect(shell_pixel == 0 or extra == 0);
+        try std.testing.expectEqual(visible, shell_pixel | extra);
+    }
+
+    var runs = common.Runs{ .pixels = &dib, .width = source.width };
+    var data: RegionData = .{};
+    while (runs.next()) |r| data.appendRun(r);
+    try std.testing.expectEqual(2, data.count);
+    for (data.rects[0..data.count]) |rect| {
+        // Wine needs the x=1 stroke to cross a byte boundary in its clip.
+        // The expanded region covers x=2 but the interactive alpha must not.
+        try std.testing.expect(rect.left <= 1 and rect.right > 8);
+        const hole: usize = @intCast(rect.top * 9 + 2);
+        try std.testing.expectEqual(0, dib[hole]);
+        try std.testing.expectEqual(0xff0000ff, ink[hole]);
+    }
+    try std.testing.expectEqual(null, firstSpill(&annotated, null)); // selection accepts the entire visible canvas
 }
 
 test "captured motion left of the client crosses the drag threshold only once and consumes release" {

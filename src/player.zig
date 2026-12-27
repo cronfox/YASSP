@@ -1364,6 +1364,11 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
         if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;
+    } else if ((is(subject, "selectmode") or is(subject, "selectrect") or is(subject, "collisionmode")) and (is(verb, "enter") or is(verb, "leave"))) {
+        // The OnSelectMode event entries spell the command selectrect.
+        if (value.len != 0 and !is(value, "rect")) return null;
+        c.kind = if (is(subject, "collisionmode")) .collision_mode else .select_mode;
+        c.number = @intFromBool(is(verb, "enter"));
     } else if (is(subject, "passivemode") and (is(verb, "enter") or is(verb, "leave"))) {
         c.kind = .passive;
         c.number = @intFromBool(is(verb, "enter"));

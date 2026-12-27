@@ -349,6 +349,7 @@ pub const Bridge = struct {
     pending_menu: ?Snapshot = null,
     pending_feedback: ?Feedback = null,
     requesting_since: std.atomic.Value(u64) = .init(0),
+    selection_source: @import("scene.zig").SelectionSource = .{},
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,

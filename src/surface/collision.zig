@@ -112,7 +112,7 @@ fn inside(box: model.Clip, x: i32, y: i32) bool {
     return x >= box.left and x < box.right and y >= box.top and y < box.bottom;
 }
 
-fn contains(shape: Collision.Shape, x: i32, y: i32) bool {
+pub fn contains(shape: Collision.Shape, x: i32, y: i32) bool {
     switch (shape) {
         .rect => |box| return inside(box, x, y),
         .ellipse => |box| {
@@ -200,6 +200,147 @@ pub const Layout = struct {
         return null;
     }
 };
+
+pub fn canvasBounds(x: i32, y: i32, width: u32, height: u32) model.Clip {
+    return .{ .left = x, .top = y, .right = x +| @as(i32, @intCast(width)), .bottom = y +| @as(i32, @intCast(height)) };
+}
+
+pub fn intersect(a: model.Clip, b: model.Clip) ?model.Clip {
+    const result: model.Clip = .{
+        .left = @max(a.left, b.left),
+        .top = @max(a.top, b.top),
+        .right = @min(a.right, b.right),
+        .bottom = @min(a.bottom, b.bottom),
+    };
+    return if (result.left < result.right and result.top < result.bottom) result else null;
+}
+
+fn include(a: model.Clip, b: model.Clip) model.Clip {
+    return .{
+        .left = @min(a.left, b.left),
+        .top = @min(a.top, b.top),
+        .right = @max(a.right, b.right),
+        .bottom = @max(a.bottom, b.bottom),
+    };
+}
+
+fn shapeBounds(shape: Collision.Shape, clip: model.Clip) ?model.Clip {
+    const box: model.Clip = switch (shape) {
+        .rect, .ellipse => |b| b,
+        .circle => |c| .{
+            .left = c.center.x -| c.radius,
+            .top = c.center.y -| c.radius,
+            .right = c.center.x +| c.radius +| 1,
+            .bottom = c.center.y +| c.radius +| 1,
+        },
+        .polygon => |vertices| blk: {
+            var b = canvasBounds(vertices[0].x, vertices[0].y, 0, 0);
+            for (vertices[1..]) |v| b = include(b, canvasBounds(v.x, v.y, 0, 0));
+            break :blk b;
+        },
+        .region => |mask| blk: {
+            const bitmap = mask.bitmap orelse return null;
+            const area = intersect(clip, canvasBounds(0, 0, bitmap.width, bitmap.height)) orelse return null;
+            var result: ?model.Clip = null;
+            var y = area.top;
+            while (y < area.bottom) : (y += 1) {
+                var x = area.left;
+                while (x < area.right) : (x += 1) {
+                    if (!contains(shape, x, y)) continue;
+                    const pixel = canvasBounds(x, y, 1, 1);
+                    result = if (result) |old| include(old, pixel) else pixel;
+                }
+            }
+            break :blk result orelse return null;
+        },
+    };
+    return intersect(box, clip);
+}
+
+/// Walk exactly the active animation groups and clipped base used for hits.
+/// Shapes remain in their owner's coordinates; boxes use signed Shell space.
+pub const Regions = struct {
+    layout: *const Layout,
+    local: model.Clip,
+    group: usize = 0,
+    index: usize = 0,
+
+    pub fn init(layout: *const Layout, clip: model.Clip) Regions {
+        return .{ .layout = layout, .local = .{
+            .left = clip.left -| layout.x,
+            .top = clip.top -| layout.y,
+            .right = clip.right -| layout.x,
+            .bottom = clip.bottom -| layout.y,
+        } };
+    }
+
+    pub fn next(self: *Regions, name: ?Bytes) ?struct { region: *const Collision, box: model.Clip, offset: model.Offset } {
+        const layout = self.layout;
+        const base = layout.background.items.len;
+        while (self.group <= base + layout.foreground.items.len) : (self.group += 1) {
+            const group: Layout.Group = if (self.group < base)
+                layout.background.items[self.group]
+            else if (self.group == base)
+                .{ .regions = layout.base, .offset = layout.base_offset }
+            else
+                layout.foreground.items[self.group - base - 1];
+            var local = self.local;
+            if (self.group == base) {
+                if (layout.base_clip) |clip| local = intersect(local, clip) orelse continue;
+            }
+            local.left -|= group.offset.x;
+            local.right -|= group.offset.x;
+            local.top -|= group.offset.y;
+            local.bottom -|= group.offset.y;
+            while (self.index < group.regions.len) {
+                const region = &group.regions[self.index];
+                self.index += 1;
+                if (name) |wanted| if (!std.mem.eql(u8, region.name, wanted)) continue;
+                const b = shapeBounds(region.shape, local) orelse continue;
+                return .{ .region = region, .offset = group.offset, .box = .{
+                    .left = b.left +| group.offset.x +| layout.x,
+                    .top = b.top +| group.offset.y +| layout.y,
+                    .right = b.right +| group.offset.x +| layout.x,
+                    .bottom = b.bottom +| group.offset.y +| layout.y,
+                } };
+            }
+            self.index = 0;
+        }
+        return null;
+    }
+};
+
+pub fn namedBounds(layout: *const Layout, clip: model.Clip, name: Bytes) ?model.Clip {
+    var regions = Regions.init(layout, clip);
+    var result: ?model.Clip = null;
+    while (regions.next(name)) |item| result = if (result) |b| include(b, item.box) else item.box;
+    return result;
+}
+
+test "selectmode bounds include active layers, base clip, translated polygon and inverted region pixels" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try parse(a, 0, false, "-4,-4,15,15,Head")).?;
+    const bow = (try parse(a, 1, true, "Head,polygon,1,1,2,1,5,6")).?;
+    const mask = (try parse(a, 2, true, "Ear,region,t.png,0,0,0,true")).?;
+    var layout: Layout = .{ .x = -3, .y = 2, .base = &.{base}, .base_clip = .{ .left = -1, .top = 0, .right = 2, .bottom = 2 } };
+    try layout.add(a, &.{bow}, true, .{});
+    try layout.add(a, &.{mask}, false, .{});
+    const bitmap = try model.Bitmap.init(a, 4, 2);
+    @memset(bitmap.pixels, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
+    bitmap.at(2, 1).r = 1;
+    mask.shape.region.bitmap = bitmap;
+    const clip = canvasBounds(-4, 0, 20, 16);
+    try testing.expectEqual(model.Clip{ .left = -4, .top = 2, .right = 2, .bottom = 8 }, namedBounds(&layout, clip, "Head").?);
+    try testing.expectEqual(model.Clip{ .left = -1, .top = 3, .right = 0, .bottom = 4 }, namedBounds(&layout, clip, "Ear").?);
+    try testing.expectEqual(null, namedBounds(&layout, clip, "Missing"));
+    layout.background.items[0].offset = .{ .x = 5, .y = 3 };
+    layout.foreground.items[0].offset = .{ .x = 4, .y = -1 };
+    layout.base_offset = .{ .x = 10 };
+    try testing.expectEqual(model.Clip{ .left = 3, .top = 6, .right = 7, .bottom = 11 }, namedBounds(&layout, clip, "Head").?);
+    try testing.expectEqual(model.Clip{ .left = 3, .top = 2, .right = 4, .bottom = 3 }, namedBounds(&layout, clip, "Ear").?);
+}
 
 test "collision geometry rejects bounding box corners and handles crossing polygons" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

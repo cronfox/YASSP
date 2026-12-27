@@ -239,6 +239,7 @@ pub const Stage = struct {
     minimize: bool = false,
     moves: Moves = .{},
     groups: Groups = .{},
+    shell_modes: @import("surface/selection.zig").Modes = .{},
     generation: u64 = 1,
     revision: u64 = 0,
     shell_revision: u64 = 0,
@@ -352,6 +353,7 @@ pub const Stage = struct {
     }
 
     pub fn deinit(self: *Stage) void {
+        self.shell_modes.deinit(self.bridge.gpa);
         self.moves.discard(self.bridge.gpa);
         self.prompt.deinit(self.bridge.gpa);
         self.player.deinit();
@@ -614,6 +616,7 @@ pub const Stage = struct {
         data.scene.ghost_descriptor = self.g.balloon_descriptor;
         data.scene.master = self.g.master;
         data.scene.moves = try self.moves.snapshot(a);
+        data.scene.collision_mode = self.shell_modes.collision_mode;
         const actors = try self.player.actors(a);
         if (data.input) {
             data.editor_serial = self.prompt.serial;
@@ -627,6 +630,7 @@ pub const Stage = struct {
                 actor.spans = &.{};
                 actor.links = &.{};
             }
+            if (try self.shell_modes.publish(a, actor)) continue;
             if (!data.scene.shell_locked) {
                 try self.outfit.wardrobe.apply(a, actor);
                 actor.frames = try self.outfit.motion.frames(a, actor.scope);

@@ -104,7 +104,7 @@ const open = names(.open, &.{
 
 const locks = names(.surface, &.{"repaint"}) ++ names(.balloon_text, &.{ "balloonrepaint", "balloonmove" });
 const modes = names(.balloon_text, &.{ "onlinemode", "nouserbreakmode" }) ++
-    names(.misc, &.{ "passivemode", "inductionmode", "selectmode", "collisionmode" });
+    names(.misc, &.{ "passivemode", "inductionmode", "selectmode", "selectrect", "collisionmode" });
 const modules = names(.misc, &.{ "shiori", "makoto" });
 
 const bang = blk: {

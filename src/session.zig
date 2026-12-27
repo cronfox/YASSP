@@ -4938,6 +4938,191 @@ test "pointer properties restore defaults and reject invalid selectors and reado
     try std.testing.expectEqualStrings("0", try translate.expand(a, "%property[" ++ list ++ ".count]", try s.variables(a, false, null)));
 }
 
+test "selectmode freezes the current pose and drag across transparent pixels until explicit completion" {
+    const Capture = struct {
+        arena: Allocator,
+        last: Bytes = "",
+        count: usize = 0,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "OnSelectMode") != null) {
+                self.last = try self.arena.dupe(u8, frame);
+                self.count += 1;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+
+        fn expect(self: *@This(), header: Bytes) !void {
+            try std.testing.expect(std.mem.find(u8, self.last, header) != null);
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const sm = @import("surface/model.zig");
+    const image = @import("surface/image.zig");
+    const pixels = try sm.Bitmap.init(a, 32, 24);
+    @memset(pixels.pixels, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    pixels.at(5, 4).* = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    try tmp.dir.writeFile(io, .{ .sub_path = "face.png", .data = try image.encode(a, pixels) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface0
+        \\{
+        \\element0,overlay,face.png,-4,-3
+        \\collision0,-2,-1,8,7,Head
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var capture = Capture{ .arena = a };
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &capture, .call = Capture.exchange };
+    const stage = &session.stage;
+    stage.display.shell_scale = 200;
+    try stage.start("\\![enter,selectmode,rect,Head]\\s[-1]", false, 0);
+    try session.advance(0);
+    try capture.expect("ID: OnSelectModeBegin\r\nReference0: 0\r\nReference1: rect\r\n");
+    try std.testing.expectEqual(-1, stage.player.surface(0).?);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var snap = fixture.bridge.take().?;
+    defer snap.memory.deinit();
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(gpa);
+    const view = try renderer.draw(io, gpa, a, snap.scene);
+    try std.testing.expectEqual(64, view.frames[0].bitmap.?.width);
+    const down = view.hit(.{}, .{ .x = 48, .y = 26 });
+    try std.testing.expect(down.part == .shell and down.region.nodrag);
+    try session.gesture(a, .{ .input = .{ .kind = .down }, .hit = down });
+    try capture.expect("ID: OnSelectModeMouseDown\r\nReference0: 0\r\nReference1: rect\r\nReference2: 20,10\r\n");
+    try session.gesture(a, .{ .input = .{ .kind = .move }, .hit = view.hit(.{}, .{ .x = 16, .y = 12 }) });
+    try stage.publish(&session.properties, null, 0, &.{});
+    var dragging = fixture.bridge.take().?;
+    defer dragging.memory.deinit();
+    try std.testing.expectEqual(sm.Clip{ .left = 4, .top = 3, .right = 20, .bottom = 10 }, dragging.scene.actors[0].selection.?.rect.?);
+    const up = view.hit(.{}, .{ .x = 2, .y = 2 });
+    try session.gesture(a, .{ .input = .{ .kind = .up }, .hit = up, .moved = true });
+    try capture.expect("ID: OnSelectModeMouseUp\r\nReference0: 0\r\nReference1: rect\r\nReference2: -3,-2\r\n");
+    try stage.start("\\![leave,selectmode]", false, 1);
+    try session.advance(1);
+    try capture.expect("ID: OnSelectModeComplete\r\nReference0: 0\r\nReference1: rect\r\nReference2: -3,-2,20,10\r\n");
+    try stage.publish(&session.properties, null, 0, &.{});
+    var released = fixture.bridge.take().?;
+    defer released.memory.deinit();
+    try std.testing.expect((try renderer.draw(io, gpa, a, released.scene)).frames[0].bitmap == null);
+
+    try stage.start("\\s[0]\\![enter,selectmode,rect,Head]\\![leave,selectmode]", false, 2);
+    try session.advance(2);
+    try capture.expect("Reference2: -2,-1,8,7\r\n");
+    try stage.start("\\![enter,selectmode]\\![leave,selectmode]", false, 3);
+    try session.advance(3);
+    try capture.expect("ID: OnSelectModeCancel\r\nReference0: 0\r\nReference1: rect\r\n");
+    try std.testing.expectEqual(8, capture.count);
+    try stage.start("\\![enter,selectmode]\\![enter,collisionmode]", true, 4);
+    try session.advance(4);
+    try std.testing.expectEqual(8, capture.count);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var normal = fixture.bridge.take().?;
+    defer normal.memory.deinit();
+    const resumed = try renderer.draw(io, gpa, a, normal.scene);
+    try std.testing.expectEqual(.empty, resumed.hit(.{}, .{ .x = 48, .y = 26 }).part);
+    const ordinary = resumed.hit(.{}, .{ .x = 10, .y = 8 });
+    try std.testing.expect(!ordinary.region.nodrag);
+    try std.testing.expectEqualStrings("Head", ordinary.region.name);
+    session.client.legacy = "2.5";
+    try stage.start("\\![enter,selectmode,rect,10,12,-1,0]\\![leave,selectmode]", false, 5);
+    try session.advance(5);
+    try capture.expect("GET Sentence SHIORI/2.5\r\n");
+    try capture.expect("Event: OnSelectModeComplete\r\nReference0: 0\r\nReference1: rect\r\nReference2: -1,0,10,12\r\n");
+    try stage.start("\\![enter,selectmode,rect,1,2,1,8]\\![leave,selectmode]", false, 6);
+    try session.advance(6);
+    try capture.expect("Event: OnSelectModeCancel\r\n");
+    try stage.start("\\![enter,collisionmode,rect]\\![enter,selectrect]\\![bind-noevent,Hat,Red,1]", false, 7);
+    try session.advance(7);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var frozen = fixture.bridge.take().?;
+    defer frozen.memory.deinit();
+    try std.testing.expectEqual(.outline, frozen.scene.collision_mode);
+    try std.testing.expectEqual(0, frozen.scene.actors[0].binds.len);
+    try capture.expect("Event: OnSelectModeBegin\r\n");
+    try stage.start("\\![leave,selectrect]\\![leave,collisionmode]", false, 8);
+    try session.advance(8);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var changed = fixture.bridge.take().?;
+    defer changed.memory.deinit();
+    try std.testing.expectEqual(.off, changed.scene.collision_mode);
+    try std.testing.expectEqualSlices(u32, &.{4}, changed.scene.actors[0].binds);
+
+    // The last resolved artwork is not necessarily surface0. A missing
+    // request must keep its geometry even when no new UI tick intervenes.
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface7
+        \\{
+        \\element0,overlay,face.png,-6,-4
+        \\collision0,-5,2,4,9,Head
+        \\}
+    });
+    try stage.start("\\s[7]", false, 9);
+    try session.advance(9);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var seven = fixture.bridge.take().?;
+    defer seven.memory.deinit();
+    defer fixture.bridge.selection_source.detach(io);
+    _ = try fixture.bridge.selection_source.draw(&renderer, io, gpa, a, seven.scene);
+    try tmp.dir.deleteFile(io, "face.png");
+    try stage.start("\\s[999]\\![enter,selectmode,rect,Head]\\![leave,selectmode]", false, 10);
+    try session.advance(10);
+    try capture.expect("Event: OnSelectModeComplete\r\nReference0: 0\r\nReference1: rect\r\nReference2: -5,2,4,9\r\n");
+    try stage.start("\\![enter,selectmode,rect,80,80,-80,-80]\\![leave,selectmode]", false, 11);
+    try session.advance(11);
+    try capture.expect("Reference2: -6,-4,26,20\r\n");
+}
+
+test "selectmode keeps scope and program lifetime separate and rejects stale or canceled gestures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.start("\\p[42]\\![enter,selectmode]\\0\\![enter,selectmode]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var snap = fixture.bridge.take().?;
+    defer snap.memory.deinit();
+    const old = snap.scene.actors[1].selection.?.epoch;
+    const down: relay.Gesture = .{ .input = .{ .kind = .down, .window = .{ .scope = 42 } }, .hit = .{ .part = .shell, .scope = 42, .selection = .{ .epoch = old, .endpoint = .{} } } };
+    var move = down;
+    move.input.kind = .move;
+    move.hit.selection.?.endpoint = .{ .x = 8, .y = 7 };
+    try session.gesture(a, down);
+    try session.gesture(a, move);
+    try session.gesture(a, .{ .input = .{ .kind = .focus_lost, .window = .{ .scope = 42 } } });
+    try session.gesture(a, move);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var canceled = fixture.bridge.take().?;
+    defer canceled.memory.deinit();
+    try std.testing.expectEqual(null, canceled.scene.actors[1].selection.?.rect);
+    try stage.start("\\p[42]\\![leave,selectmode]\\![enter,selectmode]", false, 1);
+    try session.advance(1);
+    try session.gesture(a, down);
+    try session.gesture(a, move);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var fresh = fixture.bridge.take().?;
+    defer fresh.memory.deinit();
+    try std.testing.expect(fresh.scene.actors[0].selection != null);
+    try std.testing.expectEqual(null, fresh.scene.actors[1].selection.?.rect);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6624,6 +6809,9 @@ const Session = struct {
             .communicate, .input, .teach => try self.openPrompt(a, c, now),
             .get_property, .set_property, .property => try self.property(a, c, self.depth),
             .passive => self.passive = c.number != 0,
+            .select_mode, .collision_mode => {
+                if (try stage.shell_modes.change(a, stage, c)) |ev| _ = try self.send(a, ev);
+            },
             .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
             .other_surface => self.listen_surface = is(c.value, "true") or is(c.value, "1"),
             .script => try self.play(a, .{ .id = "" }, c.value, .replace, 0),
@@ -6918,6 +7106,15 @@ const Session = struct {
             }
         }
         const player = &self.stage.player;
+        const modes = &self.stage.shell_modes;
+        if (input.kind == .focus_lost and modes.lostCapture(input.window)) self.stage.dirty = true;
+        if (hit.selection != null) {
+            if (!player.critical) {
+                if (try modes.pointer(a, input, hit, &self.stage.dirty)) |ev| _ = try self.send(a, ev);
+            } else if (input.kind == .up and modes.lostCapture(input.window)) self.stage.dirty = true;
+            return;
+        }
+        if (hit.part == .shell and modes.active.contains(hit.scope)) return;
         switch (input.kind) {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;

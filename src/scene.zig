@@ -6,6 +6,8 @@ const sm = @import("surface/model.zig");
 const desktopAlignment = @import("surface/defaults.zig").desktopAlignment;
 const SurfaceBase = @import("surface/defaults.zig").SurfaceBase;
 const image = @import("surface/image.zig");
+const overlay = @import("surface/overlay.zig");
+const collision = @import("surface/collision.zig");
 const Engine = @import("gpu.zig").Engine;
 const Axes = @import("scaling.zig").Axes;
 const balloon = @import("balloon.zig");
@@ -82,10 +84,25 @@ const HitMap = struct {
         };
     }
 
-    fn hit(self: *const HitMap, frame: *const t.Frame, p: t.Point) t.Hit {
-        const bitmap = frame.bitmap.?;
-        if (p.x < 0 or p.y < 0 or p.x >= bitmap.width or p.y >= bitmap.height) return .{};
-        if (bitmap.at(@intCast(p.x), @intCast(p.y)).a == 0) return .{};
+    fn hit(self: *const HitMap, frame: *const t.Frame, p: t.Point, captured: bool) t.Hit {
+        const bitmap = frame.input_bitmap orelse frame.bitmap.?;
+        if (!captured and (p.x < 0 or p.y < 0 or p.x >= bitmap.width or p.y >= bitmap.height)) return .{};
+        if (frame.select_epoch) |epoch| {
+            const point = self.local(frame, p);
+            const meta = self.metadata;
+            const b = collision.canvasBounds(meta.left, meta.top, meta.width, meta.height);
+            return .{
+                .part = .shell,
+                .scope = frame.id.scope,
+                .point = point,
+                .region = .{ .nodrag = true, .nocontextmenu = true },
+                .selection = .{ .epoch = epoch, .endpoint = .{
+                    .x = std.math.clamp(point.x, b.left, b.right),
+                    .y = std.math.clamp(point.y, b.top, b.bottom),
+                } },
+            };
+        }
+        if (captured or bitmap.at(@intCast(p.x), @intCast(p.y)).a == 0) return .{};
         const point = self.local(frame, p);
         if (frame.id.part == .shell)
             return .{ .part = .shell, .scope = frame.id.scope, .point = point, .region = self.metadata.hit(point.x, point.y) };
@@ -136,7 +153,12 @@ pub const View = struct {
 
     pub fn hit(self: *const View, id: t.WindowId, p: t.Point) t.Hit {
         const i = self.visibleIndex(id) orelse return .{};
-        return self.hits[i / 2].hit(&self.frames[i], p);
+        return self.hits[i / 2].hit(&self.frames[i], p, false);
+    }
+
+    pub fn capturedSelection(self: *const View, id: t.WindowId, p: t.Point) t.Hit {
+        const i = self.visibleIndex(id) orelse return .{};
+        return self.hits[i / 2].hit(&self.frames[i], p, true);
     }
 };
 
@@ -215,6 +237,7 @@ const Picture = struct {
     shell_alignment: ?t.DesktopAlignment,
     base: SurfaceBase,
     variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
+    annotation: ?struct { options: overlay.Options, bitmap: sm.Bitmap, id: u64 } = null,
 
     fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -248,7 +271,32 @@ const Picture = struct {
         };
     }
 
+    fn clearAnnotation(self: *Picture, gpa: Allocator) void {
+        if (self.annotation) |old| gpa.free(old.bitmap.pixels);
+        self.annotation = null;
+    }
+
+    fn annotate(self: *Picture, gpa: Allocator, renderer: *Renderer, frame: *t.Frame, options: overlay.Options) !void {
+        if (!options.selecting and options.mode == .off) {
+            self.clearAnnotation(gpa);
+            return;
+        }
+        if (self.annotation == null or !std.meta.eql(self.annotation.?.options, options)) {
+            const src = frame.bitmap.?;
+            const dst = if (self.annotation) |old| old.bitmap else try sm.Bitmap.init(gpa, src.width, src.height);
+            self.annotation = null;
+            errdefer gpa.free(dst.pixels);
+            try overlay.draw(gpa, dst, src, self.metadata, options);
+            renderer.bitmap_id += 1;
+            self.annotation = .{ .options = options, .bitmap = dst, .id = renderer.bitmap_id };
+        }
+        if (!options.selecting) frame.input_bitmap = frame.bitmap;
+        frame.bitmap = self.annotation.?.bitmap;
+        frame.bitmap_id = self.annotation.?.id;
+    }
+
     fn releaseVariant(self: *Picture, gpa: Allocator) void {
+        self.clearAnnotation(gpa);
         if (self.variant) |v| {
             if (v.bitmap.pixels.ptr != self.canvas.bitmap.pixels.ptr) gpa.free(v.bitmap.pixels);
             self.variant = null;
@@ -324,9 +372,9 @@ const Request = struct {
         return true;
     }
 
-    fn resolve(self: *const Request, io: Io, gpa: Allocator, scene: t.Scene, retain: bool) !?Picture {
-        var selection = self.selection;
-        var id = self.id;
+    fn resolve(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool) !?Picture {
+        var selection = layers;
+        var id = requested;
         var unshifted: ?[]sm.Frame = null;
         defer if (unshifted) |frames| gpa.free(frames);
         while (true) {
@@ -417,12 +465,81 @@ const Slot = struct {
         if (actor.surface < 0) return;
         var next = try Request.init(gpa, scene, actor);
         errdefer next.pool.deinit();
-        if (try next.resolve(io, gpa, scene, self.picture != null)) |picture| {
+        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null)) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
         }
         if (self.request) |*key| key.pool.deinit();
         self.request = next;
+    }
+};
+
+/// A same-script enter/leave cannot wait for a UI tick. Borrow the renderer
+/// only under this gate, and return geometry by value before releasing it.
+/// This lock is independent of the interpreter's input and snapshot queues.
+pub const SelectionSource = struct {
+    mutex: Io.Mutex = .init,
+    current: ?*const Renderer = null,
+
+    pub fn draw(self: *SelectionSource, renderer: *Renderer, io: Io, gpa: Allocator, a: Allocator, scene: t.Scene) !View {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.current = null;
+        const view = try renderer.draw(io, gpa, a, scene);
+        self.current = renderer;
+        return view;
+    }
+
+    pub fn detach(self: *SelectionSource, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.current = null;
+    }
+
+    const Query = union(enum) {
+        box: sm.Clip,
+        name: t.Bytes,
+
+        fn area(self: Query, meta: *const shell.Metadata) ?sm.Clip {
+            const clip = collision.canvasBounds(meta.left, meta.top, meta.width, meta.height);
+            return switch (self) {
+                .box => |b| collision.intersect(b, clip),
+                .name => |name| collision.namedBounds(&meta.layout, clip, name),
+            };
+        }
+    };
+
+    const Retained = struct { exact: bool, area: ?sm.Clip };
+
+    fn retained(self: *SelectionSource, io: Io, scene: t.Scene, id: u32, layers: sm.Selection, query: Query) ?Retained {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const renderer = self.current orelse return null;
+        const slot = renderer.slots.getPtr(layers.scope) orelse return null;
+        const key = if (slot.request) |*r| r else return null;
+        if (key.shell_revision != scene.shell_revision or !std.mem.eql(u8, key.path, scene.shell)) return null;
+        const picture = if (slot.picture) |*p| p else return null;
+        return .{
+            .exact = key.matches(scene, &.{
+                .surface = @intCast(id),
+                .scope = layers.scope,
+                .binds = layers.binds,
+                .unbinds = layers.unbinds,
+                .frames = layers.frames,
+            }),
+            .area = query.area(picture.metadata),
+        };
+    }
+
+    pub fn initial(self: *SelectionSource, io: Io, gpa: Allocator, scene: t.Scene, id: u32, layers: sm.Selection, query: Query) !?sm.Clip {
+        const old = self.retained(io, scene, id, layers, query);
+        if (old) |prior| if (prior.exact) return prior.area;
+        // Match Slot.update: retry without missing frames, retain the last
+        // usable picture, or resolve the primary/partner startup fallback.
+        var picture = try Request.resolve(io, gpa, scene, id, layers, old != null) orelse
+            return if (old) |prior| prior.area else null;
+        defer picture.deinit(gpa);
+        return query.area(picture.metadata);
     }
 };
 
@@ -647,13 +764,24 @@ pub const Renderer = struct {
             const slot = entry.value_ptr;
             if (!entry.found_existing) slot.* = .{};
             if (slot.seen) return error.DuplicateScope;
-            try slot.update(io, gpa, scene, actor);
+            var request_scene = scene;
+            if (actor.selection) |selection| {
+                request_scene.shell = selection.shell;
+                request_scene.shell_revision = selection.revision;
+            }
+            try slot.update(io, gpa, request_scene, actor);
 
             const body = &frames[2 * index];
             const speech = &frames[2 * index + 1];
             body.* = .{ .id = .{ .scope = actor.scope } };
             speech.* = .{ .id = .{ .scope = actor.scope, .part = .balloon } };
             map.* = .{};
+            // A frozen scope can still be displaying the previous Shell.
+            // Its descriptor must not become another scope's fallback.
+            const shared_descriptor = descriptor;
+            defer if (actor.selection != null and slot.picture != null) {
+                descriptor = shared_descriptor;
+            };
             if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
             var bubble: ?balloon.Result = null;
             if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.balloon_sender != null or actor.balloon_number != null)) {
@@ -682,6 +810,9 @@ pub const Renderer = struct {
             const scale = slot.scale;
             const collapsed = scale.x == 0 or scale.y == 0;
             const visible = slot.shown and slot.picture != null and !collapsed;
+            if (!visible) {
+                if (slot.picture) |*picture| picture.clearAnnotation(gpa);
+            }
             if (!visible and bubble == null and slot.speech == null) continue;
 
             // A hidden Shell can still supply the placement geometry of its Balloon.
@@ -706,6 +837,17 @@ pub const Renderer = struct {
                         .y = baseAxis(base.y, axes.y, character.y, character.bitmap.height, character.bitmap.height),
                     };
                 }
+                if (actor.selection) |selection| {
+                    body.select_epoch = selection.epoch;
+                    body.locked = true;
+                }
+                try slot.picture.?.annotate(gpa, self, body, .{
+                    .mode = scene.collision_mode,
+                    .flip_x = map.flip_x,
+                    .flip_y = map.flip_y,
+                    .selecting = actor.selection != null,
+                    .rect = if (actor.selection) |selection| selection.rect else null,
+                });
             }
             var size: Size = .{
                 .scope = actor.scope,
@@ -1050,6 +1192,107 @@ test "scene refreshes cached artwork and hits when an installation replaces the 
     try testing.expectEqualStrings("New", after.hit(.{}, .{}).region.name);
 }
 
+test "collisionmode clips polygon edges and closes the bottom and right outline" {
+    const a = testing.allocator;
+    const src = try sm.Bitmap.init(a, 16, 16);
+    defer a.free(src.pixels);
+    @memset(src.pixels, blue);
+    const dst = try sm.Bitmap.init(a, 16, 16);
+    defer a.free(dst.pixels);
+    const meta: shell.Metadata = .{ .width = 16, .height = 16, .layout = .{ .base = &.{.{
+        .name = "test",
+        .id = 0,
+        .shape = .{ .polygon = &.{
+            .{ .x = std.math.minInt(i32), .y = 2 },
+            .{ .x = 10, .y = 2 },
+            .{ .x = 10, .y = 8 },
+            .{ .x = std.math.minInt(i32), .y = 8 },
+        } },
+    }} } };
+    try overlay.draw(a, dst, src, &meta, .{ .mode = .outline, .selecting = false, .rect = null });
+    try testing.expect(!std.meta.eql(blue, dst.at(9, 5).*));
+    try testing.expect(!std.meta.eql(blue, dst.at(3, 7).*));
+    try testing.expectEqual(blue, dst.at(3, 6).*);
+    var translated = meta;
+    translated.layout.base_offset = .{ .x = 2, .y = 3 };
+    try overlay.draw(a, dst, src, &translated, .{ .mode = .outline, .selecting = false, .rect = null });
+    try testing.expect(!std.meta.eql(blue, dst.at(11, 8).*));
+    try testing.expectEqual(blue, dst.at(9, 8).*);
+}
+
+test "collisionmode paints scaled outlines and optional names without changing the Shell hit mask" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "part.png", 80, 48, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface4
+        \\{
+        \\element0,overlay,part.png,-10,-5
+        \\collision0,0,3,50,40,Head
+        \\collisionex1,Eye,circle,61,14,5
+        \\}
+    });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var scene: t.Scene = .{
+        .actors = &.{.{ .surface = 4 }},
+        .shell = try tmp.dir.realPathFileAlloc(io, ".", a),
+        .balloon = "",
+        .alpha = "full",
+        .shell_scale = 150,
+        .collision_mode = .outline,
+    };
+    const outlines = try renderer.draw(io, testing.allocator, a, scene);
+    const bitmap = outlines.frames[0].bitmap.?;
+    try testing.expect(bitmap.at(15, 12).a != 0 and bitmap.at(89, 66).a != 0);
+    try testing.expectEqual(0, bitmap.at(14, 12).a);
+    try testing.expectEqual(0, bitmap.at(34, 24).a);
+    try testing.expectEqual(.empty, outlines.hit(.{}, .{ .x = 15, .y = 12 }).part);
+    try testing.expectEqual(0, outlines.frames[0].input_bitmap.?.at(15, 12).a);
+    try testing.expectEqual(0, bitmap.at(99, 21).a);
+    try testing.expect(bitmap.at(99, 29).a != 0);
+    const before = outlines.frames[0].bitmap_id;
+    scene.collision_mode = .names;
+    const names = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(before != names.frames[0].bitmap_id);
+    const annotated = names.frames[0].bitmap.?;
+    var ink = false;
+    for (0..annotated.height) |y| for (17..88) |x| {
+        if (y != 12 and y != 67 and annotated.at(@intCast(x), @intCast(y)).a != 0) ink = true;
+    };
+    try testing.expect(ink);
+    scene.collision_mode = .off;
+    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(0, normal.frames[0].bitmap.?.at(15, 12).a);
+    try testing.expectEqual(null, normal.frames[0].input_bitmap);
+    scene.actors = &.{.{ .surface = 4, .selection = .{ .epoch = 1, .shell = scene.shell, .revision = 0 } }};
+    scene.collision_mode = .outline;
+    const selecting = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(null, selecting.frames[0].input_bitmap);
+    try testing.expect(selecting.frames[0].bitmap.?.at(14, 12).a != 0);
+
+    // Ink mirrors with the Shell, but cannot turn the transparent contour
+    // into an interactive region. Selection reuses the same projection.
+    scene.actors = &.{.{ .surface = 4, .scaling = .{ .x = -10000, .y = -10000 } }};
+    const mirrored = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(mirrored.frames[0].bitmap.?.at(104, 59).a != 0);
+    try testing.expectEqual(0, mirrored.frames[0].bitmap.?.at(15, 12).a);
+    try testing.expectEqual(.empty, mirrored.hit(.{}, .{ .x = 104, .y = 59 }).part);
+    scene.collision_mode = .off;
+    scene.actors = &.{.{
+        .surface = 4,
+        .scaling = .{ .x = -10000, .y = -10000 },
+        .selection = .{ .epoch = 2, .shell = scene.shell, .revision = 0, .rect = .{ .left = 0, .top = 3, .right = 6, .bottom = 10 } },
+    }};
+    const selected = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(255, selected.frames[0].bitmap.?.at(104, 59).a);
+    try testing.expectEqual(t.Point{ .x = 0, .y = 3 }, selected.hit(.{}, .{ .x = 104, .y = 59 }).selection.?.endpoint);
+}
+
 test "scene signed shell hits survive arena reset; a same-size surface swap updates pixels and collisions" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1305,10 +1548,10 @@ test "script link palette vertical hit targets cover wide glyphs and narrow mark
     const dst = page.canvas.bitmap;
     const frame: t.Frame = .{ .id = .{ .part = .balloon }, .bitmap = dst };
     const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page, &.{ .{ .label = "W", .id = "wide" }, .{ .label = "i", .id = "thin" } }) };
-    for ([_]i32{ 18, 31 }) |x| try testing.expectEqual(0, map.hit(&frame, .{ .x = x, .y = 25 }).label);
-    for ([_]i32{ 20, 29 }) |x| try testing.expectEqual(1, map.hit(&frame, .{ .x = x, .y = 35 }).label);
-    try testing.expectEqual(null, map.hit(&frame, .{ .x = 32, .y = 25 }).label);
-    try testing.expectEqual(null, map.hit(&frame, .{ .x = 30, .y = 35 }).label);
+    for ([_]i32{ 18, 31 }) |x| try testing.expectEqual(0, map.hit(&frame, .{ .x = x, .y = 25 }, false).label);
+    for ([_]i32{ 20, 29 }) |x| try testing.expectEqual(1, map.hit(&frame, .{ .x = x, .y = 35 }, false).label);
+    try testing.expectEqual(null, map.hit(&frame, .{ .x = 32, .y = 25 }, false).label);
+    try testing.expectEqual(null, map.hit(&frame, .{ .x = 30, .y = 35 }, false).label);
 }
 
 test "script link palette vertical underline belongs to the clickable cell, not just narrow ink" {
@@ -1489,12 +1732,12 @@ test "script typography moves painted choice and hit target together during a wa
         frames[i] = .{ .id = .{ .part = .balloon }, .bitmap = bitmap };
         const x = if (i == 0) result.geometry.origin.x else result.geometry.wrap - 1;
         const y = result.geometry.origin.y + 17;
-        try testing.expectEqual(0, views[i].hit(&frames[i], .{ .x = x, .y = y }).label);
+        try testing.expectEqual(0, views[i].hit(&frames[i], .{ .x = x, .y = y }, false).label);
         const pixel = bitmap.at(@intCast(x), @intCast(y));
         try testing.expectEqual(156, pixel.b);
     }
     const old = views[0].targets[0].bounds;
-    try testing.expectEqual(null, views[1].hit(&frames[1], .{ .x = old.left, .y = old.top }).label);
+    try testing.expectEqual(null, views[1].hit(&frames[1], .{ .x = old.left, .y = old.top }, false).label);
     try testing.expectEqualStrings("Click", p.link(0, 0).?.label);
 }
 

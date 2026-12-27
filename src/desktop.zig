@@ -131,6 +131,7 @@ test "first frame shell recovery delivers the script minimize exactly once" {
     var ui = Desktop{ .bridge = &bridge, .layout = .{ .bridge = &bridge }, .pack = pack, .canvas = .init(testing.allocator) };
     defer ui.canvas.deinit();
     defer ui.renderer.deinit(testing.allocator);
+    defer bridge.selection_source.detach(bridge.io);
     defer if (ui.current) |*data| data.memory.deinit();
     bridge.publish(.{
         .memory = .init(testing.allocator),
@@ -367,6 +368,85 @@ test "screen samples reach the interpreter before movement completion without wa
     try testing.expect(bridge.next() == null);
 }
 
+test "selectmode captures outside motion, ignores an orphaned release and restores normal dragging" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const pixels = try @import("surface/model.zig").Bitmap.init(a, 12, 12);
+    @memset(pixels.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+    pixels.at(0, 0).a = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = try @import("surface/image.zig").encode(a, pixels) });
+    const pack: t.Pack = .{ .name = "test", .path = path };
+    var jobs: [8]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .config = .{ .base = path, .identity = .{ .name = "Test", .sakura = "A", .shell = pack, .balloon = pack, .id = "test" }, .headless = false, .trace = false },
+        .jobs = .initBuffer(&jobs),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var actors = [_]t.Actor{.{ .selection = .{ .epoch = 7, .shell = path, .revision = 0 } }};
+    var ui: Desktop = .{
+        .bridge = &bridge,
+        .pack = pack,
+        .layout = .{ .bridge = &bridge },
+        .canvas = .init(gpa),
+        .current = .{
+            .memory = .init(gpa),
+            .scene = .{ .actors = &actors, .shell = path, .balloon = "", .shell_scale = 200, .alpha = "full" },
+            .shell = pack,
+            .balloon = pack,
+            .generation = 0,
+        },
+    };
+    defer ui.current.?.memory.deinit();
+    defer ui.canvas.deinit();
+    defer ui.renderer.deinit(gpa);
+    defer bridge.selection_source.detach(io);
+    defer ui.press_name.deinit(gpa);
+    try ui.paint();
+    const press: t.Input = .{ .kind = .down, .point = .{ .x = 6, .y = 6 } };
+    try std.testing.expect(!(try Desktop.update(&ui, press)).draggable);
+    _ = try Desktop.update(&ui, .{ .kind = .down, .button = 1, .point = press.point });
+    _ = try Desktop.update(&ui, .{ .kind = .up, .button = 1, .point = press.point });
+    _ = try Desktop.update(&ui, .{ .kind = .move, .point = .{ .x = 100, .y = -3 } });
+    _ = try Desktop.update(&ui, .{ .kind = .up, .point = .{ .x = -4, .y = 30 } });
+    _ = try Desktop.update(&ui, press);
+    actors[0].selection = null;
+    try ui.paint();
+    _ = try Desktop.update(&ui, .{ .kind = .up, .point = press.point });
+    try std.testing.expect((try Desktop.update(&ui, press)).draggable);
+    var down = bridge.next().?.input;
+    defer down.memory.deinit();
+    try std.testing.expectEqual(7, down.value.hit.selection.?.epoch);
+    for (0..2) |_| {
+        var other = bridge.next().?.input;
+        defer other.memory.deinit();
+        try std.testing.expectEqual(1, other.value.input.button);
+    }
+    var move = bridge.next().?.input;
+    defer move.memory.deinit();
+    try std.testing.expectEqual(t.Point{ .x = 50, .y = -2 }, move.value.hit.point);
+    try std.testing.expectEqual(t.Point{ .x = 12, .y = 0 }, move.value.hit.selection.?.endpoint);
+    var up = bridge.next().?.input;
+    defer up.memory.deinit();
+    try std.testing.expectEqual(.up, up.value.input.kind);
+    try std.testing.expectEqual(t.Point{ .x = 0, .y = 12 }, up.value.hit.selection.?.endpoint);
+    var again = bridge.next().?.input;
+    defer again.memory.deinit();
+    try std.testing.expectEqual(7, again.value.hit.selection.?.epoch);
+    var normal = bridge.next().?.input;
+    defer normal.memory.deinit();
+    try std.testing.expectEqual(.down, normal.value.input.kind);
+    try std.testing.expectEqual(null, normal.value.hit.selection);
+}
+
 const empty_view: scene.View = .{ .frames = &.{}, .sizes = &.{}, .hits = &.{} };
 
 pub const Desktop = struct {
@@ -389,6 +469,9 @@ pub const Desktop = struct {
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
+    // Selection is not a native window drag. Other buttons can come and go
+    // during the left grab without replacing its window or selection epoch.
+    selection_presses: [8]?struct { window: t.WindowId, epoch: u64 } = @splat(null),
     pointer: @import("preview/feedback.zig").Tracker = .{},
     hover: ?struct { scope: u32, index: u32, revision: u64, choice_revision: u64 } = null,
     scroll: ?struct { scope: u32, page: u64, first: u32 } = null,
@@ -402,6 +485,7 @@ pub const Desktop = struct {
         self.sound_windows.deinit();
         self.pointer.deinit(self.bridge.gpa);
         self.press_name.deinit(self.bridge.gpa);
+        self.bridge.selection_source.detach(self.bridge.io);
         self.renderer.deinit(self.bridge.gpa);
         self.canvas.deinit();
     }
@@ -467,7 +551,7 @@ pub const Desktop = struct {
             actors[i].balloon_right = side;
         }
         if (adjusted) state.actors = actors;
-        self.view = try self.renderer.draw(self.bridge.io, self.bridge.gpa, a, state);
+        self.view = try self.bridge.selection_source.draw(&self.renderer, self.bridge.io, self.bridge.gpa, a, state);
     }
 
     fn present(self: *Desktop, result: *t.Update) !void {
@@ -624,6 +708,29 @@ pub const Desktop = struct {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
+        if (input.kind == .focus_lost) {
+            for (&self.selection_presses) |*held| {
+                if (held.*) |press| {
+                    if (std.meta.eql(press.window, input.window)) held.* = null;
+                }
+            }
+        } else if (input.kind == .down or input.kind == .double_click) {
+            self.selection_presses[input.button] = if (hit.selection) |s| .{ .window = input.window, .epoch = s.epoch } else null;
+        } else if (input.kind == .move or input.kind == .up) {
+            const held = &self.selection_presses[if (input.kind == .move) 0 else input.button];
+            if (held.*) |press| {
+                if (input.kind == .up) held.* = null;
+                if (std.meta.eql(press.window, input.window)) {
+                    if (hit.part == .empty) hit = self.view.capturedSelection(input.window, input.point);
+                    // Never turn a late release into a click on another pose.
+                    if (hit.selection == null or hit.selection.?.epoch != press.epoch) return result;
+                } else if (input.kind == .up) return result;
+            }
+        }
+        if (hit.selection != null) {
+            try bridge.post(.{ .input = input, .hit = hit, .generation = data.generation });
+            return result;
+        }
         // Never resolve a frozen label against a newer page's callbacks.
         const generation = if (hit.part == .balloon) self.balloon_generation else data.generation;
         // An unpaired release (e.g. after focus loss) cannot accept a draft.
