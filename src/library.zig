@@ -670,19 +670,26 @@ pub fn first(io: Io, a: Allocator, base: Bytes, root: Bytes) !bool {
 }
 
 pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes) !void {
+    return recordLaunch(io, a, base, root, false);
+}
+
+/// A temporary call consumes first boot but must not displace the user's
+/// restart choice. Never seed an empty or damaged history with that call.
+pub fn recordLaunch(io: Io, a: Allocator, base: Bytes, root: Bytes, temporary: bool) !void {
     if (!absolute(root, builtin.os.tag) or std.mem.findScalar(u8, root, 0) != null) return error.InvalidPath;
     const dir = try Io.Dir.openDirAbsolute(io, base, .{});
     defer dir.close(io);
     const bytes = try history(io, a, dir);
     defer a.free(bytes);
     const prev = indexOf(bytes, root);
-    if (prev == 0) return;
+    if (prev == 0 or (temporary and (prev != null or bytes.len == 0))) return;
     if (prev == null and bytes.len + root.len + 1 > file_limit) return error.FileTooBig;
     var file = try dir.createFileAtomic(io, state_file, .{ .replace = true });
     defer file.deinit(io);
+    if (temporary) try file.file.writeStreamingAll(io, bytes);
     try file.file.writeStreamingAll(io, root);
     try file.file.writeStreamingAll(io, "\x00");
-    try file.file.writeStreamingAll(io, bytes[0 .. prev orelse bytes.len]);
+    if (!temporary) try file.file.writeStreamingAll(io, bytes[0 .. prev orelse bytes.len]);
     if (prev) |start| try file.file.writeStreamingAll(io, bytes[start + root.len + 1 ..]);
     try file.replace(io);
 }

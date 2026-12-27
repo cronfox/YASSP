@@ -13498,6 +13498,202 @@ test "audio CD revocation while switching survives cache suspension and restorat
     try std.testing.expect(!s.cached and s.close_by == null and s.bridge.sound.disc_worker == null);
 }
 
+test "temporary Ghost menu cancellation replacement and replay cannot call or keep another instance" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.info.installed = &.{.{ .name = "Test", .path = "/another" }};
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var old = bridge.take().?;
+    defer old.memory.deinit();
+    var cmd = t.Control{ .kind = .call_temporary, .value = "/another", .site_serial = old.popup.?.serial };
+    const tick = t.Input{ .kind = .tick };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, cmd));
+    try bridge.post(.{ .input = tick, .control = cmd });
+    try std.testing.expect(bridge.next() == null);
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var current = bridge.take().?;
+    defer current.memory.deinit();
+    bridge.active_menu.store(current.popup.?.serial, .release);
+    try bridge.post(.{ .input = tick, .control = cmd });
+    try std.testing.expect(bridge.next() == null);
+    cmd.site_serial = current.popup.?.serial;
+    try bridge.post(.{ .input = tick, .control = cmd });
+    try s.consumeInput(a, bridge.next().?.input);
+    try bridge.post(.{ .input = tick, .control = cmd });
+    try std.testing.expect(bridge.next() == null);
+    const request = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expect(request.temporary and request.kind == .call_ghost and request.trigger == .manual);
+    try std.testing.expectEqualStrings("/another", request.target);
+    try s.stage.start("\\![call,ghost,another]", true, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
+
+test "temporary Ghost on geometry-free Wayland restarts after remapping and cancelled native prompts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    const visible = t.Input{ .kind = .tick, .geometry = .{}, .can_position = false, .shell_visible = true };
+    try s.gesture(a, .{ .input = visible });
+    try s.checkTemporary(a, 0);
+    try s.gesture(a, .{ .input = visible, .visibility_interrupted = true });
+    try s.checkTemporary(a, 10000);
+    try s.checkTemporary(a, 69999);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.checkTemporary(a, 70000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    // The native dialog was dismissed five seconds before the initial expiry.
+    try std.testing.expect(!try s.finishTemporary(a, true, 5000, 70000));
+    try s.checkTemporary(a, 124999);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.checkTemporary(a, 125000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(try s.finishTemporary(a, true, 60000, 125000));
+    try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
+}
+
+test "temporary Ghost waits for a full visible idle minute and rechecks input before normal close" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 70000);
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 80000);
+    try s.stage.start("wait\\x", false, 80001);
+    try s.advance(80001);
+    try s.checkTemporary(a, 150000);
+    try s.interrupt(a);
+    try s.checkTemporary(a, 160000);
+    // The compositor has not acknowledged the minimize yet.
+    for ([_]Session.MinimizeReason{ .script, .user }) |reason| {
+        s.minimize_reason = reason;
+        try s.checkTemporary(a, 219999);
+        try std.testing.expect(s.temporary_since == null);
+    }
+    s.minimize_reason = .system;
+    s.minimized = true;
+    try s.checkTemporary(a, 220000);
+    s.minimized = false;
+    try s.checkTemporary(a, 230000);
+    bridge.active_menu.store(7, .release);
+    try s.checkTemporary(a, 290000);
+    bridge.active_menu.store(0, .release);
+    try s.checkTemporary(a, 300000);
+    try s.checkTemporary(a, 359999);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.checkTemporary(a, 360000);
+    const expiry = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expectEqual(.temporary_idle, expiry.kind);
+    try s.stage.start("\\![open,inputbox,OnName,-1]", false, 360001);
+    try s.advance(360001);
+    try std.testing.expect(s.stage.prompt.active());
+    try std.testing.expect(!try s.finishTemporary(a, true, null, 360002));
+    try s.checkTemporary(a, 500000);
+    try std.testing.expect(!s.done and s.stage.prompt.active() and fixture.transitions.items.len == 0);
+    s.stage.prompt.deinit(s.gpa);
+    try s.checkTemporary(a, 510000);
+    try s.checkTemporary(a, 570000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(try s.finishTemporary(a, true, null, 570000));
+    try std.testing.expect(s.done);
+    try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
+}
+
+test "temporary Ghost ignores a cancelled close and a stale popup after catalog refresh" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 60000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(!try s.finishTemporary(a, false, null, 60000));
+    try s.checkTemporary(a, 61000);
+    bridge.pointer_held.store(true, .release);
+    try s.checkTemporary(a, 121000);
+    bridge.pointer_held.store(false, .release);
+    try s.checkTemporary(a, 122000);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try std.testing.expect(!s.done);
+    s.stage.info.installed = &.{.{ .name = "B", .path = "/another" }};
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var view = bridge.take().?;
+    defer view.memory.deinit();
+    const cmd = t.Control{ .kind = .call_temporary, .value = "/another", .site_serial = view.popup.?.serial };
+    bridge.active_menu.store(cmd.site_serial, .release);
+    try s.notice(a, .{ .kind = .refresh, .inventory = &.{}, .result = .{ .items = &.{} } });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = cmd });
+    try std.testing.expect(bridge.next() == null);
+}
+
+test "temporary Ghost keep cancels a pending expiry and never reboots the running Ghost" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 60000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var view = bridge.take().?;
+    defer view.memory.deinit();
+    try std.testing.expect(view.popup.?.temporary);
+    const cmd = t.Control{ .kind = .keep_temporary, .site_serial = view.popup.?.serial };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, cmd));
+    bridge.active_menu.store(cmd.site_serial, .release);
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = cmd });
+    bridge.active_menu.store(0, .release);
+    try s.consumeInput(a, bridge.next().?.input);
+    try std.testing.expectEqual(.kept_temporary, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(!try s.finishTemporary(a, true, null, 61000));
+    try s.checkTemporary(a, 70000);
+    try s.checkTemporary(a, 140000);
+    try std.testing.expect(!s.stage.temporary and !s.done);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try std.testing.expectEqualStrings("", fixture.transitions.items);
+}
+
 test "resident reload cache parks a switching ghost without a second boot or stale timers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13663,10 +13859,13 @@ const Session = struct {
     clock_second: i64 = 0,
     hour_pending: bool = false,
     idle_from: u64 = 0,
+    temporary_since: ?u64 = null,
+    temporary_pending: bool = false,
     screen: t.Point = .{},
     geometry: screen.State = .{},
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
+    shell_visible: bool = false,
     minimized: bool = false,
     minimize_reason: MinimizeReason = .system,
     placed_scopes: usize = 0,
@@ -14400,6 +14599,7 @@ const Session = struct {
         if (talk.external or confidential) try self.savePublic();
         try self.stage.start(talk.script, talk.external or talk.kind == .sntp, relay.time(self.io));
         self.stage.player.programs[0].event_depth = talk.depth;
+        self.temporary_since = null;
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
@@ -14850,6 +15050,7 @@ const Session = struct {
         const raise = cmd.args.len > 3 and is(cmd.args[3], "--option=raise-event");
         const request = relay.Notice{
             .kind = if (cmd.kind == .switch_ghost) .switch_ghost else .call_ghost,
+            .temporary = manual and cmd.kind == .call_temporary,
             .target = cmd.value,
             .scope = cmd.scope,
             .menu_scope = cmd.menu_scope,
@@ -15031,6 +15232,16 @@ const Session = struct {
             // A native selection neither needs nor consumes the current talk's grant.
             if (self.close_by == null and !self.done and !self.bridge.config.headless)
                 try self.bridge.signal(a, .{ .kind = .request_upgrade, .trigger = .manual, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
+            return;
+        }
+        if (cmd.kind == .call_temporary or cmd.kind == .keep_temporary) {
+            if (self.bridge.config.headless or self.close_by != null or self.done) return;
+            if (cmd.kind == .call_temporary) return self.requestGhost(a, cmd, true);
+            if (!self.stage.temporary) return;
+            try self.bridge.signal(a, .{ .kind = .kept_temporary });
+            self.stage.temporary = false;
+            self.temporary_since = null;
+            self.temporary_pending = false;
             return;
         }
         if (cmd.kind == .check_biff) {
@@ -15257,7 +15468,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .call_temporary, .keep_temporary, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
             .package_update => {
                 // Neither an inline frame nor a root installed by a nested
                 // raise/restart, peer, timer or ValueNotify can ask for consent.
@@ -15846,6 +16057,7 @@ const Session = struct {
         const now = relay.time(self.io);
         if (g.feedback_only) return self.feedback(a, g);
         if (input.kind != .tick) self.idle_from = now;
+        if (input.kind != .tick or g.control != null) self.temporary_since = null;
         if (g.control) |cmd| return switch (cmd.kind) {
             .portal, .recommend => self.chooseSite(a, cmd),
             else => self.userControl(a, cmd),
@@ -15909,6 +16121,8 @@ const Session = struct {
         switch (input.kind) {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
+                self.shell_visible = input.shell_visible;
+                if (g.visibility_interrupted) self.temporary_since = null;
                 self.offscreen = input.offscreen;
                 if (input.idle_ms) |ms| self.idle_from = now -| ms;
                 var observation_error: ?anyerror = null;
@@ -16344,6 +16558,7 @@ const Session = struct {
                 const notify = installed.items.len == 0 or self.stage.player.dialogue_mode == .normal;
                 self.capturing_install = true;
                 defer self.capturing_install = false;
+                self.revokeMenuActions();
                 try self.stage.refresh(msg.inventory, installed);
                 try self.replaceUpdates(msg);
                 for (installed.items) |item| {
@@ -16422,6 +16637,9 @@ const Session = struct {
                 self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
                 self.stage.player.reading.enabled = self.synthesis != null;
+                self.stage.temporary = if (msg.origin) |sender| sender.temporary else false;
+                self.temporary_pending = false;
+                self.temporary_since = null;
                 self.close_by = null;
                 self.stage.dirty = true;
                 self.clock_second = Io.Clock.real.now(self.io).toSeconds();
@@ -16781,6 +16999,7 @@ const Session = struct {
                     return if (self.desktopCurrent() and msg.desktop_generation == self.stage.generation) "current" else "";
                 }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
+                if (msg.kind == .temporary_idle) return if (try self.finishTemporary(a, msg.idle_allowed == true, msg.idle_limit_ms, relay.time(self.io))) "closing" else "";
                 if (msg.kind == .call_ghost) {
                     if (self.close_by != null or self.done) return error.GhostStopped;
                     if (msg.waitsForPeer()) self.awaiting_peer = false;
@@ -16821,6 +17040,49 @@ const Session = struct {
             else => return error.InvalidWorkerCommand,
         }
         return "";
+    }
+
+    // Count one uninterrupted minute of visible, unattended desktop time.
+    // SHIORI's global idle reference also counts time spent away or minimized.
+    fn temporaryIdle(self: *Session) bool {
+        if (!self.stage.temporary or self.done or self.close_by != null or self.bridge.config.headless or
+            self.minimize_reason != .system or self.offscreen or !self.shell_visible or
+            !self.canTalk() or self.stage.player.hasBalloon() or self.stage.shell_modes.active.count() != 0 or
+            self.awaiting_peer or self.boot_pending or self.calendar_speaking or self.stage.waiting != null) return false;
+        for (self.web.jobs) |job| if (job != null) return false;
+        for (self.asset_requests.slots) |slot| if (slot != null) return false;
+        return !self.bridge.interacting();
+    }
+
+    fn checkTemporary(self: *Session, a: Allocator, now: u64) !void {
+        if (!self.temporaryIdle()) {
+            self.temporary_since = null;
+            return;
+        }
+        const since = self.temporary_since orelse {
+            self.temporary_since = now;
+            return;
+        };
+        if (self.temporary_pending or now -| since < std.time.ms_per_min) return;
+        try self.bridge.signal(a, .{ .kind = .temporary_idle });
+        self.temporary_pending = true;
+    }
+
+    fn finishTemporary(self: *Session, a: Allocator, allowed: bool, idle_limit_ms: ?u64, now: u64) !bool {
+        if (!self.temporary_pending) return false;
+        self.temporary_pending = false;
+        const since = self.temporary_since orelse return false;
+        self.temporary_since = null;
+        if (!allowed or !self.temporaryIdle()) return false;
+        // The supervisor knows how long its native prompt has been closed.
+        // Compare durations, never absolute timestamps from another process.
+        const elapsed = @min(now -| since, idle_limit_ms orelse std.math.maxInt(u64));
+        if (elapsed < std.time.ms_per_min) {
+            self.temporary_since = now - elapsed;
+            return false;
+        }
+        try self.close(a, .{ .kind = .close });
+        return true;
     }
 
     fn canTalk(self: *Session) bool {
@@ -17285,6 +17547,7 @@ const Session = struct {
             self.playback(a);
             if (self.channel.?.disconnection) |err| return err;
             try self.publish(a, null, 0, &.{});
+            if (self.stage.temporary) self.checkTemporary(a, relay.time(self.io)) catch |err| std.log.warn("temporary Ghost idle: {t}", .{err});
             if (!self.done and !replayed and job == null) self.wait(relay.time(self.io));
         }
     }

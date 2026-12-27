@@ -28,6 +28,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
         .os_change = Desktop.osChange,
         .ended = &bridge.ended,
         .presented = &bridge.presented,
+        .active_menu = &bridge.active_menu,
     });
 }
 
@@ -406,6 +407,30 @@ test "held choice survives partner erasure but not replacement in its own balloo
     }
 }
 
+test "temporary Ghost desktop forwards xdg visibility changes even when every rectangle is unchanged" {
+    var bridge = relay.Bridge{ .io = testing.io, .gpa = testing.allocator, .config = undefined, .jobs = .empty };
+    defer bridge.deinit();
+    var desktop = Desktop{
+        .bridge = &bridge,
+        .layout = .{ .bridge = &bridge },
+        .pack = .{ .name = "", .path = "" },
+        .canvas = .init(testing.allocator),
+    };
+    defer desktop.canvas.deinit();
+    var result: t.Update = .{};
+    var input = t.Input{ .kind = .tick, .can_position = false, .geometry = .{}, .area = .{ .w = 800, .h = 600 } };
+    for ([_]bool{ true, false, true }) |visible| {
+        input.shell_visible = visible;
+        try desktop.sync(input, &result);
+        var tick = (bridge.next() orelse return error.MissingVisibilityChange).input;
+        defer tick.memory.deinit();
+        try testing.expectEqual(visible, tick.value.input.shell_visible);
+        try testing.expectEqual(0, tick.value.input.geometry.?.windows.len);
+        try desktop.sync(input, &result);
+        try testing.expect(bridge.next() == null);
+    }
+}
+
 test "screen samples reach the interpreter before movement completion without waking on cursor-only ticks" {
     var bridge = relay.Bridge{
         .io = testing.io,
@@ -594,6 +619,7 @@ pub const Desktop = struct {
     handles: [t.max_scopes]t.WindowHandles = undefined,
     handle_count: usize = 0,
     offscreen: bool = false,
+    shell_visible: bool = false,
     os_history: os_events.History = .{},
     had_restore_route: bool = false,
     suppressed: bool = false,
@@ -677,6 +703,7 @@ pub const Desktop = struct {
             .can_minimize = opening.can_minimize,
             .talk_window = data.talk_window,
             .manager_proxy = opening.manager_proxy,
+            .temporary = opening.temporary,
         };
     }
 
@@ -747,7 +774,9 @@ pub const Desktop = struct {
             self.bridge.setCursor(input.cursor);
         }
         const geometry_changed = if (input.geometry) |data| !data.eql(self.geometry.view()) else false;
-        if (new_handles or geometry_changed or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen or input.idle_ms != null) {
+        if (new_handles or geometry_changed or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or
+            input.shell_visible != self.shell_visible or input.offscreen != self.offscreen or input.idle_ms != null)
+        {
             var status = input;
             status.monitors = null; // never send a native callback to the VM
             if (new_handles) {
@@ -756,6 +785,7 @@ pub const Desktop = struct {
             } else status.handles = &.{};
             if (input.screen.x > 0) self.screen = input.screen;
             self.offscreen = input.offscreen;
+            self.shell_visible = input.shell_visible;
             try self.bridge.post(.{ .input = status });
             if (input.geometry) |data| self.geometry.store(data);
         }
@@ -878,6 +908,7 @@ pub const Desktop = struct {
         if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
         var result = try updateScene(context, input);
         if (result.done) return result;
+        if (input.kind != .tick) self.bridge.pointer_held.store(self.press != null or self.slider_press != null, .release);
         // Hide every Shell and Balloon without taking focus, destroying HWNDs
         // or reviving a script-hidden actor. On return use the latest frame.
         const hidden = self.os_history.hidden();

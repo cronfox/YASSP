@@ -49,8 +49,11 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
     manager_proxy: ?bool = null,
+    temporary: bool = false,
+    idle_allowed: ?bool = null,
+    idle_limit_ms: ?u64 = null,
     address: ?AddressBar = null,
     recent: ?t.RecentKey = null,
     package_uuid: ?[24]u8 = null,
@@ -186,6 +189,7 @@ pub const Request = struct {
 pub const Gesture = struct {
     feedback_id: u64 = 0,
     feedback_only: bool = false,
+    visibility_interrupted: bool = false,
     input: t.Input,
     // Capture click time before queueing: SHIORI may still be speaking.
     at: ?u64 = null,
@@ -317,6 +321,7 @@ pub const Snapshot = struct {
         can_minimize: bool,
         talk: t.TalkOptions = .{},
         manager_proxy: ?bool = null,
+        temporary: bool = false,
         language: lang.Code = .{},
         languages: []const lang.Choice = &.{},
         encoding: ?@import("charset.zig").Fallback = null,
@@ -496,6 +501,8 @@ pub const Bridge = struct {
     requesting_since: std.atomic.Value(u64) = .init(0),
     selection_source: @import("scene.zig").SelectionSource = .{},
     site: SiteMailbox = .{},
+    active_menu: std.atomic.Value(u64) = .init(0),
+    pointer_held: std.atomic.Value(bool) = .init(false),
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,
@@ -849,13 +856,30 @@ pub const Bridge = struct {
         return url;
     }
 
+    pub fn interacting(self: *Bridge) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.active_menu.load(.acquire) != 0 or self.pointer_held.load(.acquire) or
+            self.site.pending != null or self.pending_menu != null or self.pending_exit != null or self.window_changes != 0) return true;
+        if (self.pending_display) |*pending| {
+            const status = &pending.value;
+            if (status.visibility_interrupted or !status.input.shell_visible or status.input.offscreen) return true;
+        }
+        // A queued supervisor request may itself be the idle acknowledgement.
+        for (0..self.jobs.len) |i| if (self.jobs.atPtr(i).* == .input) return true;
+        return false;
+    }
+
     pub fn post(self: *Bridge, gesture: Gesture) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
-        if (gesture.control) |cmd| if (cmd.kind == .portal or cmd.kind == .recommend or cmd.kind == .query_sntp) {
+        if (gesture.control) |cmd| if (cmd.kind == .portal or cmd.kind == .recommend or cmd.kind == .query_sntp or cmd.kind == .call_temporary or cmd.kind == .keep_temporary) {
             if (self.site.state != .open or cmd.site_serial != self.site.serial or self.stop.isSet()) return;
-            if (cmd.kind == .query_sntp) {
+            if (cmd.kind == .call_temporary or cmd.kind == .keep_temporary) {
+                // Only a displayed native menu may grant a temporary call or keep.
+                if (cmd.site_serial == 0 or self.active_menu.cmpxchgStrong(cmd.site_serial, 0, .acq_rel, .acquire) != null) return;
+            } else if (cmd.kind == .query_sntp) {
                 if (self.site.clock == null or cmd.value.len != 0 or cmd.args.len != 0) return;
             } else if (!self.site.ghost_menu) return;
             self.site.pending = try Input.copy(.init(self.gpa), gesture);
@@ -886,6 +910,9 @@ pub const Bridge = struct {
             // A newer geometry-only tick must not erase unpublished HWNDs.
             if (self.pending_display) |*old| {
                 var merged = gesture;
+                // Preserve an intervening hide even if a slow SHIORI only
+                // consumes the eventual remap and its current geometry.
+                merged.visibility_interrupted = old.value.visibility_interrupted or !old.value.input.shell_visible or old.value.input.offscreen;
                 if (merged.input.handles.len == 0) merged.input.handles = old.value.input.handles;
                 const next_input = try Input.copy(.init(self.gpa), merged);
                 old.memory.deinit();
@@ -1192,6 +1219,19 @@ test "local messenger bounds deferred peer traffic and always admits a pending q
     defer bridge.releaseDeferred(end);
     try std.testing.expectEqualStrings("{\"kind\":\"quit\"}", end);
     try std.testing.expect(bridge.next() == null);
+}
+
+test "temporary Ghost display coalescing preserves a hidden interval across a fast remap" {
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .empty };
+    defer bridge.deinit();
+    for ([_]bool{ false, true, true }) |visible| {
+        try bridge.post(.{ .input = .{ .kind = .tick, .can_position = false, .geometry = .{}, .shell_visible = visible } });
+    }
+    try std.testing.expect(bridge.interacting());
+    var latest = bridge.next().?.input;
+    defer latest.memory.deinit();
+    try std.testing.expect(latest.value.input.shell_visible and latest.value.visibility_interrupted);
+    try std.testing.expect(!bridge.interacting());
 }
 
 test "wardrobe invalidation coalesces without swallowing an explicit Explorer request" {

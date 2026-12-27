@@ -441,6 +441,8 @@ pub const Input = struct {
     monitors: ?Monitors = null,
     can_position: bool = true,
     can_restack: bool = true,
+    // A compositor can display a Shell without exposing its global origin.
+    shell_visible: bool = false,
     handles: []const WindowHandles = &.{},
     offscreen: bool = false,
     idle_ms: ?u64 = null,
@@ -478,6 +480,11 @@ pub const Driver = struct {
     os_change: *const fn (*anyopaque, @import("platform/os_events.zig").Change) anyerror!void,
     ended: *const std.Io.Event,
     presented: *std.Io.Event,
+    active_menu: ?*std.atomic.Value(u64) = null,
+
+    pub fn menuActive(self: Driver, serial: u64) void {
+        if (self.active_menu) |slot| slot.store(serial, .release);
+    }
 
     pub fn send(self: Driver, input: Input) !Update {
         return self.update(self.context, input);
@@ -538,7 +545,7 @@ pub const RecentKey = struct {
 
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move, talk_window, package_update, request_upgrade, query_sntp, correct_sntp, wallpaper, tray, update_fmo, manager_proxy },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move, talk_window, package_update, request_upgrade, query_sntp, correct_sntp, wallpaper, tray, update_fmo, manager_proxy, call_temporary, keep_temporary },
     recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,
@@ -552,6 +559,7 @@ pub const Effect = union(enum) { directive: Directive, control: Control, sync_wa
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const GhostOrigin = struct {
     kind: enum { call, change },
+    temporary: bool = false,
     sakura: Bytes,
     name: Bytes,
     path: Bytes,

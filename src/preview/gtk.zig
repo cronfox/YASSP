@@ -652,6 +652,7 @@ const Pump = struct {
                 if (self.popup_owner == w) {
                     self.popup.deinit();
                     self.popup_owner = null;
+                    self.mode.desktop.menuActive(0);
                 }
                 w.deinit();
                 self.slots[i] = null;
@@ -831,6 +832,7 @@ const Pump = struct {
             // A script may request a popup before any bitmap is visible.
             if (!owner.mapped) try owner.showAnchor();
             self.popup_owner = owner;
+            self.mode.desktop.menuActive(model_popup.options.popup_serial);
             try self.popup.show(self.gpa, @intFromPtr(owner.widget), model_popup, self.pulse());
         }
     }
@@ -848,6 +850,7 @@ const Pump = struct {
         const owner = self.popup_owner orelse return;
         const pending = try self.popup.dispatch(self.mode.desktop);
         if (self.popup.handle != null) return;
+        defer self.mode.desktop.menuActive(0);
         self.popup_owner = null;
         if (!owner.visible and owner.mapped and !(self.layer != null and self.focused == owner)) {
             const child = self.find(.{ .scope = owner.id.scope, .part = .balloon });
@@ -879,6 +882,35 @@ const Pump = struct {
         var p: t.Point = undefined;
         self.api.gdk_device_get_position(pointer, null, &p.x, &p.y);
         return relativePosition(p, origin);
+    }
+
+    fn observeShells(self: *Pump, input: *t.Input, observed: *geometry.Storage, origin: t.Point) !void {
+        if (input.can_position) input.monitors = .{ .context = self, .at = monitorArea };
+        if (self.minimized) return;
+        for (self.order[0..self.count]) |w| {
+            if (!w.visible or w.iconified or w.id.part != .shell) continue;
+            input.shell_visible = true;
+            // An xdg-toplevel has no usable desktop coordinates.
+            if (!input.can_position) return;
+            const shell = w.rectangle(w.at);
+            const m = if (w.placement) |placement| placement.monitor else try self.monitor(monitorPoint(shell));
+            const display = for (observed.view().displays) |output| {
+                if (output.id == @intFromPtr(m)) break output;
+            } else continue;
+            const rect = primaryRelative(shell, origin);
+            const relative = w.placement != null and w.placement.?.reference != .output;
+            // Work-relative windows and the measured work extent share
+            // a local origin. Absolute moves can only use known edges.
+            const clipped = clipsShell(if (relative or display.work_origin_known) display.work else display.bounds, rect);
+            observed.addWindow(.{
+                .scope = w.id.scope,
+                .rect = rect,
+                .surface_base = w.surface_base,
+                .relative_to = if (relative and !display.work_origin_known) display.bounds else null,
+                .clipped = clipped,
+            }, @intFromPtr(m));
+            input.offscreen = input.offscreen or clipped;
+        }
     }
 
     fn tick(self: *Pump) !void {
@@ -940,30 +972,7 @@ const Pump = struct {
             };
             observed.display_count += 1;
         }
-        if (input.can_position) {
-            input.monitors = .{ .context = self, .at = monitorArea };
-            for (self.order[0..self.count]) |w| {
-                if (self.minimized or !w.visible or w.iconified or w.id.part != .shell) continue;
-                const shell = w.rectangle(w.at);
-                const m = if (w.placement) |placement| placement.monitor else try self.monitor(monitorPoint(shell));
-                const display = for (observed.view().displays) |output| {
-                    if (output.id == @intFromPtr(m)) break output;
-                } else continue;
-                const rect = primaryRelative(shell, origin);
-                const relative = w.placement != null and w.placement.?.reference != .output;
-                // Work-relative windows and the measured work extent share
-                // a local origin. Absolute moves can only use known edges.
-                const clipped = clipsShell(if (relative or display.work_origin_known) display.work else display.bounds, rect);
-                observed.addWindow(.{
-                    .scope = w.id.scope,
-                    .rect = rect,
-                    .surface_base = w.surface_base,
-                    .relative_to = if (relative and !display.work_origin_known) display.bounds else null,
-                    .clipped = clipped,
-                }, @intFromPtr(m));
-                input.offscreen = input.offscreen or clipped;
-            }
-        }
+        try self.observeShells(&input, &observed, origin);
         input.geometry = observed.view();
         try self.send(input);
         // A new output origin can change native margins without changing
@@ -1805,6 +1814,26 @@ test "GTK programmatic activation restores a transparent icon owner but only pre
     hidden.visible = true;
     try std.testing.expect(pump.restoreForActivation() == &partner);
     try std.testing.expect(native[0].iconic and native[2].iconic);
+}
+
+test "Wayland xdg reports a visible Shell without manufacturing global geometry" {
+    var pump = Pump{ .gpa = std.testing.allocator, .mode = undefined, .api = undefined, .display = undefined, .screen = undefined, .x11 = false, .layer = null };
+    var shell = Window{ .pump = &pump, .id = .{ .scope = 3 }, .api = undefined, .widget = undefined, .visible = true, .mapped = true };
+    var balloon = Window{ .pump = &pump, .id = .{ .part = .balloon }, .api = undefined, .widget = undefined, .visible = true, .mapped = true };
+    pump.order[0] = &balloon;
+    pump.order[1] = &shell;
+    pump.count = 2;
+    for (0..4) |i| {
+        shell.iconified = i == 1;
+        pump.minimized = i == 2;
+        shell.visible = i != 3;
+        var input: t.Input = .{ .kind = .tick, .can_position = false };
+        var observed: geometry.Storage = .{};
+        try pump.observeShells(&input, &observed, .{});
+        try std.testing.expectEqual(i == 0, input.shell_visible);
+        try std.testing.expectEqual(0, observed.window_count);
+        try std.testing.expect(input.monitors == null);
+    }
 }
 
 test "Wayland task activation restores the minimized group without an iconified-state event" {

@@ -1347,6 +1347,7 @@ const Live = struct {
             .monitors = .{ .context = self, .at = monitorAt },
             .handles = self.handles.slice(),
             .offscreen = offscreen,
+            .shell_visible = self.observations.window_count != 0,
             .geometry = self.observations.view(),
             .cursor = if (GetCursorPos(&cursor) != 0) .{ .x = cursor.x, .y = cursor.y } else null,
         }, null);
@@ -1373,6 +1374,8 @@ const Live = struct {
             part.signals.modal = false;
             if (part.drop_target) |target| target.enable(true);
         };
+        self.driver.menuActive(model_popup.options.popup_serial);
+        defer self.driver.menuActive(0);
         try popup.show(self.gpa, owner.hwnd, model_popup, pulse);
         if (popup.handle == null) return;
         // Quarantine keys held across either modal loop until a fresh press.

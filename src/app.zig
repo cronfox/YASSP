@@ -183,6 +183,78 @@ test "Ghost lifecycle supervisor resolves aliases against installed and availabl
     try std.testing.expect(app.destination(&source, .{ .kind = .switch_ghost, .target = "/not-installed" }) == null);
 }
 
+test "temporary Ghost first boot records the visit but only keeping its instance promotes it for restart" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const original = try std.fs.path.join(a, &.{ base, "one" });
+    const temporary = try std.fs.path.join(a, &.{ base, "two" });
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.quitting = false;
+    var net: Network = undefined;
+    var caller: Instance = undefined;
+    caller.g.root = original;
+    caller.temporary = false;
+    caller.closing = false;
+    var peer: Instance = undefined;
+    peer.g.root = temporary;
+    peer.temporary = true;
+    peer.closing = false;
+    app.instances[0] = &caller;
+    app.instances[1] = &peer;
+    app.count = 2;
+    try library.remember(io, a, base, original);
+    try library.recordLaunch(io, a, base, temporary, true);
+    try std.testing.expect(!try library.first(io, a, base, temporary));
+    try std.testing.expectEqualStrings(original, (try library.last(io, a, base)).?);
+    _ = try app.message(&net, a, 1, .{ .kind = .kept_temporary, .target = original });
+    try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
+    try std.testing.expect(!peer.temporary);
+    _ = try app.message(&net, a, 0, .{ .kind = .kept_temporary });
+    try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
+}
+
+test "temporary Ghost supervisor accepts only explicit installed paths without touching namesakes or live instances" {
+    const packs = [_]t.Pack{
+        .{ .name = "Same", .path = "/one" },
+        .{ .name = "Same", .path = "/two" },
+        .{ .name = "Same", .path = "/three" },
+    };
+    var app: App = undefined;
+    app.opts.headless = false;
+    app.inventory.ghosts = &packs;
+    var caller: Instance = undefined;
+    caller.g.root = packs[0].path;
+    var peer: Instance = undefined;
+    peer.g.root = packs[1].path;
+    app.instances[0] = &caller;
+    app.instances[1] = &peer;
+    app.count = 2;
+    var msg = relay.Notice{ .kind = .call_ghost, .temporary = true };
+    for ([_]Bytes{ "Same", "/one", "/two", "/missing" }) |target| {
+        msg.target = target;
+        try std.testing.expect(app.destination(&caller, msg) == null);
+    }
+    msg.target = "/three";
+    try std.testing.expectEqualStrings("/three", app.destination(&caller, msg).?.path);
+    msg.trigger = .script;
+    try std.testing.expect(app.destination(&caller, msg) == null);
+    msg.trigger = .automatic;
+    try std.testing.expect(app.destination(&caller, msg) == null);
+    msg.trigger = .manual;
+    app.opts.headless = true;
+    try std.testing.expect(app.destination(&caller, msg) == null);
+    msg.temporary = false;
+    msg.target = "/two";
+    try std.testing.expectEqualStrings("/two", app.destination(&caller, msg).?.path);
+}
+
 test "Ghost lifecycle sequential change follows stable Explorer display order and update rank" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -697,6 +769,7 @@ const Instance = struct {
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     caller: ?model.Id = null,
+    temporary: bool = false,
     installed: ?vanish.Bound = null,
     ticket: ?vanish.Ticket = null,
     names: ?Arena = null,
@@ -712,6 +785,7 @@ const Instance = struct {
     windows_count: usize = 0,
     geometry_pending: bool = false,
     address_bar: ?relay.AddressBar = null,
+    prompt: union(enum) { none, active, dismissed: u64 } = .none,
     asset_queue: asset_request.Queue,
     desktop_after: u64,
     tray: ?Tray,
@@ -1040,6 +1114,8 @@ const App = struct {
         cached.tray = self.openTray(cached);
         cached.playback = .{};
         cached.caller = caller;
+        cached.temporary = if (origin) |sender| sender.temporary else false;
+        cached.prompt = .none;
         cached.windows_count = 0;
         cached.geometry_pending = self.count != 0;
         self.geometry_dirty = true;
@@ -1049,7 +1125,7 @@ const App = struct {
         // Resume elapsed time and MRU order without another launch or Balloon selection.
         const g = &cached.g;
         self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, .{ .name = "", .path = "" }, true, started) catch |err| std.log.warn("usage: {t}", .{err});
-        library.remember(self.io, a, self.base, path) catch |err| std.log.warn("launch history: {t}", .{err});
+        library.recordLaunch(self.io, a, self.base, path, cached.temporary) catch |err| std.log.warn("launch history: {t}", .{err});
         return true;
     }
 
@@ -1091,6 +1167,11 @@ const App = struct {
     }
 
     fn destination(self: *const App, source: *const Instance, msg: relay.Notice) ?t.Pack {
+        if (msg.temporary) {
+            if (msg.kind != .call_ghost or msg.trigger != .manual or self.opts.headless) return null;
+            const pack = remembered(self.inventory.ghosts, msg.target) orelse return null;
+            return if (self.residentAt(pack.path) == null) pack else null;
+        }
         if (msg.kind == .reload) return .{ .path = source.g.root, .name = source.g.name };
         if (msg.trigger == .manual) return remembered(self.inventory.ghosts, msg.target);
         if (is(msg.target, "lastinstalled")) return remembered(self.inventory.ghosts, self.last_installed_ghost);
@@ -1143,10 +1224,12 @@ const App = struct {
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
         inst.address_bar = null;
+        inst.prompt = .none;
         inst.asset_queue = .{};
         inst.desktop_after = 0;
         inst.replacement = null;
         inst.caller = caller;
+        inst.temporary = if (origin) |sender| sender.temporary else false;
         inst.ticket = null;
         inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
         inst.names = null;
@@ -1240,7 +1323,7 @@ const App = struct {
         self.geometry_dirty = true;
         self.manager.dirty = true;
         if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
-        library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
+        library.recordLaunch(self.io, a, self.base, g.root, inst.temporary) catch |err| std.log.warn("launch history: {t}", .{err});
         self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, balloon, reload, started) catch |err| std.log.warn("usage: {t}", .{err});
         // A cancelled launch, failed worker or merely requested download must
         // not consume the next successful boot's version transition.
@@ -1763,6 +1846,35 @@ const App = struct {
                 _ = inst.inspect(a, .{ .kind = .reset }) catch |err| std.log.warn("SHIORI: {t}", .{err});
             }
         }
+    }
+
+    fn beginResidentPrompt(self: *App, inst: *Instance) void {
+        inst.prompt = .active;
+        self.beginPrompt();
+    }
+
+    fn endResidentPrompt(self: *App, owner: model.Id, now: u64) void {
+        self.endPrompt();
+        // The modal pulse may remove, reorder or replace residents. Never
+        // retain a pointer across it or charge activity to a reused index.
+        for (self.instances[0..self.count]) |inst| {
+            if (is(&inst.id, &owner)) {
+                if (inst.prompt == .active) inst.prompt = .{ .dismissed = now };
+                break;
+            }
+        }
+    }
+
+    fn idleReply(self: *const App, inst: *const Instance, now: u64) relay.Notice {
+        var allowed = inst.prompt != .active and inst.address_bar == null;
+        for (self.pickers.waiting[0..self.pickers.len]) |entry| {
+            if (is(&entry.owner, &inst.id)) allowed = false;
+        }
+        return .{
+            .kind = .temporary_idle,
+            .idle_allowed = allowed,
+            .idle_limit_ms = if (inst.prompt == .dismissed) now -| inst.prompt.dismissed else null,
+        };
     }
 
     fn openGhostOptions(self: *App, a: Allocator, pack: ?t.Pack) !void {
@@ -2533,6 +2645,22 @@ const App = struct {
                     try self.sendPeers(a);
                 }
             },
+            .kept_temporary => {
+                if (!inst.temporary or inst.closing or self.quitting) return false;
+                inst.temporary = false;
+                library.remember(self.io, a, self.base, inst.g.root) catch |err| std.log.warn("launch history: {t}", .{err});
+            },
+            .temporary_idle => {
+                if (!inst.temporary or inst.closing or self.quitting) return false;
+                // Modal pulses also service IPC. A worker awaiting a picker
+                // result must not disappear under the native dialog.
+                const reply = self.idleReply(inst, relay.time(self.io));
+                const result = inst.call(a, .signal, try relay.encode(a, reply)) catch |err| {
+                    std.log.warn("temporary Ghost close: {t}", .{err});
+                    return false;
+                };
+                if (is(result, "closing")) inst.closing = true;
+            },
             .close, .quit, .force_quit => {
                 if (msg.kind != .close or self.count == 1) {
                     if (!shutdownForExit(net, a, msg, self.instances[0..self.count])) return false;
@@ -2589,7 +2717,7 @@ const App = struct {
                     };
                     if (msg.recent) |key| _ = try self.recentGhost(a, next.path, key) orelse return false;
                     const before = self.count;
-                    self.open(next, inst.id, .{ .kind = .call, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script }, false) catch |err| {
+                    self.open(next, inst.id, .{ .kind = .call, .temporary = msg.temporary, .sakura = inst.g.sakura, .name = inst.g.name, .path = inst.g.root, .script = script }, false) catch |err| {
                         std.log.warn("cannot call {s}: {t}", .{ next.name, err });
                         return false;
                     };
@@ -2752,7 +2880,7 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 switch (msg.kind) {
-                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy => if (relay.endedReport(report)) continue,
+                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -3310,8 +3438,8 @@ const App = struct {
             const owner = inst.id;
             var modal = Modal{ .app = self, .net = net, .owner = owner };
             const selection = blk: {
-                self.beginPrompt();
-                defer self.endPrompt();
+                self.beginResidentPrompt(inst);
+                defer self.endResidentPrompt(owner, relay.time(self.io));
                 break :blk try show(a, address, .{ .context = &modal, .stop = Modal.stop });
             };
             if (modal.failure) |err| return err;
@@ -3329,9 +3457,9 @@ const App = struct {
         const selection: dialogs.Selection = blk: {
             self.pickers.active = &item;
             defer self.pickers.active = null;
-            self.beginPrompt();
+            self.beginResidentPrompt(self.instances[index]);
             // Sample the held activation key immediately on return, before IPC.
-            defer self.endPrompt();
+            defer self.endResidentPrompt(item.owner, relay.time(self.io));
             break :blk @import("ui/files.zig").system(a, item.command, previous, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
                 std.log.warn("system dialog: {t}", .{err});
                 break :blk .cancel;
@@ -3730,6 +3858,62 @@ fn alert(text: Bytes) void {
     if (ui != void) ui.dialogs.alert(text);
 }
 
+test "temporary Ghost prompt activity follows only the original resident through cancellation and slot reuse" {
+    if (ui == void) return error.SkipZigTest;
+    const Dialog = struct {
+        fn cancel(_: Allocator, _: relay.AddressBar, pulse: @import("ui/wx.zig").Pulse) !?Bytes {
+            const modal: *App.Modal = @ptrCast(@alignCast(pulse.context.?));
+            const app = modal.app;
+            const original = app.instances[0];
+            const peer = app.instances[1];
+            try std.testing.expect(app.idleReply(original, 54000).idle_allowed == false);
+            try std.testing.expect(app.idleReply(peer, 54000).idle_allowed == true);
+            // A modal pulse can change the index of a still-live owner.
+            app.instances[0] = peer;
+            app.instances[1] = original;
+            return null;
+        }
+    };
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.opts = .{};
+    app.quitting = false;
+    app.io = std.testing.io;
+    app.pickers = .{};
+    app.settings_window = null;
+    app.prompt_depth = 0;
+    var net: Network = undefined;
+    var original: Instance = undefined;
+    var peer: Instance = undefined;
+    for ([_]*Instance{ &original, &peer }, 0..) |inst, i| {
+        inst.id = @splat(@intCast('a' + i));
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.address_bar = null;
+        inst.prompt = .none;
+        app.instances[i] = inst;
+    }
+    app.count = 2;
+    original.address_bar = .{ .scope = 0 };
+    try app.pumpAddressBar(&net, a, Dialog.cancel);
+    try std.testing.expectEqual(.dismissed, std.meta.activeTag(original.prompt));
+    try std.testing.expectEqual(5000, app.idleReply(&original, original.prompt.dismissed + 5000).idle_limit_ms.?);
+    try std.testing.expect(app.idleReply(&peer, 60000).idle_limit_ms == null);
+
+    // A silent picker must also count through dismissal, but a replacement
+    // at the same index must never inherit that activity.
+    app.beginResidentPrompt(&original);
+    app.endResidentPrompt(original.id, 76000);
+    try std.testing.expectEqual(1000, app.idleReply(&original, 77000).idle_limit_ms.?);
+    app.beginResidentPrompt(&original);
+    const owner = original.id;
+    app.count = 1;
+    app.endResidentPrompt(owner, 90000);
+    try std.testing.expect(app.idleReply(&peer, 91000).idle_limit_ms == null);
+}
+
 test "package menu balances Preferences opened during address confirmation, cancellation and nested prompts" {
     if (ui == void) return error.SkipZigTest;
     const wx = @import("ui/wx.zig");
@@ -3788,6 +3972,7 @@ test "package menu balances Preferences opened during address confirmation, canc
         for ([_]bool{ false, true }) |nested| {
             for ([_]bool{ false, true }) |already_open| {
                 var app: App = undefined;
+                app.io = std.testing.io;
                 app.settings = .{};
                 app.settings_window = null;
                 app.prompt_depth = 0;

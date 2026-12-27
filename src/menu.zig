@@ -81,6 +81,7 @@ pub const Options = struct {
     diagnostics_available: bool = false,
     script_log_available: bool = false,
     direct_enabled: bool = false,
+    temporary: bool = false,
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
@@ -146,6 +147,7 @@ const items = [_]Item{
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
         .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
         .{ .kind = .reload, .id = button("switchreloadbutton"), .label = .menu_reload, .opt_in = true },
+        .{ .kind = .keep_temporary, .id = button("switchreloadtempghostbutton"), .label = .menu_keep_temporary },
     } },
     .{ .id = button("configurationrootbutton"), .label = .menu_settings, .children = &.{
         .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
@@ -331,9 +333,9 @@ pub const Row = struct {
     }
 };
 
-// One row per caption/visible pair plus Language and two host-owned escape actions.
+// Resource pairs, Language, two escape actions and the temporary status row.
 pub const Rows = struct {
-    commands: [button_ids.len / 2 + 3]Row,
+    commands: [button_ids.len / 2 + 4]Row,
     portals: site_list.Entries,
     recommendations: site_list.Entries,
 };
@@ -365,7 +367,9 @@ pub const List = struct {
 
     fn choices(o: *const Options, kind: Kind, storage: *Rows) ?List {
         const len = switch (kind) {
-            .switch_ghost, .call_ghost => o.ghosts.len,
+            .switch_ghost => o.ghosts.len,
+            .call_ghost => o.ghosts.len + @as(usize, @intFromBool(o.ghosts.len != 0)),
+            .keep_temporary => 1,
             .shell => o.shells.len,
             .balloon => o.balloons.len,
             .dress => return .{ .o = o, .kind = kind, .len = o.dress.len, .dress_scope = dressScope(o.resources, o.scope) },
@@ -398,7 +402,15 @@ pub const List = struct {
             };
             return .{ .label = entry.label, .action = action, .checked = checked, .enabled = !checked or self.kind != .call_ghost };
         }
+        if (self.kind == .call_ghost and i == o.ghosts.len) return .{
+            .label = lang.text(.menu_call_temporary),
+            .action = .{ .kind = .none },
+            .divider = true,
+            .submenu = .{ .o = o, .len = o.ghosts.len, .kind = .call_temporary },
+        };
+        if (self.kind == .call_temporary or self.kind == .keep_temporary) action.site_serial = o.popup_serial;
         switch (self.kind) {
+            .keep_temporary => return .{ .label = lang.text(.menu_keep_temporary), .action = action },
             .check_biff => {
                 action.number = o.mail.serial;
                 action.value = o.mail.names[i - self.rows.len];
@@ -444,7 +456,7 @@ pub const List = struct {
             },
             else => {
                 const pack, const current = switch (self.kind) {
-                    .switch_ghost, .call_ghost => .{ o.ghosts[i], o.ghost },
+                    .switch_ghost, .call_ghost, .call_temporary => .{ o.ghosts[i], o.ghost },
                     .shell => .{ o.shells[i], o.shell },
                     .balloon => .{ o.balloons[i], o.balloon },
                     else => unreachable,
@@ -456,7 +468,7 @@ pub const List = struct {
                     .action = action,
                     .label = if (pack.name.len != 0) pack.name else if (pack.folder.len != 0) pack.folder else pack.path,
                     .checked = active,
-                    .enabled = !active or self.kind != .call_ghost,
+                    .enabled = !active or (self.kind != .call_ghost and self.kind != .call_temporary),
                 };
             },
         }
@@ -464,7 +476,10 @@ pub const List = struct {
 
     fn available(self: List) bool {
         if (self.kind == .call_ghost) {
-            for (0..self.len) |i| if (self.at(i).enabled) return true;
+            for (0..self.len) |i| {
+                const row = self.at(i);
+                if (row.enabled and row.submenu == null) return true;
+            }
             return false;
         }
         return self.len != 0;
@@ -496,6 +511,10 @@ fn rootList(buffer: *Rows, o: *const Options) List {
         }
     }
     if (!eq(u8, scoped(o.resources, o.scope, "popupmenu.visible"), "0")) {
+        if (o.temporary) {
+            buffer.commands[n] = .{ .label = lang.text(.menu_temporary_status), .action = .{ .kind = .none }, .enabled = false };
+            n += 1;
+        }
         var space: []Row = buffer.commands[n..];
         const commands = commandList(buffer, &space, o, &items, abbreviated(o.resources, o.scope));
         if (n != 0 and commands.len != 0) buffer.commands[n].divider = true;
@@ -550,6 +569,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             } else continue;
         }
         if (item.kind == .check_biff and o.mail.names.len == 0) continue;
+        if (item.kind == .keep_temporary and !o.temporary) continue;
         const submenu = if (item.children.len != 0) blk: {
             var sub = commandList(storage, space, o, item.children, false);
             if (item.kind == .check_biff) {
@@ -1308,6 +1328,48 @@ test "hidden parents suppress their commands and hidden children never leave emp
     try std.testing.expect(find(partner, .window_state) == null);
     try std.testing.expect(byLabel(partner, lang.text(.menu_settings)) == null);
     try std.testing.expect(byLabel(partner, lang.text(.menu_functions)) != null);
+}
+
+test "temporary Ghost calls are a separate explicit choice after the ordinary package paths" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.popup_serial = 17;
+    const main = rootList(&rows, &o);
+    const calls = find(main, .call_ghost).?.submenu.?;
+    try std.testing.expectEqual(.call_ghost, calls.at(1).action.kind);
+    try std.testing.expectEqualStrings("/ghost/other", calls.at(1).action.value);
+    const temporary = calls.at(calls.len - 1).submenu orelse return error.MissingTemporaryCalls;
+    try std.testing.expect(!temporary.at(0).enabled);
+    try std.testing.expectEqualStrings("/ghost/other", temporary.at(1).action.value);
+    try std.testing.expectEqual(.call_temporary, temporary.at(1).action.kind);
+    try std.testing.expectEqual(17, temporary.at(1).action.site_serial);
+    o.resources = &.{.{ .id = "callghostrootbutton.visible", .value = "0" }};
+    try std.testing.expect(find(rootList(&rows, &o), .call_ghost) == null);
+}
+
+test "temporary Ghost keep confirmation obeys function visibility and cannot be renamed by the Ghost" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    const resources = [_]t.Resource{
+        .{ .id = "switchreloadtempghostbutton.caption", .value = "&Stay" },
+        .{ .id = "switchreloadtempghostbutton.visible", .value = "0" },
+    };
+    o.resources = resources[0..1];
+    o.popup_serial = 21;
+    for ([_]bool{ false, true, true }, 0..) |temporary, i| {
+        o.temporary = temporary;
+        if (i == 2) o.resources = &resources;
+        const functions = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+        const keep = byLabel(functions, "&Stay");
+        if (i != 1) {
+            try std.testing.expect(keep == null);
+            continue;
+        }
+        const confirm = keep.?.submenu.?.at(0);
+        try std.testing.expectEqual(.keep_temporary, confirm.action.kind);
+        try std.testing.expectEqualStrings(lang.text(.menu_keep_temporary), confirm.label);
+        try std.testing.expectEqual(21, confirm.action.site_serial);
+    }
 }
 
 test "native submenus retain paths, marks and disabled states rather than acting on display indices" {

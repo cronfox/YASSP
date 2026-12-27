@@ -21,7 +21,7 @@ const Actions = struct {
         if (cmd.value.len != 0) cmd.value = try arena.dupe(u8, cmd.value);
         if (cmd.recent) |key| cmd.recent = try key.copy(arena);
         const source: thumbnail.Source = switch (cmd.kind) {
-            .switch_ghost, .call_ghost => .{ .path = cmd.value, .ghost = true },
+            .switch_ghost, .call_ghost, .call_temporary => .{ .path = cmd.value, .ghost = true },
             .shell, .balloon => .{ .path = cmd.value },
             .dress => dress orelse .{},
             .portal, .recommend => blk: {
