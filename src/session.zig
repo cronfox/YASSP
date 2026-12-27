@@ -1660,6 +1660,110 @@ test "SHIORI placement uses image bases, window corners and sparse scopes only i
     }
 }
 
+test "syncobject holds the suffix until the event or timeout and closes on script break" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const api = @import("platform/win32.zig");
+    const win = std.os.windows;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    var random: [16]u8 = undefined;
+    std.testing.io.random(&random);
+    const name = try a.print("Local\\YASSP.桜.{s}", .{std.fmt.bytesToHex(random, .lower)});
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
+    const script = try a.print("A\\![wait,syncobject,{s},0]B\\_w[5]C", .{name});
+    {
+        const event = api.CreateEventW(null, 0, 0, wide) orelse return error.EventUnavailable;
+        defer win.CloseHandle(event);
+        try std.testing.expect(win.GetLastError() != .ALREADY_EXISTS);
+
+        try stage.start(script, true, 10);
+        try session.advance(10);
+        try std.testing.expectEqualStrings("AB", (try stage.player.actors(a))[0].text);
+
+        const wake = &session.bridge.wake;
+        const limit: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+        const brief: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(30) } };
+        // Model the stale frame clock after a synchronous SHIORI exchange.
+        const stale = relay.time(session.io) -| 5000;
+        const slow = try a.print("\\![notify,OnSlow]A\\![wait,syncobject,{s},1000]B\\_w[5]C", .{name});
+        wake.reset();
+        try stage.start(slow, false, stale);
+        try session.advance(stale);
+        try std.testing.expectError(error.Timeout, wake.waitTimeout(session.io, brief));
+        try session.advance(relay.time(session.io));
+        try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+        try std.testing.expect(api.SetEvent(event) != 0);
+        try wake.waitTimeout(session.io, limit);
+        const resumed = relay.time(session.io);
+        try session.advance(resumed);
+        try std.testing.expectEqualStrings("AB", (try stage.player.actors(a))[0].text);
+        try session.advance(resumed + 5);
+        try std.testing.expectEqualStrings("ABC", (try stage.player.actors(a))[0].text);
+
+        // Do not pump the VM until after the short deadline. The first wait
+        // must still consume this signal, leaving the second wait blocked.
+        const pair = try a.print("\\![wait,syncobject,{s},7]A\\![wait,syncobject,{s},0]B", .{ name, name });
+        wake.reset();
+        try stage.start(pair, false, relay.time(session.io));
+        try session.advance(relay.time(session.io));
+        try std.testing.expect(api.SetEvent(event) != 0);
+        try wake.waitTimeout(session.io, limit);
+        wake.reset();
+        try std.testing.expectError(error.Timeout, wake.waitTimeout(session.io, brief));
+        try session.advance(relay.time(session.io));
+        try std.testing.expectError(error.Timeout, wake.waitTimeout(session.io, brief));
+        try session.advance(relay.time(session.io));
+        try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+        try std.testing.expect(api.SetEvent(event) != 0);
+        try wake.waitTimeout(session.io, limit);
+        try session.advance(relay.time(session.io));
+        try std.testing.expectEqualStrings("AB", (try stage.player.actors(a))[0].text);
+
+        wake.reset();
+        try stage.start(try a.print("D\\![wait,syncobject,{s},7]E", .{name}), false, relay.time(session.io));
+        try session.advance(relay.time(session.io));
+        try std.testing.expectEqualStrings("D", (try stage.player.actors(a))[0].text);
+        try wake.waitTimeout(session.io, limit);
+        try session.advance(relay.time(session.io));
+        try std.testing.expectEqualStrings("DE", (try stage.player.actors(a))[0].text);
+
+        try stage.start(script, false, 5300);
+        try session.advance(5300);
+        try session.interrupt(a);
+        try std.testing.expect(api.SetEvent(event) != 0);
+        try session.advance(5400);
+        try std.testing.expectEqualStrings("", (try stage.player.actors(a))[0].text);
+        try std.testing.expectEqual(0, api.WaitForSingleObject(event, 0));
+    }
+    // A leaked wait handle would keep the name alive after its creator exits.
+    try std.testing.expect(api.OpenEventW(api.synchronize, 0, wide) == null);
+}
+
+test "syncobject unavailable on this platform does not suspend playback" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    try session.stage.start("A\\![wait,syncobject,Local\\absent]B\\![wait,syncobject,another,40]C", false, 100);
+    try session.advance(100);
+    try std.testing.expect(!session.stage.player.busy);
+    try std.testing.expectEqualStrings("ABC", (try session.stage.player.actors(a))[0].text);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3429,6 +3533,10 @@ const Session = struct {
                     self.done = true;
                 },
                 .directive => |d| try self.directive(a, d, self.depth),
+                .sync_wait => |request| {
+                    try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
+                    if (stage.player.sync_wait.active()) break;
+                },
                 .control => |c| {
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
@@ -3444,7 +3552,8 @@ const Session = struct {
         const wall = Io.Clock.real.now(self.io).toMilliseconds();
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
-        if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping()) next = @min(next, player.due);
+        if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping() and !player.sync_wait.active())
+            next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {

@@ -283,7 +283,7 @@ pub const Control = struct {
     value: Bytes = "",
     args: []const Bytes = &.{},
 };
-pub const Effect = union(enum) { directive: Directive, control: Control, finished, close };
+pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const Identity = struct {
     charset: Bytes = "UTF-8",

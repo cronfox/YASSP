@@ -45,6 +45,7 @@ pub const file_map_read = 4;
 pub const page_readwrite = 4;
 pub const synchronize = 0x00100000;
 pub const mutex_modify_state = 1;
+pub const semaphore_modify_state = 2;
 
 pub fn createWindow(procedure: Proc, state: *anyopaque) !usize {
     const class = WindowClass{
@@ -83,11 +84,16 @@ pub extern "user32" fn MsgWaitForMultipleObjectsEx(u32, ?[*]const Handle, u32, u
 extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 pub extern "kernel32" fn CreateEventW(?*anyopaque, i32, i32, ?Wide) callconv(.winapi) ?Handle;
+pub extern "kernel32" fn OpenEventW(u32, i32, Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn SetEvent(Handle) callconv(.winapi) i32;
 pub extern "kernel32" fn CreateMutexW(?*anyopaque, i32, Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn OpenMutexW(u32, i32, Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn ReleaseMutex(Handle) callconv(.winapi) i32;
+pub extern "kernel32" fn CreateSemaphoreW(?*anyopaque, i32, i32, ?Wide) callconv(.winapi) ?Handle;
+pub extern "kernel32" fn OpenSemaphoreW(u32, i32, Wide) callconv(.winapi) ?Handle;
+pub extern "kernel32" fn ReleaseSemaphore(Handle, i32, ?*i32) callconv(.winapi) i32;
 pub extern "kernel32" fn WaitForSingleObject(Handle, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn WaitForMultipleObjects(u32, [*]const Handle, i32, u32) callconv(.winapi) u32;
 pub extern "kernel32" fn CreateFileMappingW(Handle, ?*anyopaque, u32, u32, u32, Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn OpenFileMappingW(u32, i32, Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn MapViewOfFile(Handle, u32, u32, u32, usize) callconv(.winapi) ?*anyopaque;

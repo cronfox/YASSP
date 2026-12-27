@@ -3,6 +3,7 @@ const t = @import("live_types.zig");
 const sakura = @import("sakura.zig");
 const markup = @import("sakura/inline.zig");
 const characters = @import("sakura/characters.zig");
+const sync_object = @import("sync_wait.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
@@ -480,6 +481,7 @@ pub const Player = struct {
     depth: usize = 0,
     due: u64 = 0,
     epoch: u64 = 0,
+    sync_wait: sync_object.Wait = .{},
     preferences: Timing = initial_timing,
     timing: Timing = initial_timing,
     glyph_ms: u64 = initial_timing.glyph_ms,
@@ -626,6 +628,7 @@ pub const Player = struct {
     }
 
     pub fn stop(p: *Player) void {
+        p.sync_wait.cancel();
         while (p.depth > 0) p.pop();
         if (p.waiting and p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         for (p.scopes[0..p.count]) |*s| {
@@ -688,6 +691,7 @@ pub const Player = struct {
         }
         const program = try Program.init(p.gpa, script);
         if (restart) {
+            p.sync_wait.cancel();
             while (p.depth > 0) p.pop();
             p.gpa.free(p.source);
             p.source = program.source;
@@ -887,6 +891,8 @@ pub const Player = struct {
         } else if (is(verb, "set") and is(subject, "balloonwait")) {
             p.glyph_ms = speed(value, p.timing.glyph_ms, p.glyph_ms);
         } else if (!p.external) {
+            if (is(verb, "wait") and is(subject, "syncobject"))
+                return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
             if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
                 return animation(s.id, args, value);
             if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
@@ -918,6 +924,11 @@ pub const Player = struct {
     /// without any waits still yields periodically to the resident event loop.
     pub fn step(p: *Player, now: u64) !?t.Effect {
         errdefer p.stop();
+        switch (p.sync_wait.poll()) {
+            .inactive => {},
+            .pending => return null,
+            .signaled, .timed_out, .failed => p.due = now,
+        }
         var budget: usize = 2048;
         while (p.busy and !p.waiting and p.due <= now and budget > 0) : (budget -= 1) {
             const program = &p.programs[p.depth - 1];
@@ -1175,6 +1186,28 @@ test "player scales balloon waits from the talk's character delay, not the previ
         try testing.expectEqualStrings("ABCDE"[0..len], (try actor(&p, 0)).text);
     }
     try expectStep(&p, 247, .finished);
+}
+
+test "syncobject splits local scripts at the wait and never grants external scripts access" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const script =
+        \\\_qA\![wait,syncobject,"Local\桜,1",21]B\![wait,syncobject,y,0]C\![wait,syncobject,z]D\e
+    ;
+    try p.start(script, false, 0);
+    const first = try expectStep(&p, 0, .sync_wait);
+    try testing.expectEqualStrings("Local\\桜,1", first.name);
+    try testing.expectEqual(21, first.timeout_ms);
+    try testing.expectEqualStrings("A", (try actor(&p, 0)).text);
+    try testing.expectEqual(0, (try expectStep(&p, 0, .sync_wait)).timeout_ms);
+    try testing.expectEqual(0, (try expectStep(&p, 0, .sync_wait)).timeout_ms);
+    try expectStep(&p, 0, .finished);
+
+    try p.start(script, true, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("ABCD", (try actor(&p, 0)).text);
+    try p.start("\\![wait,syncobject,,3]\\![wait,syncobject,x,-1]\\![wait,syncobject,x,1_0]\\![wait,syncobject,x\x00y]\\![wait,syncobject,x,18446744073709551616]\\e", false, 0);
+    try expectStep(&p, 0, .finished);
 }
 
 test "player keeps explicit waits and timeouts even with immediate text and disabled expiry" {
