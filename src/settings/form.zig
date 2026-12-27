@@ -52,6 +52,9 @@ pub fn sections(comptime page: Page) []const Section {
             .{ .title = .privacy_group, .rows = &.{
                 .{ .kind = .note, .id = "media_privacy" },
             } },
+            .{ .title = .audio_cd_group, .rows = &.{
+                .{ .kind = .check, .id = "audio_cd" },
+            } },
         },
         .display => &.{
             .{ .title = .window_group, .rows = &.{

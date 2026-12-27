@@ -732,6 +732,22 @@ const Instance = struct {
         return bound.inode == key.inode and is(self.g.name, key.name) and std.meta.eql(self.g.package_uuid, key.package_uuid);
     }
 
+    fn settingsFor(self: *const Instance, next: Settings, include_final: bool) ?Settings {
+        if (self.disconnected) return null;
+        if (!self.closing) return next;
+        // A pending switch can be cancelled or parked for later restoration.
+        // Its resident still owns the live drive permission until then.
+        if (self.replacement) |pack| {
+            if (!library.samePath(pack.path, self.g.root)) return next;
+        }
+        // A final farewell or same-path reload must never acquire the drive,
+        // even when a tracing change needs to reach the departing Ghost.
+        if (!include_final) return null;
+        var final = next;
+        final.audio_cd = false;
+        return final;
+    }
+
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
         self.replacement = null;
@@ -1951,17 +1967,17 @@ const App = struct {
             if (self.chat) |*window| window.dirty = true;
         }
         if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
-        const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
+        const notify_ghosts = switching or tracing_changed or before.audio_cd != next.audio_cd or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
+        const include_final = tracing_changed or (before.audio_cd and !next.audio_cd);
         for (self.instances[0..self.count]) |inst| {
             if (!next.developer) inst.closeInspector();
-            // Closing Ghosts can still raise events during their farewell.
-            if (inst.disconnected or (inst.closing and !tracing_changed)) continue;
+            const snapshot = inst.settingsFor(next, include_final) orelse continue;
             if (before.music != next.music) inst.playback.forget(.music);
             if (before.video != next.video) inst.playback.forget(.video);
             if (!notify_ghosts) continue;
             inst.send(a, .{
                 .kind = .settings,
-                .settings = next,
+                .settings = snapshot,
                 .reload_language = switching and lang.imported(next.language),
             }) catch |err| std.log.warn("settings: {t}", .{err});
         }
@@ -4060,6 +4076,56 @@ test "system dialogs never open for or deliver a path to a replacement in the sa
     try std.testing.expect(app.pickers.take() == null);
     try app.dialogResult(a, &active, .{ .path = if (windows) "C:\\private" else "/private" });
     try std.testing.expect(inst.dialog_dir == null);
+}
+
+test "audio CD revocation reaches a switching resident before cancellation and final exits cannot regain access" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false, .settings = .{ .audio_cd = true } },
+        .jobs = .empty,
+    };
+    defer bridge.deinit();
+    bridge.sound.allowDisc(io, true);
+    var child: Instance = undefined;
+    child.g.root = "/first";
+    child.replacement_key = null;
+    child.closing = true;
+    child.disconnected = false;
+    child.replacement = .{ .name = "", .path = try gpa.dupe(u8, "/second") };
+    defer child.clearReplacement(gpa);
+    var app: App = undefined;
+    app.gpa = gpa;
+    app.quitting = false;
+    app.instances[0] = &child;
+    var net: Network = undefined;
+
+    // OnGhostChanging can still be blocked. Do not consume a settings job
+    // before checking permission or dispatching the cancelled switch.
+    try std.testing.expect(child.settingsFor(.{ .audio_cd = true }, false).?.audio_cd);
+    if (child.settingsFor(.{}, true)) |settings| bridge.queueSettings(.{ .settings = settings });
+    try std.testing.expect(!bridge.sound.disc_allowed);
+    _ = try app.message(&net, a, 0, .{ .kind = .switch_cancelled });
+    try std.testing.expect(!child.closing and child.replacement == null);
+    _ = try bridge.sound.command(.{
+        .io = io,
+        .gpa = gpa,
+        .paths = .{ .master = "", .root = "" },
+        .wake = &bridge.wake,
+    }, &.{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "cdplay", "7" } });
+    try std.testing.expect(bridge.sound.disc_worker == null);
+
+    child.closing = true;
+    const tracing: Settings = .{ .trace_shiori = true, .audio_cd = true };
+    const farewell = child.settingsFor(tracing, true) orelse return error.MissingSettings;
+    try std.testing.expect(farewell.trace_shiori and !farewell.audio_cd);
+    child.replacement = .{ .name = "", .path = try gpa.dupe(u8, "/first") };
+    try std.testing.expect(!child.settingsFor(tracing, true).?.audio_cd);
 }
 
 test "web consent reply to a stopped resident does not interrupt a second resident's notices" {

@@ -1,5 +1,5 @@
-//! Resident-local effects. Only the decoder opens package files and only the
-//! output thread touches the device. Neither holds the lock across I/O.
+//! Resident-local effects. Package decoding, output and optional CD playback
+//! each own their devices on a worker. None holds the lock across I/O.
 const std = @import("std");
 const pcm = @import("clip.zig");
 const Assets = @import("../balloon/inline/assets.zig");
@@ -110,6 +110,11 @@ pub const Engine = struct {
     stopping: Io.Event = .unset,
     decoder: ?std.Thread = null,
     output: ?std.Thread = null,
+    disc_worker: ?std.Thread = null,
+    disc_wake: Io.Event = .unset,
+    disc_allowed: bool = false,
+    disc_track: u8 = 0,
+    disc_id: u64 = 0,
     serial: u64 = 0,
     tracks: [capacity]?Track = @splat(null),
     allocator: Allocator = undefined,
@@ -122,6 +127,8 @@ pub const Engine = struct {
         self.stopping.set(io);
         self.decode_wake.set(io);
         self.mix_wake.set(io);
+        self.disc_wake.set(io);
+        if (self.disc_worker) |thread| thread.join();
         if (self.decoder) |thread| thread.join();
         if (self.output) |thread| thread.join();
         for (self.tracks) |item| if (item) |track| track.release(a);
@@ -227,12 +234,63 @@ pub const Engine = struct {
     }
 
     fn stopLocked(self: *Engine, io: Io, a: Allocator) void {
+        self.stopDiscLocked(io);
         for (&self.tracks) |*item| if (item.*) |t| {
             t.release(a);
             item.* = null;
         };
         self.updateVisible();
         self.mix_wake.set(io);
+    }
+
+    pub fn allowDisc(self: *Engine, io: Io, allowed: bool) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.disc_allowed = allowed;
+        if (!allowed) self.stopDiscLocked(io);
+    }
+
+    fn stopDiscLocked(self: *Engine, io: Io) void {
+        if (self.disc_track == 0) return;
+        self.disc_track = 0;
+        self.disc_wake.set(io);
+    }
+
+    fn discWorker(self: *Engine, io: Io) void {
+        self.drive(io, platform.Disc);
+    }
+
+    // A request reserves the drive even while the tray is opening. Stop
+    // releases that reservation synchronously, but only this worker closes
+    // the device, before touching a replacement (even the same track).
+    fn drive(self: *Engine, io: Io, provider: anytype) void {
+        while (true) {
+            self.mutex.lockUncancelable(io);
+            self.disc_wake.reset();
+            const number = self.disc_track;
+            const id = self.disc_id;
+            self.mutex.unlock(io);
+            if (self.stopping.isSet()) return;
+            if (number == 0) {
+                self.disc_wake.waitUncancelable(io);
+                continue;
+            }
+            self.playDisc(io, provider, number, id);
+        }
+    }
+
+    fn playDisc(self: *Engine, io: Io, provider: anytype, number: u8, id: u64) void {
+        defer {
+            self.mutex.lockUncancelable(io);
+            if (self.disc_id == id) self.disc_track = 0;
+            self.mutex.unlock(io);
+        }
+        var device = provider.open(number) catch return;
+        defer device.close();
+        if (self.disc_wake.isSet() or !device.play()) return;
+        while (!self.disc_wake.isSet() and device.playing()) {
+            self.disc_wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(50) } }) catch {};
+        }
     }
 
     pub fn waiting(self: *Engine, io: Io, serial: u64) bool {
@@ -261,6 +319,22 @@ pub const Engine = struct {
         self.mutex.lockUncancelable(ctx.io);
         defer self.mutex.unlock(ctx.io);
         if (eql(u8, cmd, "wait")) return if (self.pending(self.serial)) self.serial else null;
+        if (eql(u8, cmd, "cdplay")) {
+            if (!self.disc_allowed or self.disc_track != 0 or args.len != 3) return null;
+            if (std.mem.findNone(u8, name, "0123456789") != null) return null;
+            const number = std.fmt.parseUnsigned(u8, name, 10) catch return null;
+            if (number == 0 or number > 99) return null;
+            if (self.disc_worker == null)
+                self.disc_worker = std.Thread.spawn(.{}, discWorker, .{ self, ctx.io }) catch return null;
+            self.disc_id +%= 1;
+            self.disc_track = number;
+            self.disc_wake.set(ctx.io);
+            return null;
+        }
+        if (name.len == 0 and eql(u8, cmd, "stop")) {
+            self.stopLocked(ctx.io, ctx.gpa);
+            return null;
+        }
         const loop = eql(u8, cmd, "loop");
         const preload = eql(u8, cmd, "load");
         const start = loop or preload or eql(u8, cmd, "play");
@@ -294,7 +368,6 @@ pub const Engine = struct {
                 t.options.apply(args[3..]);
             }
         }
-        // cdplay has no local package source (same handling as an empty tray).
         if (!start) return null;
         const dst = slot orelse return error.SoundLimit;
         if (self.queued_events >= capacity) return error.SoundLimit;
@@ -452,6 +525,120 @@ pub const Engine = struct {
         }
     }
 };
+
+test {
+    _ = @import("windows.zig");
+}
+
+test "audio CD ignores overlapping play and both waits, stops the device and accepts immediate replay" {
+    const Drive = struct {
+        started: Io.Event = .unset,
+        stopped: Io.Event = .unset,
+        track: u8 = 0,
+
+        fn run(self: *@This(), engine: *Engine) void {
+            engine.drive(std.testing.io, self);
+        }
+
+        fn open(self: *@This(), number: u8) !*@This() {
+            self.track = number;
+            return self;
+        }
+
+        fn play(self: *@This()) bool {
+            self.started.set(std.testing.io);
+            return true;
+        }
+
+        fn playing(_: *@This()) bool {
+            return true;
+        }
+
+        fn close(self: *@This()) void {
+            self.stopped.set(std.testing.io);
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var wake: Io.Event = .unset;
+    const ctx: Context = .{ .io = io, .gpa = gpa, .paths = .{ .master = "", .root = "" }, .wake = &wake };
+    var device: Drive = .{};
+    var engine: Engine = .{};
+    defer engine.deinit(io, gpa);
+    engine.allowDisc(io, true);
+    engine.disc_worker = try std.Thread.spawn(.{}, Drive.run, .{ &device, &engine });
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+    var token: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "cdplay", "03" } };
+    try std.testing.expect(try engine.command(ctx, &token) == null);
+    try device.started.waitTimeout(io, timeout);
+    try std.testing.expectEqual(3, device.track);
+    device.started.reset();
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for (try sakura.parse(arena.allocator(), "\\![sound,cdplay,9]\\![sound,stop,3]\\_V\\![sound,wait]")) |cmd| {
+        try std.testing.expect(try engine.command(ctx, &cmd) == null);
+    }
+    try std.testing.expect(!device.stopped.isSet());
+    try std.testing.expectEqual(1, engine.disc_id);
+    token.args = &.{ "sound", "stop" };
+    _ = try engine.command(ctx, &token);
+    token.args = &.{ "sound", "cdplay", "99" };
+    _ = try engine.command(ctx, &token);
+    try device.started.waitTimeout(io, timeout);
+    try std.testing.expect(device.stopped.isSet());
+    try std.testing.expectEqual(99, device.track);
+    device.stopped.reset();
+    engine.allowDisc(io, false);
+    try device.stopped.waitTimeout(io, timeout);
+    engine.allowDisc(io, true);
+    for ([_]bool{ false, true }) |shutdown| {
+        device.started.reset();
+        device.stopped.reset();
+        _ = try engine.command(ctx, &token);
+        try device.started.waitTimeout(io, timeout);
+        if (shutdown) engine.beginShutdown(io, gpa) else engine.stop(io, gpa);
+        try device.stopped.waitTimeout(io, timeout);
+    }
+    try std.testing.expect(try engine.take(io, gpa, arena.allocator()) == null);
+}
+
+test "audio CD empty tray and natural end release the reservation without events or retries" {
+    const Drive = struct {
+        present: bool = false,
+        closed: bool = false,
+
+        fn open(self: *@This(), _: u8) !*@This() {
+            if (!self.present) return error.NoTrack;
+            return self;
+        }
+
+        fn play(_: *@This()) bool {
+            return true;
+        }
+
+        fn playing(_: *@This()) bool {
+            return false;
+        }
+
+        fn close(self: *@This()) void {
+            self.closed = true;
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var engine: Engine = .{};
+    defer engine.deinit(io, gpa);
+    var drive: Drive = .{};
+    for ([_]bool{ false, true }) |present| {
+        drive.present = present;
+        engine.disc_track = 3;
+        engine.playDisc(io, &drive, 3, engine.disc_id);
+        try std.testing.expectEqual(0, engine.disc_track);
+        try std.testing.expectEqual(present, drive.closed);
+        try std.testing.expect(try engine.take(io, gpa, gpa) == null);
+    }
+}
 
 test "package sound confines both absolute and relative playback and handles close independently of stop" {
     const gpa = std.testing.allocator;

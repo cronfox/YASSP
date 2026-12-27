@@ -411,6 +411,7 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     var jobs: [128]relay.Job = undefined;
     var bridge: relay.Bridge = .{ .io = io, .gpa = gpa, .config = config, .jobs = .initBuffer(&jobs) };
     defer bridge.deinit();
+    bridge.sound.allowDisc(io, !config.headless and config.settings.audio_cd);
     // Imported labels published by the engine can still be in use by the
     // desktop during teardown. Free them only after both threads have left.
     var engine_pool = std.heap.ArenaAllocator.init(gpa);

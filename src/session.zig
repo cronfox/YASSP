@@ -11801,6 +11801,48 @@ const SoundRequests = struct {
     }
 };
 
+test "audio CD requests require live permission and local unmuted scripts and never hold dialogue" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    const engine = &fixture.bridge.sound;
+    const script = "\\![sound,cdplay,7]\\_V\\![sound,wait]done";
+    try stage.start(script, false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(engine.disc_worker == null);
+
+    var settings = fixture.bridge.config.settings;
+    settings.audio_cd = true;
+    fixture.bridge.queueSettings(.{ .settings = settings });
+    try stage.start(script, true, 1);
+    try session.advance(1);
+    try session.restricted(a, script, true, 0, false);
+    stage.quiet = true;
+    try session.restricted(a, script, false, 0, false);
+    stage.quiet = false;
+    for ([_]Bytes{ "", "0", "-1", "100", "1_2", "2,3", "file:///track", "https://example.invalid", "1,--window=true" }) |invalid| {
+        try session.restricted(a, try std.fmt.allocPrint(a, "\\![sound,cdplay,{s}]", .{invalid}), false, 0, false);
+    }
+    try std.testing.expect(engine.disc_worker == null);
+    try stage.start(script, false, 2);
+    try session.advance(2);
+    try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(engine.disc_worker != null);
+    try std.testing.expect(try engine.take(session.io, session.gpa, a) == null);
+    settings.audio_cd = false;
+    fixture.bridge.queueSettings(.{ .settings = settings });
+    try session.restricted(a, script, false, 0, false);
+    try std.testing.expectEqual(1, engine.disc_id);
+}
+
 test "quiet menu releases paused sound waits in place and persists only for the invoking Ghost" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
@@ -12307,6 +12349,26 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
             "GET Sentence SHIORI/2.5:OnDestroy:reload\nunload\nload\nGET Sentence SHIORI/2.5:OnInitialize:reload\nGET Sentence SHIORI/2.5:OnDestroy:reload\nunload\n",
         try tmp.dir.readFileAlloc(io, "events", a, .limited(4096)),
     );
+}
+
+test "audio CD revocation while switching survives cache suspension and restoration" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.bridge.sound.allowDisc(s.io, true);
+    try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    s.bridge.queueSettings(.{ .settings = .{} });
+    try s.park(a);
+    try std.testing.expect(s.cached);
+    try s.notice(a, .{ .kind = .cache_restore });
+    try s.restricted(a, "\\![sound,cdplay,7]", false, 0, false);
+    try std.testing.expect(!s.cached and s.close_by == null and s.bridge.sound.disc_worker == null);
 }
 
 test "resident reload cache parks a switching ghost without a second boot or stale timers" {
@@ -13236,6 +13298,7 @@ const Session = struct {
         // Includes ValueNotify and both forms of wait. No decoder, output
         // device or playback window should be opened for a muted Ghost.
         if (self.stage.quiet) return null;
+        if (self.close_by != null and token.args.len >= 2 and is(token.args[1], "cdplay")) return null;
         return self.bridge.sound.command(.{
             .io = self.io,
             .gpa = self.gpa,

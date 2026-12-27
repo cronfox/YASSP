@@ -109,6 +109,87 @@ fn codecApi() !Gst {
     return api;
 }
 
+const DiscApi = struct {
+    gst_init_check: *const fn (?*c_int, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
+    gst_parse_launch_full: *const fn (Z, ?Handle, c_int, ?*anyopaque) callconv(.c) ?Handle,
+    gst_element_get_bus: *const fn (Handle) callconv(.c) ?Handle,
+    gst_element_set_state: *const fn (Handle, c_int) callconv(.c) c_int,
+    gst_bus_pop_filtered: *const fn (Handle, c_uint) callconv(.c) ?Handle,
+    gst_mini_object_unref: *const fn (Handle) callconv(.c) void,
+    gst_object_unref: *const fn (Handle) callconv(.c) void,
+};
+
+// As with codecApi, keep the system registry resident. The drive provider
+// doesn't require libgstapp or any of the package decoder plug-ins.
+threadlocal var disc_api: ?DiscApi = null;
+fn discApi() !DiscApi {
+    if (disc_api) |api| return api;
+    var lib = try std.DynLib.open("libgstreamer-1.0.so.0");
+    const api = bind(DiscApi, &lib) catch {
+        lib.close();
+        return error.DriveUnavailable;
+    };
+    if (api.gst_init_check(null, null, null) == 0) return error.DriveUnavailable;
+    disc_api = api;
+    return api;
+}
+
+const linux = std.os.linux;
+const device = "/dev/sr0";
+
+pub const Disc = struct {
+    fd: linux.fd_t,
+    api: DiscApi,
+    graph: Handle,
+    bus: Handle,
+
+    fn openDevice() !linux.fd_t {
+        if (@import("builtin").is_test) return error.DriveUnavailable;
+        return std.posix.openat(linux.AT.FDCWD, device, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+    }
+
+    pub fn open(number: u8) !Disc {
+        // Do not ask a source to discover a drive. Check just the requested
+        // TOC entry before opening the pipeline; never pass a script path.
+        const fd = try openDevice();
+        errdefer _ = linux.close(fd);
+        if (linux.flock(fd, 2 | 4) != 0) return error.DriveUnavailable; // LOCK_EX | LOCK_NB, across residents
+        var toc: [2]u8 = undefined;
+        if (linux.ioctl(fd, 0x5305, @intFromPtr(&toc)) != 0 or number < toc[0] or number > toc[1]) return error.NoTrack;
+        var entry: [12]u8 align(4) = @splat(0);
+        entry[0] = number;
+        entry[2] = 2; // CDROM_MSF
+        const data_track: u8 = if (@import("builtin").cpu.arch.endian() == .little) 0x40 else 0x04;
+        if (linux.ioctl(fd, 0x5306, @intFromPtr(&entry)) != 0 or entry[1] & data_track != 0) return error.NoTrack;
+
+        const api = try discApi();
+        var buffer: [160]u8 = undefined;
+        const pipeline = try std.fmt.bufPrintSentinel(&buffer, "cdparanoiasrc device=" ++ device ++ " mode=normal track={d} ! audioconvert ! audioresample ! alsasink", .{number}, 0);
+        // GST_PARSE_FLAG_FATAL_ERRORS: never run a partially linked graph.
+        const graph = api.gst_parse_launch_full(pipeline, null, 1, null) orelse return error.DriveUnavailable;
+        errdefer api.gst_object_unref(graph);
+        const bus = api.gst_element_get_bus(graph) orelse return error.DriveUnavailable;
+        return .{ .fd = fd, .api = api, .graph = graph, .bus = bus };
+    }
+
+    pub fn play(self: *Disc) bool {
+        return self.api.gst_element_set_state(self.graph, 4) != 0; // PLAYING
+    }
+
+    pub fn playing(self: *Disc) bool {
+        const message = self.api.gst_bus_pop_filtered(self.bus, 1 | 2) orelse return true; // EOS | ERROR
+        self.api.gst_mini_object_unref(message);
+        return false;
+    }
+
+    pub fn close(self: *Disc) void {
+        _ = self.api.gst_element_set_state(self.graph, 1); // NULL stops playback and releases the source
+        self.api.gst_object_unref(self.bus);
+        self.api.gst_object_unref(self.graph);
+        _ = linux.close(self.fd);
+    }
+};
+
 /// Deliberately no playbin, URI source, file source or generic container
 /// probing. Only audio pads from the selected local demuxer reach decodebin.
 pub fn decode(io: Io, a: std.mem.Allocator, bytes: []const u8, container: pcm.Container) !pcm.Clip {

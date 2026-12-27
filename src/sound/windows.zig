@@ -1,5 +1,5 @@
 //! WinMM output and optional Media Foundation decoding. Every module comes
-//! from System32; no named file, URL or MCI command reaches a media API.
+//! from System32; no named file, URL or command string reaches a media API.
 const std = @import("std");
 const pcm = @import("clip.zig");
 const windows = std.os.windows;
@@ -105,6 +105,116 @@ pub const Output = struct {
         return error.DeviceFailure;
     }
 };
+
+// Use typed MCI commands only. Opening by CD_AUDIO device type selects
+// the default local drive, without enumerating drives or passing a filename.
+const Mci = struct {
+    mciSendCommandW: *const fn (u32, u32, usize, usize) callconv(.winapi) u32,
+};
+const Open = extern struct {
+    callback: usize = 0,
+    id: u32 = 0,
+    // mmsystem.h packs the pointers directly after the 32-bit ID.
+    device_type: usize align(1) = 516, // MCI_DEVTYPE_CD_AUDIO
+    element: usize align(1) = 0,
+    alias: usize align(1) = 0,
+};
+const Status = extern struct { callback: usize = 0, result: usize = 0, item: u32, track: u32 };
+const Set = extern struct { callback: usize = 0, format: u32 = 10, audio: u32 = 0 }; // MCI_FORMAT_TMSF
+const Play = extern struct { callback: usize = 0, from: u32, to: u32 };
+
+pub const Disc = struct {
+    dll: Module,
+    api: Mci,
+    id: u32,
+    range: Play,
+
+    fn status(self: *const Disc, item: u32, track: u32) !usize {
+        var params: Status = .{ .item = item, .track = track };
+        const flags: usize = if (track == 0) 0x100 else 0x110; // STATUS_ITEM [+ TRACK]
+        if (self.api.mciSendCommandW(self.id, 0x814, flags, @intFromPtr(&params)) != 0) return error.DriveUnavailable;
+        return params.result;
+    }
+
+    pub fn open(number: u8) !Disc {
+        if (@import("builtin").is_test) return error.DriveUnavailable;
+        const dll = LoadLibraryExW(wide("winmm.dll"), null, 0x800) orelse return error.DriveUnavailable;
+        errdefer _ = FreeLibrary(dll);
+        return prepare(try bind(Mci, dll), dll, number);
+    }
+
+    fn prepare(api: Mci, dll: Module, number: u8) !Disc {
+        var params: Open = .{};
+        if (api.mciSendCommandW(0, 0x803, 0x3000, @intFromPtr(&params)) != 0) return error.DriveUnavailable; // OPEN_TYPE | OPEN_TYPE_ID
+        errdefer _ = api.mciSendCommandW(params.id, 0x804, 0, 0); // CLOSE
+        var disc: Disc = .{ .dll = dll, .api = api, .id = params.id, .range = .{ .from = number, .to = 0 } };
+        const count = try disc.status(3, 0); // NUMBER_OF_TRACKS
+        if (number > count or try disc.status(0x4001, number) != 1088) return error.NoTrack; // CDA_STATUS_TYPE_TRACK == CDA_TRACK_AUDIO
+        var format: Set = .{};
+        if (api.mciSendCommandW(params.id, 0x80d, 0x400, @intFromPtr(&format)) != 0) return error.DriveUnavailable; // SET_TIME_FORMAT
+        // In TMSF the low byte is the track. Omit TO for the last track.
+        if (number < count) disc.range.to = number + 1;
+        return disc;
+    }
+
+    pub fn play(self: *Disc) bool {
+        const flags: usize = if (self.range.to == 0) 4 else 12; // FROM [+ TO], no WAIT
+        return self.api.mciSendCommandW(self.id, 0x806, flags, @intFromPtr(&self.range)) == 0;
+    }
+
+    pub fn playing(self: *Disc) bool {
+        const mode = self.status(4, 0) catch return false;
+        return mode == 526 or mode == 528; // MODE_PLAY or MODE_SEEK
+    }
+
+    pub fn close(self: *Disc) void {
+        _ = self.api.mciSendCommandW(self.id, 0x808, 0, 0); // STOP
+        _ = self.api.mciSendCommandW(self.id, 0x804, 0, 0); // CLOSE
+        _ = FreeLibrary(self.dll);
+    }
+};
+
+test "audio CD MCI selects only an audio track and bounds playback at the following track" {
+    const Offline = struct {
+        fn command(id: u32, message: u32, flags: usize, param: usize) callconv(.winapi) u32 {
+            switch (message) {
+                0x803 => {
+                    // WinMM uses byte-packed structures even on 64-bit Windows.
+                    const device_type: *align(1) const usize = @ptrFromInt(param + @sizeOf(usize) + 4);
+                    if (flags != 0x3000 or device_type.* != 516) return 1;
+                    const params: *Open = @ptrFromInt(param);
+                    params.id = 10;
+                },
+                0x814 => {
+                    const params: *Status = @ptrFromInt(param);
+                    if (id != 10) return 1;
+                    if (params.item == 3 and flags == 0x100) {
+                        params.result = 3;
+                    } else if (params.item == 0x4001 and flags == 0x110) {
+                        params.result = if (params.track == 1) 1089 else 1088;
+                    } else return 1;
+                },
+                0x80d => if (flags != 0x400 or @as(*Set, @ptrFromInt(param)).format != 10) return 1,
+                0x806 => {
+                    const range: *Play = @ptrFromInt(param);
+                    if (range.from == 2 and flags == 12 and range.to == 3) return 0;
+                    if (range.from == 3 and flags == 4) return 0;
+                    return 1;
+                },
+                0x804 => {},
+                else => return 1,
+            }
+            return 0;
+        }
+    };
+    const api: Mci = .{ .mciSendCommandW = Offline.command };
+    try std.testing.expectError(error.NoTrack, Disc.prepare(api, undefined, 1));
+    try std.testing.expectError(error.NoTrack, Disc.prepare(api, undefined, 4));
+    var middle = try Disc.prepare(api, undefined, 2);
+    try std.testing.expect(middle.play());
+    var last = try Disc.prepare(api, undefined, 3);
+    try std.testing.expect(last.play());
+}
 
 const Object = extern struct {
     table: [*]const *const anyopaque,

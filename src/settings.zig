@@ -10,6 +10,7 @@ const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_
 
 music: bool = false,
 video: bool = false,
+audio_cd: bool = false,
 ghost_menu: bool = true,
 choose_ghost: bool = false,
 language: lang.Code = .{},
@@ -59,6 +60,7 @@ const defaults = Settings{};
 const Stored = struct {
     music: bool = defaults.music,
     video: bool = defaults.video,
+    audio_cd: bool = defaults.audio_cd,
     ghost_menu: bool = defaults.ghost_menu,
     choose_ghost: bool = defaults.choose_ghost,
     language: []const u8 = "",
@@ -155,6 +157,28 @@ test "invalid presentation parameters do not erase privacy choices or valid zero
     try std.testing.expectEqual(0, reopened.text_speed);
     try std.testing.expectEqual(120, reopened.balloon_timeout);
     try std.testing.expectEqual(0, reopened.choice_timeout);
+}
+
+test "audio CD permission requires an explicit Apply and is independent of playback sharing" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    var saved = try load(io, a, base);
+    const live = saved.forLaunch(true);
+    try std.testing.expect(!live.audio_cd);
+    var draft = live;
+    draft.audio_cd = true;
+    const change: Change = .{ .apply = draft };
+    saved.update(live, change.resolve(live));
+    try saved.save(io, a, base);
+    const reopened = try load(io, a, base);
+    try std.testing.expect(reopened.audio_cd and !reopened.music and !reopened.video);
+    saved.update(draft, live);
+    try saved.save(io, a, base);
+    try std.testing.expect(!(try load(io, a, base)).audio_cd);
 }
 
 test "taskbar visibility is opt-in and persists on Apply without invalidating Ghost overrides" {

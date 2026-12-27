@@ -905,6 +905,8 @@ pub const Bridge = struct {
             self.mutex.unlock(self.io);
             return;
         }
+        // Revocation must reach the device even while SHIORI is busy.
+        self.sound.allowDisc(self.io, !self.config.headless and update.settings.audio_cd);
         if (!update.settings.ghost_menu) self.site.invalidate(self.gpa);
         var merged = update;
         if (self.pending_settings) |old| {
