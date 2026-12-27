@@ -46,6 +46,7 @@ const dialogs = @import("system_dialog.zig");
 const chat = @import("ui/messenger.zig");
 const messenger = @import("messenger.zig");
 const upgrade = @import("baseware_update.zig");
+const desktop_action = @import("desktop_action.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -361,6 +362,7 @@ test "resident reload reopens the requested Ghost when the cached backend discon
         .display_epoch = .{},
         .dialog_dir = null,
         .asset_queue = .{},
+        .desktop_after = 0,
         .closing = true,
         .client = try ipc.Client.spawnGhost(io, gpa, &.{
             "/bin/sh", "-c",
@@ -709,6 +711,7 @@ const Instance = struct {
     geometry_pending: bool = false,
     address_bar: ?relay.AddressBar = null,
     asset_queue: asset_request.Queue,
+    desktop_after: u64,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -748,6 +751,17 @@ const Instance = struct {
         var final = next;
         final.audio_cd = false;
         return final;
+    }
+
+    fn start(self: *Instance, gpa: Allocator, a: Allocator, exe: Bytes, config: *const relay.Config) !void {
+        self.client = try ipc.Client.spawnGhost(self.io, gpa, &.{ exe, "__live", self.g.root });
+        errdefer self.client.close(self.io);
+        const public_name = try self.call(a, .configure, try relay.encode(a, config.*));
+        self.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, self.arena.allocator(), public_name, .{ .allocate = .alloc_always });
+    }
+
+    fn desktopReady(self: *const Instance, now: u64) bool {
+        return !self.closing and !self.disconnected and now >= self.desktop_after;
     }
 
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
@@ -960,6 +974,7 @@ const App = struct {
     // resident can complete its current send; no draft is stored here.
     chat_serial: u64 = 0,
     chat_pending: ?struct { id: model.Id, serial: u64, expires: u64 } = null,
+    start_resident: *const fn (*Instance, Allocator, Allocator, Bytes, *const relay.Config) anyerror!void = Instance.start,
     instances: [max_ghosts]*Instance = undefined,
     cached: ?*Instance = null,
     count: usize = 0,
@@ -1114,6 +1129,7 @@ const App = struct {
         inst.geometry_pending = self.count != 0;
         inst.address_bar = null;
         inst.asset_queue = .{};
+        inst.desktop_after = 0;
         inst.replacement = null;
         inst.caller = caller;
         inst.ticket = null;
@@ -1199,11 +1215,8 @@ const App = struct {
         inst.bin_history = .{ .previous = config.bin_snapshot };
         self.inventory.apply(&config.identity);
         self.status_source.opening(self.io, self.gpa, self.exe);
-        inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
-        errdefer inst.client.close(self.io);
         const started = relay.time(self.io);
-        const public_name = try inst.call(a, .configure, try relay.encode(a, config));
-        inst.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, inst.arena.allocator(), public_name, .{ .allocate = .alloc_always });
+        try self.start_resident(inst, self.gpa, a, self.exe, &config);
         self.instances[self.count] = inst;
         self.count += 1;
         self.geometry_dirty = true;
@@ -2135,6 +2148,53 @@ const App = struct {
         }
     }
 
+    fn desktopAction(self: *App, a: Allocator, inst: *Instance, msg: relay.Notice) !void {
+        if (ui == void or self.opts.headless or self.quitting or self.pickers.active != null or
+            !inst.desktopReady(relay.time(self.io))) return;
+        const request = msg.desktop orelse return;
+        const generation = msg.desktop_generation orelse return;
+        const context: desktop_action.Context = .{
+            .io = self.io,
+            .base = self.base,
+            .root = inst.g.root,
+            .master = inst.g.master,
+            .name = inst.g.name,
+        };
+        const Host = struct {
+            owner: *Instance,
+            check: Bytes,
+            arena: Allocator,
+            exe: Bytes,
+            profile: Bytes,
+
+            fn current(host: @This()) bool {
+                const state = host.owner.call(host.arena, .signal, host.check) catch return false;
+                return is(state, "current");
+            }
+
+            pub fn confirm(host: @This(), heading: lang.Key, details: Bytes) !bool {
+                if (!try ui.dialogs.confirmOnce("YASSP (×1)", heading, details)) return false;
+                return host.current();
+            }
+
+            pub fn launch(host: @This(), arena: Allocator, target: desktop_action.Target) !void {
+                return @import("ui/desktop_action.zig").launch(arena, target, host.exe, host.profile, host.owner.g.name);
+            }
+        };
+        const host = Host{
+            .owner = inst,
+            .arena = a,
+            .exe = self.exe,
+            .profile = self.base,
+            .check = try relay.encode(a, relay.Notice{ .kind = .desktop_current, .desktop_generation = generation }),
+        };
+        if (!host.current()) return;
+        self.beginPrompt();
+        defer self.endPrompt();
+        // A refusal also suppresses a burst of repeated prompts from this Ghost.
+        if (!try context.run(a, request, host)) inst.desktop_after = relay.time(self.io) +| 10_000;
+    }
+
     fn message(self: *App, net: *Network, a: Allocator, i: usize, msg: relay.Notice) !bool {
         const inst = self.instances[i];
         switch (msg.kind) {
@@ -2173,6 +2233,10 @@ const App = struct {
             .request_install => self.requestInstall(a, inst, msg) catch |err| std.log.warn("install request: {t}", .{err}),
             .ukagaka_link => if (!self.quitting and !inst.closing) self.openEventLink(a, msg.target) catch |err| std.log.warn("event link: {t}", .{err}),
             .empty_recycle_bin => try self.emptyRecycleBin(a, inst, msg.bin_generation orelse return false),
+            .desktop_action => self.desktopAction(a, inst, msg) catch |err| switch (err) {
+                error.OpenFailed, error.ShortcutFailed, error.StaleSelection => self.explorerError(a, err),
+                else => std.log.warn("desktop action: {t}", .{err}),
+            },
             .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
                     if (self.settings_window) |*window| window.suspendDialog();
@@ -2601,7 +2665,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                if ((msg.kind == .desktop_action or msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -4230,6 +4294,54 @@ test "baseware upgrade consent expires with the requesting resident and cannot b
     app.quitting = true;
     _ = try app.message(&net, a, 0, request);
     try std.testing.expect(app.pending_upgrade == null);
+}
+
+test "desktop actions start eligible when App opens a fresh Ghost, even on a reused slot" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = Arena.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Test\nshiori.transport,shiolink\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.exe", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const Boundary = struct {
+        fn start(inst: *Instance, _: Allocator, _: Allocator, _: Bytes, _: *const relay.Config) !void {
+            // Exercise the real launch path up to the resident process boundary.
+            try std.testing.expect(inst.desktopReady(1));
+            inst.desktop_after = 10_001;
+            try std.testing.expect(!inst.desktopReady(2));
+            try std.testing.expect(inst.desktopReady(10_001));
+            return error.ChildInitializationFailed;
+        }
+    };
+    var app: App = .{
+        .io = io,
+        .gpa = gpa,
+        .lifetime = a,
+        .exe = "",
+        .base = root,
+        .env = &env,
+        .opts = .{},
+        .guard = undefined,
+        .inbox = undefined,
+        .catalog = .init(gpa),
+        .inventory = .{},
+        .saved = .{},
+        .settings = .{},
+        .selected = null,
+        .manager = try .init(io, gpa, root, ""),
+        .start_resident = Boundary.start,
+    };
+    defer app.manager.deinit();
+    defer app.catalog.deinit();
+    for (0..2) |_| try std.testing.expectError(error.ChildInitializationFailed, app.open(.{ .name = "Test", .path = root }, null, null, false));
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

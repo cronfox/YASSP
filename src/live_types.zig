@@ -236,6 +236,7 @@ pub const Link = struct {
     confidential: bool = false,
     suppress_log: bool = false,
     voice_generation: ?u64 = null,
+    desktop_allowed: bool = false,
 };
 pub const max_ghosts = @import("peer_calls.zig").max_peers;
 pub const max_scopes = 16;
@@ -546,7 +547,7 @@ pub const Control = struct {
     args: []const Bytes = &.{},
     site_serial: u64 = 0,
 };
-pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, finished, close };
+pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, desktop_action: @import("desktop_action.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const GhostOrigin = struct {
     kind: enum { call, change },

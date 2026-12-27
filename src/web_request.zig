@@ -69,7 +69,7 @@ fn safeName(s: Bytes) bool {
     });
 }
 
-fn sensitive(a: Allocator, value: Bytes) !bool {
+pub fn sensitive(a: Allocator, value: Bytes) !bool {
     const raw = try (std.Uri.Component{ .percent_encoded = value }).toRawMaybeAlloc(a);
     var fields = mem.tokenizeAny(u8, raw, "&;?= \t\r\n'\":{},");
     while (fields.next()) |key| {

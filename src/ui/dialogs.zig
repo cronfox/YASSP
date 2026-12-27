@@ -35,14 +35,14 @@ fn decision(result: c_int) !bool {
 /// The read-only details view verifies the entire request is visible and
 /// makes Decline the default. Permission is for this one request only.
 pub fn confirmWeb(text: []const u8) !bool {
-    return confirmOnce(text, "YASSP - HTTP (×1)", .ex_confirm_network);
+    return confirmOnce("YASSP - HTTP (×1)", .ex_confirm_network, text);
 }
 
 pub fn confirmSntp(text: []const u8, correction: bool) !bool {
-    return confirmOnce(text, "YASSP - SNTP (×1)", if (correction) .sntp_correct else .sntp_query);
+    return confirmOnce("YASSP - SNTP (×1)", if (correction) .sntp_correct else .sntp_query, text);
 }
 
-fn confirmOnce(text: []const u8, title: [:0]const u8, heading: lang.Key) !bool {
+pub fn confirmOnce(title: [:0]const u8, heading: lang.Key, text: []const u8) !bool {
     if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
     var labels = try termsLabels(lang.text(.decline), lang.text(.accept));
     labels.title = title.ptr;

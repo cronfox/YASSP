@@ -94,6 +94,7 @@ typedef struct {
     const char *(*prompt)(YasspExplorer *, const char *title, const char *message,
                           const char *initial, const char *filter, YasspWxPulse pulse);
     // Mode: 0 = folder, 1 = approved HTTP(S) URL, 2 = local .ics via associated application.
+    // Approved desktop actions: 3 = mailto, 4 = reveal, 5..9 = text, PNG, JPEG, GIF, WebP.
     int (*open)(const char *path, int mode);
     // NULL polls: 0 closed, 1 open, otherwise a hovered YYYYMMDD (consumed).
     int (*calendar)(const YasspCalendar *);

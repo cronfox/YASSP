@@ -35,6 +35,9 @@ pub const Prompt = struct {
     match: ?Bytes = null,
     replace: bool = false,
     invalid: bool = false,
+    // The editor may survive a new talk. Its callbacks retain the authority
+    // of the script that opened it, not that of the currently playing script.
+    desktop_allowed: bool = false,
     // Borrowed from the engine configuration, which outlives the editor.
     encoding: Bytes = "UTF-8",
     noclose: bool = false,

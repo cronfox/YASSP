@@ -13,6 +13,9 @@
 #include <wx/wupdlock.h>
 #ifdef __WXGTK3__
 #include <gtk/gtk.h>
+#else
+#include <shlobj.h>
+#include <shellapi.h>
 #endif
 
 #include <algorithm>
@@ -1164,18 +1167,104 @@ int poll(View *view, YasspExplorerEvent *out) noexcept try {
     return 1;
 } catch (...) { return -1; }
 
+#ifdef __WXGTK3__
+// Bind the type explicitly: a file's executable bit or sniffed content must
+// never choose a launcher. Pass a GFile or a single URI, not a command line.
+bool launchFile(const char *path, const char *type) {
+    auto *handler = g_app_info_get_default_for_type(type, FALSE);
+    if (!handler) return false;
+    auto *file = g_file_new_for_path(path);
+    GList files{file, nullptr, nullptr};
+    const bool ok = g_app_info_launch(handler, &files, nullptr, nullptr);
+    g_object_unref(file);
+    g_object_unref(handler);
+    return ok;
+}
+
+bool launchUri(const char *uri, const char *scheme) {
+    auto *handler = g_app_info_get_default_for_uri_scheme(scheme);
+    if (!handler) return false;
+    GList uris{const_cast<char *>(uri), nullptr, nullptr};
+    const bool ok = g_app_info_launch_uris(handler, &uris, nullptr, nullptr);
+    g_object_unref(handler);
+    return ok;
+}
+
+bool reveal(const char *path) {
+    auto *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    if (!bus) return false;
+    auto *uri = g_filename_to_uri(path, nullptr, nullptr);
+    const char *items[] = {uri, nullptr};
+    GVariant *reply = uri ? g_dbus_connection_call_sync(
+        bus, "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1", "ShowItems", g_variant_new("(^ass)", items, ""),
+        G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr) : nullptr;
+    g_free(uri);
+    g_object_unref(bus);
+    if (!reply) return false;
+    g_variant_unref(reply);
+    return true;
+}
+#endif
+
 int openTarget(const char *path, int mode) noexcept try {
 #ifdef __WXMSW__
     yassp::DialogDpi dpi;
 #endif
     const auto target = utf8(path);
-    if (mode == 1) return wxLaunchDefaultBrowser(target);
+    if (mode == 1 || mode == 3) {
+        const auto prefix = target.BeforeFirst(':').Lower();
+        if (mode == 1 ? (prefix != "http" && prefix != "https") : prefix != "mailto") return 0;
+#ifdef __WXGTK3__
+        return launchUri(path, prefix.utf8_str());
+#else
+        if (mode == 1) return wxLaunchDefaultBrowser(target);
+        SHELLEXECUTEINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        info.lpVerb = L"open";
+        info.lpFile = target.wc_str();
+        info.nShow = SW_SHOWNORMAL;
+        return ShellExecuteExW(&info) != FALSE;
+#endif
+    }
     const wxFileName name(target);
     if (!name.IsAbsolute()) return 0;
-    if (mode == 0 && wxDirExists(target)) return wxLaunchDefaultApplication(target);
-    if (mode == 2 && !name.GetExt().CmpNoCase("ics") && wxFileExists(target))
+    if (mode == 0 && wxDirExists(target)) {
+#ifdef __WXGTK3__
+        return launchFile(path, "inode/directory");
+#else
         return wxLaunchDefaultApplication(target);
-    return 0;
+#endif
+    }
+    if (!wxFileExists(target)) return 0;
+    if (mode == 2 && !name.GetExt().CmpNoCase("ics")) return wxLaunchDefaultApplication(target);
+    if (mode == 4) {
+#ifdef __WXGTK3__
+        // Not all file managers support selection. Opening the parent folder
+        // is safe; never fall back to opening the file itself.
+        return reveal(path) || launchFile(name.GetPath().utf8_str(), "inode/directory");
+#else
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (FAILED(SHParseDisplayName(target.wc_str(), nullptr, &item, 0, nullptr))) return 0;
+        const auto result = SHOpenFolderAndSelectItems(item, 0, nullptr, 0);
+        CoTaskMemFree(item);
+        return SUCCEEDED(result);
+#endif
+    }
+    const auto ext = name.GetExt().Lower();
+    const char *type = nullptr;
+    if (mode == 5 && ext == "txt") type = "text/plain";
+    if (mode == 6 && ext == "png") type = "image/png";
+    if (mode == 7 && (ext == "jpeg" || ext == "jpg")) type = "image/jpeg";
+    if (mode == 8 && ext == "gif") type = "image/gif";
+    if (mode == 9 && ext == "webp") type = "image/webp";
+    if (!type) return 0;
+#ifdef __WXGTK3__
+    return launchFile(path, type);
+#else
+    return wxLaunchDefaultApplication(target);
+#endif
 } catch (...) { return 0; }
 } // namespace
 

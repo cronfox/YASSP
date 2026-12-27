@@ -127,6 +127,7 @@ const Program = struct {
     // Causal SHIORI depth belongs to the program, not to the last event
     // that happened to run. A nested replacement is still not a local root.
     event_depth: u8 = 0,
+    direct_local: bool = false,
 
     fn init(gpa: Allocator, source: Bytes) !Program {
         if (source.len > max_input) return error.ScriptLimit;
@@ -725,6 +726,7 @@ pub const Player = struct {
     // Links may outlive the talk that created them through a \C continuation.
     confidential: bool = false,
     clock_access: enum { none, query, compare, restricted } = .none,
+    desktop_allowed: bool = false,
 
     speech: t.Speech = .{},
     revision: u64 = 0,
@@ -1027,6 +1029,7 @@ pub const Player = struct {
 
     pub fn clear(p: *Player) void {
         p.stop();
+        p.desktop_allowed = false;
         p.resetPage();
         p.gpa.free(p.source);
         p.source = "";
@@ -1057,6 +1060,7 @@ pub const Player = struct {
         p.suppress_log = false;
         p.confidential = false;
         p.voice_generation = null;
+        p.desktop_allowed = false;
         p.due = now;
         p.epoch = now;
         p.timing = p.preferences;
@@ -1134,6 +1138,7 @@ pub const Player = struct {
                 link_item.confidential = link_item.confidential or p.confidential;
                 link_item.suppress_log = link_item.suppress_log or p.suppress_log;
                 link_item.external = link_item.external or p.external;
+                link_item.desktop_allowed = link_item.desktop_allowed and p.desktop_allowed;
             }
             try s.append(p.gpa, bytes, layout, false, p.speech);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
@@ -1181,6 +1186,7 @@ pub const Player = struct {
                 .confidential = p.confidential,
                 .suppress_log = p.suppress_log,
                 .voice_generation = p.voice_generation,
+                .desktop_allowed = p.desktop_allowed and !p.external,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1283,6 +1289,9 @@ pub const Player = struct {
                 p.stop();
                 return .close;
             }
+            if (is(name, "j") and args.len == 1) {
+                if (@import("desktop_action.zig").Request.jump(first)) |request| return .{ .desktop_action = request };
+            }
             if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
             if (is(name, "+") or is(name, "_+")) {
                 return .{ .control = .{ .kind = .switch_ghost, .scope = s.id, .value = if (name.len == 1) "random" else "sequential" } };
@@ -1355,6 +1364,7 @@ pub const Player = struct {
             if (is(verb, "wait") and is(subject, "syncobject"))
                 return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
             if (@import("script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };
+            if (@import("desktop_action.zig").Request.parse(args)) |request| return .{ .desktop_action = request };
             if (is(verb, "set") and is(subject, "serikotalk")) {
                 p.seriko_talk = boolean(value) orelse p.seriko_talk;
                 return null;
@@ -2113,6 +2123,12 @@ test "player opens only named Explorer lists and Calendar from trusted scripts i
     try p.start(script, true, 1);
     try expectStep(&p, 1, .finished);
     try p.start("\\![open,explorer]\\![open,explorer,ghost,Emily/Phase4]\\![open,explorer,file]\\![open,unknownexplorer]", false, 2);
+    const named = try expectStep(&p, 2, .desktop_action);
+    try testing.expectEqual(.ghost, named.package.?);
+    try testing.expectEqualStrings("Emily/Phase4", named.value);
+    const file = try expectStep(&p, 2, .desktop_action);
+    try testing.expectEqual(.explorer, file.kind);
+    try testing.expectEqualStrings("file", file.value);
     try expectStep(&p, 2, .finished);
 }
 

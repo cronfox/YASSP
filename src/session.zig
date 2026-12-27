@@ -1805,6 +1805,134 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     try std.testing.expectEqual(3, peer.count);
 }
 
+test "desktop actions require a direct local talk and expire on script replacement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const script =
+        \\\j[mailto:to@example.org]\![open,browser,https://example.org/]\![create,shortcut]
+        \\\![open,mailer,]\![open,file,]\![create,shortcut,startup]\j[script:ignored]\![open,editor,notes.txt,8]
+    ;
+    for ([_]t.Event{
+        .{ .id = "OnTest", .external = true },     .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
+        .{ .id = "OnTest", .confidential = true }, .{ .id = "OnTest" },
+    }, 0..) |ev, i| {
+        try s.play(a, ev, script, .replace, @intFromBool(i == 3));
+        try s.advance(relay.time(s.io));
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+    try s.restricted(a, script, false, 0, false);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.advance(relay.time(s.io));
+    var notices = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    const check: relay.Notice = .{ .kind = .desktop_current, .desktop_generation = s.stage.generation };
+    for ([_]Bytes{ "mailer", "browser", "shortcut", "editor" }) |kind| {
+        const msg = try relay.decode(relay.Notice, a, notices.next() orelse return error.MissingDesktopAction);
+        try std.testing.expectEqual(.desktop_action, msg.kind);
+        try std.testing.expectEqualStrings(kind, @tagName(msg.desktop.?.kind));
+        try std.testing.expectEqual(check.desktop_generation, msg.desktop_generation);
+    }
+    try std.testing.expect(notices.next() == null);
+    try std.testing.expectEqualStrings("current", try s.handle(a, .{ .signal = &check }));
+    try s.play(a, .{ .id = "OnNext" }, "next", .replace, 0);
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &check }));
+}
+
+test "desktop actions survive page turns but a retained peer choice cannot inherit local permission" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const now = relay.time(s.io);
+    try s.play(a, .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, "\\q[go,\"script:\\![create,shortcut]\\![update,platform]\\![updatebymyself]\"]", .replace, 1);
+    try s.advance(relay.time(s.io));
+    try s.play(a, .{ .id = "OnTest" }, "\\C\\x\\j[https://example.org/]", .replace, 0);
+    try s.advance(relay.time(s.io));
+    const old = s.stage.player.link(0, 0) orelse return error.MissingChoice;
+    try std.testing.expect(try s.choose(a, try interaction.select(a, old), old, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0 }, .generation = s.stage.generation }));
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    try s.play(a, .{ .id = "OnTest" }, "\\x\\j[https://example.org/]", .replace, 0);
+    try s.advance(relay.time(s.io));
+    s.turnPage(now);
+    try s.advance(relay.time(s.io));
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqualStrings("https://example.org/", msg.desktop.?.value);
+    try std.testing.expectEqual(s.stage.generation, msg.desktop_generation.?);
+}
+
+test "desktop actions keep prompt origin across submit, cancel and timeout fallback after a new talk" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Peer = struct {
+        fallback: bool = false,
+        ids: [2]Bytes = undefined,
+        count: usize = 0,
+
+        fn call(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnTranslate") or is(id, "inputbox.defaultleft") or is(id, "inputbox.defaulttop") or is(id, "inputbox.autocomplete"))
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (self.count == self.ids.len) return error.UnexpectedEvent;
+            self.ids[self.count] = try arena.dupe(u8, id);
+            self.count += 1;
+            if (self.fallback and is(id, "OnUserInputCancel")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return "SHIORI/3.0 200 OK\r\nValue: \\![create,shortcut]\r\n\r\n";
+        }
+    };
+    var peer: Peer = .{};
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    const local: t.Event = .{ .id = "OnTest" };
+    for ([_]t.Event{ .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, .{ .id = "OnTest", .confidential = true }, local }, 0..) |origin, index| {
+        for ([_]u32{ 13, 27, 0 }) |key| {
+            peer = .{ .fallback = key == 0 };
+            try s.play(a, origin, "\\![open,inputbox,task,60000]", .replace, @intFromBool(index == 0));
+            try s.advance(relay.time(s.io));
+            try std.testing.expect(s.stage.prompt.active());
+            // The editor survives replacement; the new talk must neither give
+            // a peer permission nor revoke a local prompt's original authority.
+            try s.play(a, .{ .id = "OnNext", .confidential = index == 2 }, "next", .replace, 0);
+            try s.advance(relay.time(s.io));
+            if (key == 0) {
+                s.stage.prompt.expires = 0;
+                try s.edit(a, .{ .kind = .tick });
+            } else try s.edit(a, .{ .kind = .key, .vk = key });
+            try s.advance(relay.time(s.io));
+            try std.testing.expectEqual(@as(usize, if (key == 0) 2 else 1), peer.count);
+            try std.testing.expectEqualStrings(if (key == 13) "OnUserInput" else "OnUserInputCancel", peer.ids[0]);
+            if (key == 0) try std.testing.expectEqualStrings("OnUserInput", peer.ids[1]);
+            const report = try fixture.bridge.poll(a);
+            if (index == 2) {
+                const msg = try relay.decode(relay.Notice, a, report);
+                try std.testing.expectEqual(.shortcut, msg.desktop.?.kind);
+            } else try std.testing.expectEqualStrings("", report);
+        }
+    }
+}
+
 test "system dialogs deliver private path, custom On ID, RGB and close callbacks from local scripts only" {
     const dialogs = @import("system_dialog.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -12955,7 +13083,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, voice_generation: ?u64 = null };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -13032,6 +13160,8 @@ const Session = struct {
     connectivity: @import("platform/connectivity.zig").History = .{},
     timeout_at: ?u64 = null,
     sstp_talk: bool = false,
+    desktop_blocked: bool = false,
+    desktop_remaining: u8 = 0,
     pending_biff: ?struct {
         memory: Arena,
         checks: biff.Pending,
@@ -13723,6 +13853,7 @@ const Session = struct {
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
+        player.desktop_allowed = false;
         player.programs[player.depth - 1].event_depth = depth;
         self.depth = depth;
     }
@@ -13757,8 +13888,11 @@ const Session = struct {
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
         // A locally trusted peer response is not this Ghost's own request.
-        const direct_local = talk.kind == .dialogue and !confidential and !talk.external and talk.depth == 0 and
+        const direct_local = talk.kind == .dialogue and !confidential and !talk.external and talk.depth == 0 and !self.desktop_blocked and
             talk.event != null and is(talk.event.?.sender_type, "internal") and !biff.privateEvent(talk.event.?);
+        self.stage.player.programs[0].direct_local = direct_local;
+        self.stage.player.desktop_allowed = direct_local and !self.bridge.config.headless;
+        self.desktop_remaining = 4;
         self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
         self.upgrade_generation = if (direct_local) self.stage.generation else null;
         self.bin_pending = null;
@@ -14572,7 +14706,7 @@ const Session = struct {
                 // Neither an inline frame nor a root installed by a nested
                 // raise/restart, peer, timer or ValueNotify can ask for consent.
                 const player = &stage.player;
-                if (player.external or player.depth != 1 or player.programs[0].event_depth != 0 or self.close_by != null) return false;
+                if (player.external or player.depth != 1 or !player.programs[0].direct_local or self.close_by != null) return false;
                 const req = @import("explorer/update/request.zig").Request.parse(c.args);
                 if (req.invalid or self.bridge.config.headless) {
                     const err = if (req.invalid) error.InvalidSelection else error.Headless;
@@ -14816,8 +14950,11 @@ const Session = struct {
         try prompt.open(self.gpa, c, now, clock);
         if (!prompt.active()) return;
         prompt.encoding = self.client.charset;
+        // Native controls have no script cause. A script-originated editor
+        // must not acquire authority by waiting for a gesture.
+        prompt.desktop_allowed = self.cause == 0 or self.desktopCurrent();
         // No borrowed program arguments survive a possibly replacing SHIORI call.
-        if (kind == .teachbox) _ = try self.send(a, .{ .id = "OnTeachStart" });
+        if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed);
         const name = @tagName(kind);
         inline for (.{ "left", "top" }) |axis| {
             var buf: [40]u8 = undefined;
@@ -14921,6 +15058,9 @@ const Session = struct {
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link, g: relay.Gesture) !bool {
         const confidential = link.confidential;
         // A public \C continuation can leave a private choice on the page.
+        const blocked = self.desktop_blocked;
+        self.desktop_blocked = blocked or !link.desktop_allowed;
+        defer self.desktop_blocked = blocked;
         const private = link.biff;
         if (target.script) |script| {
             try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), .replace, 0);
@@ -14936,7 +15076,11 @@ const Session = struct {
 
     fn edit(self: *Session, a: Allocator, input: t.Input) !void {
         self.stage.dirty = true;
+        const allowed = self.stage.prompt.desktop_allowed;
         const ev = try self.stage.prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
+        const blocked = self.desktop_blocked;
+        self.desktop_blocked = blocked or !allowed;
+        defer self.desktop_blocked = blocked;
         const answer = try self.send(a, ev);
         if (!speaks(answer) and is(ev.id, "OnUserInputCancel") and ev.refs.len > 1 and is(ev.refs[1] orelse "", "timeout"))
             _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs, .confidential = ev.confidential, .suppress_log = ev.suppress_log });
@@ -15364,6 +15508,13 @@ const Session = struct {
         }
     }
 
+    fn linkedEvent(self: *Session, a: Allocator, ev: t.Event, allowed: bool) !void {
+        const blocked = self.desktop_blocked;
+        self.desktop_blocked = blocked or !allowed;
+        defer self.desktop_blocked = blocked;
+        _ = try self.send(a, ev);
+    }
+
     fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
         const hit = g.hit;
         const input = g.input;
@@ -15377,17 +15528,17 @@ const Session = struct {
             leave.suppress_log = h.suppress_log;
             self.voice_origin = h.voice_generation;
             defer self.voice_origin = null;
-            _ = try self.send(a, biff.protect(leave, h.biff));
+            try self.linkedEvent(a, biff.protect(leave, h.biff), h.desktop_allowed);
         };
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed };
                     self.voice_origin = link.voice_generation;
                     defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = link.confidential;
-                    _ = try self.send(a, try detached(a, biff.protect(enter, link.biff)));
+                    try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed);
                 } else self.hover.?.at = now +| 500;
             }
         };
@@ -16051,6 +16202,9 @@ const Session = struct {
                     const cmd = msg.inspector orelse return error.InvalidWorkerCommand;
                     return self.inspector.execute(a, self.inspectorAllocator(), self.inspectorDispatcher(), cmd, self.stage.info.shell, &self.stage.outfit.definitions, self.stage.player.surface(cmd.scope));
                 }
+                if (msg.kind == .desktop_current) {
+                    return if (self.desktopCurrent() and msg.desktop_generation == self.stage.generation) "current" else "";
+                }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
                 if (msg.kind == .call_ghost) {
                     if (self.close_by != null or self.done) return error.GhostStopped;
@@ -16159,15 +16313,16 @@ const Session = struct {
         const confidential = player.confidential;
         const suppress_log = player.suppress_log;
         const due = self.timeout_at.?;
+        const desktop_allowed = player.desktop_allowed;
         try self.dismissBalloon(a);
         self.restore_at = if (player.dialogue_mode == .normal) due +| 15000 else null;
-        _ = try self.send(a, biff.protect(.{
+        try self.linkedEvent(a, biff.protect(.{
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
             .external = external,
             .confidential = confidential,
             .suppress_log = suppress_log,
-        }, private));
+        }, private), desktop_allowed);
     }
 
     fn invalidateStaleHover(self: *Session) void {
@@ -16194,7 +16349,7 @@ const Session = struct {
         defer self.voice_origin = null;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
         event.confidential = link.confidential;
-        _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
+        try self.linkedEvent(a, try detached(a, biff.protect(event, link.biff)), link.desktop_allowed);
     }
 
     fn resumeCalendar(self: *Session, a: Allocator, now: u64) !void {
@@ -16298,6 +16453,11 @@ const Session = struct {
         } else stage.player.due = @max(stage.player.due, now);
     }
 
+    fn desktopCurrent(self: *Session) bool {
+        return self.stage.player.desktop_allowed and self.depth == 0 and !self.stage.player.confidential and
+            !self.stage.player.external and !self.done and self.close_by == null and !self.bridge.stop.isSet();
+    }
+
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
         if (try stage.outfit.motion.tick(self.gpa, now) and stage.player.shell_lock == .unlocked) stage.dirty = true;
@@ -16390,6 +16550,11 @@ const Session = struct {
                 },
                 .sync_wait => |request| {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
+                },
+                .desktop_action => |request| {
+                    if (self.desktop_remaining == 0 or !self.desktopCurrent()) continue;
+                    self.desktop_remaining -= 1;
+                    try self.bridge.signal(a, .{ .kind = .desktop_action, .desktop = request, .desktop_generation = stage.generation });
                 },
                 .script_archive => |request| {
                     if (stage.player.external or self.close_by != null) continue;
