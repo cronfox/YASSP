@@ -68,7 +68,9 @@ const Selection = struct {
         return stage.bridge.selection_source.initial(stage.bridge.io, stage.bridge.gpa, .{
             .actors = &.{},
             .shell = self.view.shell,
-            .shell_locked = self.view.retained or stage.player.shell_lock != .unlocked,
+            // Only pinned selections use the displayed geometry. A scope
+            // first created behind a lock will show this frozen pose instead.
+            .shell_locked = self.view.retained,
             .shell_revision = self.view.revision,
             .render_policy = self.view.render_policy,
             .balloon = "",

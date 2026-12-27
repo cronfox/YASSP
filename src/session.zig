@@ -8650,6 +8650,27 @@ test "selectmode freezes the current pose and drag across transparent pixels unt
     const live = try source.draw(&renderer, io, gpa, a, unlocked.scene);
     try std.testing.expectEqual(128, live.frames[0].bitmap.?.width);
     try std.testing.expectEqual(null, live.frames[0].select_epoch);
+
+    // With no previous picture to pin, freeze the new actor's request. The
+    // selection must be ready for the very first visible frame on unlock.
+    try stage.start("\\![lock,repaint,manual]\\p[7]\\s[8]\\![enter,selectmode,rect,Head]", false, 16);
+    try session.advance(16);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var unseen = fixture.bridge.take().?;
+    defer unseen.memory.deinit();
+    const hidden = try source.draw(&renderer, io, gpa, a, unseen.scene);
+    const point: t.Point = .{ .x = 84, .y = 64 };
+    try std.testing.expect(hidden.hit(.{ .scope = 7 }, point).selection == null);
+    try stage.start("\\![unlock,repaint]", false, 17);
+    try session.advance(17);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var revealed = fixture.bridge.take().?;
+    defer revealed.memory.deinit();
+    const visible = try source.draw(&renderer, io, gpa, a, revealed.scene);
+    try std.testing.expect(visible.hit(.{ .scope = 7 }, point).selection != null);
+    try stage.start("\\p[7]\\![leave,selectmode]", false, 18);
+    try session.advance(18);
+    try capture.expect("Event: OnSelectModeComplete\r\nReference0: 7\r\nReference1: rect\r\nReference2: 40,30,50,40\r\n");
 }
 
 test "selectmode keeps scope and program lifetime separate and rejects stale or canceled gestures" {
