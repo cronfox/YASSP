@@ -42,11 +42,13 @@ const media = @import("media.zig");
 const statusfeed = @import("statusfeed.zig");
 const recycle = @import("recycle_bin.zig");
 const dialogs = @import("system_dialog.zig");
+const chat = @import("ui/messenger.zig");
+const messenger = @import("messenger.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const max_ghosts = peer_calls.max_peers;
+const max_ghosts = t.max_ghosts;
 const windows = builtin.os.tag == .windows;
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -705,6 +707,7 @@ const Instance = struct {
     fn payload(name: Bytes, frame: ipc.Frame) !Bytes {
         if (frame.kind == .failure) {
             if (is(frame.payload, "InvalidShioriResponse")) return error.InvalidShioriResponse;
+            if (is(frame.payload, "PackageBusy")) return error.PackageBusy;
             if (is(frame.payload, "Timeout")) return error.Timeout;
             if (is(frame.payload, "ChildDisconnected")) return error.ChildDisconnected;
             if (is(frame.payload, "GhostStopped")) return error.GhostStopped;
@@ -727,6 +730,12 @@ const Instance = struct {
         if (self.closing or self.disconnected) return error.GhostStopped;
         const msg = relay.Notice{ .kind = .explorer, .explorer = cmd };
         return self.call(a, .signal, try relay.encode(a, msg));
+    }
+
+    fn deliverHeadline(self: *Instance, a: Allocator, sensor: headline.Sensor, speech: management.Command, result: headline.Result) !void {
+        // Only a completed resident dispatch can retire unread content.
+        _ = try self.manage(a, speech);
+        try headline.delivered(self.io, a, sensor, result);
     }
 
     fn request(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
@@ -863,6 +872,12 @@ const App = struct {
     activity: history.Store = .{},
     activity_writable: bool = true,
     voice: @import("voice/desktop.zig") = .{},
+    chat_request: ?model.Id = null,
+    chat: ?chat.Window = null,
+    // Monotonic across close/reopen. Only the live window and original
+    // resident can complete its current send; no draft is stored here.
+    chat_serial: u64 = 0,
+    chat_pending: ?struct { id: model.Id, serial: u64, expires: u64 } = null,
     instances: [max_ghosts]*Instance = undefined,
     cached: ?*Instance = null,
     count: usize = 0,
@@ -1646,58 +1661,91 @@ const App = struct {
         self.ghost_window = null;
     }
 
+    const GhostSave = struct {
+        app: *App,
+        recipients: [max_ghosts]*Instance = undefined,
+        profile_failed: bool = false,
+        root: Bytes = "",
+        count: usize = 0,
+
+        fn callbacks(self: *GhostSave) GhostOptions.Save {
+            return .{ .context = self, .check = check, .committed = committed };
+        }
+
+        fn check(ctx: *anyopaque, a: Allocator, live_root: ?Bytes) !void {
+            const self: *GhostSave = @ptrCast(@alignCast(ctx));
+            if (self.app.quitting) return error.GhostStopped;
+            const root = live_root orelse return;
+            self.root = root;
+            // Only this supervisor thread can submit a messenger request.
+            // No window pump runs between probing recipients and applying.
+            self.count = 0;
+            for (self.app.instances[0..self.app.count]) |inst| {
+                if (!library.samePath(root, inst.g.root)) continue;
+                if (inst.closing or inst.disconnected) return error.PackageBusy;
+                try inst.send(a, .{ .kind = .ghost_options_check });
+                self.recipients[self.count] = inst;
+                self.count += 1;
+            }
+        }
+
+        fn committed(ctx: *anyopaque, a: Allocator, display: ?personal.DisplayEdit, profile: ?user.Grant) void {
+            const self: *GhostSave = @ptrCast(@alignCast(ctx));
+            self.app.purgeCache();
+            if (profile) |grant| {
+                for (self.recipients[0..self.count]) |inst| {
+                    if (!is(self.root, inst.g.root)) continue;
+                    if (grant.info != null and (inst.profile_owner == null or !std.meta.eql(grant.owner, inst.profile_owner.?))) {
+                        self.profile_failed = true;
+                        break;
+                    }
+                    const published = inst.username != null;
+                    inst.username = null;
+                    inst.send(a, .{ .kind = .user_info, .user_info = grant }) catch |err| {
+                        std.log.warn("user info notification: {t}", .{err});
+                        self.profile_failed = true;
+                    };
+                    if (published) self.app.sendPeers(a) catch |err| {
+                        std.log.warn("user info roster: {t}", .{err});
+                        self.profile_failed = true;
+                    };
+                    break;
+                }
+            }
+            const edit = display orelse return;
+            for (self.recipients[0..self.count]) |inst| {
+                // The resident changes its pins before calling OnShellScaling.
+                // Even a malformed reply must fence off older menu edits.
+                inst.display_epoch = edit.advance(inst.display_epoch);
+                edit.updatePins(&inst.pins);
+                inst.send(a, .{ .kind = .ghost_options, .overrides = edit, .settings = self.app.settings, .display_epoch = inst.display_epoch }) catch |err|
+                    std.log.warn("Ghost settings saved; live update for {s}: {t}", .{ inst.g.name, err });
+            }
+        }
+    };
+
     fn pumpGhostOptions(self: *App, net: *Network, a: Allocator) !void {
         const window = if (self.ghost_window) |*value| value else return;
         var modal = Modal{ .app = self, .net = net };
-        const result = window.poll(self.io, a, self.base, if (self.count == 0)
+        var save = GhostSave{ .app = self };
+        const close = window.poll(self.io, a, self.base, if (self.count == 0)
             .{ .context = null, .stop = null }
         else
-            .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+            .{ .context = &modal, .stop = Modal.stop }, save.callbacks()) catch |err| {
             if (err == error.DialogUnavailable or err == error.StaleSelection) self.closeGhostOptions();
             std.log.warn("Ghost settings: {t}", .{err});
             alert(lang.text(switch (err) {
                 error.InvalidWinePrefix => .wine_invalid,
                 error.InvalidUserInfo => .user_info_invalid,
                 error.StaleSelection => .ex_stale,
+                error.PackageBusy => .ghost_busy,
                 else => .settings_failed,
             }));
             return;
         };
         if (modal.failure) |err| return err;
-        if (result.user_info) |grant| {
-            if (self.cached) |cached| {
-                if (library.samePath(cached.g.root, window.root)) self.purgeCache();
-            }
-            for (self.instances[0..self.count]) |inst| {
-                if (inst.closing or inst.disconnected or !is(window.root, inst.g.root)) continue;
-                if (grant.info != null and (inst.profile_owner == null or !std.meta.eql(grant.owner, inst.profile_owner.?))) {
-                    alert(lang.text(.user_info_failed));
-                    break;
-                }
-                const published = inst.username != null;
-                inst.username = null;
-                inst.send(a, .{ .kind = .user_info, .user_info = grant }) catch |err| {
-                    std.log.warn("user info notification: {t}", .{err});
-                    alert(lang.text(.user_info_failed));
-                };
-                if (published) try self.sendPeers(a);
-                break;
-            }
-        }
-        if (result.display) |display| {
-            self.purgeCache();
-            for (self.instances[0..self.count]) |inst| {
-                if (inst.closing or inst.disconnected or !library.samePath(window.root, inst.g.root)) continue;
-                const next = display.advance(inst.display_epoch);
-                inst.send(a, .{ .kind = .ghost_options, .overrides = display, .settings = self.settings, .display_epoch = next }) catch |err| {
-                    std.log.warn("Ghost settings: {s}: {t}", .{ inst.g.name, err });
-                    continue;
-                };
-                inst.display_epoch = next;
-                display.updatePins(&inst.pins);
-            }
-        }
-        if (result.close) self.closeGhostOptions();
+        if (save.profile_failed) alert(lang.text(.user_info_failed));
+        if (close) self.closeGhostOptions();
     }
 
     fn closeSettings(self: *App) void {
@@ -1824,6 +1872,9 @@ const App = struct {
         }
         const tracing_changed = before.trace_shiori != next.trace_shiori or before.developer != next.developer;
         if (switching or before.developer != next.developer) self.manager.dirty = true;
+        if (switching) {
+            if (self.chat) |*window| window.dirty = true;
+        }
         if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
         const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
@@ -2143,6 +2194,15 @@ const App = struct {
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
+            .open_messenger => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting) {
+                self.chat_request = inst.id;
+            },
+            .messenger_reply => if (msg.chat_reply) |reply| {
+                if (self.acceptMessage(inst, reply.serial, relay.time(self.io))) {
+                    if (self.chat) |*window|
+                        window.result(reply.text orelse error.InvalidShioriResponse) catch self.closeMessenger();
+                }
+            },
             .open_calendar => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.showCalendar(inst.id, true) catch |err| self.explorerError(a, err);
             },
@@ -2227,6 +2287,9 @@ const App = struct {
                     // second acknowledgement after the next request starts.
                     pending = false;
                     const script = if (msg.trigger == .script) msg.script else inst.call(a, .signal, try relay.encode(a, request)) catch |err| {
+                        // Admission failed before the interpreter could clear
+                        // its wait for this call. Resume it after the draft.
+                        if (err == error.PackageBusy) pending = msg.waitsForPeer();
                         std.log.warn("OnGhostCalling: {t}", .{err});
                         return false;
                     };
@@ -2322,6 +2385,15 @@ const App = struct {
                     inst.terms_pending = false;
                     if (inst.recent) |*recent| recent.memory.deinit();
                     inst.recent = null;
+                    // A parked instance keeps its protocol ID. Retire its old
+                    // UI actions even if it returns before the next wx pump.
+                    if (self.chat_request) |id| {
+                        if (is(&id, &inst.id)) self.chat_request = null;
+                    }
+                    if (self.chat_pending) |*pending| {
+                        if (is(&pending.id, &inst.id)) pending.expires = 0;
+                    }
+                    if (self.chat) |*window| window.forget(inst.id);
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
                 } else self.remove(i);
@@ -2382,7 +2454,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link) and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -2416,7 +2488,9 @@ const App = struct {
             };
             if (inst.closing or inst.disconnected) continue;
             const reply = inst.manage(a, .{ .kind = .query }) catch |err| {
-                std.log.warn("Explorer state {s}: {t}", .{ inst.g.name, err });
+                if (err == error.PackageBusy) {
+                    current.busy = true;
+                } else std.log.warn("Explorer state {s}: {t}", .{ inst.g.name, err });
                 continue;
             };
             current.state = try relay.decode(management.State, a, reply);
@@ -2742,8 +2816,7 @@ const App = struct {
                 } else {
                     var speech = job.speech.?;
                     speech.headline_source = .{ .name = sensor.name, .path = sensor.root };
-                    _ = try inst.manage(a, speech);
-                    try headline.delivered(self.io, a, sensor, job.headline_result.?);
+                    try inst.deliverHeadline(a, sensor, speech, job.headline_result.?);
                 }
             },
             else => {},
@@ -2903,8 +2976,67 @@ const App = struct {
         try self.dialogResult(a, &item, selection);
     }
 
+    fn sendMessage(self: *App, a: Allocator, draft: chat.Message) !void {
+        if (self.quitting or self.opts.headless) return error.GhostStopped;
+        if (self.chat_pending != null) return error.MessengerBusy;
+        const inst = self.instances[self.residentIndex(draft.id) orelse return error.GhostStopped];
+        try messenger.validate(draft.body);
+        try @import("charset.zig").check(draft.body, inst.g.charset);
+        self.chat_serial = try std.math.add(u64, self.chat_serial, 1);
+        // The resident pipe reader acknowledges ownership only. Never wait
+        // here for the interpreter, resolve by name, or retry a failed send.
+        try inst.send(a, .{ .kind = .messenger_send, .chat_request = .{ .serial = self.chat_serial, .body = draft.body } });
+        self.chat_pending = .{ .id = draft.id, .serial = self.chat_serial, .expires = relay.time(self.io) +| messenger.max_wait_ms };
+    }
+
+    fn messageFailure(self: *App, now: u64) ?anyerror {
+        const pending = self.chat_pending orelse return null;
+        if (self.quitting or self.residentIndex(pending.id) == null) return error.GhostStopped;
+        if (now >= pending.expires) return error.Timeout;
+        return null;
+    }
+
+    fn acceptMessage(self: *App, inst: *Instance, serial: u64, now: u64) bool {
+        const pending = self.chat_pending orelse return false;
+        if (pending.serial != serial or !is(&pending.id, &inst.id) or self.messageFailure(now) != null) return false;
+        self.chat_pending = null;
+        return true;
+    }
+
+    fn closeMessenger(self: *App) void {
+        self.chat_pending = null;
+        if (self.chat) |*window| window.deinit();
+        self.chat = null;
+    }
+
+    fn pumpMessenger(self: *App, a: Allocator) !void {
+        if (ui == void) return;
+        const show = self.residentIndex(self.chat_request) != null;
+        self.chat_request = null;
+        if (show and self.chat == null) self.chat = try chat.Window.open();
+        const window = if (self.chat) |*view| view else return;
+        if (self.chat_pending != null) {
+            if (self.messageFailure(relay.time(self.io))) |err| {
+                self.chat_pending = null;
+                try window.result(err);
+            }
+        }
+        var rows: [max_ghosts]chat.Recipient = undefined;
+        var count: usize = 0;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            rows[count] = .{ .id = inst.id, .name = inst.g.name, .root = inst.g.root };
+            count += 1;
+        }
+        switch (try window.poll(a, rows[0..count])) {
+            .idle => if (show) window.present(),
+            .close => self.closeMessenger(),
+            .send => |draft| self.sendMessage(a, draft) catch |err| try window.result(err),
+        }
+    }
+
     fn windowsVisible(self: *App) bool {
-        if (self.settings_window != null or self.ghost_window != null or self.manager.visible() or
+        if (self.settings_window != null or self.ghost_window != null or self.chat != null or self.manager.visible() or
             self.readers.count != 0 or self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
         for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible() or inst.inspector != null) return true;
         return false;
@@ -3060,7 +3192,7 @@ const App = struct {
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         // Settings, Ghost options and Explorer already pump wx. Standalone
         // readers, charts and inspectors share one bounded pump.
-        if (ui != void and self.settings_window == null and self.ghost_window == null and !self.manager.visible()) ui.wx.idle();
+        if (ui != void and self.settings_window == null and self.ghost_window == null and self.chat == null and !self.manager.visible()) ui.wx.idle();
         self.readers.reap();
         try self.pumpTerms(net, a);
         if (self.quitting or self.count == 0) return;
@@ -3081,6 +3213,12 @@ const App = struct {
             self.pumpAddressBar(net, a, @import("ui/files.zig").addressBar) catch |err| switch (err) {
                 error.InvalidUrl => alert(lang.text(.address_invalid)),
                 else => self.explorerError(a, err),
+            };
+        if (!self.quitting and self.count != 0 and !self.opts.headless and (self.chat != null or self.chat_request != null))
+            self.pumpMessenger(a) catch |err| {
+                self.closeMessenger();
+                std.log.warn("messenger: {t}", .{err});
+                alert(lang.text(.messenger_unavailable));
             };
         if (!self.quitting and self.count != 0 and !self.opts.headless) try self.pumpDialog(net, a);
     }
@@ -3103,6 +3241,7 @@ const App = struct {
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
         defer self.readers.deinit();
+        defer self.closeMessenger();
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
@@ -3481,6 +3620,316 @@ test "information menu drops pending diagnostics when the requester closes or it
     try std.testing.expect(app.diagnostics_owner == null);
 }
 
+test "local messenger rejects a vanished recipient, a same-name replacement and an obsolete opener" {
+    var app: App = undefined;
+    var inst: Instance = undefined;
+    app.count = 1;
+    app.instances[0] = &inst;
+    app.opts = .{};
+    app.quitting = false;
+    app.chat = null;
+    app.chat_request = null;
+    app.chat_pending = null;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.g.name = "Twins";
+    inst.id = @splat('a');
+    const selection: chat.Message = .{ .id = inst.id, .body = "private" };
+    var net: Network = undefined;
+    const a = std.testing.allocator;
+    _ = try app.message(&net, a, 0, .{ .kind = .open_messenger });
+    inst.closing = true;
+    try std.testing.expectError(error.GhostStopped, app.sendMessage(a, selection));
+    inst.closing = false;
+    inst.disconnected = true;
+    try std.testing.expectError(error.GhostStopped, app.sendMessage(a, selection));
+    inst.disconnected = false;
+    inst.id = @splat('b');
+    try app.pumpMessenger(a);
+    try std.testing.expect(app.chat == null and app.chat_request == null);
+    try std.testing.expectError(error.GhostStopped, app.sendMessage(a, selection));
+}
+
+test "local messenger routes a confirmed draft to exactly one same-name instance without a history file" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.io = io;
+    app.gpa = gpa;
+    app.base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    app.opts = .{};
+    app.quitting = false;
+    app.chat = null;
+    app.chat_pending = null;
+    app.chat_serial = 0;
+    app.count = 2;
+
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    var pair: [2]Instance = undefined;
+    for (&pair, 0..) |*peer, i| {
+        app.instances[i] = peer;
+        peer.g.name = "Twins";
+        peer.g.sakura = "Sakura";
+        peer.g.charset = "CP932";
+        peer.io = io;
+        peer.id = @splat(if (i == 0) 'a' else 'b');
+        peer.closing = false;
+        peer.disconnected = false;
+        peer.client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true, .aborted = i == 0 };
+    }
+    pair[1].client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+    pair[1].client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    const target = pair[1].id;
+    const oversized: [4097]u8 = @splat('x');
+    for ([_]Bytes{ "", " \t ", "　", "one\r\nID: OnBoot", "x\x00y", "x\x01y", "\xff", &oversized }) |body| {
+        try std.testing.expectError(error.InvalidMessage, app.sendMessage(a, .{ .id = target, .body = body }));
+    }
+    try std.testing.expectError(error.UnrepresentableCharacter, app.sendMessage(a, .{ .id = target, .body = "¥e" }));
+    const receiver: Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    try ipc.send(io, sender, .response, "");
+    try app.sendMessage(a, .{ .id = target, .body = "秘密" });
+    const request = (try ipc.receive(io, a, receiver)).?;
+    try std.testing.expectEqual(.signal, request.kind);
+    const message = try relay.decode(relay.Notice, a, request.payload);
+    try std.testing.expectEqual(.messenger_send, message.kind);
+    try std.testing.expectEqualStrings("秘密", message.chat_request.?.body);
+    const serial = message.chat_request.?.serial;
+    const pending = app.chat_pending.?;
+    try std.testing.expectError(error.MessengerBusy, app.sendMessage(a, .{ .id = target, .body = "duplicate" }));
+    try std.testing.expect(!app.acceptMessage(&pair[0], serial, 0));
+    pair[1].id = @splat('c');
+    try std.testing.expect(!app.acceptMessage(&pair[1], serial, 0));
+    try std.testing.expectEqual(error.GhostStopped, app.messageFailure(0).?);
+    pair[1].id = target;
+    app.closeMessenger();
+    try std.testing.expect(!app.acceptMessage(&pair[1], serial, 0));
+
+    // Reopening against the very same instance cannot adopt the first reply.
+    try ipc.send(io, sender, .response, "");
+    try app.sendMessage(a, .{ .id = target, .body = "next" });
+    const second = (try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload)).chat_request.?;
+    try std.testing.expectEqualStrings("next", second.body);
+    try std.testing.expect(!app.acceptMessage(&pair[1], serial, 0));
+    try std.testing.expect(app.acceptMessage(&pair[1], second.serial, 0));
+    try std.testing.expect(!app.acceptMessage(&pair[1], second.serial, 0));
+    app.chat_pending = pending;
+    try std.testing.expect(!app.acceptMessage(&pair[1], serial, pending.expires));
+    try std.testing.expectEqual(error.Timeout, app.messageFailure(pending.expires).?);
+    var files = tmp.dir.iterate();
+    try std.testing.expect(try files.next(io) == null);
+}
+
+test "local messenger busy Explorer refresh keeps package protection and never switches the owner to a ready twin" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.count = 2;
+    var pair: [2]Instance = undefined;
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    for (&pair, 0..) |*inst, i| {
+        app.instances[i] = inst;
+        inst.io = io;
+        inst.g.root = if (i == 0) "/ghost/a" else "/ghost/b";
+        inst.g.name = "Twins";
+        inst.id = @splat(if (i == 0) 'a' else 'b');
+        inst.wine_prefix = null;
+        inst.replacement = null;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true };
+        inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+        inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    }
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    try ipc.send(io, sender, .failure, "PackageBusy");
+    try ipc.send(io, sender, .response, "{\"shell\":\"/ghost/b/shell/master\",\"balloon\":\"/balloon/b\"}");
+    const active = try app.currentResidents(a);
+    try std.testing.expect(active[0].state == null and active[1].state != null);
+    try std.testing.expect(model.protected(active, "/balloon/a"));
+    try std.testing.expectEqual(pair[0].id, model.pageOwner(active, pair[0].id).?.id);
+}
+
+test "local messenger rejects Ghost options before saving and applies an explicit retry against the latest revision" {
+    try exerciseGhostOptions(.response, "");
+}
+
+test "local messenger unpins Ghost options after a malformed SHIORI live acknowledgement" {
+    try exerciseGhostOptions(.failure, "InvalidShioriResponse");
+}
+
+fn exerciseGhostOptions(ack: ipc.Kind, detail: Bytes) !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    const receiver: Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.g.root = base;
+    inst.g.name = "Test";
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.display_epoch = .{ .shell_scale = 5, .balloon_scale = 9 };
+    inst.pins = .{};
+    inst.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true };
+    inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+    inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    var app: App = undefined;
+    app.quitting = false;
+    app.io = io;
+    app.count = 1;
+    app.instances[0] = &inst;
+    app.base = base;
+    app.settings = .{};
+    app.unsaved = false;
+    app.cached = null;
+    app.opts = .{ .headless = true };
+
+    const c = @import("ui/wx.zig").c;
+    const Form = struct {
+        values: c.YasspGhostValues = .{ .topmost = -1, .shell_scale = 125, .selected = -1 },
+        action: c_int = 1,
+        dirty: bool = true,
+
+        fn poll(view: ?*c.YasspGhostOptions, values: [*c]c.YasspGhostValues, _: c.YasspWxPulse) callconv(.c) c_int {
+            const form: *@This() = @ptrCast(@alignCast(view.?));
+            values.* = form.values;
+            return form.action;
+        }
+
+        fn saved(view: ?*c.YasspGhostOptions, _: [*c]const u8, _: c_int) callconv(.c) void {
+            const form: *@This() = @ptrCast(@alignCast(view.?));
+            form.dirty = false;
+        }
+    };
+    var form: Form = .{};
+    var window = GhostOptions{
+        .api = &.{ .poll = Form.poll, .saved = Form.saved },
+        .view = @ptrCast(&form),
+        .memory = .init(std.testing.allocator),
+        .root = inst.g.root,
+        .inode = (try Io.Dir.cwd().statFile(io, inst.g.root, .{})).inode,
+        .owner = null,
+        .previous = .{},
+        .paths = &.{},
+        .selected = "",
+        .environment = false,
+    };
+    defer window.memory.deinit();
+    var pending = App.GhostSave{ .app = &app };
+    const save = pending.callbacks();
+    try ipc.send(io, sender, .failure, "PackageBusy");
+    try std.testing.expectError(error.PackageBusy, window.poll(io, a, base, .{}, save));
+    try std.testing.expect(!inst.pins.shell_scale and inst.display_epoch.shell_scale == 5);
+    try std.testing.expectEqual(null, (try personal.load(io, a, base, inst.g.root, .{})).shell_scale);
+    inst.closing = true;
+    try std.testing.expectError(error.PackageBusy, window.poll(io, a, base, .{}, save));
+    try std.testing.expect(form.dirty);
+    try std.testing.expectEqual(null, (try personal.load(io, a, base, inst.g.root, .{})).shell_scale);
+    inst.closing = false;
+    app.settings.balloon_scale = 115;
+    app.settings.display_revision.balloon_scale = 6;
+    try personal.remember(io, a, base, inst.g.root, .{ .balloon_scale = 90 }, app.settings.display_revision);
+    try ipc.send(io, sender, .response, "");
+    try ipc.send(io, sender, ack, detail);
+    try std.testing.expect(!try window.poll(io, a, base, .{}, save));
+    try std.testing.expect(!form.dirty);
+
+    // A menu edit queued before Apply must not overwrite the committed pin.
+    var net: Network = undefined;
+    _ = try app.message(&net, a, 0, .{ .kind = .personal, .personal = .{ .shell_scale = 100 }, .display_epoch = .{ .shell_scale = 5 } });
+    const saved = try personal.load(io, a, base, inst.g.root, app.settings.display_revision);
+    try std.testing.expectEqual(125, saved.shell_scale);
+    try std.testing.expectEqual(90, saved.balloon_scale);
+    try std.testing.expect(inst.pins.shell_scale and !inst.pins.balloon_scale);
+    for (0..2) |_| try std.testing.expectEqual(.ghost_options_check, (try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload)).kind);
+    const applied = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+    try std.testing.expectEqual(.ghost_options, applied.kind);
+    try std.testing.expectEqual(6, applied.settings.?.display_revision.balloon_scale);
+    try std.testing.expectEqual(6, applied.display_epoch.?.shell_scale);
+    try std.testing.expectEqual(9, applied.display_epoch.?.balloon_scale);
+    try std.testing.expectEqualDeep(inst.display_epoch, applied.display_epoch.?);
+
+    // Uncheck the override and press OK in the same modeless dialog.
+    form.values.shell_scale = 0;
+    form.action = 2;
+    form.dirty = true;
+    try ipc.send(io, sender, .response, "");
+    try ipc.send(io, sender, .response, "");
+    try std.testing.expect(try window.poll(io, a, base, .{}, save));
+    const unpinned = try personal.load(io, a, base, inst.g.root, app.settings.display_revision);
+    try std.testing.expectEqual(null, unpinned.shell_scale);
+    try std.testing.expectEqual(90, unpinned.balloon_scale);
+    try std.testing.expect(!form.dirty and !inst.pins.shell_scale);
+    try std.testing.expectEqual(7, inst.display_epoch.shell_scale);
+    try std.testing.expectEqual(9, inst.display_epoch.balloon_scale);
+}
+
+test "local messenger busy and closing residents leave unread headlines out of the delivery cache" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Site\ntype,rss\nurl,https://site.example/\nfeed,https://site.example/rss" });
+    const sensor = try headline.sensor(io, a, root);
+    const old: [32]u8 = @splat('a');
+    const next: [32]u8 = @splat('b');
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-rss", .data = &old });
+    const result: headline.Result = .{ .title = "Site", .website = sensor.website, .items = &.{.{ .title = "Unread" }}, .rss = true, .pending = &next };
+    const speech: management.Command = .{ .kind = .headline, .events = try headline.events(a, result), .fallback = try headline.fallback(a, result) };
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true };
+    inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+    inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    var buf: [64]u8 = undefined;
+    try ipc.send(io, sender, .failure, "PackageBusy");
+    try std.testing.expectError(error.PackageBusy, inst.deliverHeadline(a, sensor, speech, result));
+    inst.closing = true;
+    try std.testing.expectError(error.GhostStopped, inst.deliverHeadline(a, sensor, speech, result));
+    try std.testing.expectEqualSlices(u8, &old, try tmp.dir.readFile(io, ".yassp-rss", &buf));
+    inst.closing = false;
+    try ipc.send(io, sender, .response, "");
+    try inst.deliverHeadline(a, sensor, speech, result);
+    try std.testing.expectEqualSlices(u8, &next, try tmp.dir.readFile(io, ".yassp-rss", &buf));
+}
+
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {
     if (ui == void) return error.SkipZigTest;
     var pool = Arena.init(std.testing.allocator);
@@ -3661,6 +4110,7 @@ test "inspector drops a stale open after revocation and forgets the old resident
     app.settings = .{};
     app.settings_window = null;
     app.ghost_window = null;
+    app.chat = null;
     app.manager.view = null;
     app.manager.calendar_open = false;
     app.ghost_usage = .{};

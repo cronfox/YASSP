@@ -108,7 +108,7 @@ endif()
 
 project(yassp-wx LANGUAGES CXX)
 add_library(yassp-wx SHARED settings.cpp files.cpp dialogs.cpp menu.cpp menu_gtk.hpp menu_msw.hpp
-    explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp thumbnail.cpp thumbnail.hpp sound.cpp
+    explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp thumbnail.cpp thumbnail.hpp sound.cpp messenger.cpp
     inspector.cpp inspector.h statistics.cpp statistics.h bridge.h explorer.h ghost.h private.hpp)
 target_compile_features(yassp-wx PRIVATE cxx_std_17)
 set_target_properties(yassp-wx PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)

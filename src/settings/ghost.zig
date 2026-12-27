@@ -31,10 +31,12 @@ previous: personal.Overrides,
 selected: Bytes,
 environment: bool,
 
-pub const Result = struct {
-    close: bool = false,
-    display: ?personal.DisplayEdit = null,
-    user_info: ?user.Grant = null,
+pub const Save = struct {
+    context: *anyopaque,
+    /// Display and profile edits need live recipients. Wine-only saves pass null.
+    check: *const fn (*anyopaque, Allocator, ?Bytes) anyerror!void,
+    /// A live notification cannot reject an already committed profile.
+    committed: *const fn (*anyopaque, Allocator, ?personal.DisplayEdit, ?user.Grant) void,
 };
 
 pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Environ.Map, base: Bytes, pack: ?t.Pack, settings: Settings) !Window {
@@ -146,8 +148,7 @@ test "user profile cancel discards a changed share checkbox without revoking" {
     window.root = base;
     window.inode = owner.inode;
     window.owner = owner;
-    const result = try window.poll(io, a, base, .{ .context = null, .stop = null });
-    try std.testing.expect(result.close and result.user_info == null);
+    try std.testing.expect(try window.poll(io, a, base, .{ .context = null, .stop = null }, undefined));
     const saved = (try personal.load(io, a, base, base, .{})).user_info.?;
     try std.testing.expectEqualStrings("Saved", saved.info.?.nickname);
 }
@@ -159,16 +160,19 @@ fn percentage(value: c_int, comptime key: Settings.Numeric) !?u16 {
     return @intCast(value);
 }
 
-pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse) !Result {
+/// Return true only on Cancel or a successful OK. An unsuccessful Apply/OK
+/// leaves the original comparison baseline, reset flag and draft untouched.
+pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse, save: Save) !bool {
     var values: c.YasspGhostValues = undefined;
     const action = self.api.poll.?(self.view, &values, pulse);
     switch (action) {
-        0 => return .{},
+        0 => return false,
         1, 2 => {},
-        3 => return .{ .close = true },
+        3 => return true,
         else => return error.DialogUnavailable,
     }
-    var result = Result{ .close = action == 2 };
+    const close = action == 2;
+    var display: ?personal.DisplayEdit = null;
     if (self.inode) |inode| {
         const stat = Io.Dir.cwd().statFile(io, self.root, .{ .follow_symlinks = false }) catch return error.StaleSelection;
         if (stat.kind != .directory or stat.inode != inode or !same(try Io.Dir.realPathFileAbsoluteAlloc(io, self.root, a), self.root)) return error.StaleSelection;
@@ -182,7 +186,7 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse) !
             .shell_scale = try percentage(values.shell_scale, .shell_scale),
             .balloon_scale = try percentage(values.balloon_scale, .balloon_scale),
         };
-        result.display = personal.DisplayEdit.between(self.previous, overrides, values.reset != 0);
+        display = personal.DisplayEdit.between(self.previous, overrides, values.reset != 0);
     }
     const choice: Bytes = if (!linux or values.selected == -1) "" else if (values.selected == -2 and values.custom != null)
         std.mem.span(values.custom)
@@ -211,20 +215,24 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse) !
             else => return error.InvalidUserInfo,
         } };
     }
-    if (result.display != null or path != null or profile != null) {
+    if (display == null and profile != null and !profile.?.changed((try personal.load(io, a, base, self.root, .{})).user_info)) profile = null;
+    if (display != null or path != null or profile != null) {
         const next = if (path) |p| try self.memory.allocator().dupe(u8, p) else self.selected;
+        errdefer if (path != null) self.memory.allocator().free(next);
         var effective: ?[*:0]const u8 = null;
         var missing = false;
-        if (linux and path != null and !result.close and !self.environment) {
+        if (linux and path != null and !close and !self.environment) {
             const active = if (self.root.len != 0 and next.len == 0) (try personal.prefixFor(io, a, base, "")).global else next;
             var buffer: std.ArrayList(u8) = .empty;
             effective = if (active.len == 0) lang.text(.wine_automatic).ptr else (try picker.displayPath(a, &buffer, active)).ptr;
             missing = active.len != 0 and !try prefix.savedUsable(io, active);
         }
-        if (try personal.applyOptions(io, a, base, self.root, result.display, path, profile)) result.user_info = profile;
+        try save.check(save.context, a, if (display != null or profile != null) self.root else null);
+        const changed = try personal.applyOptions(io, a, base, self.root, display, path, profile);
         self.selected = next;
-        if (result.display) |display| self.previous = display.values;
+        if (display) |edit| self.previous = edit.values;
+        if (display != null or changed) save.committed(save.context, a, display, if (changed) profile else null);
         self.api.saved.?(self.view, effective, @intFromBool(missing));
     }
-    return result;
+    return close;
 }

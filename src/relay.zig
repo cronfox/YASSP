@@ -5,6 +5,7 @@ const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
 const dialogs = @import("system_dialog.zig");
 const screen = @import("screen.zig");
+const messenger = @import("messenger.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
@@ -42,13 +43,15 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check },
     address: ?AddressBar = null,
     recent: ?t.RecentKey = null,
     package_uuid: ?[24]u8 = null,
     user_info: ?@import("settings/user_info.zig").Grant = null,
     companions: ?u8 = null,
     bin_generation: ?u64 = null,
+    chat_request: ?messenger.Request = null,
+    chat_reply: ?messenger.Reply = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -261,7 +264,7 @@ const Exit = struct {
 };
 
 pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages };
 
 test "inspector reset survives developer mode being re-enabled before the interpreter wakes" {
     var bridge: Bridge = .{
@@ -428,6 +431,9 @@ pub const Bridge = struct {
     pending_graph: ?GraphQuery = null,
     graph_ticket: ?u64 = null,
     graph_result: ?Bytes = null,
+    pending_message: ?messenger.Queued = null,
+    message_active: bool = false,
+    deferred: messenger.Backlog = .{},
     pending_exit: ?Exit = null,
     pending_display: ?Input = null,
     // Native minimize/restore transitions alternate. Keep all of them in
@@ -477,6 +483,8 @@ pub const Bridge = struct {
     pub fn deinit(self: *Bridge) void {
         self.sound.deinit(self.io, self.gpa);
         self.calendar.deinit();
+        if (self.pending_message) |queued| self.gpa.free(queued.request.body);
+        self.deferred.discard(self.gpa);
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
         if (self.pending_feedback) |*f| f.memory.deinit();
@@ -497,6 +505,110 @@ pub const Bridge = struct {
         try self.outbox.ensureUnusedCapacity(self.gpa, data.len + 1);
         self.outbox.appendSliceAssumeCapacity(data);
         self.outbox.appendAssumeCapacity('\n');
+        // A switch can end without stopping this interpreter. Open the pipe
+        // gate before the supervisor observes cancellation or a parked slot.
+        if (message.kind == .switch_cancelled or message.kind == .cache_suspended) self.deferred.closing = false;
+    }
+
+    // Keep the pipe reader free to acknowledge polls and settings while the
+    // interpreter is busy. The one credit includes work already in SHIORI.
+    pub fn queueMessenger(self: *Bridge, draft: messenger.Request) !void {
+        if (self.config.headless) return error.GhostStopped;
+        try messenger.validate(draft.body);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed or self.stop.isSet() or self.deferred.closing) return error.GhostStopped;
+        if (self.pending_message != null or self.message_active or self.deferred.busy()) return error.MessengerBusy;
+        self.pending_message = .{
+            .request = .{ .serial = draft.serial, .body = try self.gpa.dupe(u8, draft.body) },
+            .expires = time(self.io) +| messenger.max_wait_ms,
+        };
+        self.wake.set(self.io);
+    }
+
+    pub fn releaseMessenger(self: *Bridge, queued: messenger.Queued) void {
+        self.gpa.free(queued.request.body);
+        self.mutex.lockUncancelable(self.io);
+        self.message_active = false;
+        self.messengerDrained();
+        self.mutex.unlock(self.io);
+    }
+
+    // The pipe reader must not park in submit() behind OnCommunicate: that
+    // would block the supervisor's very next poll, even for an SSTP request.
+    // Never acknowledge an operation that requires an interpreter result.
+    pub fn deferForMessenger(self: *Bridge, notice: ?*const Notice, raw: Bytes) !bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.deferred.closing and (notice == null or notice.?.kind != .quit)) return error.GhostStopped;
+        if (self.pending_message == null and !self.message_active and !self.deferred.busy()) return false;
+        if (self.closed or self.stop.isSet()) return error.GhostStopped;
+        const msg = notice orelse return error.PackageBusy;
+        switch (msg.kind) {
+            .close, .quit, .switch_ghost, .reload => {
+                // A farewell always fits and supersedes unplayed work. The
+                // active SHIORI call retains its own input until it returns.
+                self.deferred.discard(self.gpa);
+                if (self.pending_message) |queued| self.gpa.free(queued.request.body);
+                self.pending_message = null;
+                try self.deferred.push(self.gpa, raw);
+                self.deferred.closing = true;
+            },
+            .explorer => {
+                const cmd = msg.explorer orelse return error.InvalidWorkerCommand;
+                if (cmd.kind == .query) self.deferred.redraw = true;
+                // Do not strand an existing hold behind a saturated FIFO.
+                // No new reservation can be acquired while this is pending.
+                // In particular, headline success commits the sensor cache;
+                // a queued and potentially discarded command is not delivery.
+                if (cmd.kind != .reserve or cmd.paths.len != 0) return error.PackageBusy;
+                self.deferred.release_packages = true;
+            },
+            .event,
+            .talk_before,
+            .talk_after,
+            .surface,
+            .peers,
+            .activate,
+            .media,
+            .refresh,
+            .update_results,
+            .calendar_status,
+            .web_decision,
+            .system_status,
+            .activity,
+            .voice_begin,
+            .voice_result,
+            .voice_enable,
+            .asset_done,
+            .address_result,
+            .other_ghost_vanished,
+            .peer_declined,
+            .vanish_declined,
+            .install_begin,
+            .install_success,
+            .install_reroute,
+            .install_error,
+            .install_all,
+            => try self.deferred.push(self.gpa, raw),
+            else => return error.PackageBusy,
+        }
+        self.wake.set(self.io);
+        return true;
+    }
+
+    fn messengerDrained(self: *Bridge) void {
+        if (!self.deferred.redraw or self.deferred.busy() or self.deferred.closing or self.closed) return;
+        self.deferred.redraw = false;
+        self.explorer_changed.store(true, .release);
+    }
+
+    pub fn releaseDeferred(self: *Bridge, raw: Bytes) void {
+        self.gpa.free(raw);
+        self.mutex.lockUncancelable(self.io);
+        self.deferred.running = false;
+        self.messengerDrained();
+        self.mutex.unlock(self.io);
     }
 
     pub fn queueCalendar(self: *Bridge, event: t.Event, expires: ?i64, generation: u64) !void {
@@ -872,9 +984,25 @@ pub const Bridge = struct {
             self.pending_exit = null;
             return .{ .exit = exit };
         }
+        if (self.pending_message == null and !self.message_active and !self.deferred.running) {
+            if (self.deferred.release_packages) {
+                self.deferred.release_packages = false;
+                self.messengerDrained();
+                return .release_packages;
+            }
+            if (self.deferred.pop()) |raw| {
+                self.deferred.running = true;
+                return .{ .deferred = raw };
+            }
+        }
         if (self.pending_settings) |update| {
             self.pending_settings = null;
             return .{ .settings = update };
+        }
+        if (self.pending_message) |queued| {
+            self.pending_message = null;
+            self.message_active = true;
+            return .{ .messenger = queued };
         }
         if (self.os_events.pop(self.window_delivered)) |event| {
             return .{ .input = .{ .memory = event.memory, .value = .{ .input = .{ .kind = .tick }, .os_event = event.value } } };
@@ -925,7 +1053,9 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings, .movement, .ai_graph => {},
+            .exit, .settings, .movement, .ai_graph, .release_packages => {},
+            .messenger => |queued| self.releaseMessenger(queued),
+            .deferred => |raw| self.releaseDeferred(raw),
             .request => |r| r.done.set(self.io),
             .input => |value| {
                 var owner = value.memory;
@@ -936,6 +1066,58 @@ pub const Bridge = struct {
         self.booted.set(self.io);
     }
 };
+
+test "local messenger keeps one credit through processing and releases unsent drafts at shutdown" {
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    const first: messenger.Request = .{ .serial = 3, .body = "first" };
+    const next_request: messenger.Request = .{ .serial = 4, .body = "next" };
+    try bridge.queueMessenger(first);
+    const active = (bridge.next() orelse return error.MissingMessage).messenger;
+    try std.testing.expectError(error.MessengerBusy, bridge.queueMessenger(next_request));
+    try std.testing.expect(bridge.next() == null);
+    bridge.releaseMessenger(active);
+    try bridge.queueMessenger(next_request);
+    bridge.finish();
+    try std.testing.expect(bridge.next() == null);
+    try std.testing.expectError(error.GhostStopped, bridge.queueMessenger(first));
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    try std.testing.expectEqualStrings(stopped_notice, try bridge.poll(pool.allocator()));
+}
+
+test "local messenger bounds deferred peer traffic and always admits a pending quit" {
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.queueMessenger(.{ .serial = 1, .body = "held" });
+    const held = bridge.next().?.messenger;
+    const msg: Notice = .{ .kind = .talk_before };
+    const raw = "{\"kind\":\"talk_before\"}";
+    for (0..32) |_| try std.testing.expect(try bridge.deferForMessenger(&msg, raw));
+    try std.testing.expectError(error.PackageBusy, bridge.deferForMessenger(&msg, raw));
+    const release: Notice = .{ .kind = .explorer, .explorer = .{ .kind = .reserve } };
+    try std.testing.expect(try bridge.deferForMessenger(&release, "{\"kind\":\"explorer\",\"explorer\":{\"kind\":\"reserve\"}}"));
+    try bridge.post(.{ .input = .{ .kind = .close } });
+    bridge.releaseMessenger(held);
+    try std.testing.expectEqual(.close, bridge.next().?.exit.kind);
+    try std.testing.expect(bridge.next().? == .release_packages);
+    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .quit }, "{\"kind\":\"quit\"}"));
+    const end = (bridge.next() orelse return error.MissingQuit).deferred;
+    defer bridge.releaseDeferred(end);
+    try std.testing.expectEqualStrings("{\"kind\":\"quit\"}", end);
+    try std.testing.expect(bridge.next() == null);
+}
 
 test "wardrobe invalidation coalesces without swallowing an explicit Explorer request" {
     var pool = Arena.init(std.testing.allocator);

@@ -21,6 +21,10 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
         .poll => return .{ .payload = try bridge.poll(arena) },
         .signal => {
             const msg = try relay.decode(relay.Notice, arena, frame.payload);
+            if (msg.kind == .messenger_send) {
+                try bridge.queueMessenger(msg.chat_request orelse return error.InvalidWorkerCommand);
+                return .{};
+            }
             if (msg.kind == .calendar) {
                 const generation = msg.calendar_generation orelse return error.InvalidWorkerCommand;
                 if (msg.event) |event| {
@@ -44,11 +48,173 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
                 .settings = msg.settings orelse return error.InvalidSettings,
                 .reload_language = msg.reload_language,
             } };
+            if (try bridge.deferForMessenger(&msg, frame.payload)) return .{};
+            if (msg.kind == .ghost_options_check) {
+                if (bridge.stop.isSet() or bridge.ended.isSet()) return error.GhostStopped;
+                return .{};
+            }
             return .{ .payload = try bridge.submit(arena, .{ .signal = &msg }) };
         },
-        .request, .request_untranslated, .script, .script_untranslated, .value_notify => return .{ .payload = try bridge.submit(arena, .{ .frame = frame }) },
+        .request, .request_untranslated, .script, .script_untranslated, .value_notify => {
+            _ = try bridge.deferForMessenger(null, frame.payload);
+            return .{ .payload = try bridge.submit(arena, .{ .frame = frame }) };
+        },
         else => return error.InvalidWorkerCommand,
     }
+}
+
+test "local messenger accepts one owned draft without waiting for a stalled interpreter or a free gesture slot" {
+    const testing = std.testing;
+    var jobs: [1]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&jobs),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .tick, .offscreen = true } });
+    bridge.wake.reset();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const frame: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{
+        .kind = .messenger_send,
+        .chat_request = .{ .serial = 17, .body = "private draft" },
+    }) };
+    // No interpreter is running. Unblock a regressed synchronous submit so
+    // this test fails instead of leaving the suite hung in the pipe reader.
+    var ack = try testing.io.concurrent(handle, .{ &bridge, a, frame });
+    bridge.wake.waitUncancelable(testing.io);
+    if (bridge.pending_request != null) bridge.finish();
+    try testing.expectEqualStrings("", (try ack.await(testing.io)).payload);
+    try testing.expectError(error.MessengerBusy, handle(&bridge, a, frame));
+    _ = pool.reset(.free_all);
+    const queued = (bridge.next() orelse return error.MissingMessage).messenger;
+    defer bridge.releaseMessenger(queued);
+    try testing.expectEqual(17, queued.request.serial);
+    try testing.expectEqualStrings("private draft", queued.request.body);
+    try testing.expectEqualStrings("", (try handle(&bridge, a, .{ .kind = .poll, .payload = "" })).payload);
+    var input = (bridge.next() orelse return error.LostGesture).input;
+    defer input.memory.deinit();
+    try testing.expect(input.value.input.offscreen);
+}
+
+test "local messenger lets a second resident speak and Explorer refresh or close while the recipient is held" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var recipient: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer recipient.deinit();
+    defer recipient.finish();
+    var peer: relay.Bridge = .{ .io = io, .gpa = gpa, .config = undefined, .jobs = .initBuffer(&.{}) };
+    defer peer.deinit();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    try recipient.queueMessenger(.{ .serial = 1, .body = "private" });
+    const held = (recipient.next() orelse return error.MissingMessage).messenger;
+    var released = false;
+    defer if (!released) recipient.releaseMessenger(held);
+    // A is in OnCommunicate. Forward B's real poll report; the pipe reader
+    // must acknowledge it without any interpreter activity on A.
+    try peer.signal(a, .{ .kind = .talk_before, .depth = 4, .event = .{
+        .id = "OnOtherGhostTalk",
+        .refs = &.{ "B", "B", "remote", "OnTalk", "hello" },
+        .external = true,
+    } });
+    const report = (try handle(&peer, a, .{ .kind = .poll, .payload = "" })).payload;
+    const talk = ipc.Frame{ .kind = .signal, .payload = std.mem.trimEnd(u8, report, "\n") };
+    recipient.wake.reset();
+    var ack = try io.concurrent(handle, .{ &recipient, a, talk });
+    recipient.wake.waitUncancelable(io);
+    if (recipient.pending_request != null) recipient.finish();
+    try testing.expectEqualStrings("", (try ack.await(io)).payload);
+    const query: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .explorer, .explorer = .{ .kind = .query } }) };
+    try testing.expectError(error.PackageBusy, handle(&recipient, a, query));
+    try testing.expectError(error.PackageBusy, handle(&recipient, a, .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTalk\r\n\r\n" }));
+    const refresh: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .refresh, .result = .{ .items = &.{} } }) };
+    _ = try handle(&recipient, a, refresh);
+    try testing.expectEqualStrings("", try recipient.poll(a));
+    _ = scratch.reset(.free_all);
+    recipient.releaseMessenger(held);
+    released = true;
+    {
+        const raw = (recipient.next() orelse return error.LostPeerTalk).deferred;
+        defer recipient.releaseDeferred(raw);
+        const msg = try relay.decode(relay.Notice, a, raw);
+        try testing.expect(msg.kind == .talk_before and msg.event.?.external and msg.depth == 4);
+        try testing.expectEqualStrings("hello", msg.event.?.refs[4].?);
+    }
+    {
+        const raw = (recipient.next() orelse return error.LostRefresh).deferred;
+        defer recipient.releaseDeferred(raw);
+        try testing.expectEqual(.refresh, (try relay.decode(relay.Notice, a, raw)).kind);
+    }
+    try testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try recipient.poll(a))).kind);
+    try testing.expect(recipient.next() == null);
+
+    try recipient.queueMessenger(.{ .serial = 2, .body = "second" });
+    const second = (recipient.next() orelse return error.MissingMessage).messenger;
+    const notice: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .event, .event = .{ .id = "OnTalk" } }) };
+    _ = try handle(&recipient, a, notice);
+    const close: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .close, .scope = 9 }) };
+    _ = try handle(&recipient, a, close);
+    recipient.releaseMessenger(second);
+    const raw = (recipient.next() orelse return error.LostClose).deferred;
+    defer recipient.releaseDeferred(raw);
+    const end = try relay.decode(relay.Notice, a, raw);
+    try testing.expect(end.kind == .close and end.scope == 9);
+    try testing.expect(recipient.next() == null);
+}
+
+test "local messenger never acknowledges a busy options commit or headline and keeps pending display changes" {
+    const testing = std.testing;
+    var bridge: relay.Bridge = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const check: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .ghost_options_check }) };
+    const edit: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{
+        .kind = .ghost_options,
+        .settings = .{},
+        .overrides = .{ .values = .{ .shell_scale = 125 } },
+        .display_epoch = .{ .shell_scale = 7 },
+    }) };
+    const speech: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{
+        .kind = .explorer,
+        .explorer = .{ .kind = .headline, .fallback = "unseen", .headline_depth = 2 },
+    }) };
+    try bridge.queueMessenger(.{ .serial = 9, .body = "held" });
+    try testing.expectError(error.PackageBusy, handle(&bridge, a, check));
+    const held = bridge.next().?.messenger;
+    try testing.expectError(error.PackageBusy, handle(&bridge, a, edit));
+    try testing.expectError(error.PackageBusy, handle(&bridge, a, speech));
+    bridge.queueSettings(.{ .settings = .{ .shell_scale = 105, .display_revision = .{ .shell_scale = 4 } } });
+    bridge.releaseMessenger(held);
+    _ = try handle(&bridge, a, check);
+    const defaults = (bridge.next() orelse return error.LostDisplayChange).settings;
+    try testing.expectEqual(4, defaults.settings.display_revision.shell_scale);
+    try testing.expect(defaults.changed.shell_scale and bridge.next() == null);
+
+    try bridge.queueMessenger(.{ .serial = 10, .body = "closing" });
+    _ = try handle(&bridge, a, .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{ .kind = .close }) });
+    try testing.expectError(error.GhostStopped, handle(&bridge, a, check));
+    try testing.expectError(error.GhostStopped, handle(&bridge, a, speech));
 }
 
 test "calendar sensor IPC returns while the resident input queue is occupied" {

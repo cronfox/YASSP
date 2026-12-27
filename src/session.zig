@@ -9,6 +9,7 @@ const explorer = @import("explorer/live.zig");
 const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
 const assets = @import("assets.zig");
+const messenger = @import("messenger.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
 const profile_data = @import("settings/user_info.zig");
@@ -3962,6 +3963,131 @@ test "BIFF menu rejects an unbound native action without notifying an unauthoriz
         }
     }.unexpected;
     try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .check_biff, .value = "Private" } });
+}
+
+test "local messenger opens only from a local command or user action, never with guest-provided input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const script = "\\![open,messenger]";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try session.restricted(a, script, false, 0, false);
+    try session.stage.start("\\![open,messenger,Peer,secret]", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_messenger, notice.kind);
+    try std.testing.expect(notice.event == null and notice.target.len == 0);
+    fixture.bridge.config.headless = true;
+    try session.userControl(a, .{ .kind = .messenger });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expectError(error.GhostStopped, fixture.bridge.queueMessenger(.{ .serial = 1, .body = "test" }));
+}
+
+test "local messenger deferred peer playback runs serially and cannot open a local window" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    fixture.bridge.jobs = .initBuffer(&.{});
+    session.listen_talk = .before;
+    session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try std.testing.expect(std.mem.find(u8, raw, "ID: OnOtherGhostTalk\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: peer\\![open,messenger]\r\n\r\n";
+        }
+    }.exchange;
+    try fixture.bridge.queueMessenger(.{ .serial = 8, .body = "private" });
+    const item = fixture.bridge.next().?.messenger;
+    const msg: relay.Notice = .{ .kind = .talk_before, .event = .{ .id = "OnOtherGhostTalk", .external = true } };
+    try std.testing.expect(try fixture.bridge.deferForMessenger(&msg, try relay.encode(a, msg)));
+    fixture.bridge.releaseMessenger(item);
+    try session.deferredNotice(a, fixture.bridge.next().?.deferred);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("peer", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "local messenger gets private SHIORI 3 and CP932 legacy replies without playing scripts, notifying peers or retaining input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Peer = struct {
+        count: u8 = 0,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            switch (self.count) {
+                1 => {
+                    try std.testing.expect(std.mem.startsWith(u8, raw, "GET SHIORI/3.0\r\n"));
+                    try std.testing.expect(std.mem.find(u8, raw, "ID: OnCommunicate\r\nReference0: user\r\nReference1: 秘密\\![open,messenger]\r\n\r\n") != null);
+                    return "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValueNotify: \\![raiseother,Peer,OnPrivate]\r\nReference0: Peer\r\nValue: \\0こんにちは\\n\\_u[33]\\![raise,OnSecret]\\![open,messenger]\\eHidden\r\n\r\n";
+                },
+                2 => {
+                    try std.testing.expect(std.mem.startsWith(u8, raw, "GET Sentence SHIORI/2.4\r\n"));
+                    try std.testing.expect(std.mem.find(u8, raw, "Sender: user\r\n") != null);
+                    try std.testing.expect(std.mem.find(u8, raw, "Sentence: \x82\xa0\r\n\r\n") != null);
+                    return "SHIORI/2.4 310 Communicate\r\nSentence: \\h\x82\xa2\\e\r\nTo: Peer\r\n\r\n";
+                },
+                3 => return "SHIORI/2.4 204 No Content\r\n\r\n",
+                else => return error.UnexpectedShioriRequest,
+            }
+        }
+    };
+    var peer: Peer = .{};
+    session.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.exchange };
+    session.stage.info.others = &.{"Peer"};
+    try session.stage.start("ongoing", false, 0);
+    try session.advance(0);
+    const generation = session.stage.generation;
+    fixture.bridge.jobs = .initBuffer(&.{});
+    try std.testing.expectError(error.InvalidMessage, fixture.bridge.queueMessenger(.{ .serial = 1, .body = " " }));
+    for ([_]Bytes{ "秘密\\![open,messenger]", "¥e", "あ", "silent", "expired" }, 0..) |body, i| {
+        if (i == 1) {
+            session.client.legacy = "2.4";
+            session.client.charset = "CP932";
+        }
+        const serial = i + 2;
+        try fixture.bridge.queueMessenger(.{ .serial = serial, .body = body });
+        const item = (fixture.bridge.next() orelse return error.MissingMessage).messenger;
+        try session.deliverMessage(a, item, if (i == 4) item.expires else item.expires - 1);
+        const reply = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try std.testing.expectEqual(.messenger_reply, reply.kind);
+        try std.testing.expectEqual(serial, reply.chat_reply.?.serial);
+        const expected = [_]?Bytes{ "こんにちは\n!", null, "い", "", null };
+        try std.testing.expectEqualDeep(expected[i], reply.chat_reply.?.text);
+    }
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqual(3, peer.count);
+    try std.testing.expectEqual(generation, session.stage.generation);
+    try std.testing.expectEqualStrings("ongoing", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expect(session.talk == null and !session.stage.prompt.active());
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
 test "resident feed commands reject external playback and keep BIFF replies inside the requesting Ghost" {
@@ -11037,7 +11163,10 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     const s = &fixture.session;
     try s.stage.start("\\![timerraise,200,1,OnTick]old", false, 0);
     try s.advance(0);
-    try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    try fixture.bridge.queueMessenger(.{ .serial = 7, .body = "stale" });
+    const change: relay.Notice = .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } };
+    try std.testing.expect(try fixture.bridge.deferForMessenger(&change, try relay.encode(a, change)));
+    try s.deferredNotice(a, fixture.bridge.next().?.deferred);
     try s.park(a);
     try std.testing.expect(s.cached and !s.done);
     try std.testing.expect(s.timers.next() == null);
@@ -11047,10 +11176,12 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqual(-1, hidden.scene.actors[0].surface);
     try std.testing.expectEqual(-1, hidden.scene.actors[0].balloon);
     try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .frame = .{ .kind = .script, .payload = "remote" } }));
-    try s.notice(a, .{ .kind = .cache_restore, .activity = .{ .ghost = &.{
+    const restore: relay.Notice = .{ .kind = .cache_restore, .activity = .{ .ghost = &.{
         .{ .pack = .{ .name = "Other", .path = "/other" }, .boots = 1 },
         .{ .pack = .{ .name = "Test", .path = fixture.ghost.root }, .boots = 3 },
-    } } });
+    } } };
+    try std.testing.expect(!try fixture.bridge.deferForMessenger(&restore, try relay.encode(a, restore)));
+    try s.notice(a, restore);
     const query = "%property[history.ghost.index(0).name]/%property[history.ghost.index(1).name]/%property[rateofuselist(Test).boottime]";
     try std.testing.expectEqualStrings("Test/Other/3", try translate.expand(a, query, try s.variables(a, false, null)));
     try std.testing.expect(!s.cached and !s.done and s.close_by == null);
@@ -12552,6 +12683,11 @@ const Session = struct {
                 return true;
             },
             .vanish_ghost => return self.beginVanish(a, c.value),
+            .messenger => {
+                if (self.bridge.config.headless or self.close_by != null or (c.args.len != 0 and stage.player.external)) return false;
+                try self.bridge.signal(a, .{ .kind = .open_messenger });
+                return true;
+            },
             .script_install => {
                 if (stage.player.external or stage.player.confidential or self.close_by != null or self.cause > max_depth) return false;
                 try self.bridge.signal(a, .{ .kind = .request_install, .others = c.args[2..], .scope = c.scope, .depth = self.cause });
@@ -13902,6 +14038,36 @@ const Session = struct {
         try self.bridge.graphReply(query.ticket, value);
     }
 
+    fn messageText(self: *Session, a: Allocator, queued: messenger.Queued, now: u64) !Bytes {
+        if (self.close_by != null or self.done or self.bridge.stop.isSet()) return error.GhostStopped;
+        if (now >= queued.expires) return error.Timeout;
+        const script = try messenger.request(a, &self.client, queued.request.body, try self.status(a));
+        const expanded = if (std.mem.findScalar(u8, script, '%') != null)
+            try translate.expand(a, script, try self.variables(a, true, null))
+        else
+            script;
+        return messenger.text(a, expanded);
+    }
+
+    fn deliverMessage(self: *Session, a: Allocator, queued: messenger.Queued, now: u64) !void {
+        const text = self.messageText(a, queued, now) catch null;
+        // The response is owned by this pass's arena, not the draft. Release
+        // the credit before the supervisor can see the completion.
+        self.bridge.releaseMessenger(queued);
+        try self.bridge.signal(a, .{ .kind = .messenger_reply, .chat_reply = .{ .serial = queued.request.serial, .text = text } });
+    }
+
+    fn deferredNotice(self: *Session, a: Allocator, raw: Bytes) !void {
+        defer self.bridge.releaseDeferred(raw);
+        if (self.done or self.bridge.stop.isSet()) return;
+        const msg = try relay.decode(relay.Notice, a, raw);
+        if (self.close_by != null and !(self.switching and msg.kind == .quit)) return;
+        _ = self.handle(a, .{ .signal = &msg }) catch |err| {
+            if (msg.kind == .switch_ghost) try self.bridge.signal(a, .{ .kind = .switch_cancelled });
+            return err;
+        };
+    }
+
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
         if (self.cached and (command != .signal or command.signal.kind != .cache_restore)) return error.GhostStopped;
         const frame = switch (command) {
@@ -14359,6 +14525,9 @@ const Session = struct {
                         var memory = data.memory;
                         memory.deinit();
                     },
+                    .messenger => |queued| bridge.releaseMessenger(queued),
+                    .deferred => |raw| bridge.releaseDeferred(raw),
+                    .release_packages => self.releasePackages(),
                     else => {},
                 } else bridge.wake.waitUncancelable(self.io);
                 continue;
@@ -14368,6 +14537,9 @@ const Session = struct {
                 .movement => |result| self.movement(a, result) catch |err| std.log.warn("movement: {t}", .{err}),
                 .settings => |update| self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err}),
                 .ai_graph => |query| try self.answerGraph(a, query),
+                .messenger => |queued| self.deliverMessage(a, queued, relay.time(self.io)) catch |err| std.log.warn("messenger reply: {t}", .{err}),
+                .deferred => |raw| self.deferredNotice(a, raw) catch |err| std.log.warn("deferred notice: {t}", .{err}),
+                .release_packages => self.releasePackages(),
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);

@@ -40,9 +40,22 @@ pub const Active = struct {
     name: Bytes,
     root: Bytes,
     state: ?live.State,
+    busy: bool = false,
     wine_prefix: ?Bytes = null,
     replacement: Bytes = "",
 };
+
+/// An unavailable state cannot authorize edits, but a busy owner is still
+/// running. Never transfer its page or actions to a different resident.
+pub fn pageOwner(active: []const Active, requested: ?Id) ?Active {
+    var first: ?Active = null;
+    for (active) |inst| {
+        if (inst.state == null and !inst.busy) continue;
+        if (requested) |id| if (std.mem.eql(u8, &inst.id, &id)) return inst;
+        if (first == null) first = inst;
+    }
+    return first;
+}
 
 pub fn contains(root: Bytes, path: Bytes) bool {
     if (root.len == 0 or path.len == 0) return false;

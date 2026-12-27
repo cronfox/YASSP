@@ -360,11 +360,7 @@ pub const Manager = struct {
 
     pub fn draw(self: *Manager, a: Allocator, active: []const model.Active, developer: bool, ghosts: []const t.Pack) !void {
         const view = self.view orelse return;
-        const owner = for (active) |inst| {
-            if (inst.state != null and self.owner != null and std.mem.eql(u8, &inst.id, &self.owner.?)) break inst;
-        } else for (active) |inst| {
-            if (inst.state != null) break inst;
-        } else @as(?model.Active, null);
+        const owner = model.pageOwner(active, self.owner);
         self.owner = if (owner) |inst| inst.id else null;
         self.wine_prefix = null;
         if (self.kind == .headline) if (owner) |inst| {
@@ -390,7 +386,7 @@ pub const Manager = struct {
             .last = if (self.startup) (try library.last(self.io, a, self.base)) orelse self.store.data.ghost else "",
             .developer = developer,
             .startup = self.startup,
-            .busy = self.job != null,
+            .busy = self.job != null or (owner != null and owner.?.busy),
         };
         self.rows = try context.list(self.memory.allocator(), self.kind);
         try view.page(a, context, self.kind, foreign_name, self.generation, self.rows);

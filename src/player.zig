@@ -1475,6 +1475,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             .teachbox => .teach,
             else => .input,
         };
+        if (is(subject, "messenger") and args.len == 2) c.kind = .messenger;
         if (is(subject, "configurationdialog") and args.len <= 3) c.kind = .settings;
         if (is(subject, "help") and args.len <= 3) c.kind = .settings_help;
         if (is(subject, "terms") and args.len == 2) c.kind = .ghost_terms;

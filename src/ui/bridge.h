@@ -20,6 +20,24 @@ typedef struct {
     const char *title, *body, *url; // url is null for package documents
 } YasspWxDocument;
 
+typedef struct YasspMessenger YasspMessenger;
+
+typedef struct {
+    int index; // selection in the last displayed roster, -1 if none
+    const char *text;
+    size_t length;
+} YasspMessengerInput;
+
+typedef struct {
+    YasspMessenger *(*create)(size_t max_input);
+    void (*destroy)(YasspMessenger *);
+    void (*present)(YasspMessenger *);
+    int (*update)(YasspMessenger *, YasspLabel, const char *const *labels, size_t count, int selected);
+    // 0 idle, 1 send (bytes borrowed until result), 2 close, -1 failure.
+    int (*poll)(YasspMessenger *, YasspMessengerInput *);
+    int (*result)(YasspMessenger *, const char *text, size_t length, int sent);
+} YasspMessengerApi;
+
 typedef struct {
     const char *label;
     size_t length;
@@ -131,6 +149,7 @@ typedef struct {
     // A path receiver requests one local WAV; null requests synthesis only.
     int (*voice)(const char *title, const char *heading, const char *cancel, const char *ok,
                  YasspWxPulse pulse, void *context, YasspWxPath receive);
+    const YasspMessengerApi *messenger;
 } YasspWxApi;
 
 #ifdef _WIN32

@@ -125,6 +125,7 @@ const items = [_]Item{
         .{ .kind = .reload_info, .id = button("reloadinfobutton"), .label = .menu_reload_info },
         .{ .kind = .voice_synthesis, .id = button("texttospeechbutton"), .label = .menu_voice_synthesis },
         .{ .kind = .voice_recognition, .id = button("dictationbutton"), .label = .menu_voice_recognition },
+        .{ .kind = .messenger, .id = button("messengerbutton"), .label = .menu_messenger },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
         .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
@@ -773,6 +774,7 @@ test "native menu keeps Ghost mnemonics on command submenus but not on package n
         .{ .id = "ghostinstallbutton.caption", .value = "Add package (&A)" },
         .{ .id = "utilityrootbutton.caption", .value = "&Utilities" },
         .{ .id = "communicatebutton.caption", .value = "&Talk" },
+        .{ .id = "messengerbutton.caption", .value = "Local &messages" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
         .{ .id = "configurationrootbutton.caption", .value = "Optio&ns" },
         .{ .id = "configurationbutton.caption", .value = "&Preferences" },
@@ -786,6 +788,7 @@ test "native menu keeps Ghost mnemonics on command submenus but not on package n
     try std.testing.expect(find(main, .settings) == null);
     const functions = byLabel(main, "&Utilities").?.submenu.?;
     try std.testing.expectEqualStrings("&Talk", find(functions, .communicate).?.label);
+    try std.testing.expectEqualStrings("Local &messages", find(functions, .messenger).?.label);
     try std.testing.expect(find(functions, .hide_balloon) == null);
     try std.testing.expect(find(functions, .reset) != null);
     const parent = byLabel(main, "Optio&ns").?;
@@ -974,6 +977,7 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "communicatebutton.visible", .value = "0" },
         .{ .id = "dictationbutton.visible", .value = "0" },
         .{ .id = "texttospeechbutton.visible", .value = "0" },
+        .{ .id = "messengerbutton.visible", .value = "0" },
         .{ .id = "ghostexplorerbutton.visible", .value = "0" },
         .{ .id = "calendarbutton.visible", .value = "0" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
