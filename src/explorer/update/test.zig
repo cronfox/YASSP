@@ -235,6 +235,12 @@ test "script update named batch checks mixed installed packages without fetching
     try testing.expectEqualStrings("Rain\x01shell\x01OK\x011", ev[3].refs[2].?);
     try testing.expectEqual(2, plan.job.results.len);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, location ++ "/shell/rain", a), plan.job.results[1].path);
+    // The missing plugin was reported to SHIORI, not a second Explorer error.
+    var manager = try @import("../../explorer.zig").Manager.init(io, testing.allocator, base, "");
+    defer manager.deinit();
+    try manager.finish(a, plan.job);
+    try testing.expectEqual(2, manager.store.data.results.len);
+    for (manager.store.data.results) |result| try testing.expectEqual(.checked, result.status);
 }
 
 test "script update publishes a named inactive shell only after reservation and does not follow a replaced installation" {

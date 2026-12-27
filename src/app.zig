@@ -3139,10 +3139,7 @@ const App = struct {
                 "";
             self.assetDone(a, job.owner, slot, result);
         }
-        self.manager.finish(a, job) catch |err| {
-            // Script jobs already report individual failures and a summary.
-            if (job.options.source == .explorer or job.failure != err) self.explorerError(a, err);
-        };
+        self.manager.finish(a, job) catch |err| self.explorerError(a, err);
         // Revoke the old credit before a synchronous sensor status can
         // wake the interpreter and resume an obsolete appointment.
         try self.invalidateCalendar(a);

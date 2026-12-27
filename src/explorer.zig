@@ -682,6 +682,10 @@ pub const Manager = struct {
             },
             .headline => {},
         }
-        if (job.failure) |err| return err;
+        // Script updates already delivered the individual failures and the
+        // batch summary. Persistence errors above still need a local alert.
+        if (job.options.source == .explorer) {
+            if (job.failure) |err| return err;
+        }
     }
 };
