@@ -27,6 +27,7 @@ pub const Result = struct {
     input: bool,
     geometry: model.Geometry,
     page: model.Page,
+    alternate: ?Alternate = null,
 };
 
 fn checkText(text: Bytes, remaining: *usize) !void {
@@ -260,17 +261,81 @@ fn caption(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, spec: model.Fo
 /// Data and output pixels borrow the caller's arena. No window, Ghost or DLL
 /// is opened. Blank and image-only Balloons do not initialize a font backend.
 pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Result {
-    try validate(id, opt);
+    return renderFacing(io, arena, dir, id, opt, null);
+}
+
+pub const Facing = struct { right: ?bool, automatic: bool = false };
+
+const Alternate = struct {
+    width: u32,
+    height: u32,
+    offset: model.Point,
+
+    fn probe(loader: *surface.Loader, name: Bytes, fields: *const model.Fields) !Alternate {
+        const size = try loader.imageSize(name);
+        return .{ .width = size.width, .height = size.height, .offset = try geometry.windowOffset(fields) };
+    }
+};
+
+fn readSidecar(loader: *surface.Loader, fields: *model.Fields, name: Bytes) !void {
+    const sidecar = try std.fmt.allocPrint(loader.arena, "{s}s.txt", .{name[0 .. name.len - 4]});
+    if (try loader.textFile(sidecar)) |local| fields.local = (try descriptor.parse(loader.arena, "", local)).local;
+}
+
+const Background = struct {
+    id: u32,
+    candidates: []const Bytes,
+    sidecar_loaded: bool = false,
+    alternate: ?Alternate = null,
+
+    // An automatic preference applies only to a left/right pair. Check the
+    // image-specific geometry before decoding or laying out either bitmap.
+    fn face(self: *Background, loader: *surface.Loader, fields: *model.Fields, scope: u32, facing: Facing) !void {
+        const flip = if (facing.right) |right| (self.id % 2 == 1) != right else false;
+        if (!flip and !facing.automatic) return;
+        const paired = try names.backgrounds(loader.arena, scope, self.id ^ 1, false);
+        const next = try loader.firstRootName(paired) orelse return;
+        if (facing.automatic) {
+            if (try loader.firstRootName(self.candidates)) |original| {
+                try readSidecar(loader, fields, original);
+                self.sidecar_loaded = true;
+                if (geometry.position(fields) != .side) return;
+                var alternative: model.Fields = .{ .base = fields.base };
+                try readSidecar(loader, &alternative, next);
+                if (geometry.position(&alternative) != .side) return;
+                // Retain the other side's placement data, not a second bitmap.
+                self.alternate = Alternate.probe(loader, if (flip) original else next, if (flip) fields else &alternative) catch |err| switch (err) {
+                    error.FileNotFound, error.InvalidImageSize, error.InvalidPng, error.InvalidBalloonCoordinate => null,
+                    else => return err,
+                };
+                if (flip) fields.local = alternative.local;
+            }
+        }
+        if (flip) {
+            self.candidates = paired;
+            self.id ^= 1;
+        }
+    }
+};
+
+pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing) !Result {
+    try validate(requested, opt);
     var loader = try surface.Loader.open(io, arena, dir);
     defer loader.close();
     const base = try loader.textFile("descript.txt") orelse return error.MissingBalloonDescriptor;
     var fields = try descriptor.parse(arena, base, "");
     loader.alpha = surface.alphaMode(fields.get("use_self_alpha") orelse "0");
     loader.paint_black = descriptor.boolean(fields.get("paint_transparent_region_black"), loader.alpha == .key);
-    const candidates = try names.backgrounds(arena, opt.scope, id, opt.input);
-    const bg = try loader.firstImage(candidates) orelse return error.BalloonNotFound;
-    const sidecar = try std.fmt.allocPrint(arena, "{s}s.txt", .{bg.name[0 .. bg.name.len - 4]});
-    if (try loader.textFile(sidecar)) |local| fields.local = (try descriptor.parse(arena, "", local)).local;
+    var background: Background = .{
+        .id = requested,
+        .candidates = try names.backgrounds(arena, opt.scope, requested, opt.input),
+    };
+    if (facing) |side| {
+        if (!opt.input) try background.face(&loader, &fields, opt.scope, side);
+    }
+    const id = background.id;
+    const bg = try loader.firstImage(background.candidates) orelse return error.BalloonNotFound;
+    if (!background.sidecar_loaded) try readSidecar(&loader, &fields, bg.name);
     const dst = bg.bitmap;
     // This is now the mutable output, never a source in the overlay cache.
     loader.cache.clearRetainingCapacity();
@@ -315,7 +380,16 @@ pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Resu
         try caption(arena, dst, geo, theme.sender, sender, false);
     }
     if (opt.number) |number| try caption(arena, dst, geo, theme.number, number, true);
-    return .{ .canvas = .{ .bitmap = dst }, .asset = bg.name, .scope = opt.scope, .id = id, .input = opt.input, .geometry = geo, .page = page };
+    return .{
+        .canvas = .{ .bitmap = dst },
+        .asset = bg.name,
+        .scope = opt.scope,
+        .id = id,
+        .input = opt.input,
+        .geometry = geo,
+        .page = page,
+        .alternate = background.alternate,
+    };
 }
 
 /// Resident text surface when no Balloon pack is installed. Use the same

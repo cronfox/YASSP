@@ -6,7 +6,6 @@ const Bytes = t.Bytes;
 const directives = @import("directives.zig");
 const Settings = @import("settings.zig");
 
-const max_scopes = 16;
 const max_input = 256 * 1024;
 const max_text = 64 * 1024;
 
@@ -42,6 +41,17 @@ fn boolean(value: Bytes) ?bool {
     if (is(value, "true") or is(value, "1")) return true;
     if (is(value, "false") or is(value, "0")) return false;
     return null;
+}
+
+fn defaultPosition(value: Bytes) bool {
+    return value.len == 0 or is(value, "default") or is(value, "reset");
+}
+
+fn balloonAxis(value: Bytes) ?t.BalloonPosition.Axis {
+    const relative = std.mem.cutPrefix(u8, value, "@");
+    const n = std.fmt.parseInt(i32, relative orelse value, 10) catch return null;
+    if (@abs(n) > 1 << 20) return null;
+    return .{ .value = n, .relative = relative != null };
 }
 
 fn duration(value: Bytes, default_seconds: u16, old: ?u64) ?u64 {
@@ -110,6 +120,7 @@ const Scope = struct {
     id: u32,
     pose: i32,
     balloon: i32 = 0,
+    balloon_position: t.BalloonPosition = .{},
     marker: bool = false,
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
@@ -335,7 +346,7 @@ const Scope = struct {
 pub const Player = struct {
     gpa: Allocator,
     defaults: [2]i32,
-    scopes: [max_scopes]Scope = undefined,
+    scopes: [t.max_scopes]Scope = undefined,
     count: usize = 0,
     current: usize = 0,
     sync: u16 = 0,
@@ -390,7 +401,7 @@ pub const Player = struct {
 
     fn slot(p: *Player, scope: u32) !usize {
         if (p.index(scope)) |i| return i;
-        if (p.count == max_scopes) return error.ScriptLimit;
+        if (p.count == t.max_scopes) return error.ScriptLimit;
         const i = p.count;
         p.scopes[i] = Scope.init(p.gpa, scope, p.defaultPose(scope));
         p.count += 1;
@@ -433,6 +444,7 @@ pub const Player = struct {
                 .scope = s.id,
                 .surface = s.pose,
                 .balloon = s.balloon,
+                .balloon_position = s.balloon_position,
                 .marker = s.marker,
                 .wait = p.waiting and i == p.current,
                 .text = s.text.items,
@@ -702,6 +714,26 @@ pub const Player = struct {
         return null;
     }
 
+    fn positionBalloon(p: *Player, args: []const Bytes) void {
+        const s = &p.scopes[p.current];
+        var next = s.balloon_position;
+        const value = arg(args, 2);
+        if (is(args[1], "balloonmove")) {
+            next.locked = is(args[0], "lock");
+        } else if (is(args[1], "balloonalign")) {
+            next.alignment = if (defaultPosition(value)) null else @import("balloon/positioning.zig").parseAlignment(value);
+        } else {
+            // Omitting X restores both axes. Omitting just Y uses the
+            // descriptor/surface value, not the previous script's Y.
+            const y = arg(args, 3);
+            next.x = if (defaultPosition(value)) null else balloonAxis(value) orelse return;
+            next.y = if (next.x == null or defaultPosition(y)) null else balloonAxis(y) orelse return;
+        }
+        if (std.meta.eql(next, s.balloon_position)) return;
+        s.balloon_position = next;
+        p.revision +%= 1;
+    }
+
     fn bang(p: *Player, args: []const Bytes) !?t.Effect {
         if (try directives.parse(args, p.external)) |d| return .{ .directive = d };
         const s = &p.scopes[p.current];
@@ -723,7 +755,11 @@ pub const Player = struct {
         } else if (!p.external) {
             if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
                 return animation(s.id, args, value);
-            if (is(subject, "nouserbreakmode") and (is(verb, "enter") or is(verb, "leave"))) {
+            if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
+                (is(subject, "balloonmove") and (is(verb, "lock") or is(verb, "unlock"))))
+            {
+                p.positionBalloon(args);
+            } else if (is(subject, "nouserbreakmode") and (is(verb, "enter") or is(verb, "leave"))) {
                 p.no_break = is(verb, "enter");
             } else if (control(args, s.id)) |c| return .{ .control = c };
         }
@@ -779,7 +815,9 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     const subject = arg(args, 1);
     const value = arg(args, 2);
     var c: t.Control = .{ .kind = .none, .args = args, .scope = scope, .value = value };
-    if ((is(verb, "bind") or is(verb, "bind-noevent")) and args.len >= 3) {
+    if (is(verb, "move") or is(verb, "moveasync")) {
+        c.kind = .move;
+    } else if ((is(verb, "bind") or is(verb, "bind-noevent")) and args.len >= 3) {
         c.kind = .bind;
         c.value = subject;
         c.number = std.fmt.parseInt(u32, arg(args, 3), 10) catch 0;
@@ -815,8 +853,12 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(subject, "passivemode") and (is(verb, "enter") or is(verb, "leave"))) {
         c.kind = .passive;
         c.number = @intFromBool(is(verb, "enter"));
-    } else if ((is(verb, "reset") and is(subject, "position")) or (is(verb, "execute") and is(subject, "resetwindowpos"))) {
+    } else if (is(verb, "reset") and is(subject, "position")) {
         c.kind = .reset;
+        c.value = "";
+    } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
+        c.kind = .reset;
+        c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";
     } else if (is(verb, "reload") or is(verb, "reloadsurface")) {
         c.kind = .reload;
         c.value = subject;
@@ -1015,6 +1057,83 @@ test "player hiding a balloon disables its existing choices until shown again" {
     try p.setBalloon(1, 2);
     try testing.expectEqualStrings("OnYes", (try present(p.link(1, 0))).id);
     try testing.expectEqual(2, (try actor(&p, 1)).balloon);
+}
+
+test "player keeps balloon overrides on their scope across pages and scripts until reset" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_q\p[4294967295]\![set,balloonoffset,@-20,+12]\![set,balloonalign,top]\![lock,balloonmove]One\x\p[4294967295]Two
+    , false, 0);
+    try testing.expect(try p.step(0) == null);
+    p.advance(1);
+    try expectStep(&p, 1, .finished);
+    const scope = std.math.maxInt(u32);
+    const position = t.BalloonPosition{
+        .x = .{ .value = -20, .relative = true },
+        .y = .{ .value = 12, .relative = false },
+        .alignment = .center,
+        .locked = true,
+    };
+    try testing.expectEqualDeep(position, (try actor(&p, scope)).balloon_position);
+    try testing.expectEqualDeep(t.BalloonPosition{}, (try actor(&p, 0)).balloon_position);
+    try p.start("\\p[4294967295]\\![set,balloonoffset,22,@bad]", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expectEqualDeep(position, (try actor(&p, scope)).balloon_position);
+
+    try p.start("\\p[4294967295]\\![set,balloonoffset,-5,@+7]\\![set,balloonalign,none]\\![unlock,balloonmove]", false, 3);
+    try expectStep(&p, 3, .finished);
+    try testing.expectEqualDeep(t.BalloonPosition{
+        .x = .{ .value = -5, .relative = false },
+        .y = .{ .value = 7, .relative = true },
+        .alignment = .none,
+    }, (try actor(&p, scope)).balloon_position);
+    try p.start("\\p[4294967295]\\![set,balloonoffset,0]\\![set,balloonalign]", false, 4);
+    try expectStep(&p, 4, .finished);
+    try testing.expectEqualDeep(t.BalloonPosition{ .x = .{ .value = 0, .relative = false } }, (try actor(&p, scope)).balloon_position);
+    try p.start("\\p[4294967295]\\![set,balloonoffset,,19]", false, 5);
+    try expectStep(&p, 5, .finished);
+    try testing.expectEqualDeep(t.BalloonPosition{}, (try actor(&p, scope)).balloon_position);
+}
+
+test "player updates a visible balloon without new text and resets offsets independently of alignment" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_qHello\\![set,balloonalign,bottom]\\![set,balloonoffset,2,8]", false, 0);
+    try expectStep(&p, 0, .finished);
+    const before = p.revision;
+    try p.start("\\C\\![set,balloonoffset,default]", false, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expect(p.revision != before);
+    try testing.expectEqualDeep(t.BalloonPosition{ .alignment = .bottom }, (try actor(&p, 0)).balloon_position);
+    try p.start("\\C\\![set,balloonalign,reset]", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expectEqualDeep(t.BalloonPosition{}, (try actor(&p, 0)).balloon_position);
+}
+
+test "player forwards full scoped moves and distinct position resets only for internal scripts" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    const script =
+        \\\1\![move,--X=-100,--base=me,--time=50]\![moveasync,cancel]\![execute,resetballoonpos]\![execute,resetwindowpos]\![reset,position]
+    ;
+    try p.start(script, false, 0);
+    const move = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.move, move.kind);
+    try testing.expectEqual(1, move.scope);
+    try testing.expectEqualDeep(@as([]const Bytes, &.{ "move", "--X=-100", "--base=me", "--time=50" }), move.args);
+    const cancel = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.move, cancel.kind);
+    try testing.expectEqualDeep(@as([]const Bytes, &.{ "moveasync", "cancel" }), cancel.args);
+    for ([_]Bytes{ "balloon", "shell", "" }) |target| {
+        const reset = try expectStep(&p, 0, .control);
+        try testing.expectEqual(.reset, reset.kind);
+        try testing.expectEqualStrings(target, reset.value);
+    }
+    try expectStep(&p, 0, .finished);
+    try p.start(script ++ "\\![set,balloonoffset,3,4]\\![set,balloonalign,left]\\![lock,balloonmove]", true, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqualDeep(t.BalloonPosition{}, (try actor(&p, 1)).balloon_position);
 }
 
 test "player yields surface transitions and scoped controls in execution order" {

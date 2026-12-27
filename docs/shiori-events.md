@@ -130,7 +130,7 @@
 | [`OnSurfaceChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSurfaceChange) | 角色的 Surface 改变时通知 | 是 | CROW、Ninix | 否 | 支持 | 带主副角色当前编号；Reference2 含变更角色、Surface 编号和未缩放宽高 |
 | [`OnSurfaceRestore`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSurfaceRestore) | 对话超时后再过 15 秒请求恢复表情 | 是 | Materia、CROW、Ninix | **是** | 部分 | 气泡超时或对话中断后计时，带主副角色编号；超时设为 `0` 时不会自动安排恢复 |
 | [`OnOtherSurfaceChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnOtherSurfaceChange) | 订阅其他 Ghost 的 Surface 变化 | 是 | Ninix | 否 | 部分 | 需启用 `othersurfacechange`；Reference5 为 `0,0,宽,高` 而非 `宽,高` |
-| [`OnMoveComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMoveComplete) | 带事件 ID 的同步或异步移动结束或被中断 | 2.9.45 | — | 否 | 未实现 | — |
+| [`OnMoveComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMoveComplete) | 带事件 ID 的同步或异步移动结束或被中断 | 2.9.45 | — | 否 | 部分 | 本地 `move` 用 NOTIFY，`moveasync` 用 GET；通知 ID、角色、结果、位置、剩余距离和用时。`On` 开头的 ID 用作事件名；不支持外部 `EXECUTE MoveAsync` |
 
 ## 鼠标
 
@@ -155,7 +155,7 @@
 | [`OnMouseEnter`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseEnter) | 指针进入角色的碰撞判定区 | 是 | Ninix | 否 | 支持 | 切换角色或判定区名称时触发，Reference4 为新区域名 |
 | [`OnMouseLeave`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseLeave) | 指针离开角色的碰撞判定区 | 是 | Ninix | 否 | 支持 | 使用上次命中的坐标和区域名；跨区时先发离开，再发进入 |
 | [`OnMouseDragStart`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragStart) | 开始拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 部分 | 两端仅左键可启动拖动，任一轴移动至少 4 像素才触发；被动模式下不发 |
-| [`OnMouseDragEnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragEnd) | 结束拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 部分 | 仅处理左键拖动，结束时须命中角色；被动模式下不发 |
+| [`OnMouseDragEnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragEnd) | 结束拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 部分 | 仅处理左键拖动；捕获期间仍按原角色报告局部坐标。拖动气球、被动模式下不发 |
 | [`OnMouseHover`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseHover) | 鼠标指针停留不动 | 是 | — | 否 | 未实现 | 选项和锚点有各自的悬停事件，不是角色悬停 |
 | [`OnMouseGesture`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseGesture) | 右键或中键拖动，报告手势方向和角度 | 是 | — | 否 | 未实现 | — |
 
@@ -484,7 +484,7 @@
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
 | [`basewareversion`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#basewareversion) | 通知基座版本、名称和详细版本号 | 是 | CROW、Ninix | 否 | 支持 | 启动时依次发送版本、`YASSP` 和数字版本号，例如 `0.2.1`、`YASSP`、`201` |
-| [`hwnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#hwnd) | 按角色通知外壳和气泡的窗口句柄 | 是 | Materia | 否 | 部分 | 仅 Windows 图形界面取得句柄后发送；主角、搭档和气泡共用一个窗口，不列出更多角色 |
+| [`hwnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#hwnd) | 按角色通知外壳和气泡的窗口句柄 | 是 | Materia | 否 | 部分 | Windows 桌面窗口创建及新增角色时发送；Reference0 是外壳句柄，Reference1 是气球句柄，按角色编号以 SOH 分隔，空缺保留空槽。编号大于 65535 的角色不列入通知 |
 | [`uniqueid`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#uniqueid) | 通知运行中 Ghost 的唯一标识 | 是 | Materia | 否 | 支持 | 每次启动生成随机 ID；通知该 ID 不代表支持 Owned SSTP |
 | [`capability`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#capability) | 逐项通知支持的 SHIORI 扩展头 | 是 | — | 否 | 支持 | 声明请求头 `SenderType`、`SecurityLevel`、`Status`、`BaseID` 和响应头 `ValueNotify` |
 | [`ownerghostname`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#ownerghostname) | 通知当前 Ghost 名称 | 是 | Materia、CROW | 否 | 支持 | 启动时发送，旧版 SHIORI 也会收到 |

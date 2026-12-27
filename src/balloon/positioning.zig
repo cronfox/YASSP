@@ -1,20 +1,23 @@
 const std = @import("std");
 const m = @import("model.zig");
+const t = @import("../live_types.zig");
 const sm = @import("../surface/model.zig");
 const shell = @import("../surface/shell.zig");
 const Bytes = m.Bytes;
 const Offset = sm.BalloonOffset;
 const Direction = Offset.Direction;
 
+const Source = enum { partner, descriptor, surface, scoped_surface };
 const Axis = struct {
-    const Entry = struct { value: ?Offset.Value = null, scoped_surface: bool = false };
+    const Entry = struct { value: ?Offset.Value = null, source: Source = .partner };
     entries: std.enums.EnumArray(Direction, Entry) = .initFill(.{}),
 
-    // A scoped surface value wins over a common one even if written first.
-    fn put(self: *Axis, offset: Offset, scoped_surface: bool) void {
+    // Keep each directional key independent. Within one priority the
+    // later entry wins, including Shell overrides of Ghost fields.
+    fn put(self: *Axis, offset: Offset, source: Source) void {
         const entry = self.entries.getPtr(offset.direction);
-        if (!entry.scoped_surface or scoped_surface)
-            entry.* = .{ .value = offset.value, .scoped_surface = scoped_surface };
+        if (@backingInt(source) >= @backingInt(entry.source))
+            entry.* = .{ .value = offset.value, .source = source };
     }
 
     fn get(self: *const Axis, direction: Direction) Offset.Value {
@@ -24,61 +27,154 @@ const Axis = struct {
         }
         return self.entries.get(.any).value orelse 0;
     }
+
+    fn coordinate(self: *const Axis, direction: Direction, override: ?t.BalloonPosition.Axis, origin: i64, mirror: bool) !i32 {
+        const sign: i64 = if (mirror) -1 else 1;
+        if (override) |adjustment| {
+            const offset: i64 = if (adjustment.relative) @as(i64, try self.get(direction)) + adjustment.value else adjustment.value;
+            const scripted = origin + sign * offset;
+            // A valid script number may still overflow the placement bounds
+            // after adding the image origin. Restore just this axis.
+            if (@abs(scripted) <= 1 << 20) return @intCast(scripted);
+        }
+        const described = origin + sign * (try self.get(direction));
+        if (@abs(described) > 1 << 20) return error.InvalidBalloonOffset;
+        return @intCast(described);
+    }
 };
 
-fn alignment(value: Bytes, automatic: Direction) Direction {
+const Alignment = @typeInfo(@FieldType(t.BalloonPosition, "alignment")).optional.child;
+
+pub fn parseAlignment(value: Bytes) Alignment {
     const is = std.ascii.eqlIgnoreCase;
     if (is(value, "left")) return .left;
     if (is(value, "right")) return .right;
     if (is(value, "top") or is(value, "center")) return .center;
     if (is(value, "bottom")) return .bottom;
-    return automatic;
+    return .none;
 }
+
+const Layout = struct {
+    x: Axis = .{},
+    y: Axis = .{},
+    alignment: ?Alignment = null,
+    global_lock: bool = false,
+    scope_lock: bool = false,
+
+    fn put(self: *Layout, offset: Offset, source: Source) void {
+        const axis = if (offset.axis == .x) &self.x else &self.y;
+        axis.put(offset, source);
+    }
+
+    fn read(self: *Layout, descriptor: Bytes, scope: u32, comptime alignment_only: bool) void {
+        const text = std.mem.cutPrefix(u8, descriptor, "\xef\xbb\xbf") orelse descriptor;
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| {
+            const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
+            const field = shell.BalloonField.parse(std.mem.trim(u8, key, " \t")) orelse continue;
+            const value = std.mem.trim(u8, raw, " \t");
+            const is = std.ascii.eqlIgnoreCase;
+            if (field.scope == scope and is(field.name, "alignment")) {
+                self.alignment = parseAlignment(value);
+            } else if (alignment_only) {
+                continue;
+            } else if (is(field.name, "dontmove")) {
+                if (field.scope != null and field.scope != scope) continue;
+                const lock = if (field.scope == null) &self.global_lock else &self.scope_lock;
+                if (is(value, "true") or is(value, "1")) lock.* = true;
+                if (is(value, "false") or is(value, "0")) lock.* = false;
+            } else if (field.scope == scope) {
+                if (field.offset(value)) |offset| self.put(offset, .descriptor);
+            } else if (scope > 1 and field.scope == 1) {
+                if (field.offset(value)) |offset| self.put(offset, .partner);
+            }
+        }
+    }
+};
+
+/// Resolve policy before selecting directional artwork and its geometry.
+pub fn alignment(shell_text: Bytes, ghost_text: Bytes, scope: u32, policy: t.BalloonPosition) Alignment {
+    if (policy.alignment) |forced| return forced;
+    var layout: Layout = .{};
+    layout.read(shell_text, scope, true);
+    if (layout.alignment == null) layout.read(ghost_text, scope, true);
+    return layout.alignment orelse .none;
+}
+
+pub fn side(shell_text: Bytes, ghost_text: Bytes, scope: u32, policy: t.BalloonPosition) ?bool {
+    return switch (alignment(shell_text, ghost_text, scope, policy)) {
+        .left => false,
+        .right => true,
+        .center, .bottom, .none => null,
+    };
+}
+
+pub const Placement = struct {
+    point: m.Point,
+    alternate: ?m.Point = null,
+    locked: bool = false,
+    right: bool = false,
+};
 
 /// Return the balloon's top left in character bitmap coordinates. The bitmap
 /// may extend left/up of the shell's logical origin to fit negative layers.
 pub fn place(shell_text: Bytes, surface: ?sm.Surface, scope: u32, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !m.Point {
-    const automatic: Direction = switch (geo.position) {
-        .side => if (id % 2 == 0) .left else .right,
-        .top => .center,
-        .bottom => .bottom,
-    };
-    var direction = automatic;
-    var x: Axis = .{};
-    var y: Axis = .{};
-    const text = std.mem.cutPrefix(u8, shell_text, "\xef\xbb\xbf") orelse shell_text;
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (lines.next()) |line| {
-        const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
-        const field = shell.BalloonField.parse(std.mem.trim(u8, key, " \t")) orelse continue;
-        if (field.scope != scope) continue;
-        const value = std.mem.trim(u8, raw, " \t");
-        if (std.ascii.eqlIgnoreCase(field.name, "alignment")) {
-            direction = alignment(value, automatic);
-        } else if (field.offset(value)) |offset| {
-            const axis = if (offset.axis == .x) &x else &y;
-            axis.put(offset, false);
-        }
-    }
+    return (try resolve(shell_text, "", surface, scope, null, id, character, balloon, geo)).point;
+}
+
+pub fn live(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, actor: *const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !Placement {
+    return resolve(shell_text, ghost_text, surface, actor.scope, actor, id, character, balloon, geo);
+}
+
+fn resolve(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, scope: u32, actor: ?*const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !Placement {
+    var layout: Layout = .{};
+    layout.read(ghost_text, scope, false);
+    layout.read(shell_text, scope, false);
     if (surface) |s| {
         for (s.balloon_offsets) |offset| {
             if (offset.scope != null and offset.scope != scope) continue;
-            const axis = if (offset.axis == .x) &x else &y;
-            axis.put(offset, offset.scope != null);
+            layout.put(offset, if (offset.scope != null) .scoped_surface else .surface);
         }
     }
+    const position = if (actor) |a| a.balloon_position else t.BalloonPosition{};
+    const prefer_right = if (actor) |a| a.balloon_right else null;
+    const selected = position.alignment orelse layout.alignment orelse .none;
+    const direction: Direction = switch (selected) {
+        .left => .left,
+        .right => .right,
+        .center => .center,
+        .bottom => .bottom,
+        .none => switch (geo.position) {
+            .side => if (prefer_right orelse (id % 2 != 0)) .right else .left,
+            .top => .center,
+            .bottom => .bottom,
+        },
+    };
+    var result: Placement = .{
+        .point = try point(&layout, position, direction, character, balloon, geo),
+        .locked = layout.global_lock or layout.scope_lock or position.locked,
+        .right = direction == .right,
+    };
+    if (actor != null and selected == .none and geo.position == .side) {
+        const other: Direction = if (direction == .left) .right else .left;
+        // An invalid unused side must not suppress the selected balloon.
+        result.alternate = point(&layout, position, other, character, balloon, geo) catch |err| switch (err) {
+            error.InvalidBalloonOffset => null,
+        };
+    }
+    return result;
+}
 
-    const dx = try x.get(direction);
-    const dy = try y.get(direction);
+fn point(layout: *const Layout, position: t.BalloonPosition, direction: Direction, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !m.Point {
     // The outer edges of the rendered image are already bitmap-relative.
     const left = -@as(i64, character.x);
     const top = -@as(i64, character.y);
     const right: i64 = character.bitmap.width;
     const bottom: i64 = character.bitmap.height;
     const bx = switch (direction) {
-        .left => left - balloon.width + dx,
-        .right => right - dx,
-        .center, .bottom => left + @divTrunc(right - left - balloon.width, 2) + dx,
+        .left => left - balloon.width,
+        .right => right,
+        .center, .bottom => left + @divTrunc(right - left - balloon.width, 2),
         .any => unreachable,
     } + geo.offset.x;
     const by = switch (direction) {
@@ -86,9 +182,11 @@ pub fn place(shell_text: Bytes, surface: ?sm.Surface, scope: u32, id: u32, chara
         .center => top - balloon.height,
         .bottom => bottom,
         .any => unreachable,
-    } + dy + geo.offset.y;
-    if (@abs(bx) > 1 << 20 or @abs(by) > 1 << 20) return error.InvalidBalloonOffset;
-    return .{ .x = @intCast(bx), .y = @intCast(by) };
+    } + geo.offset.y;
+    return .{
+        .x = try layout.x.coordinate(direction, position.x, bx, direction == .right),
+        .y = try layout.y.coordinate(direction, position.y, by, false),
+    };
 }
 
 const testing = std.testing;
@@ -176,6 +274,126 @@ test "balloon placement centers above and below the logical surface with indepen
     try testing.expectEqual(m.Point{ .x = 44, .y = -11 }, try place(text, null, 0, 0, character_image, balloon_image, geo));
     geo.position = .bottom;
     try testing.expectEqual(m.Point{ .x = 44, .y = 162 }, try place(text, null, 0, 1, character_image, balloon_image, geo));
+}
+
+test "live balloon automatic sides resolve distinct layered offsets before script and window adjustments" {
+    const ghost =
+        \\sakura.balloon.alignment,bottom
+        \\sakura.balloon.offsetxl,16
+        \\sakura.balloon.offsetxr,7
+        \\sakura.balloon.offsety,9
+    ;
+    const skin =
+        \\char0.balloon.alignment,none
+        \\char0.balloon.offsetx,5
+        \\char0.balloon.offsetyr,-4
+    ;
+    const surface: sm.Surface = .{ .id = 0, .balloon_offsets = &.{
+        .{ .scope = 0, .axis = .x, .direction = .right, .value = 3 },
+    } };
+    var geo = std.mem.zeroes(m.Geometry);
+    geo.offset = .{ .x = 3, .y = -2 };
+    var actor: t.Actor = .{};
+    const initial = try live(skin, ghost, surface, &actor, 1, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = 110, .y = 9 }, initial.point);
+    try testing.expectEqual(m.Point{ .x = -11, .y = 22 }, initial.alternate.?);
+
+    actor.balloon_position = .{
+        .x = .{ .value = -8, .relative = true },
+        .y = .{ .value = -1, .relative = false },
+    };
+    const moved = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = -19, .y = 12 }, moved.point);
+    try testing.expectEqual(m.Point{ .x = 118, .y = 12 }, moved.alternate.?);
+    actor.balloon_position.alignment = .right;
+    const fixed = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(moved.alternate.?, fixed.point);
+    try testing.expect(fixed.alternate == null);
+}
+
+test "live balloon side chooses explicit artwork before geometry and respects automatic display preference" {
+    const ghost = "kero.balloon.alignment,right\n";
+    const skin = "char1.balloon.alignment,left\n";
+    var actor: t.Actor = .{ .scope = 1, .balloon_right = true };
+    try testing.expectEqual(true, side("", ghost, 1, .{}));
+    try testing.expectEqual(false, side(skin, ghost, 1, .{}));
+    try testing.expectEqual(true, side(skin, ghost, 1, .{ .alignment = .right }));
+    try testing.expect(side(skin, ghost, 1, .{ .alignment = .center }) == null);
+    try testing.expect(side(skin, ghost, 1, .{ .alignment = .none }) == null);
+    var geo = std.mem.zeroes(m.Geometry);
+    const forced = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    try testing.expect(!forced.right and forced.alternate == null);
+    actor.balloon_position.alignment = .none;
+    const preferred = try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo);
+    try testing.expect(preferred.right);
+    try testing.expectEqual(m.Point{ .x = 110, .y = 15 }, preferred.point);
+    try testing.expectEqual(forced.point, preferred.alternate.?);
+    actor.balloon_right = false;
+    const opposite = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    try testing.expect(!opposite.right);
+    try testing.expectEqual(preferred.point, opposite.alternate.?);
+    geo.position = .top;
+    actor.balloon_right = true;
+    const above = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    try testing.expect(!above.right and above.alternate == null);
+    try testing.expectEqual(m.Point{ .x = 40, .y = -15 }, above.point);
+}
+
+test "live effective offset overflows restore only the affected descriptor axis" {
+    const skin = "sakura.balloon.offsetx,8\nsakura.balloon.offsety,-6\n";
+    const geo = std.mem.zeroes(m.Geometry);
+    var actor: t.Actor = .{ .balloon_position = .{
+        .x = .{ .value = -1048576, .relative = false },
+        .y = .{ .value = 20, .relative = true },
+    } };
+    const moved = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = -22, .y = 29 }, moved.point);
+    try testing.expectEqual(m.Point{ .x = 102, .y = 29 }, moved.alternate.?);
+    actor.balloon_position.x = .{ .value = 0, .relative = false };
+    actor.balloon_position.y = .{ .value = 1048576, .relative = true };
+    const restored = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = -30, .y = 9 }, restored.point);
+}
+
+test "live extra scopes inherit partner offsets but not partner alignment or drag lock" {
+    const ghost = "char42.balloon.offsetx,7\n";
+    const skin = "kero.balloon.offsetx,12\nchar1.balloon.offsety,-3\nkero.balloon.dontmove,1\nkero.balloon.alignment,right";
+    var geo = std.mem.zeroes(m.Geometry);
+    geo.position = .bottom;
+    const result = try live(skin, ghost, null, &.{ .scope = 42 }, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = 47, .y = 172 }, result.point);
+    try testing.expect(result.alternate == null and !result.locked);
+}
+
+test "live balloon locks combine global and per-character keys after shell overrides" {
+    const ghost = "balloon.dontmove,true\nchar42.balloon.dontmove,1\n";
+    const skin = "char42.balloon.dontmove,0\n";
+    const geo = std.mem.zeroes(m.Geometry);
+    var actor: t.Actor = .{ .scope = 42 };
+    try testing.expect((try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    const unlocked = skin ++ "balloon.dontmove,false\n";
+    try testing.expect(!(try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    try testing.expect((try live("balloon.dontmove,0", ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    actor.balloon_position.locked = true;
+    try testing.expect((try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+}
+
+test "live balloon absolute offsets ignore invalid metadata and auto placement tolerates an unusable opposite side" {
+    const skin = "sakura.balloon.alignment,right\nsakura.balloon.offsetxr,bad";
+    const geo = std.mem.zeroes(m.Geometry);
+    var actor: t.Actor = .{ .balloon_position = .{ .alignment = .none } };
+    const automatic = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = -30, .y = 15 }, automatic.point);
+    try testing.expect(automatic.alternate == null);
+    actor.balloon_position = .{
+        .x = .{ .value = -10, .relative = false },
+        .y = .{ .value = 6, .relative = true },
+    };
+    const fixed = try live(skin, "sakura.balloon.offsety,4", null, &actor, 0, character_image, balloon_image, geo);
+    try testing.expectEqual(m.Point{ .x = 120, .y = 25 }, fixed.point);
+    try testing.expect(fixed.alternate == null);
+    actor.balloon_position.x.?.relative = true;
+    try testing.expectError(error.InvalidBalloonOffset, live(skin, "", null, &actor, 0, character_image, balloon_image, geo));
 }
 
 test "balloon placement rejects extreme selected coordinates without breaking standalone shell loading" {

@@ -25,6 +25,7 @@ pub const Ghost = struct {
     default_surface: u32,
     partner_surface: ?u32 = null,
     preferred_balloon: ?Bytes = null,
+    balloon_descriptor: Bytes = "",
     legacy: ?Bytes = null,
     no_move: bool = false,
     always_translate: bool = false,
@@ -76,9 +77,17 @@ const Descriptor = struct {
     }
 
     fn read(io: Io, arena: Allocator, dir: Bytes) !Descriptor {
+        return parse(try readText(io, arena, dir));
+    }
+
+    fn readText(io: Io, arena: Allocator, dir: Bytes) !Bytes {
         const file = try child(io, arena, dir, "descript.txt", .file);
         const bytes = try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(4 * 1024 * 1024));
-        var lines = std.mem.tokenizeAny(u8, try charset.text(arena, bytes), "\r\n");
+        return charset.text(arena, bytes);
+    }
+
+    fn parse(text: Bytes) Descriptor {
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
         var result: Descriptor = .{};
         while (lines.next()) |line| {
             const comma = std.mem.findScalar(u8, line, ',') orelse continue;
@@ -340,7 +349,8 @@ fn detectShiori(io: Io, arena: Allocator, master: Bytes, comptime os: std.Target
 pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
     const dir = try absolute(io, arena, root);
     const master = try child(io, arena, dir, "ghost/master", .directory);
-    const ghost = try Descriptor.read(io, arena, master);
+    const descriptor = try Descriptor.readText(io, arena, master);
+    const ghost = Descriptor.parse(descriptor);
     const name = try displayName(arena, ghost.name orelse return error.MissingGhostName);
     const transport = try ghost.transport();
     const ini = if (transport == .dll) try shiolinkIni(io, arena, master, ghost.shiori) else null;
@@ -373,6 +383,7 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
         .kero = try displayName(arena, partner),
         .partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (partner.len > 0) 10 else null,
         .preferred_balloon = ghost.balloon,
+        .balloon_descriptor = descriptor,
         .legacy = if (legacy) version else null,
         .no_move = eql(no_move, "1") or eql(no_move, "true"),
         .always_translate = eql(translate, "1") or eql(translate, "true"),
@@ -627,7 +638,7 @@ test "ghost: Windows package paths and independent shell overrides survive chars
     try tmp.dir.writeFile(io, .{ .sub_path = "my ghost/ghost/master/Bin/Engine.dll", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "my ghost/ghost/master/descript.txt", .data = "charset,Shift_JIS\r\nname,\x82\xa0\r\nsakura.name,Old\r\nkero.name,Partner\r\n" ++
         "shiori , .\\Bin\\Engine.dll\r\nseriko.defaultsurfacedirectoryname,night sky\r\n" ++
-        "seriko.use_self_alpha,0\r\nsakura.seriko.defaultsurface,2\r\n" });
+        "seriko.use_self_alpha,0\r\nsakura.seriko.defaultsurface,2\r\nsakura.balloon.offsetxl,-14\r\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "my ghost/shell/night sky/descript.txt", .data = "\u{feff}charset,UTF-8\nname,夜\nsakura.name,星\nshiori,other.dll\n" ++
         "sakura.seriko.defaultsurface,31\nseriko.use_self_alpha,full\n" });
     const root = try tmp.dir.realPathFileAlloc(io, "my ghost", a);
@@ -635,6 +646,8 @@ test "ghost: Windows package paths and independent shell overrides survive chars
     try testing.expectEqualStrings(root, g.root);
     try testing.expectEqualStrings("あ", g.name);
     try testing.expectEqualStrings("星", g.sakura);
+    try testing.expect(std.mem.find(u8, g.balloon_descriptor, "name,あ") != null);
+    try testing.expect(std.mem.find(u8, g.balloon_descriptor, "sakura.balloon.offsetxl,-14") != null);
     try testing.expectEqualStrings("Partner", g.kero);
     try testing.expectEqualStrings("夜", g.shell_name);
     try testing.expectEqualStrings(try path.join(a, &.{ root, "shell", "night sky" }), g.shell);

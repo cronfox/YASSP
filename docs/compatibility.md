@@ -36,7 +36,8 @@
 | --- | --- | --- |
 | [Shell 与 Surface](https://ukatech.shillest.net/ukadoc-spec/descript/shell-surfaces/index.md) | 解析 `descript.txt`、`surfaces*.txt`、PNG/PNA；合成可见层，按实际命中区产生碰触、双击和滚轮事件 | 不播放 APNG；透明孔洞与碰撞区域分别处理 |
 | SERIKO 与换装 | 常驻模式推进动画、显式触发和等待、说话与换装；静态工具可指定 bind 和 `--frame A:P` | 静态工具不运行时钟，实时随机轨道不保证与 SSP 逐帧同步 |
-| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md) | 按角色和气球编号选择资源；常驻模式支持内联选项、锚点、点击等待、滚动和简单文本输入 | 每个 Ghost 使用一张合成画布，不是各角色独立窗口；竖排、字体、抗锯齿和折行可能不同 |
+| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md) | 每个角色有[独立气球窗口](usage.md#独立窗口和移动)，可拖动、随角色移动、切换方向并保留手动偏移；支持选项、锚点、点击等待、滚动和简单文本输入 | 静态预览和 PNG 仍可合成；竖排、字体、抗锯齿和折行可能不同 |
+| [移动窗口](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/surface/bang-moveasync.note.md) | 本地 `move` / `moveasync`、中断、缓动和完成事件；气球支持 `balloonalign`、`balloonoffset`、拖动锁及重置 | 不支持跨 Ghost 基准、窗口粘连和强制重叠检测；`base` 锚点使用默认底部中心，不读取自定义 `point.basepos` |
 | [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | 保留独立解析器；常驻模式执行对话、角色选择、换图、等待、选择与锚点、`raise`、`embed`、`notify`、跨 Ghost、定时事件及部分属性和插件指令 | 解析词表不等于全部指令均可执行。未实现完整 SSP 附属应用、外部命令、网络操作、多媒体和所有排版扩展 |
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
@@ -87,7 +88,7 @@ PNA 遮罩按左上角对齐，不拉伸。与 PNG 尺寸不同时，超出部�
 | 环境 | 显示与输入 | 验证边界 |
 | --- | --- | --- |
 | Linux / X11 | GTK 3.24 的 GDK X11 后端，按 Alpha 裁剪窗口和输入区域 | Xvfb 可检查显示和键盘缩放；半透明合成仍需在带合成器的桌面检查。XWayland 也属于这条路径 |
-| Linux / 原生 Wayland | GTK 3.24 的 GDK Wayland 后端，设置输入区域，由合成器处理拖动 | 在无 `DISPLAY` 的独立 labwc 会话检查；XWayland 结果不能代替。分数缩放、跨屏移动须在目标合成器检查 |
+| Linux / 原生 Wayland | 支持 layer-shell v4 且有 `gtk-layer-shell` 时独立定位；否则每个角色使用独立顶层窗口，气球为可拖动的独立子表面 | 普通顶层窗口的移动由合成器控制，无法按脚本定位。原生测试需移除 `DISPLAY`；XWayland 结果不能代替。分数缩放、跨屏移动须在目标合成器检查 |
 | 原生 Windows | Win32 分层窗口，逐像素 Alpha、命中测试和拖动 | 在 Windows 桌面检查透明孔洞、焦点、跨屏 DPI 和层级。Wine 运行 Windows 程序的结果不能替代原生验证 |
 | macOS | 未实现 `preview` 后端 | 无桌面兼容性结论 |
 

@@ -69,6 +69,10 @@ fn alignment(raw: ?m.Bytes) ?m.Position {
     return null;
 }
 
+pub fn position(fields: *const m.Fields) m.Position {
+    return alignment(fields.get("windowposition.x")) orelse alignment(fields.base.get("windowposition.x")) orelse .side;
+}
+
 fn windowX(raw: ?m.Bytes) !i32 {
     const text = raw orelse return 0;
     // Unknown keywords (including "left" and "right") mean a zero offset.
@@ -76,6 +80,13 @@ fn windowX(raw: ?m.Bytes) !i32 {
     if (digits.len == 0 or text.len - digits.len > 1) return 0;
     for (digits) |c| if (!std.ascii.isDigit(c)) return 0;
     return integer(text);
+}
+
+pub fn windowOffset(fields: *const m.Fields) !m.Point {
+    return .{
+        .x = try windowX(fields.get("windowposition.x")),
+        .y = try absolute(fields.get("windowposition.y"), 0),
+    };
 }
 
 fn numberAxis(fields: *const m.Fields, comptime key: m.Bytes, comptime alias: m.Bytes) ?m.Bytes {
@@ -111,7 +122,6 @@ pub fn resolve(fields: *const m.Fields, width: u32, height: u32, input: ?u32) !m
         try point(fields, "arrow1", size, if (rotated) .{ .x = 15, .y = h - 20 } else .{ .x = w - 20, .y = h - 15 }),
     };
     const marker: m.Point = if (rotated) .{ .x = 15, .y = 20 } else .{ .x = 20, .y = h - 15 };
-    const wx = fields.get("windowposition.x");
     return .{
         .valid = valid,
         .origin = .{
@@ -137,8 +147,8 @@ pub fn resolve(fields: *const m.Fields, width: u32, height: u32, input: ?u32) !m
             .y = try coordinate(numberAxis(fields, "number.y", "number.yb"), h, h - 30),
         },
         .box = try inputBox(fields, size, input == 5),
-        .offset = .{ .x = try windowX(wx), .y = try absolute(fields.get("windowposition.y"), 0) },
-        .position = alignment(wx) orelse alignment(fields.base.get("windowposition.x")) orelse .side,
+        .offset = try windowOffset(fields),
+        .position = position(fields),
     };
 }
 

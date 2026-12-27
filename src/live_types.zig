@@ -91,6 +91,14 @@ pub const Link = struct {
     legacy: bool = false,
     external: bool = false,
 };
+pub const max_scopes = 16;
+pub const BalloonPosition = struct {
+    pub const Axis = struct { value: i32, relative: bool };
+    x: ?Axis = null,
+    y: ?Axis = null,
+    alignment: ?enum { left, right, center, bottom, none } = null,
+    locked: bool = false,
+};
 pub const Actor = struct {
     scope: u32 = 0,
     surface: i32 = 0,
@@ -105,12 +113,15 @@ pub const Actor = struct {
     binds: []const u32 = &.{},
     unbinds: []const u32 = &.{},
     frames: []const sm.Frame = &.{},
-    offset: Point = .{},
-    balloon_offset: Point = .{},
+    balloon_position: BalloonPosition = .{},
+    // UI-only automatic side preference, separate from script alignment.
+    balloon_right: ?bool = null,
     alpha: u8 = 255,
 };
 pub const Scene = struct {
     actors: []const Actor,
+    moves: []const @import("window_move.zig").Request = &.{},
+    ghost_descriptor: Bytes = "",
     shell: Bytes,
     balloon: Bytes,
     shell_revision: u64 = 0,
@@ -129,9 +140,44 @@ pub const Hit = struct {
     region: Region = .{},
     label: ?u32 = null,
 };
-pub const Frame = struct { bitmap: sm.Bitmap, origin: Point = .{} };
+pub const Area = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
+/// A UI-thread lookup, valid for the lifetime of the native pump.
+pub const Monitors = struct {
+    context: *anyopaque,
+    at: *const fn (*anyopaque, Area) ?Area,
+};
+pub const WindowId = struct {
+    scope: u32 = 0,
+    part: enum { shell, balloon } = .shell,
+};
+pub const WindowHandles = struct { scope: u32, shell: usize, balloon: usize };
+
+/// The caller owns the title. Keep the primary Shell discoverable by its original title.
+pub fn windowTitle(a: Allocator, title: Bytes, id: WindowId) ![:0]u8 {
+    if (id.scope == 0 and id.part == .shell) return a.dupeSentinel(u8, title, 0);
+    return a.printSentinel("{s} · {s} {d}", .{
+        title, if (id.part == .shell) "Shell" else "Balloon", id.scope,
+    }, 0);
+}
+
+/// A frame describes one native window. A hidden part retains its identity.
+/// origin and alternate are bitmap top-left offsets from the scope's logical
+/// anchor. position is the final desktop top-left after placement and drag.
+pub const Frame = struct {
+    id: WindowId,
+    bitmap: ?sm.Bitmap = null,
+    origin: Point = .{},
+    alternate: ?Point = null,
+    // The opposite artwork can have different scaled dimensions (width, height).
+    alternate_size: ?Point = null,
+    right: bool = false,
+    position: Point = .{},
+    locked: bool = false,
+};
 pub const Input = struct {
-    kind: enum { tick, close, focus_lost, leave, move, down, up, double_click, wheel, drag_start, drag_end, key, text, drop, minimize, restore },
+    kind: enum { tick, close, focus_lost, leave, move, down, up, double_click, wheel, drag_start, drag_end, reposition, key, text, drop, minimize, restore },
+    window: WindowId = .{},
+    // Local bitmap coordinates except .reposition: desired desktop top-left.
     point: Point = .{},
     button: u8 = 0,
     wheel: i32 = 0,
@@ -143,14 +189,22 @@ pub const Input = struct {
     alt: bool = false,
     text: Bytes = "",
     screen: Point = .{},
-    hwnd: usize = 0,
+    // On tick, supply the work area (including on the first tick) and
+    // optional primary area. A native move can also supply the destination area.
+    area: Area = .{},
+    primary: Area = .{},
+    monitors: ?Monitors = null,
+    can_position: bool = true,
+    handles: []const WindowHandles = &.{},
     offscreen: bool = false,
 };
 pub const Update = struct {
-    frame: ?Frame = null,
+    // Full list, sorted Shell/Balloon pairs per scope. null means no change.
+    // A position-only update reuses native backing stores without repainting.
+    frames: ?[]const Frame = null,
+    repaint: bool = false,
     done: bool = false,
     activate: bool = false,
-    reset_position: bool = false,
     draggable: bool = false,
     pointer: bool = false,
     text_input: bool = false,
@@ -161,12 +215,19 @@ pub const Driver = struct {
     context: *anyopaque,
     title: Bytes,
     update: *const fn (*anyopaque, Input) anyerror!Update,
+    acknowledge: *const fn (*anyopaque) void,
     command: *const fn (*anyopaque, Control) anyerror!void,
     ended: *const std.Io.Event,
     presented: *std.Io.Event,
 
     pub fn send(self: Driver, input: Input) !Update {
         return self.update(self.context, input);
+    }
+
+    /// Motion events may query the real HWND, so publish them only after
+    /// the native adapter has applied every member of the pair.
+    pub fn didPresent(self: Driver) void {
+        self.acknowledge(self.context);
     }
 
     pub fn choose(self: Driver, cmd: Control) !void {
@@ -178,7 +239,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, menu, bind, animation, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, menu, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings },
     scope: u32 = 0,
     number: u32 = 0,
     value: Bytes = "",
@@ -195,7 +256,7 @@ pub const Identity = struct {
     shell: Pack,
     balloon: Pack,
     id: Bytes,
-    hwnd: usize = 0,
+    handles: []const WindowHandles = &.{},
     installed: []const Pack = &.{},
     shells: []const Pack = &.{},
     balloons: []const Pack = &.{},

@@ -40,7 +40,7 @@ def launch(exe, cwd, home):
 
 def locator(asset, x, y):
     # Match a strip of opaque, unscaled artwork (not glyphs or decorations).
-    # The compositor can move the shell when a balloon grows the window.
+    # Never assume where the compositor mapped a Shell or its Balloon.
     strip = run(MAGICK or "convert", asset, "-crop", f"64x1+{x}+{y}", "-depth", "8", "rgb:-")
 
     def locate(frame):
@@ -116,6 +116,25 @@ def exercise(exe, driver, click, tmp, handled):
                            r"\![open,inputbox,inline,-1]\e"),
         "OnFollow": r"\![close,inputbox,inline]\0\c\e",
     }
+    width, height, _ = ppm(capture(driver))
+    if handled and driver == "x11":
+        # Add a second scope to the running Ghost. The two pairs face inwards
+        # with room for both the drag and the scripted return trip.
+        primary = width * 4 // 5, height // 5
+        partner = width // 24, height // 4
+        replies.update({
+            "OnKeyPress": {"Reference0": {
+                "f4": (r"\_q\![set,balloontimeout,0]\1\s[10]\0"
+                       rf"\![move,--X={primary[0]},--Y={primary[1]}]"
+                       rf"\1\![move,--X={partner[0]},--Y={partner[1]}]"
+                       r"\![set,balloonalign,right]Partner"
+                       r"\0\![set,balloonalign,left]\_a[OnSlide,after-drag]Move Shell\_a\e"),
+                "f5": r"\C\0\b[-1]\e",
+                "f6": r"\C\0\b[0]\e",
+            }},
+            "OnSlide": (r"\C\0\![move,--base=me,--X=55,--Y=31,--time=900,--event=slide]"
+                        r"\![set,balloonoffset,@14,@15]\![notify,OnSlideResumed]\e"),
+        })
     master = install(home, replies)
     languages = home / "i18n"
     languages.mkdir()
@@ -126,7 +145,6 @@ def exercise(exe, driver, click, tmp, handled):
             f"menu_settings=Fixture {label} Setti&ngs\n", encoding="utf-8")
     shell = locator(master.parents[1] / "shell/master/surface0.png", 59, 336)
     balloon = locator(next((home / "balloon").glob("*/balloons0.png")), 24, 7)
-    width, height, _ = ppm(capture(driver))
 
     def press(key):
         if driver == "x11":
@@ -218,7 +236,12 @@ def exercise(exe, driver, click, tmp, handled):
             return changed(bare, sample()) < 10000
 
         until("settings closed without quitting the Ghost", closed)
-        focus_ghost()
+        if driver == "wayland":
+            # Closing an xdg toplevel does not return the keyboard to an
+            # on-demand layer surface. Give it focus with an actual click.
+            body_click(95, 340)
+        else:
+            focus_ghost()
 
     def choose_language(commit):
         before = sample()
@@ -317,6 +340,8 @@ def exercise(exe, driver, click, tmp, handled):
     def presentation():
         # Check live Apply and draft cancellation without leaving the shell
         # scaled for the artwork-dependent interaction checks that follow.
+        if driver == "wayland":
+            original = until("unscaled Shell before zoom", lambda: shell(capture(driver)))
         bare = panel(2)
         press("space")
         press("Tab")
@@ -340,6 +365,10 @@ def exercise(exe, driver, click, tmp, handled):
             return gold > 4000 and white > 11000
 
         until("resampled Shell on the running Ghost", live_scale)
+        if driver == "wayland":
+            # The unscaled locator no longer matches, but the same interior
+            # point of the skirt remains opaque at 101%.
+            click(original[0] + 95, original[1] + 340, width, height)
         if not saved(balloon_scale=100):
             raise RuntimeError("Cancel kept the uncommitted Balloon scale")
         panel(2)
@@ -411,6 +440,151 @@ def exercise(exe, driver, click, tmp, handled):
             raise RuntimeError("a popup stole the Ghost's balloon interaction")
         click(*point, width, height)
 
+    def independent_windows():
+        # Xvfb has no window manager: each of these must be a distinct,
+        # mapped child of the root, not just a drawing in another window.
+        names = ("", " .*Balloon 0", " .*Shell 1", " .*Balloon 1")
+
+        def visible(part):
+            return xwindows("--name", "^YASSP .*Loop" + part + "$")
+
+        def position(window):
+            fields = dict(line.split(b"=", 1) for line in
+                          run("xdotool", "getwindowgeometry", "--shell", window).splitlines())
+            return int(fields[b"X"]), int(fields[b"Y"])
+
+        def shifted(point, dx, dy):
+            return point[0] + dx, point[1] + dy
+
+        def drag(index, grab, dx, dy):
+            x, y = shifted(expected[index], *grab)
+            destination = shifted(expected[index], dx, dy)
+            run("xdotool", "mousemove", str(x), str(y), "mousedown", "1")
+            try:
+                run("xdotool", "mousemove", str(x + dx), str(y + dy))
+                until(f"live drag of {names[index] or 'primary Shell'} to {destination}",
+                      lambda: position(windows[index]) == destination)
+            finally:
+                run("xdotool", "mouseup", "1")
+            expected[index] = destination
+
+        def expect(stage, hidden=False):
+            def matches():
+                for i, (name, window) in enumerate(zip(names, windows)):
+                    if hidden and i == 1:
+                        if visible(name):
+                            return False
+                    elif visible(name) != [window] or position(window) != expected[i]:
+                        return False
+                return True
+
+            until(f"{stage}: {expected}", matches)
+
+        until("dismissed handled choice", lambda: not balloon(capture(driver)))
+        focus_ghost()
+        press("F4")
+        windows = []
+        for name in names:
+            window, = until("visible Loop" + name, lambda: visible(name))
+            windows.append(window)
+        if len(set(windows)) != 4 or any(int(run("xdotool", "getwindowpid", w)) != ghost_pid for w in windows):
+            raise RuntimeError(f"expected four independent Ghost windows, got {windows}")
+        # Directional Watersurface art uses even IDs on the left and odd
+        # IDs on the right. Match the distinct MAIN SYS and MENU INPUT bars.
+        partner_shell = locator(master.parents[1] / "shell/master/surface10.png", 44, 91)
+        partner_balloon = locator(home / "balloon/watersurface/balloonk1.png", 24, 7)
+
+        def painted():
+            frame = capture(driver)
+            origins = [shell(frame), balloon(frame), partner_shell(frame), partner_balloon(frame)]
+            if origins == [position(window) for window in windows]:
+                return origins
+
+        expected = until("all four windows painted", painted)
+        expected[0], expected[2] = primary, partner
+        expect("initial scripted placement")
+
+        # Start in blank Watersurface content, not the link. A release
+        # mistaken for a click would dismiss this anchor-only dialogue.
+        drag(1, (125, 75), 19, -21)
+        expect("only primary Balloon moved")
+        drag(0, (95, 340), -32, -38)
+        event("OnMouseDragEnd", Reference3="0")
+        expected[1] = shifted(expected[1], -32, -38)
+        expect("primary Balloon followed with user offset intact")
+        drag(3, (125, 60), -13, 17)
+        expect("only partner Balloon moved")
+        drag(2, (75, 90), 26, -20)
+        event("OnMouseDragEnd", Reference3="1")
+        expected[3] = shifted(expected[3], 26, -20)
+        expect("only partner pair moved")
+
+        link_click(28)
+        event("OnSlide", Reference0="after-drag")
+        if any(e["ID"] == "OnMouseClick" and e.get("Reference5") == "0" for e in read_events(master)):
+            raise RuntimeError("drag leaked a Shell click")
+        x = expected[0][0]
+        until("intermediate relative move", lambda: x < position(windows[0])[0] < x + 55)
+        expected[0] = shifted(expected[0], 55, 31)
+        expected[1] = shifted(expected[1], 55 + 14, 31 + 15)
+        completed = event("OnMoveComplete", Method="NOTIFY", Reference0="slide", Reference1="0",
+                          Reference2="complete", Reference3=str(expected[0][0]), Reference4=str(expected[0][1]))
+        if event("OnSlideResumed")["observed"] < completed["observed"]:
+            raise RuntimeError("synchronous script continued before movement completed")
+        expect("relative move plus scripted and user Balloon offsets")
+
+        focus_ghost()
+        press("F5")
+        expect("hidden primary Balloon", hidden=True)
+        press("F6")
+        expect("restored primary Balloon retained its window and offsets")
+        until("restored artwork in each window", lambda: painted() == expected)
+
+    def wayland_drag():
+        # No global window coordinates on Wayland. Compare both pieces of
+        # artwork in the same compositor frame, including on subsurface seats.
+        def pair():
+            frame = capture(driver)
+            body, bubble = shell(frame), balloon(frame)
+            if body and bubble:
+                return body, bubble
+
+        body, bubble = until("Shell and Balloon", pair)
+        bx, by = bubble
+        dy = 26 if by + 176 + 26 <= height else -26
+        moved = bx, by + dy
+
+        def move_balloon(move):
+            move(bx + 125, by + 75 + dy)
+            until("Balloon moved without Shell", lambda: pair() == (body, moved))
+
+        click(bx + 125, by + 75, width, height, drag=move_balloon)
+
+        x, y = body
+        direction = -1 if min(y, moved[1]) >= 60 else 1
+
+        def move_shell(move):
+            # GTK queues OnMouseDragStart before it requests a compositor
+            # grab. Keep dragging across frames until labwc actually moves it.
+            move(x + 95, y + 340 + 10 * direction)
+            event("OnMouseDragStart", Reference3="0")
+
+            def followed():
+                current = pair()
+                if current:
+                    new_body, new_bubble = current
+                    dx, dy = new_body[0] - x, new_body[1] - y
+                    return dy * direction >= 20 and new_bubble == (moved[0] + dx, moved[1] + dy)
+
+            for distance in range(14, 61, 4):
+                move(x + 95, y + 340 + distance * direction)
+                if followed():
+                    return
+            # The last motion can still be awaiting a surface commit.
+            until("Shell carried the displaced Balloon", followed)
+
+        click(x + 95, y + 340, width, height, drag=move_shell)
+
     with launch(exe, tmp / "start", home) as (proc, log):
         ready = f"desktop: {driver} ".encode()
         until("native window", lambda: ready in os.pread(log.fileno(), 65536, 0), timeout=15)
@@ -425,6 +599,8 @@ def exercise(exe, driver, click, tmp, handled):
             event("OnMouseClick", Reference3="0", Reference4="head", Reference5="1")
             link_click(28)
             event("OnHandled", Reference0="right")
+            if driver == "x11":
+                independent_windows()
             press("ctrl+q")
         else:
             with launch(exe, tmp / "again", home) as (second, feedback):
@@ -437,6 +613,8 @@ def exercise(exe, driver, click, tmp, handled):
                 raise RuntimeError(f"wrong logical click coordinates: {hit}")
             body_click(95, 50, count=2)
             event("OnMouseDoubleClick", Reference3="0", Reference4="head", Reference5="0")
+            if driver == "wayland":
+                wayland_drag()
             link_click(28)
             event("OnChoiceSelectEx", Reference0="Pick me", Reference1="accept", Reference2="via-click")
             event("OnChoiceSelect", Reference0="accept")
@@ -550,7 +728,7 @@ def main():
         for handled in (False, True):
             with tempfile.TemporaryDirectory(prefix="yassp-desktop-") as directory:
                 exercise(exe, args.driver, click, Path(directory), handled)
-    print(f"{args.driver}: launch, gestures, choice, editor, submenus, language, live zoom, timing, Apply/Cancel, developer mode, trace and restart passed")
+    print(f"{args.driver}: launch, independent drags, gestures, choice, editor, submenus, language, live zoom, timing, Apply/Cancel, developer mode, trace and restart passed")
 
 
 if __name__ == "__main__":

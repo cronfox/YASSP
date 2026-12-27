@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+### Added
+
+- **独立窗口**：每个角色的外壳和气球都可单独拖动。移动角色只带走自己的气球，气球会记住本次运行中调整过的相对位置
+- Ghost 可用 `\![move]`、`\![moveasync]` 移动角色，用 `\![set,balloonoffset]`、`\![set,balloonalign]` 调整气球的位置和方向
+
+### Fixed
+
+- Windows 下，SHIORI 的 `hwnd` 通知为每个角色分别提供真实的外壳和气球句柄
+
 ## 0.2.1
 
 ### Added

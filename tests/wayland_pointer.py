@@ -1,4 +1,4 @@
-"""Absolute clicks for the private, single-seat headless labwc tests."""
+"""Absolute clicks and drags for the private, single-seat headless labwc tests."""
 
 from contextlib import contextmanager
 from itertools import count
@@ -68,13 +68,20 @@ def pointer():
             request(device, 4)  # zwlr_virtual_pointer_v1.frame
             roundtrip()
 
-        def click(x, y, width, height, button="left"):
-            if not (0 <= x < width and 0 <= y < height):
-                raise ValueError("click outside test desktop")
+        def click(x, y, width, height, button="left", *, drag=None):
+            def move(x, y):
+                if not (0 <= x < width and 0 <= y < height):
+                    raise ValueError("motion outside test desktop")
+                # Aim at the pixel centre, not a boundary subject to rounding.
+                frame(1, 2 * x + 1, 2 * y + 1, 2 * width, 2 * height)  # motion_absolute
+
             code = _BUTTONS[button]
-            # Aim at the pixel centre, not a boundary subject to rounding.
-            frame(1, 2 * x + 1, 2 * y + 1, 2 * width, 2 * height)  # motion_absolute
+            move(x, y)
             frame(2, code, 1)  # button pressed
-            frame(2, code, 0)  # button released
+            try:
+                if drag:
+                    drag(move)
+            finally:
+                frame(2, code, 0)  # button released
 
         yield click

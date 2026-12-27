@@ -85,23 +85,6 @@ pub const Rect = extern struct {
     }
 };
 
-// Clamping a temporary balloon must not permanently move the actor.
-pub const FrameAnchor = struct {
-    point: Point,
-
-    pub fn from(pos: Point, origin: t.Point) FrameAnchor {
-        return .{ .point = .{ .x = pos.x -| origin.x, .y = pos.y -| origin.y } };
-    }
-
-    pub fn centered(area: Rect, origin: t.Point, size: Size) FrameAnchor {
-        return from(area.place(area.center(), size), origin);
-    }
-
-    pub fn place(self: FrameAnchor, area: Rect, origin: t.Point, size: Size) Point {
-        return area.fit(.{ .x = self.point.x +| origin.x, .y = self.point.y +| origin.y }, size);
-    }
-};
-
 // Capture stays native. The drag threshold uses the same coordinate system
 // as the initial press (client coordinates on GTK, screen on Windows).
 pub const Buttons = struct {
@@ -249,29 +232,6 @@ pub fn View(comptime sampling: enum { fixed16, exact }) type {
             return .{ .pixels = pixels, .width = w };
         }
     };
-}
-
-test "live shell recovers its original position when a clamped balloon closes" {
-    const area: Rect = .{ .x = 0, .y = 30, .w = 1024, .h = 738 };
-    const balloon = t.Point{ .x = -130, .y = -50 };
-    const open: Size = .{ .w = 330, .h = 350 };
-    const closed: Size = .{ .w = 200, .h = 300 };
-    var anchor = FrameAnchor.from(.{ .x = 100, .y = 50 }, .{});
-    try std.testing.expectEqual(Point{ .x = 0, .y = 30 }, anchor.place(area, balloon, open));
-    try std.testing.expectEqual(Point{ .x = 100, .y = 50 }, anchor.place(area, .{}, closed));
-    // Only a real drag with the balloon still visible changes the shell anchor.
-    anchor = FrameAnchor.from(.{ .x = 170, .y = 150 }, balloon);
-    try std.testing.expectEqual(Point{ .x = 300, .y = 200 }, anchor.place(area, .{}, closed));
-    try std.testing.expectEqual(Point{ .x = 170, .y = 150 }, anchor.place(area, balloon, open));
-}
-
-test "opening and closing a balloon against a monitor edge does not walk the shell" {
-    const work = Rect{ .x = -1280, .y = -60, .w = 1280, .h = 960 };
-    const shell = Size{ .w = 200, .h = 400 };
-    const anchor = FrameAnchor.from(.{ .x = -1130, .y = 200 }, .{});
-    try std.testing.expectEqual(Point{ .x = -1280, .y = 160 }, anchor.place(work, .{ .x = -280, .y = -40 }, .{ .w = 480, .h = 440 }));
-    try std.testing.expectEqual(Point{ .x = -1130, .y = 200 }, anchor.place(work, .{}, shell));
-    try std.testing.expectEqual(Point{ .x = -1165, .y = 205 }, anchor.place(work, .{ .x = -35, .y = 5 }, shell));
 }
 
 test "zoom retains a dragged center across odd and even sizes" {

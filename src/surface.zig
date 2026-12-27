@@ -9,6 +9,7 @@ const Bindings = @import("surface/defaults.zig").Bindings;
 const startup = @import("surface/startup.zig");
 const renderer = @import("surface/render.zig");
 const image = @import("surface/image.zig");
+const png = @import("surface/png.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
@@ -237,6 +238,14 @@ pub const Loader = struct {
         return try self.readText(entry);
     }
 
+    /// Probe root-level artwork names before choosing which image to decode.
+    pub fn firstRootName(self: *const Loader, names: []const Bytes) !?Bytes {
+        for (names) |name| {
+            if (try Entry.find(self.entries, name) != null) return name;
+        }
+        return null;
+    }
+
     pub fn firstImage(self: *Loader, names: []const Bytes) !?struct { name: Bytes, bitmap: model.Bitmap } {
         for (names) |name| {
             const bitmap = load(self, self.arena, name, false) catch |err| switch (err) {
@@ -311,17 +320,34 @@ pub const Loader = struct {
         return entries.items;
     }
 
-    fn readFile(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize, remaining: *usize) !Bytes {
+    fn openResource(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize) !struct { file: Io.File, size: usize } {
         if (entry.kind != .file and entry.kind != .unknown) return error.UnsafeShellPath;
         const file = try dir.openFile(self.io, entry.name, .{ .follow_symlinks = false, .resolve_beneath = true });
-        defer file.close(self.io);
+        errdefer file.close(self.io);
         const stat = try file.stat(self.io);
         if (stat.kind != .file) return error.UnsafeShellPath;
-        if (stat.size > @min(limit, remaining.*)) return error.FileTooBig;
-        const bytes = try self.arena.alloc(u8, @intCast(stat.size));
+        if (stat.size > limit) return error.FileTooBig;
+        return .{ .file = file, .size = @intCast(stat.size) };
+    }
+
+    fn readFile(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize, remaining: *usize) !Bytes {
+        const resource = try self.openResource(dir, entry, @min(limit, remaining.*));
+        defer resource.file.close(self.io);
+        const bytes = try self.arena.alloc(u8, resource.size);
         remaining.* -= bytes.len;
-        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.UnexpectedEndOfFile;
+        if (try resource.file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.UnexpectedEndOfFile;
         return bytes;
+    }
+
+    pub fn imageSize(self: *Loader, name: Bytes) !png.Size {
+        const entry = try Entry.find(self.entries, name) orelse return error.FileNotFound;
+        const resource = try self.openResource(self.root, entry, 64 << 20);
+        defer resource.file.close(self.io);
+        var header: png.Header = undefined;
+        if (self.bytes_left < header.len) return error.FileTooBig;
+        self.bytes_left -= header.len;
+        if (try resource.file.readPositionalAll(self.io, &header, 0) != header.len) return error.InvalidPng;
+        return png.headerSize(&header);
     }
 
     fn readText(self: *Loader, entry: *Entry) !Bytes {

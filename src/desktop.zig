@@ -5,6 +5,7 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const scene = @import("scene.zig");
+const Layout = @import("preview/placement.zig").Layout;
 const menu = @import("menu.zig");
 const ghost = @import("ghost.zig");
 const Arena = std.heap.ArenaAllocator;
@@ -16,6 +17,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     defer bridge.gpa.free(title);
     var ui: Desktop = .{
         .bridge = bridge,
+        .layout = .{ .bridge = bridge },
         .pack = .{ .path = g.root, .name = g.name, .sakura = g.sakura, .kero = g.kero },
         .canvas = .init(bridge.gpa),
         .renderer = .{ .engine = @import("gpu.zig").Engine.desktop() },
@@ -28,6 +30,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
         .context = &ui,
         .title = title,
         .update = Desktop.update,
+        .acknowledge = Desktop.didPresent,
         .command = Desktop.command,
         .ended = &bridge.ended,
         .presented = &bridge.presented,
@@ -41,13 +44,20 @@ const Desktop = struct {
     canvas: Arena,
     current: ?relay.Snapshot = null,
     view: scene.View = undefined,
+    layout: Layout,
     screen: t.Point = .{},
-    hwnd: usize = 0,
+    handles: [t.max_scopes]t.WindowHandles = undefined,
+    handle_count: usize = 0,
     offscreen: bool = false,
-    press: ?struct { hit: t.Hit, point: t.Point, button: u8, generation: u64, moved: bool = false } = null,
+    press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     hover: ?struct { scope: u32, index: u32 } = null,
     scroll: ?struct { scope: u32, first: u32 } = null,
+
+    fn didPresent(context: *anyopaque) void {
+        const self: *Desktop = @ptrCast(@alignCast(context));
+        self.layout.didPresent();
+    }
 
     fn command(context: *anyopaque, cmd: t.Control) !void {
         const self: *Desktop = @ptrCast(@alignCast(context));
@@ -74,27 +84,81 @@ const Desktop = struct {
         };
     }
 
-    fn redraw(self: *Desktop) !void {
+    fn paint(self: *Desktop) !void {
         _ = self.canvas.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const a = self.canvas.allocator();
         var state = self.current.?.scene;
-        if (self.hover != null or self.scroll != null) {
-            const actors = try a.dupe(t.Actor, state.actors);
-            for (actors) |*actor| {
-                if (self.hover) |h| if (h.scope == actor.scope and h.index < actor.links.len) {
-                    actor.selected = h.index;
-                };
-                if (self.scroll) |s| if (s.scope == actor.scope) {
-                    actor.scroll = s.first;
-                };
+        var scratch: [t.max_scopes]t.Actor = undefined;
+        const actors = scratch[0..state.actors.len];
+        var adjusted = false;
+        for (state.actors, 0..) |*source, i| {
+            const side = self.layout.side(source.scope);
+            const hover = if (self.hover) |h| h.scope == source.scope and h.index < source.links.len else false;
+            const scroll = if (self.scroll) |s| s.scope == source.scope else false;
+            if (!hover and !scroll and side == null) continue;
+            if (!adjusted) {
+                @memcpy(actors, state.actors);
+                adjusted = true;
             }
-            state.actors = actors;
+            if (hover) actors[i].selected = self.hover.?.index;
+            if (scroll) actors[i].scroll = self.scroll.?.first;
+            actors[i].balloon_right = side;
         }
+        if (adjusted) state.actors = actors;
         self.view = try self.renderer.draw(self.bridge.io, self.bridge.gpa, a, state);
     }
 
-    fn sync(self: *Desktop, result: *t.Update) !void {
-        const data = self.bridge.take() orelse return;
+    fn present(self: *Desktop, result: *t.Update) !void {
+        if (self.layout.changedSide(self.view.frames)) {
+            // The opposite side can have its own text rectangle and links.
+            // Only a side transition needs new pixels during a drag or tween.
+            try self.paint();
+            self.layout.reflow(self.view.frames);
+            result.repaint = true;
+        }
+        result.frames = self.view.frames;
+    }
+
+    fn redraw(self: *Desktop, result: *t.Update, reset: bool, reset_balloons: bool) !void {
+        try self.paint();
+        self.layout.sync(self.view.frames, self.current.?.scene.moves, reset, reset_balloons, relay.time(self.bridge.io));
+        result.repaint = true;
+        try self.present(result);
+    }
+
+    fn changedHandles(self: *const Desktop, handles: []const t.WindowHandles) bool {
+        if (handles.len != self.handle_count) return true;
+        for (self.handles[0..self.handle_count], handles) |old, new| {
+            if (!std.meta.eql(old, new)) return true;
+        }
+        return false;
+    }
+
+    fn sync(self: *Desktop, input: t.Input, result: *t.Update) !void {
+        const changed = self.layout.configure(input);
+        const new_handles = self.changedHandles(input.handles);
+        if (new_handles or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen) {
+            var status = input;
+            status.monitors = null; // never send a native callback to the VM
+            if (new_handles) {
+                self.handle_count = input.handles.len;
+                @memcpy(self.handles[0..self.handle_count], input.handles);
+            } else status.handles = &.{};
+            if (input.screen.x > 0) self.screen = input.screen;
+            self.offscreen = input.offscreen;
+            try self.bridge.post(.{ .input = status });
+        }
+        const data = self.bridge.take() orelse {
+            const current = if (self.current) |*s| s else return;
+            const frames = self.view.frames;
+            if (changed) {
+                self.layout.sync(frames, current.scene.moves, false, false, relay.time(self.bridge.io));
+                try self.present(result);
+            } else if (current.scene.moves.len != 0 and self.layout.advance(frames, relay.time(self.bridge.io))) {
+                try self.present(result);
+            }
+            return;
+        };
         if (self.current) |*old| {
             if (old.generation != data.generation) {
                 self.hover = null;
@@ -104,9 +168,7 @@ const Desktop = struct {
             old.memory.deinit();
         } else if (data.topmost) result.topmost = true;
         self.current = data;
-        try self.redraw();
-        result.reset_position = data.reset;
-        result.frame = self.view.frame;
+        try self.redraw(result, data.reset, data.reset_balloons);
         if (data.popup) |opening| {
             result.popup = .{ .point = opening.point, .options = self.options(opening.scope) };
         }
@@ -122,34 +184,45 @@ const Desktop = struct {
                 bridge.activate.reset();
                 result.activate = true;
             }
-            if ((input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or
-                (input.hwnd != 0 and input.hwnd != self.hwnd) or input.offscreen != self.offscreen)
-            {
-                if (input.screen.x > 0) self.screen = input.screen;
-                if (input.hwnd != 0) self.hwnd = input.hwnd;
-                self.offscreen = input.offscreen;
-                try bridge.post(.{ .input = input });
-            }
-            try self.sync(&result);
+            try self.sync(input, &result);
         }
         const data = if (self.current) |*s| s else return if (bridge.ended.isSet()) .{ .done = true } else error.MissingDesktopFrame;
         result.text_input = data.input;
         if (input.kind == .tick) return result;
+        if (input.kind == .reposition) {
+            const frames = self.view.frames;
+            if (self.layout.reposition(frames, input.window, input.point, input.area, relay.time(bridge.io)))
+                try self.present(&result);
+            return result;
+        }
         if (input.kind == .key and input.ctrl and (input.vk == 188 or std.mem.eql(u8, input.key, ","))) {
             bridge.open_settings.store(true, .release);
             return result;
         }
         var hit: t.Hit = switch (input.kind) {
-            .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.point),
+            .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
         var moved = false;
         if (input.kind == .down) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
-            self.press = .{ .hit = hit, .point = input.point, .button = input.button, .generation = data.generation };
+            self.press = .{ .window = input.window, .hit = hit, .point = input.point, .button = input.button, .generation = data.generation };
             self.press.?.hit.region.name = self.press_name.items;
-        } else if (input.kind == .drag_start or input.kind == .focus_lost or input.kind == .double_click) {
+        } else if (input.kind == .drag_start or input.kind == .drag_end) {
+            // A pointer grab can carry the cursor over a transparent hole or
+            // outside the source bitmap. The drag still belongs to that part.
+            if (self.press) |*press| {
+                press.moved = true;
+                if (hit.part == .empty and std.meta.eql(press.window, input.window)) {
+                    hit = press.hit;
+                    hit.point = self.view.local(input.window, input.point) orelse hit.point;
+                }
+            }
+            if (input.kind == .drag_start) {
+                self.layout.interrupt(self.view.frames, input.window, relay.time(bridge.io));
+            } else self.press = null;
+        } else if (input.kind == .focus_lost or input.kind == .double_click) {
             self.press = null;
         } else if (input.kind == .move or input.kind == .up) {
             if (self.press) |*press| {
@@ -159,10 +232,9 @@ const Desktop = struct {
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
                         hit.label != press.hit.label or (hit.part == .balloon and press.generation != data.generation);
-                    if (hit.part == .empty and press.hit.region.nodrag) {
+                    if (hit.part == .empty and press.hit.region.nodrag and std.meta.eql(press.window, input.window)) {
                         hit = press.hit;
-                        hit.point.x +|= input.point.x -| press.point.x;
-                        hit.point.y +|= input.point.y -| press.point.y;
+                        hit.point = self.view.local(input.window, input.point) orelse hit.point;
                     }
                     hit.region.nocontextmenu = press.hit.region.nocontextmenu;
                     self.press = null;
@@ -170,22 +242,26 @@ const Desktop = struct {
             }
         }
         result.draggable = hit.part != .empty and hit.label == null and !hit.region.nodrag and !data.input;
+        if (result.draggable and hit.part == .balloon) {
+            for (self.view.frames) |*frame| if (std.meta.eql(frame.id, input.window)) {
+                result.draggable = !frame.locked;
+                break;
+            };
+        }
         result.pointer = hit.label != null or hit.region.name.len != 0;
         try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = data.generation });
         if (input.kind == .move or input.kind == .leave) {
             const old = self.hover;
             self.hover = if (hit.label) |index| .{ .scope = hit.scope, .index = index } else null;
             if (!std.meta.eql(old, self.hover)) {
-                try self.redraw();
-                result.frame = self.view.frame;
+                try self.redraw(&result, false, false);
             }
         } else if (input.kind == .wheel and hit.part == .balloon) {
             for (self.view.sizes) |size| {
                 if (size.scope != hit.scope or size.lines <= size.visible) continue;
                 const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
                 self.scroll = .{ .scope = hit.scope, .first = first };
-                try self.redraw();
-                result.frame = self.view.frame;
+                try self.redraw(&result, false, false);
                 break;
             }
         }

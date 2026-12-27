@@ -1,4 +1,4 @@
-//! Native per-pixel-alpha Surface preview and resident desktop window.
+//! Native per-pixel-alpha Surface preview and resident Shell/Balloon windows.
 const std = @import("std");
 const t = @import("../live_types.zig");
 const lang = @import("../i18n.zig");
@@ -14,7 +14,6 @@ const common = @import("common.zig");
 const Size = common.Size;
 const Point = common.Point;
 const Zoom = common.Zoom;
-const FrameAnchor = common.FrameAnchor;
 const View = common.View(.exact);
 
 const NativeSize = extern struct { width: i32, height: i32 };
@@ -29,7 +28,12 @@ const Rect = extern struct {
     }
 
     fn from(r: common.Rect) Rect {
-        return .{ .left = r.x, .top = r.y, .right = r.x + r.w, .bottom = r.y + r.h };
+        return .{ .left = r.x, .top = r.y, .right = r.x +| r.w, .bottom = r.y +| r.h };
+    }
+
+    fn clips(work: Rect, bounds: Rect) bool {
+        return bounds.left < work.left or bounds.top < work.top or
+            bounds.right > work.right or bounds.bottom > work.bottom;
     }
 };
 const MonitorInfo = extern struct {
@@ -280,21 +284,15 @@ fn clientPoint(lp: usize) t.Point {
 
 const Mouse = struct {
     buttons: common.Buttons = .{},
-    drag_anchor: FrameAnchor = undefined,
     drag_point: t.Point = undefined,
 
-    fn press(self: *Mouse, button: u8, double: bool, screen: Point, point: t.Point, anchor: ?FrameAnchor) void {
-        self.buttons.press(button, .{ .x = screen.x, .y = screen.y }, anchor != null, double);
-        if (button == 0 and self.buttons.anchor != null) {
-            self.drag_anchor = anchor.?;
-            self.drag_point = point;
-        }
+    fn press(self: *Mouse, button: u8, double: bool, screen: Point, point: t.Point, draggable: bool) void {
+        self.buttons.press(button, .{ .x = screen.x, .y = screen.y }, draggable, double);
+        if (button == 0 and self.buttons.anchor != null) self.drag_point = point;
     }
 
-    fn movedAnchor(self: Mouse, screen: Point) FrameAnchor {
-        const start = self.buttons.anchor.?;
-        const p = self.drag_anchor.point;
-        return .{ .point = .{ .x = p.x +| (screen.x - start.x), .y = p.y +| (screen.y - start.y) } };
+    fn request(self: *const Mouse, screen: Point) t.Point {
+        return .{ .x = screen.x -| self.drag_point.x, .y = screen.y -| self.drag_point.y };
     }
 };
 
@@ -343,21 +341,35 @@ const deferred_char = 0x8000 + 0x0102; // WM_APP + WM_CHAR
 const Signals = struct {
     cursor: win.HCURSOR,
     layer: *const Layer = undefined,
+    primary: bool = false,
+    visible: bool = false,
     minimized: bool = false,
+    offscreen: ?bool = null,
     size_changes: usize = 0,
-    focus_lost: bool = false,
+    focus_lost: ?usize = null,
+    applying: bool = false,
+    position: t.Point = .{},
+    pending_move: ?t.Point = null,
     capture_changed: bool = false,
     display_changed: bool = false,
     close_requested: bool = false,
     modal: bool = false,
     failed: bool = false,
 
+    fn moved(self: *Signals, point: t.Point) void {
+        if (self.applying or self.minimized or std.meta.eql(point, self.position)) return;
+        self.position = point;
+        self.pending_move = point;
+    }
+
     fn resize(self: *Signals, minimized: bool) void {
         // Ignore WM_SIZE from our own repaints. The remaining states always
         // alternate, so a count retains every transition without a queue.
+        self.offscreen = null;
         if (minimized == self.minimized) return;
         self.minimized = minimized;
-        self.size_changes += 1;
+        if (!minimized) self.display_changed = true;
+        if (self.primary) self.size_changes += 1;
     }
 
     fn takeSize(self: *Signals) ?t.Input {
@@ -400,10 +412,27 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
             },
             // Private posted messages can be swallowed by either modal loop.
             // Retain state here and consume it only from the desktop pump.
+            // DefWindowProc turns WM_WINDOWPOSCHANGED into WM_MOVE and WM_SIZE.
+            // Read the full desktop coordinates, not the truncated WM_MOVE words.
+            0x0003 => {
+                signals.offscreen = null;
+                var rect: Rect = undefined;
+                if (signals.visible and !signals.applying and IsIconic(hwnd) == 0 and GetWindowRect(hwnd, &rect) != 0)
+                    signals.moved(.{ .x = rect.left, .y = rect.top });
+            },
             0x0005 => signals.resize(wp == 1), // WM_SIZE
-            0x0008 => signals.focus_lost = true, // WM_KILLFOCUS
+            0x0008 => signals.focus_lost = wp, // WM_KILLFOCUS
             0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
-            0x007e => signals.display_changed = true, // WM_DISPLAYCHANGE
+            0x0018, 0x001a => { // WM_SHOWWINDOW / WM_SETTINGCHANGE (including work area)
+                signals.offscreen = null;
+                // An owner opening/restoring must not undo an explicit script hide.
+                if (msg == 0x0018 and wp != 0 and lp != 0 and !signals.visible) return 0;
+                return user.DefWindowProcW(hwnd, msg, wp, lp);
+            },
+            0x007e, 0x02e0 => { // WM_DISPLAYCHANGE / WM_DPICHANGED
+                signals.offscreen = null;
+                signals.display_changed = true;
+            },
             0x0102 => { // WM_CHAR sent synchronously by an IME
                 if (!signals.modal and PostMessageW(hwnd, deferred_char, wp, lp) == 0) signals.failed = true;
             },
@@ -414,103 +443,171 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
     return user.DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-const Live = struct {
-    gpa: std.mem.Allocator,
-    driver: t.Driver,
+fn areaOf(monitor: ?win.HANDLE) !t.Area {
+    const work = try workArea(monitor);
+    return .{ .x = work.x, .y = work.y, .w = work.w, .h = work.h };
+}
+
+// Layout asks about the requested Shell rectangle before its HWND has moved.
+// MonitorFromWindow here would leave scripted moves one monitor behind.
+fn monitorAt(_: *anyopaque, shell: t.Area) ?t.Area {
+    const rect = Rect.from(.{ .x = shell.x, .y = shell.y, .w = shell.w, .h = shell.h });
+    return areaOf(MonitorFromRect(&rect, 2)) catch null; // MONITOR_DEFAULTTONEAREST
+}
+
+// The HWND holds a pointer into its Part. Never relocate these records when
+// new scopes arrive; sort only the value records published to the driver.
+const Handles = struct {
+    items: [t.max_scopes]t.WindowHandles = undefined,
+    len: usize = 0,
+
+    fn insert(self: *Handles, pair: t.WindowHandles) void {
+        var i = self.len;
+        while (i > 0 and self.items[i - 1].scope > pair.scope) : (i -= 1)
+            self.items[i] = self.items[i - 1];
+        self.items[i] = pair;
+        self.len += 1;
+    }
+
+    fn slice(self: *const Handles) []const t.WindowHandles {
+        return self.items[0..self.len];
+    }
+};
+
+const Part = struct {
+    app: *Live,
     hwnd: usize,
     layer: Layer,
-    arrow: win.HCURSOR,
-    hand: win.HCURSOR,
     signals: Signals,
     keys: Keys = .{},
     mouse: Mouse = .{},
     tracking: bool = false,
     wheel: i32 = 0,
-    text_input: bool = false,
-    pending_popup: ?@import("../menu.zig").Popup = null,
-    menu_keys: [256]bool = @splat(false),
-    done: bool = false,
-    frame: ?t.Frame = null,
-    anchor: ?FrameAnchor = null,
-    offscreen: bool = false,
+    frame: t.Frame,
 
-    fn redraw(self: *Live) !void {
-        const frame = self.frame orelse return error.MissingDesktopFrame;
-        // A minimized popup has a synthetic offscreen position. Retain the
-        // latest borrowed frame and apply it on restore instead of moving it.
-        if (self.signals.minimized) return;
-        const work = try workArea(MonitorFromWindow(self.hwnd, 2));
-        const size = Size.from(frame.bitmap);
-        if (self.anchor == null) self.anchor = FrameAnchor.centered(work, frame.origin, size);
-        const pos = self.anchor.?.place(work, frame.origin, size);
-        self.offscreen = size.w > work.w or size.h > work.h;
-        try self.layer.draw(self.hwnd, frame.bitmap, size, pos);
+    fn init(self: *Part, app: *Live, id: t.WindowId, owner: usize) !void {
+        const primary = id.scope == 0 and id.part == .shell;
+        const helper = if (primary) null else try t.windowTitle(app.gpa, app.driver.title, id);
+        defer if (helper) |name| app.gpa.free(name);
+        const title = try std.unicode.utf8ToUtf16LeAllocZ(app.gpa, if (helper) |name| name else app.driver.title);
+        defer app.gpa.free(title);
+        // Only the primary Shell has a taskbar entry. The owned Balloon is
+        // always above its Shell but can take focus normally when clicked.
+        var ex_style: u32 = 0x00080000 | 0x10; // LAYERED | ACCEPTFILES
+        ex_style |= if (primary) @as(u32, 0x00040000) else 0x80; // APPWINDOW / TOOLWINDOW
+        if (app.topmost) ex_style |= 8; // TOPMOST
+        var style: u32 = 0x80000000 | 0x00080000; // POPUP | SYSMENU
+        if (primary) style |= 0x00020000; // MINIMIZEBOX
+        const hwnd = CreateWindowExW(ex_style, app.class.name, title.ptr, style, 0, 0, 1, 1, owner, null, app.class.instance, null);
+        if (hwnd == 0) return error.WindowCreationFailed;
+        errdefer _ = user.DestroyWindow(hwnd);
+        self.* = .{
+            .app = app,
+            .hwnd = hwnd,
+            .layer = try Layer.init(),
+            .signals = .{ .cursor = app.arrow, .primary = primary },
+            .frame = .{ .id = id },
+        };
+        errdefer self.layer.deinit();
+        self.signals.layer = &self.layer;
+        _ = setWindowLong(hwnd, 0, @intFromPtr(&self.signals));
+        if (user.getWindowLong(hwnd, 0) != @intFromPtr(&self.signals)) return error.WindowCreationFailed;
     }
 
-    fn send(self: *Live, input: t.Input) !bool {
-        const update = try self.driver.send(input);
-        self.done = update.done;
-        if (self.done) return false;
-        if (update.frame) |frame| self.frame = frame;
-        if (update.reset_position) self.anchor = null;
-        if (update.frame != null or update.reset_position or input.kind == .restore) try self.redraw();
-        if (update.topmost) |top| {
-            const z: isize = if (top) -1 else -2; // HWND_TOPMOST / HWND_NOTOPMOST
-            if (SetWindowPos(self.hwnd, @bitCast(z), 0, 0, 0, 0, 0x13) == 0) return error.WindowPositionFailed;
-        }
-        if (update.activate) {
-            if (self.signals.minimized) _ = ShowWindow(self.hwnd, 9); // SW_RESTORE
-            // Windows may decline focus stealing by a background process.
-            _ = SetForegroundWindow(self.hwnd);
-        }
-        if (update.popup) |popup| self.pending_popup = popup;
-        self.text_input = update.text_input;
-        if (!self.text_input) self.keys.high = null;
-        switch (input.kind) {
-            .move, .down, .up, .double_click, .leave, .drag_end => {
-                self.signals.cursor = if (update.pointer) self.hand else self.arrow;
-                if (self.tracking) _ = SetCursor(self.signals.cursor);
-            },
-            else => {},
-        }
-        return update.draggable;
+    fn deinit(self: *Part) void {
+        _ = setWindowLong(self.hwnd, 0, 0);
+        _ = user.DestroyWindow(self.hwnd);
+        self.layer.deinit();
     }
 
-    fn tick(self: *Live) !void {
-        _ = try self.send(.{
-            .kind = .tick,
-            .screen = .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) },
-            .hwnd = self.hwnd,
-            .offscreen = self.offscreen,
-        });
+    fn syncTopmost(self: *Part) !void {
+        // Ownership may already have changed the extended style on a helper.
+        if ((user.getWindowLong(self.hwnd, -20) & 8 != 0) == self.app.topmost) return;
+        const z: isize = if (self.app.topmost) -1 else -2; // HWND_TOPMOST / HWND_NOTOPMOST
+        if (SetWindowPos(self.hwnd, @bitCast(z), 0, 0, 0, 0, 0x13) == 0) return error.WindowPositionFailed;
     }
 
-    fn screenPoint(self: *Live, p: t.Point) !Point {
+    fn presentFrame(self: *Part, repaint: bool) !void {
+        // Iconic popups have synthetic coordinates. Restore from the newest
+        // frame, not the one that happened to be visible at minimize time.
+        if (self.signals.minimized or self.app.minimized()) return;
+        const frame = self.frame;
+        const image = frame.bitmap orelse {
+            // A hidden frame has no native position. In particular, moving a
+            // layered HWND after SW_HIDE can remap the old pixels under Wine.
+            if (!self.signals.visible) return;
+            self.signals.visible = false;
+            self.signals.pending_move = null;
+            if (GetCapture() == self.hwnd) _ = ReleaseCapture();
+            _ = ShowWindow(self.hwnd, 0); // SW_HIDE
+            return;
+        };
+        const moved = !std.meta.eql(frame.position, self.signals.position);
+        const showing = !self.signals.visible;
+        if (!moved and !showing and !repaint) return;
+        const size = Size.from(image);
+        if (moved or showing or !std.meta.eql(self.layer.size, size)) self.signals.offscreen = null;
+        self.signals.applying = true;
+        defer self.signals.applying = false;
+        const pos = Point{ .x = frame.position.x, .y = frame.position.y };
+        if (repaint or showing) {
+            try self.layer.draw(self.hwnd, image, size, pos);
+        } else {
+            // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            if (SetWindowPos(self.hwnd, 0, pos.x, pos.y, 0, 0, 0x15) == 0) return error.WindowPositionFailed;
+        }
+        self.signals.position = frame.position;
+        if (showing) {
+            self.signals.visible = true;
+            const activate = !self.app.started and self.signals.primary;
+            _ = ShowWindow(self.hwnd, if (activate) 5 else 4); // SW_SHOW / SW_SHOWNOACTIVATE
+            try self.syncTopmost();
+        }
+    }
+
+    fn offscreen(self: *Part) !bool {
+        if (self.frame.id.part != .shell or !self.signals.visible or self.signals.minimized) return false;
+        if (self.signals.offscreen) |cached| return cached;
+        var bounds: Rect = undefined;
+        if (GetWindowRect(self.hwnd, &bounds) == 0) return error.WindowPositionFailed;
+        const work = Rect.from(try workArea(MonitorFromRect(&bounds, 2)));
+        const clipped = work.clips(bounds) and IsWindowVisible(self.hwnd) != 0;
+        self.signals.offscreen = clipped;
+        return clipped;
+    }
+
+    fn send(self: *Part, event: t.Input) !bool {
+        var input = event;
+        input.window = self.frame.id;
+        return self.app.send(input, self);
+    }
+
+    fn screenPoint(self: *Part, p: t.Point) !Point {
         var pos = Point{ .x = p.x, .y = p.y };
         if (ClientToScreen(self.hwnd, &pos) == 0) return error.WindowPositionFailed;
         return pos;
     }
 
-    fn localPoint(self: *Live, p: Point) !t.Point {
+    fn localPoint(self: *Part, p: Point) !t.Point {
         var pos = p;
         if (ScreenToClient(self.hwnd, &pos) == 0) return error.WindowPositionFailed;
         return .{ .x = pos.x, .y = pos.y };
     }
 
-    fn drag(self: *Live, screen: Point) !void {
-        if (self.mouse.buttons.move(.{ .x = screen.x, .y = screen.y })) {
-            _ = try self.send(.{ .kind = .drag_start, .point = self.mouse.drag_point });
-            if (self.done) return;
-        }
-        if (!self.mouse.buttons.dragging) return;
-        const work = try workArea(MonitorFromPoint(screen, 2));
-        const origin = self.frame.?.origin;
-        const pos = self.mouse.movedAnchor(screen).place(work, origin, self.layer.size);
-        self.anchor = FrameAnchor.from(pos, origin);
-        if (SetWindowPos(self.hwnd, 0, pos.x, pos.y, 0, 0, 0x15) == 0) return error.WindowPositionFailed;
+    fn reposition(self: *Part, pos: t.Point, monitor: ?win.HANDLE) !void {
+        _ = try self.send(.{ .kind = .reposition, .point = pos, .area = try areaOf(monitor) });
     }
 
-    fn buttonEvent(self: *Live, msg: u32, point: t.Point) !void {
+    fn drag(self: *Part, screen: Point) !void {
+        if (self.mouse.buttons.move(.{ .x = screen.x, .y = screen.y })) {
+            _ = try self.send(.{ .kind = .drag_start, .point = self.mouse.drag_point });
+            if (self.app.done) return;
+        }
+        if (self.mouse.buttons.dragging)
+            try self.reposition(self.mouse.request(screen), MonitorFromPoint(screen, 2));
+    }
+
+    fn buttonEvent(self: *Part, msg: u32, point: t.Point) !void {
         const button: u8 = @intCast((msg - 0x0201) / 3); // left, right, middle
         const operation = (msg - 0x0201) % 3; // down, up, double
         if (operation != 1) {
@@ -520,14 +617,14 @@ const Live = struct {
                 if (GetCapture() != self.hwnd) return error.MouseCaptureFailed;
             }
             const draggable = try self.send(.{ .kind = if (operation == 2) .double_click else .down, .button = button, .point = point });
-            self.mouse.press(button, operation == 2, screen, point, if (draggable) self.anchor else null);
+            self.mouse.press(button, operation == 2, screen, point, draggable);
             return;
         }
         var end = point;
         if (button == 0 and self.mouse.buttons.anchor != null) {
             const screen = try self.screenPoint(point);
             try self.drag(screen);
-            if (self.done) return;
+            if (self.app.done) return;
             if (self.mouse.buttons.dragging) end = try self.localPoint(screen);
         }
         const release = self.mouse.buttons.release(button, end);
@@ -535,68 +632,78 @@ const Live = struct {
         if (release) |input| _ = try self.send(input);
     }
 
-    fn cancelMouse(self: *Live) !void {
+    fn cancelMouse(self: *Part) !void {
         const mouse = self.mouse;
         self.mouse = .{};
         if (GetCapture() == self.hwnd) _ = ReleaseCapture();
         if (mouse.buttons.dragging) _ = try self.send(.{ .kind = .drag_end, .point = mouse.drag_point });
     }
 
-    fn drop(self: *Live, hdrop: usize) !void {
+    fn drop(self: *Part, hdrop: usize) !void {
         defer DragFinish(hdrop);
         var point: Point = undefined;
         _ = DragQueryPoint(hdrop, &point);
         const count = DragQueryFileW(hdrop, 0xffffffff, null, 0);
         var paths: std.ArrayList(u8) = .empty;
-        defer paths.deinit(self.gpa);
+        defer paths.deinit(self.app.gpa);
         var path: std.ArrayList(u16) = .empty;
-        defer path.deinit(self.gpa);
+        defer path.deinit(self.app.gpa);
         for (0..count) |i| {
             const n = DragQueryFileW(hdrop, @intCast(i), null, 0);
             if (n == 0 or n == std.math.maxInt(u32)) return;
-            try path.resize(self.gpa, n + 1);
+            try path.resize(self.app.gpa, n + 1);
             if (DragQueryFileW(hdrop, @intCast(i), path.items.ptr, n + 1) != n) return;
-            if (!try appendPath(self.gpa, &paths, path.items[0..n])) return;
+            if (!try appendPath(self.app.gpa, &paths, path.items[0..n])) return;
         }
         if (paths.items.len != 0) _ = try self.send(.{ .kind = .drop, .point = .{ .x = point.x, .y = point.y }, .text = paths.items });
     }
 
-    fn notifications(self: *Live) !void {
-        if (self.signals.focus_lost) {
-            self.signals.focus_lost = false;
+    fn notifications(self: *Part) !void {
+        if (self.signals.focus_lost) |next| {
+            self.signals.focus_lost = null;
             self.keys = .{};
             try self.cancelMouse();
-            if (!self.done) _ = try self.send(.{ .kind = .focus_lost });
-            if (self.done) return;
+            if (!self.app.done and self.app.byHandle(next) == null) _ = try self.send(.{ .kind = .focus_lost });
+            if (self.app.done) return;
         }
         if (self.signals.capture_changed) {
             self.signals.capture_changed = false;
             if (GetCapture() != self.hwnd) try self.cancelMouse();
-            if (self.done) return;
+            if (self.app.done) return;
         }
         while (self.signals.takeSize()) |input| {
             _ = try self.send(input);
-            if (self.done) return;
+            if (self.app.done) return;
+            if (input.kind == .restore) {
+                for (self.app.windows()) |*part| part.signals.display_changed = true;
+            }
+        }
+        if (self.signals.pending_move) |pos| {
+            self.signals.pending_move = null;
+            try self.reposition(pos, MonitorFromPoint(.{ .x = pos.x, .y = pos.y }, 2));
+            if (self.app.done) return;
+            // A lock or work-area clamp may reject the external move entirely.
+            if (!std.meta.eql(self.signals.position, self.frame.position)) try self.presentFrame(false);
         }
         if (self.signals.display_changed) {
             self.signals.display_changed = false;
-            try self.redraw();
+            try self.presentFrame(true);
         }
     }
 
-    fn handle(self: *Live, msg: *const user.Message) !void {
+    fn handle(self: *Part, msg: *const user.Message) !void {
         const lp: usize = @bitCast(msg.lparam);
         const wp = msg.wparam;
         switch (msg.message) {
             0x0100, 0x0104 => { // WM_KEYDOWN / WM_SYSKEYDOWN
-                if (wp < self.menu_keys.len and self.menu_keys[wp]) {
+                if (wp < self.app.menu_keys.len and self.app.menu_keys[wp]) {
                     // A held Enter or Escape belongs to the just-closed menu.
                     if (lp & (1 << 30) != 0) return;
-                    self.menu_keys[wp] = false;
+                    self.app.menu_keys[wp] = false;
                 }
                 // Translate only keys typed into an already open input box;
                 // a shortcut that opens one must not insert itself.
-                const translate = self.text_input;
+                const translate = self.app.text_input;
                 if (wp <= 255) {
                     var key = self.keys.down(@intCast(wp), lp);
                     key.ctrl = GetKeyState(0x11) < 0;
@@ -604,16 +711,16 @@ const Live = struct {
                     key.alt = GetKeyState(0x12) < 0 or lp & (1 << 29) != 0;
                     _ = try self.send(key);
                 }
-                if (self.done) return;
-                if (translate and self.text_input) _ = TranslateMessage(msg);
+                if (self.app.done) return;
+                if (translate and self.app.text_input) _ = TranslateMessage(msg);
                 if (msg.message == 0x0104) _ = user.DispatchMessageW(msg); // Alt+F4, system menu
             },
-            0x0102, deferred_char => if (self.text_input) { // WM_CHAR
+            0x0102, deferred_char => if (self.app.text_input) { // WM_CHAR
                 var buf: [4]u8 = undefined;
                 const text = self.keys.character(@truncate(wp), &buf) orelse return;
                 for (0..@max(1, @as(u16, @truncate(lp)))) |_| {
                     _ = try self.send(.{ .kind = .text, .text = text });
-                    if (!self.text_input or self.done) break;
+                    if (!self.app.text_input or self.app.done) break;
                 }
             },
             0x0200 => { // WM_MOUSEMOVE
@@ -624,7 +731,7 @@ const Live = struct {
                 }
                 const point = clientPoint(lp);
                 if (self.mouse.buttons.anchor != null) try self.drag(try self.screenPoint(point));
-                if (!self.mouse.buttons.dragging and !self.done) _ = try self.send(.{ .kind = .move, .point = point });
+                if (!self.mouse.buttons.dragging and !self.app.done) _ = try self.send(.{ .kind = .move, .point = point });
             },
             0x0201...0x0209 => try self.buttonEvent(msg.message, clientPoint(lp)),
             0x020a => { // WM_MOUSEWHEEL positions are in screen coordinates.
@@ -645,30 +752,175 @@ const Live = struct {
             },
         }
     }
+};
+
+const Live = struct {
+    gpa: std.mem.Allocator,
+    driver: t.Driver,
+    class: *const WindowClass,
+    arrow: win.HCURSOR,
+    hand: win.HCURSOR,
+    parts: [2 * t.max_scopes]Part = undefined,
+    handles: Handles = .{},
+    primary: ?*Part = null,
+    started: bool = false,
+    topmost: bool = false,
+    text_input: bool = false,
+    pending_popup: ?@import("../menu.zig").Popup = null,
+    menu_keys: [256]bool = @splat(false),
+    done: bool = false,
+
+    fn windows(self: *Live) []Part {
+        return self.parts[0 .. self.handles.len * 2];
+    }
+
+    fn deinit(self: *Live) void {
+        // Owned windows must go before their owners.
+        var i = self.windows().len;
+        while (i > 0) {
+            i -= 1;
+            self.parts[i].deinit();
+        }
+    }
+
+    fn byHandle(self: *Live, hwnd: usize) ?*Part {
+        for (self.windows()) |*part| if (part.hwnd == hwnd) return part;
+        return null;
+    }
+
+    fn byId(self: *Live, id: t.WindowId) ?*Part {
+        for (self.windows()) |*part| if (std.meta.eql(id, part.frame.id)) return part;
+        return null;
+    }
+
+    fn minimized(self: *const Live) bool {
+        return if (self.primary) |part| part.signals.minimized else false;
+    }
+
+    fn add(self: *Live, scope: u32) !void {
+        if (self.handles.len == t.max_scopes) return error.TooManyScopes;
+        const first = self.windows().len;
+        const shell = &self.parts[first];
+        const balloon = &self.parts[first + 1];
+        try shell.init(self, .{ .scope = scope }, if (self.primary) |part| part.hwnd else 0);
+        errdefer shell.deinit();
+        try balloon.init(self, .{ .scope = scope, .part = .balloon }, shell.hwnd);
+        if (scope == 0) self.primary = shell;
+        self.handles.insert(.{ .scope = scope, .shell = shell.hwnd, .balloon = balloon.hwnd });
+    }
+
+    fn apply(self: *Live, frames: []const t.Frame, repaint: bool) !void {
+        // Keep hidden handles but never retain pixels from a retired frame.
+        for (self.windows()) |*part| part.frame.bitmap = null;
+        for (frames) |frame| {
+            const part = self.byId(frame.id) orelse blk: {
+                try self.add(frame.id.scope);
+                break :blk self.byId(frame.id).?;
+            };
+            part.frame = frame;
+        }
+        for (self.windows()) |*part| try part.presentFrame(repaint);
+    }
+
+    fn foreground(self: *Live) ?*Part {
+        if (self.primary) |part| if (part.signals.visible or part.signals.minimized) return part;
+        for (self.windows()) |*part| if (part.signals.visible) return part;
+        return null;
+    }
+
+    fn send(self: *Live, input: t.Input, source: ?*Part) !bool {
+        const update = try self.driver.send(input);
+        self.done = update.done;
+        if (self.done) return false;
+        if (update.topmost) |top| {
+            self.topmost = top;
+            for (self.windows()) |*part| {
+                if (part.signals.visible) try part.syncTopmost();
+            }
+        }
+        if (update.frames) |frames| try self.apply(frames, update.repaint);
+        self.driver.didPresent();
+        if (update.activate) {
+            if (self.foreground()) |part| {
+                if (part.signals.minimized) _ = ShowWindow(part.hwnd, 9); // SW_RESTORE
+                // Windows may decline focus stealing by a background process.
+                _ = SetForegroundWindow(part.hwnd);
+            }
+        }
+        if (update.popup) |popup| self.pending_popup = popup;
+        if (self.text_input and !update.text_input) {
+            for (self.windows()) |*part| part.keys.high = null;
+        }
+        self.text_input = update.text_input;
+        switch (input.kind) {
+            .move, .down, .up, .double_click, .leave, .drag_end => {
+                const part = source.?;
+                part.signals.cursor = if (update.pointer) self.hand else self.arrow;
+                if (part.tracking) _ = SetCursor(part.signals.cursor);
+            },
+            else => {},
+        }
+        return update.draggable;
+    }
+
+    fn tick(self: *Live) !void {
+        // The first layout precedes HWND creation. The primary work area is
+        // also needed later when recovering windows from a removed monitor.
+        const home = MonitorFromPoint(.{ .x = 0, .y = 0 }, 1);
+        const primary = try areaOf(home);
+        const monitor = if (self.primary) |part| MonitorFromWindow(part.hwnd, 2) else home;
+        var offscreen = false;
+        if (!self.minimized()) {
+            for (self.windows()) |*part| {
+                if (try part.offscreen()) {
+                    offscreen = true;
+                    break;
+                }
+            }
+        }
+        _ = try self.send(.{
+            .kind = .tick,
+            .screen = .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) },
+            .area = if (monitor == home) primary else try areaOf(monitor),
+            .primary = primary,
+            .monitors = .{ .context = self, .at = monitorAt },
+            .handles = self.handles.slice(),
+            .offscreen = offscreen,
+        }, null);
+    }
 
     fn stop(context: ?*anyopaque) callconv(.c) c_int {
         const self: *Live = @ptrCast(@alignCast(context.?));
-        return @intFromBool(self.signals.close_requested or self.signals.failed or self.driver.stopping());
+        for (self.windows()) |*part| {
+            if (part.signals.close_requested or part.signals.failed) return 1;
+        }
+        return @intFromBool(self.driver.stopping());
     }
 
     fn showPopup(self: *Live, model_popup: @import("../menu.zig").Popup) !void {
         var popup: menu.Popup = .{};
         defer popup.deinit();
         const pulse: wx.Pulse = .{ .context = self, .stop = stop };
-        self.signals.modal = true;
-        defer self.signals.modal = false;
-        try popup.show(self.gpa, self.hwnd, model_popup, pulse);
+        const owner = self.byId(.{ .scope = model_popup.options.scope }) orelse self.foreground() orelse return;
+        for (self.windows()) |*part| part.signals.modal = true;
+        defer {
+            for (self.windows()) |*part| part.signals.modal = false;
+        }
+        try popup.show(self.gpa, owner.hwnd, model_popup, pulse);
         if (popup.handle == null) return;
         // Quarantine keys held across either modal loop until a fresh press.
         defer {
             for (&self.menu_keys, 0..) |*key, vk| key.* = GetKeyState(@intCast(vk)) < 0;
         }
         if (stop(self) != 0) return;
-        try self.cancelMouse();
-        if (self.done or !try popup.dispatch(self.driver)) return;
-        const paths = menu.archive(self.gpa, self.hwnd, pulse) orelse return;
+        for (self.windows()) |*part| {
+            if (part.mouse.buttons.down != 0) try part.cancelMouse();
+            if (self.done) return;
+        }
+        if (!try popup.dispatch(self.driver)) return;
+        const paths = menu.archive(self.gpa, owner.hwnd, pulse) orelse return;
         defer self.gpa.free(paths);
-        _ = try self.send(.{ .kind = .drop, .text = paths });
+        _ = try owner.send(.{ .kind = .drop, .text = paths });
     }
 
     fn pump(self: *Live) !void {
@@ -676,11 +928,17 @@ const Live = struct {
         // WM_TIMER. Sleep until the deadline or the next message when idle.
         var deadline = user.GetTickCount64() + 16;
         while (!self.done) {
-            if (self.signals.failed) return error.PostMessageFailed;
-            if (self.signals.close_requested) {
-                self.signals.close_requested = false;
+            var closing: ?*Part = null;
+            for (self.windows()) |*part| {
+                if (part.signals.failed) return error.PostMessageFailed;
+                if (part.signals.close_requested) {
+                    part.signals.close_requested = false;
+                    closing = part;
+                }
+            }
+            if (closing) |part| {
                 self.pending_popup = null;
-                _ = try self.send(.{ .kind = .close });
+                _ = try part.send(.{ .kind = .close });
                 continue;
             }
             if (self.pending_popup) |popup| {
@@ -690,8 +948,10 @@ const Live = struct {
                 try self.showPopup(popup);
                 continue;
             }
-            try self.notifications();
-            if (self.done) break;
+            for (self.windows()) |*part| {
+                try part.notifications();
+                if (self.done) return;
+            }
             const now = user.GetTickCount64();
             if (now >= deadline) {
                 try self.tick();
@@ -706,8 +966,14 @@ const Live = struct {
                     return error.GetMessageFailed;
             } else if (msg.message == 0x0012) { // WM_QUIT
                 return;
-            } else if (msg.hwnd == self.hwnd) {
-                try self.handle(&msg);
+            } else if (self.byHandle(msg.hwnd)) |part| {
+                // Older Windows sends WM_MOUSEWHEEL to the focus window,
+                // even when the pointer is over a different Balloon.
+                if (msg.message == 0x020a) {
+                    const p = clientPoint(@bitCast(msg.lparam));
+                    const target = self.byHandle(WindowFromPoint(.{ .x = p.x, .y = p.y })) orelse part;
+                    try target.handle(&msg);
+                } else try part.handle(&msg);
             } else {
                 _ = TranslateMessage(&msg);
                 _ = user.DispatchMessageW(&msg);
@@ -731,32 +997,28 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     };
     if (RegisterClassW(&class) == 0) return error.WindowClassRegistrationFailed;
     defer _ = UnregisterClassW(class.name, class.instance);
-    const title = try std.unicode.utf8ToUtf16LeAllocZ(gpa, driver.title);
-    defer gpa.free(title);
-    const ex_style = 0x00080000 | 0x00040000 | 0x10; // LAYERED | APPWINDOW | ACCEPTFILES
-    const style = 0x80000000 | 0x00080000 | 0x00020000; // POPUP | SYSMENU | MINIMIZEBOX
-    const hwnd = CreateWindowExW(ex_style, class.name, title.ptr, style, 0, 0, 1, 1, 0, null, class.instance, null);
-    if (hwnd == 0) return error.WindowCreationFailed;
-    defer _ = user.DestroyWindow(hwnd);
     var state = Live{
         .gpa = gpa,
         .driver = driver,
-        .hwnd = hwnd,
-        .layer = try Layer.init(),
+        .class = &class,
         .arrow = arrow,
         .hand = hand,
-        .signals = .{ .cursor = arrow },
     };
-    defer state.layer.deinit();
-    state.signals.layer = &state.layer;
-    _ = setWindowLong(hwnd, 0, @intFromPtr(&state.signals));
-    if (user.getWindowLong(hwnd, 0) != @intFromPtr(&state.signals)) return error.WindowCreationFailed;
-    defer _ = setWindowLong(hwnd, 0, 0);
+    defer state.deinit();
     try state.tick();
     if (state.done) return;
-    const first = state.frame orelse return error.MissingDesktopFrame;
-    _ = ShowWindow(hwnd, 5);
-    reportWindow(io, "desktop", first.bitmap);
+    if (state.handles.len == 0) return error.MissingDesktopFrame;
+    state.started = true;
+    // Publish complete HWND pairs before acknowledgement, unless the first
+    // snapshot owns a menu that must be consumed before another tick.
+    if (state.pending_popup == null) try state.tick();
+    if (state.done) return;
+    for (state.windows()) |*part| {
+        if (part.frame.bitmap) |image| {
+            reportWindow(io, "desktop", image);
+            break;
+        }
+    }
     driver.presented.set(io);
     try state.pump();
 }
@@ -773,6 +1035,8 @@ extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn MonitorFromPoint(Point, u32) callconv(.winapi) ?win.HANDLE;
+extern "user32" fn MonitorFromRect(*const Rect, u32) callconv(.winapi) ?win.HANDLE;
+extern "user32" fn WindowFromPoint(Point) callconv(.winapi) usize;
 extern "user32" fn SetCursor(win.HCURSOR) callconv(.winapi) ?win.HCURSOR;
 extern "user32" fn TrackMouseEvent(*TrackMouse) callconv(.winapi) i32;
 extern "user32" fn ClientToScreen(usize, *Point) callconv(.winapi) i32;
@@ -824,6 +1088,8 @@ extern "user32" fn CreateWindowExW(u32, win.LPCWSTR, ?win.LPCWSTR, u32, i32, i32
 extern "user32" fn SetWindowLongW(usize, i32, usize) callconv(.winapi) usize;
 extern "user32" fn SetWindowLongPtrW(usize, i32, usize) callconv(.winapi) usize;
 extern "user32" fn ShowWindow(usize, i32) callconv(.winapi) i32;
+extern "user32" fn IsIconic(usize) callconv(.winapi) i32;
+extern "user32" fn IsWindowVisible(usize) callconv(.winapi) i32;
 extern "user32" fn GetWindowRect(usize, *Rect) callconv(.winapi) i32;
 extern "user32" fn SetWindowRgn(usize, *anyopaque, i32) callconv(.winapi) i32;
 extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?*anyopaque;
@@ -852,16 +1118,73 @@ test "GUI launch skips absent and invalid standard handles but keeps redirected 
 
 test "captured motion left of the client crosses the drag threshold only once and consumes release" {
     const start = Point{ .x = -210, .y = -45 };
-    const anchor = Point{ .x = -235, .y = -100 };
     var mouse: Mouse = .{};
-    mouse.press(0, false, start, .{ .x = 25, .y = 55 }, FrameAnchor.from(anchor, .{}));
+    mouse.press(0, false, start, .{ .x = 25, .y = 55 }, true);
     try std.testing.expect(!mouse.buttons.move(.{ .x = -213, .y = -46 }));
     try std.testing.expect(mouse.buttons.move(.{ .x = -214, .y = -46 }));
     try std.testing.expect(!mouse.buttons.move(.{ .x = -241, .y = -46 }));
-    try std.testing.expectEqual(Point{ .x = -266, .y = -101 }, mouse.movedAnchor(.{ .x = -241, .y = -46 }).point);
+    try std.testing.expectEqual(t.Point{ .x = -266, .y = -101 }, mouse.request(.{ .x = -241, .y = -46 }));
     try std.testing.expectEqual(.drag_end, mouse.buttons.release(0, .{}).?.kind);
     try std.testing.expect(mouse.buttons.release(0, .{}) == null);
     try std.testing.expectEqual(t.Point{ .x = -6, .y = -1 }, clientPoint(0xffff_fffa));
+}
+
+test "monitor lookup does not wrap a Shell requested at the signed desktop limit" {
+    const rect = Rect.from(.{ .x = 2147483642, .y = -2147483648, .w = 90, .h = 200 });
+    try std.testing.expectEqual(Rect{ .left = 2147483642, .top = -2147483648, .right = 2147483647, .bottom = -2147483448 }, rect);
+}
+
+test "offscreen reporting includes partially or completely displaced Shells on a negative monitor" {
+    const work = Rect.from(.{ .x = -1280, .y = 30, .w = 1280, .h = 720 });
+    try std.testing.expect(!work.clips(Rect.from(.{ .x = -100, .y = 650, .w = 100, .h = 100 })));
+    try std.testing.expect(work.clips(Rect.from(.{ .x = -99, .y = 650, .w = 100, .h = 100 })));
+    try std.testing.expect(work.clips(Rect.from(.{ .x = -2100, .y = 60, .w = 100, .h = 100 })));
+    try std.testing.expect(work.clips(Rect.from(.{ .x = -710, .y = 29, .w = 100, .h = 100 })));
+    try std.testing.expect(work.clips(Rect.from(.{ .x = -100, .y = 651, .w = 100, .h = 100 })));
+}
+
+test "restoring a helper schedules a local repaint without changing the minimized Ghost" {
+    var primary: Signals = .{ .cursor = undefined, .primary = true };
+    var helper: Signals = .{ .cursor = undefined };
+    primary.resize(true);
+    helper.resize(true);
+    helper.resize(false);
+    try std.testing.expect(helper.takeSize() == null);
+    try std.testing.expect(helper.display_changed);
+    try std.testing.expectEqual(.minimize, primary.takeSize().?.kind);
+    try std.testing.expect(primary.takeSize() == null);
+}
+
+test "native movement ignores applied and minimized positions but coalesces external moves independently" {
+    var shell: Signals = .{ .cursor = undefined };
+    var balloon: Signals = .{ .cursor = undefined };
+    shell.applying = true;
+    shell.moved(.{ .x = 11, .y = 23 });
+    shell.applying = false;
+    shell.position = .{ .x = 11, .y = 23 };
+    shell.moved(.{ .x = 11, .y = 23 });
+    try std.testing.expect(shell.pending_move == null);
+    shell.resize(true);
+    shell.moved(.{ .x = -32000, .y = -32000 });
+    shell.resize(false);
+    try std.testing.expect(shell.pending_move == null);
+    shell.moved(.{ .x = -56, .y = 17 });
+    balloon.moved(.{ .x = -112, .y = -3 });
+    shell.moved(.{ .x = -68, .y = 79 });
+    try std.testing.expectEqual(t.Point{ .x = -68, .y = 79 }, shell.pending_move.?);
+    try std.testing.expectEqual(t.Point{ .x = -112, .y = -3 }, balloon.pending_move.?);
+}
+
+test "late lower scopes publish ordered pairs without mixing up previous balloon HWNDs" {
+    var handles: Handles = .{};
+    handles.insert(.{ .scope = 0xffffffff, .shell = 12, .balloon = 13 });
+    handles.insert(.{ .scope = 0, .shell = 22, .balloon = 23 });
+    handles.insert(.{ .scope = 71, .shell = 32, .balloon = 33 });
+    try std.testing.expectEqualSlices(t.WindowHandles, &.{
+        .{ .scope = 0, .shell = 22, .balloon = 23 },
+        .{ .scope = 71, .shell = 32, .balloon = 33 },
+        .{ .scope = 0xffffffff, .shell = 12, .balloon = 13 },
+    }, handles.slice());
 }
 
 test "double-click up is suppressed without losing an independent button or the next click" {
@@ -876,7 +1199,7 @@ test "double-click up is suppressed without losing an independent button or the 
 }
 
 test "nested menu loops preserve minimize and restore transitions without replaying plain resizes" {
-    var signals: Signals = .{ .cursor = undefined };
+    var signals: Signals = .{ .cursor = undefined, .primary = true };
     signals.resize(false);
     signals.resize(true);
     signals.resize(true);

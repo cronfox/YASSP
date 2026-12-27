@@ -8,6 +8,29 @@ fn notify(a: Allocator, d: t.Dispatcher, id: Bytes, refs: []const ?Bytes) !void 
     _ = try d.send(a, .{ .id = id, .refs = refs, .notify = true });
 }
 
+/// Native windows arrive in scope order. An absent scope leaves an empty
+/// SOH field, never the handle belonging to the next character.
+pub fn notifyWindows(a: Allocator, d: t.Dispatcher, handles: []const t.WindowHandles) !void {
+    if (handles.len == 0) return;
+    var shells: std.ArrayList(u8) = .empty;
+    defer shells.deinit(a);
+    var balloons: std.ArrayList(u8) = .empty;
+    defer balloons.deinit(a);
+    var previous: u32 = 0;
+    for (handles) |pair| {
+        // Scope IDs come from scripts. Bound the padding for sparse IDs
+        // without restricting which characters can actually own windows.
+        if (pair.scope > std.math.maxInt(u16)) break;
+        const gap = pair.scope - previous;
+        try shells.appendNTimes(a, 1, gap);
+        try balloons.appendNTimes(a, 1, gap);
+        try shells.print(a, "{d}", .{pair.shell});
+        try balloons.print(a, "{d}", .{pair.balloon});
+        previous = pair.scope;
+    }
+    if (shells.items.len > 0) try notify(a, d, "hwnd", &.{ shells.items, balloons.items });
+}
+
 /// The dispatcher consumes each event synchronously. Reuse one reference list
 /// for every catalogue, retaining empty names so indices still identify peers.
 pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
@@ -19,14 +42,7 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
             "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify",
         });
         try notify(a, d, "basewareversion", &.{ release.version, "YASSP", release.number });
-        if (info.hwnd != 0) {
-            // All shells and balloons share the same native composite window.
-            const handles = if (info.kero.len == 0)
-                try std.fmt.allocPrint(a, "{d}", .{info.hwnd})
-            else
-                try std.fmt.allocPrint(a, "{d}\x01{d}", .{ info.hwnd, info.hwnd });
-            try notify(a, d, "hwnd", &.{ handles, handles });
-        }
+        try notifyWindows(a, d, info.handles);
         try notify(a, d, "uniqueid", &.{info.id});
     }
 
@@ -191,7 +207,11 @@ test "startup sends resources before notifications and keeps installed identitie
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var info = example;
-    info.hwnd = 456;
+    info.handles = &.{
+        .{ .scope = 0, .shell = 456, .balloon = 789 },
+        .{ .scope = 1, .shell = 654, .balloon = 987 },
+        .{ .scope = 3, .shell = 701, .balloon = 702 },
+    };
     info.reload = true;
     var trace = Trace{ .expected = &.{
         .{ .id = "version" },
@@ -201,7 +221,7 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "OnInitialize", .notify = true, .refs = &.{"reload"} },
         .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify" } },
         .{ .id = "basewareversion", .notify = true, .refs = &.{ release.version, "YASSP", release.number } },
-        .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01456", "456\x01456" } },
+        .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01654\x01\x01701", "789\x01987\x01\x01702" } },
         .{ .id = "uniqueid", .notify = true, .refs = &.{"test-id"} },
         .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },
         .{ .id = "otherghostname", .notify = true, .refs = &.{"Star\x0112\x01-1"} },

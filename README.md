@@ -57,6 +57,12 @@ host menu unless the Ghost handles the click. Double-click for the Ghost's
 own response. Ctrl+W closes this Ghost; Ctrl+Q closes all. Windows and
 Linux have desktop backends; macOS does not.
 
+In a running Ghost, each character has its own **Shell and Balloon windows**.
+Drag the character to move the pair. Drag the Balloon background to adjust
+only that character's speech position. The adjustment survives redrawing and
+hiding the Balloon; **Functions → Reset position** clears it. See
+[window movement and Wayland support](docs/usage.md#独立窗口和移动).
+
 Right-click the main character → **Options → Preferences**, or press `Ctrl+,`. The main
 process owns one modeless window for the whole profile. Under **General**, use
 the language dropdown or **Import language file…** (`Ctrl+O`), then Apply.
@@ -112,7 +118,10 @@ Kitsune `1` for another expression or `10` for the rabbit. Drag the figure, use 
 `-` or the wheel to zoom, `0` to reset and Escape to exit. On Linux both the
 resident desktop and `preview` use the system [GTK 3.24](https://docs.gtk.org/gtk3/)
 runtime. Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
-Windows uses a layered window. All settings, menus, file pickers and
+Windows uses layered windows. Native Wayland uses `gtk-layer-shell` when
+the runtime and compositor support on-demand keyboard focus; otherwise a
+Balloon is a separate subsurface attached to its Shell.
+All settings, menus, file pickers and
 installation dialogs use wxWidgets. Only the Shell and Balloon are painted
 as bitmaps. Keep `libyassp-wx.so` or `yassp-wx.dll` and its runtime libraries
 with the desktop installation. For command-line or `--headless` use,
@@ -122,8 +131,8 @@ Linux Balloon text requires PangoCairo and installed fonts; Windows uses GDI.
 See the [Balloon guide](docs/balloon.md) for choices, input boxes, markers,
 scrolling, actor-specific artwork and placement beside a Shell.
 
-The resident compositor can use OpenGL 4.3 compute for scaling and
-source-over composition. `YASSP_RENDERER=cpu` forces the portable path;
+The desktop can use OpenGL 4.3 compute to scale each bitmap independently.
+The window system composites the windows. `YASSP_RENDERER=cpu` forces the portable path;
 `YASSP_RENDERER=gpu` requests GPU processing even for small frames.
 `zig build test-gpu` explicitly checks driver output against the CPU renderer.
 Static PNG exports do not depend on OpenGL. The [Shell Extension draft](draft/shell_extension.h)
@@ -273,13 +282,13 @@ and GUI checks. Cross-compilation is not desktop verification.
 
 | Desktop | GUI smoke and input testing | Additional desktop checks |
 | --- | --- | --- |
-| Linux / Wayland | GDK Wayland, headless labwc | Input region, compositor drag, focus, fractional scaling and multi-output moves |
+| Linux / Wayland | GDK Wayland, headless labwc | Independent drag and follow, input regions, focus, fractional scaling and multi-output moves |
 | Linux / X11 | GDK X11 on Xvfb | Shape input, alpha with compositor, drag, focus and mixed DPI |
-| Windows | Win32 layered window; Wine is a separate environment | Per-monitor DPI, transparent holes, drag, focus and z-order |
+| Windows | Win32 layered windows; Wine is a separate environment | Per-monitor DPI, transparent holes, drag, focus and z-order |
 | macOS | Not implemented | Native window and input behavior require independent validation |
 
 XWayland is an X11 path, not evidence of native Wayland support. Run
-`tests/gui_smoke.py` and `tests/pointer_smoke.py` **only on a disposable
+`tests/desktop_smoke.py`, `tests/gui_smoke.py` and `tests/pointer_smoke.py` **only on a disposable
 desktop**. They inject keys and clicks and take screenshots. A real window
 behind preview must receive clicks in a transparent hole, but not through
 the opaque body, both before and after zoom. The independent Linux input

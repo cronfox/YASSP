@@ -19,6 +19,7 @@ const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const lang = @import("i18n.zig");
 const Stage = @import("stage.zig").Stage;
+const window_move = @import("window_move.zig");
 const Plugins = @import("plugin_events.zig").Plugins;
 const Properties = @import("runtime_properties.zig").Properties;
 const Io = std.Io;
@@ -218,6 +219,155 @@ test "session dispatches changed display defaults per field and defers dialogue 
     try std.testing.expect(session.timeout_at == null);
 }
 
+test "move waits for its own result; async motion survives new speech and signals only once" {
+    const Capture = struct {
+        arena: Allocator,
+        last: Bytes = "",
+        count: usize = 0,
+
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "\r\nID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            self.count += 1;
+            self.last = try self.arena.dupe(u8, frame);
+            if (std.mem.find(u8, frame, "\r\nID: OnArrived\r\n") != null or std.mem.startsWith(u8, frame, "NOTIFY "))
+                return "SHIORI/3.0 200 OK\r\nValue: arrived\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var capture = Capture{ .arena = a };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var jobs: [4]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
+            .settings = .{ .text_speed = 0 },
+        },
+    };
+    defer bridge.deinit();
+    var session: Session = .{
+        .io = io,
+        .gpa = gpa,
+        .exe = "",
+        .lifetime = a,
+        .bridge = &bridge,
+        .channel = undefined,
+        .client = .{ .charset = g.charset, .context = &capture, .call = Capture.call },
+        .stage = try Stage.init(&bridge, &g),
+        .peers = .init(gpa),
+        .observer = .init(gpa),
+    };
+    defer session.deinit();
+    const stage = &session.stage;
+    try stage.start("\\p[42]\\![moveasync,--X=33,--async=OnArrived]\\0before\\![move,--X=0,--event=sync]after", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var waiting = bridge.take() orelse return error.MissingFrame;
+    defer waiting.memory.deinit();
+    try std.testing.expectEqualStrings("before", waiting.scene.actors[0].text);
+    try std.testing.expectEqual(2, waiting.scene.moves.len);
+    const first = waiting.scene.moves[0];
+    const other = waiting.scene.moves[1];
+    try std.testing.expectEqual(0, first.scope);
+    try std.testing.expectEqual(42, other.scope);
+    try session.movement(a, .{ .scope = 0, .serial = other.serial, .canceled = true });
+    try session.advance(500);
+    try std.testing.expect(stage.player.busy and capture.count == 0);
+    try session.movement(a, .{ .scope = 0, .serial = first.serial, .canceled = true, .position = .{ .x = -70, .y = 11 }, .remaining = .{ .x = 70 }, .elapsed = 300 });
+    try session.advance(500);
+    try std.testing.expectEqualStrings("beforeafter", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(std.mem.startsWith(u8, capture.last, "NOTIFY "));
+    try std.testing.expect(std.mem.find(u8, capture.last, "ID: OnMoveComplete\r\nReference0: sync\r\nReference1: 0\r\nReference2: canceled\r\nReference3: -70\r\nReference4: 11\r\nReference5: 70\r\nReference6: 0\r\nReference7: 300\r\n") != null);
+
+    try stage.start("\\![move,--X=500]\\p[42]\\![moveasync,cancel]external", true, 600);
+    try session.advance(600);
+    try std.testing.expect(!stage.player.busy);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var next = bridge.take() orelse return error.MissingFrame;
+    defer next.memory.deinit();
+    try std.testing.expectEqual(1, next.scene.moves.len);
+    try std.testing.expectEqual(other.serial, next.scene.moves[0].serial);
+    const result: window_move.Result = .{ .scope = 42, .serial = other.serial, .canceled = false, .position = .{ .x = 33 } };
+    try session.movement(a, result);
+    try session.movement(a, result);
+    try session.advance(stage.player.due);
+    try std.testing.expectEqual(2, capture.count);
+    try std.testing.expect(std.mem.startsWith(u8, capture.last, "GET "));
+    try std.testing.expect(std.mem.find(u8, capture.last, "ID: OnArrived\r\nReference0: OnArrived\r\nReference1: 42\r\nReference2: complete\r\n") != null);
+    try std.testing.expectEqualStrings("arrived", (try stage.player.actors(a))[0].text);
+
+    try stage.start("\\![moveasync,--X=0,--event=old]\\![moveasync,--Y=0,--event=new]replacement", false, 700);
+    try session.advance(700);
+    try std.testing.expect(stage.player.busy and capture.count == 2);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var stopping = bridge.take() orelse return error.MissingFrame;
+    defer stopping.memory.deinit();
+    try std.testing.expectEqual(1, stopping.scene.moves.len);
+    const old = stopping.scene.moves[0];
+    try std.testing.expect(old.cancel and old.x == 0 and old.y == null);
+
+    // The old request may have already arrived before the cancellation
+    // reached the display. Its terminal result must not be overwritten.
+    const arrived: window_move.Result = .{ .scope = 0, .serial = old.serial, .canceled = false, .position = .{ .x = 0, .y = 55 } };
+    try session.movement(a, arrived);
+    try std.testing.expectEqual(3, capture.count);
+    try std.testing.expect(std.mem.find(u8, capture.last, "Reference0: old\r\nReference1: 0\r\nReference2: complete\r\n") != null);
+    try session.advance(710);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var replaced = bridge.take() orelse return error.MissingFrame;
+    defer replaced.memory.deinit();
+    const replacement = replaced.scene.moves[0];
+    try std.testing.expect(!replacement.cancel and replacement.serial != old.serial and replacement.y == 0);
+    try std.testing.expectEqualStrings("replacement", replaced.scene.actors[0].text);
+    try stage.start("\\![moveasync,cancel]resumed", false, 720);
+    try session.advance(720);
+    try session.movement(a, arrived);
+    try session.advance(730);
+    try std.testing.expect(stage.player.busy and capture.count == 3);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var cancel = bridge.take() orelse return error.MissingFrame;
+    defer cancel.memory.deinit();
+    try std.testing.expect(cancel.scene.moves[0].cancel and cancel.scene.moves[0].serial == replacement.serial);
+    try session.movement(a, .{ .scope = 0, .serial = replacement.serial, .canceled = true, .position = .{ .x = 0, .y = 10 }, .remaining = .{ .y = -10 }, .elapsed = 7 });
+    try session.advance(740);
+    try std.testing.expectEqualStrings("resumed", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(4, capture.count);
+    try std.testing.expect(std.mem.find(u8, capture.last, "Reference0: new\r\nReference1: 0\r\nReference2: canceled\r\nReference3: 0\r\nReference4: 10\r\nReference5: 0\r\nReference6: -10\r\nReference7: 7\r\n") != null);
+    try session.control(a, .{ .kind = .reset, .value = "balloon" }, .{});
+    try stage.publish(&session.properties, null, 0, &.{});
+    var reset = bridge.take() orelse return error.MissingFrame;
+    defer reset.memory.deinit();
+    try std.testing.expect(reset.reset_balloons and !reset.reset);
+    try std.testing.expectEqual(0, reset.scene.moves.len);
+    try session.control(a, .{ .kind = .reset, .value = "shell" }, .{});
+    try stage.publish(&session.properties, null, 0, &.{});
+    var shell = bridge.take() orelse return error.MissingFrame;
+    defer shell.memory.deinit();
+    try std.testing.expect(shell.reset and !shell.reset_balloons);
+
+    bridge.config.headless = true;
+    try stage.start("\\![move,--event=missing]done", false, 800);
+    try session.advance(800);
+    try std.testing.expect(!stage.player.busy);
+    try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(std.mem.find(u8, capture.last, "Reference2: canceled\r\nReference3: \r\nReference4: \r\nReference5: \r\nReference6: \r\nReference7: 0\r\n") != null);
+}
+
 const Channel = struct {
     io: Io,
     backend: Backend,
@@ -322,7 +472,6 @@ const Session = struct {
     exchanges_left: u16 = 128,
     bytes_left: usize = ipc.max_payload,
     pointer: t.Hit = .{},
-    focus: u32 = 0,
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
@@ -575,6 +724,22 @@ const Session = struct {
         } });
     }
 
+    fn movement(self: *Session, a: Allocator, result: window_move.Result) !void {
+        const entry = self.stage.moves.finish(result) orelse return;
+        defer self.gpa.free(entry.id);
+        self.stage.dirty = true;
+        if (entry.id.len != 0) _ = try self.fire(a, try entry.event(a, result), .replace, entry.depth);
+    }
+
+    fn startMove(self: *Session, a: Allocator, c: t.Control) !void {
+        const stage = &self.stage;
+        stage.dirty = true;
+        const started = try stage.moves.submit(self.gpa, c, self.depth + 1) orelse return;
+        if (started.synchronous) stage.waiting = .{ .movement = started.serial };
+        if (self.bridge.config.headless)
+            try self.movement(a, .{ .scope = c.scope, .serial = started.serial, .canceled = true });
+    }
+
     fn control(self: *Session, a: Allocator, c: t.Control, point: t.Point) anyerror!void {
         const stage = &self.stage;
         const now = relay.time(self.io);
@@ -604,6 +769,7 @@ const Session = struct {
                 try self.pose(a, c.scope);
             },
             .animation => try stage.animation(c, now),
+            .move => return self.startMove(a, c),
             .dress, .bind => {
                 if (try stage.outfit.wardrobe.change(c)) {
                     stage.outfit.dimensions.clearRetainingCapacity();
@@ -623,7 +789,13 @@ const Session = struct {
                 _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
                 _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
             },
-            .reset => stage.reset = true,
+            .reset => {
+                if (!is(c.value, "shell")) stage.reset_balloons = true;
+                if (!is(c.value, "balloon")) {
+                    stage.reset = true;
+                    stage.moves.cancelAll();
+                }
+            },
             .topmost => stage.display.topmost = !stage.display.topmost,
             .shell_scale => stage.display.shell_scale = std.math.clamp(c.number, 25, 400),
             .balloon_scale => stage.display.balloon_scale = std.math.clamp(c.number, 25, 400),
@@ -699,11 +871,7 @@ const Session = struct {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
                 self.offscreen = input.offscreen;
-                if (input.hwnd != 0 and self.stage.info.hwnd != input.hwnd and !self.stage.info.legacy) {
-                    self.stage.info.hwnd = input.hwnd;
-                    const handles = if (self.stage.info.kero.len == 0) try std.fmt.allocPrint(a, "{d}", .{input.hwnd}) else try std.fmt.allocPrint(a, "{d}\x01{d}", .{ input.hwnd, input.hwnd });
-                    _ = try self.send(a, .{ .id = "hwnd", .notify = true, .refs = &.{ handles, handles } });
-                }
+                if (!self.stage.info.legacy) try lifecycle.notifyWindows(a, self.dispatcher(), input.handles);
             },
             .minimize, .restore => {
                 self.minimized = input.kind == .minimize;
@@ -716,7 +884,7 @@ const Session = struct {
                     player.advance(now);
                     return;
                 }
-                const response = try self.send(a, try interaction.key(a, input, self.focus));
+                const response = try self.send(a, try interaction.key(a, input, input.window.scope));
                 if (!speaks(response) and input.vk == 27 and !player.no_break) try self.interrupt(a);
             },
             .drop => if (input.text.len != 0 and std.mem.findAny(u8, input.text, "\r\n\x00") == null) {
@@ -738,7 +906,6 @@ const Session = struct {
             .move, .leave, .focus_lost => if (!player.critical) try self.move(a, g, now),
             .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
                 if (player.critical or hit.part == .empty) return;
-                self.focus = hit.scope;
                 if (hit.part == .balloon) {
                     if (input.kind != .up or g.moved or g.generation != self.stage.generation) return;
                     if (input.button == 1) {
@@ -772,7 +939,7 @@ const Session = struct {
                 if (self.passive and (input.kind == .drag_start or input.kind == .drag_end)) return;
                 _ = try self.send(a, try interaction.mouse(a, id, input, hit));
             },
-            .close, .text => {},
+            .close, .text, .reposition => {},
         }
     }
 
@@ -902,6 +1069,8 @@ const Session = struct {
         self.close_by = relay.time(self.io) +| 10000;
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
+        self.stage.moves.discard(self.gpa);
+        self.stage.dirty = true;
         self.stage.waiting = null;
         try self.finishTalk(a, true);
         self.stage.player.stop();
@@ -1033,7 +1202,7 @@ const Session = struct {
         const wall = Io.Clock.real.now(self.io).toMilliseconds();
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
-        if (player.busy and !player.waiting and self.stage.waiting == null) next = @min(next, player.due);
+        if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping()) next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
@@ -1060,7 +1229,8 @@ const Session = struct {
             if (bridge.stop.isSet() and self.close_by == null) try self.close(a, .{ .kind = .quit });
             const job = bridge.next();
             if (job) |item| switch (item) {
-                .exit => |exit| self.control(a, exit.control(self.focus), .{}) catch |err| std.log.warn("exit: {t}", .{err}),
+                .exit => |exit| self.control(a, exit.control(), .{}) catch |err| std.log.warn("exit: {t}", .{err}),
+                .movement => |result| self.movement(a, result) catch |err| std.log.warn("movement: {t}", .{err}),
                 .settings => |update| self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err}),
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);

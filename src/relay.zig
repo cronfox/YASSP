@@ -5,6 +5,7 @@ const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
+const MoveResult = @import("window_move.zig").Result;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -78,6 +79,7 @@ pub const Input = struct {
         const a = result.memory.allocator();
         result.value.input.text = try a.dupe(u8, gesture.input.text);
         result.value.input.key = try a.dupe(u8, gesture.input.key);
+        result.value.input.handles = try a.dupe(t.WindowHandles, gesture.input.handles);
         result.value.hit.region.name = try a.dupe(u8, gesture.hit.region.name);
         if (result.value.control) |*cmd| {
             cmd.value = try a.dupe(u8, cmd.value);
@@ -111,31 +113,33 @@ pub const SettingsUpdate = struct {
     } = .{},
 };
 
-/// Menu actions carry a scope; keyboard and window closes use Session's focus.
+/// Keyboard and close messages belong to the window that received them,
+/// which need not be the last character touched with the mouse.
 const Exit = struct {
     kind: @FieldType(t.Control, "kind"),
-    scope: ?u32 = null,
+    scope: u32,
 
     fn fromGesture(g: *const Gesture) ?Exit {
         if (g.control) |cmd| return switch (cmd.kind) {
             .close, .quit => .{ .kind = cmd.kind, .scope = cmd.scope },
             else => null,
         };
-        if (g.input.kind == .close) return .{ .kind = .close };
+        const scope = g.input.window.scope;
+        if (g.input.kind == .close) return .{ .kind = .close, .scope = scope };
         if (g.input.kind != .key or !g.input.ctrl) return null;
         return switch (g.input.vk) {
-            'W', 115 => .{ .kind = .close }, // Ctrl+W, Ctrl+F4
-            'Q' => .{ .kind = .quit },
+            'W', 115 => .{ .kind = .close, .scope = scope }, // Ctrl+W, Ctrl+F4
+            'Q' => .{ .kind = .quit, .scope = scope },
             else => null,
         };
     }
 
-    pub fn control(self: Exit, focus: u32) t.Control {
-        return .{ .kind = self.kind, .scope = self.scope orelse focus };
+    pub fn control(self: Exit) t.Control {
+        return .{ .kind = self.kind, .scope = self.scope };
     }
 };
 
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult };
 
 /// Once published the entire allocation belongs to the display. Immutable
 /// catalog names are borrowed from Config, which outlives both threads.
@@ -154,6 +158,12 @@ pub const Snapshot = struct {
     balloons: []const t.Pack = &.{},
     dress: []const Menu.Dress = &.{},
     reset: bool = false,
+    reset_balloons: bool = false,
+
+    fn inheritResets(self: *Snapshot, previous: *const Snapshot) void {
+        self.reset = self.reset or previous.reset;
+        self.reset_balloons = self.reset_balloons or previous.reset_balloons;
+    }
 
     /// Actor headers, frames and resolved wardrobe lists are already allocated
     /// in this snapshot. Copy only the text and attributes owned by the VM.
@@ -180,11 +190,14 @@ pub const Bridge = struct {
     io: Io,
     gpa: Allocator,
     config: Config,
-    // The mutex protects the bounded FIFO and all three pending jobs.
+    // The mutex protects the bounded FIFO and pending out-of-band updates.
     jobs: std.Deque(Job),
     closed: bool = false,
     pending_request: ?*Request = null,
     pending_exit: ?Exit = null,
+    pending_display: ?Input = null,
+    movements: [t.max_scopes]MoveResult = undefined,
+    movement_count: usize = 0,
     wake: Io.Event = .unset,
     booted: Io.Event = .unset,
     presented: Io.Event = .unset,
@@ -204,6 +217,7 @@ pub const Bridge = struct {
     pub fn deinit(self: *Bridge) void {
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
+        if (self.pending_display) |*entry| entry.memory.deinit();
         self.outbox.deinit(self.gpa);
     }
 
@@ -235,10 +249,11 @@ pub const Bridge = struct {
         const slot = if (snapshot.popup != null) &self.pending_menu else &self.pending;
         var old = slot.*;
         slot.* = snapshot;
-        if (old) |prev| slot.*.?.reset = snapshot.reset or prev.reset;
+        if (old) |*prev| slot.*.?.inheritResets(prev);
         var obsolete: ?Snapshot = null;
         if (snapshot.popup != null) {
             obsolete = self.pending;
+            if (obsolete) |*prev| slot.*.?.inheritResets(prev);
             self.pending = null;
         }
         self.mutex.unlock(self.io);
@@ -260,12 +275,25 @@ pub const Bridge = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
         if (Exit.fromGesture(&gesture)) |exit| {
-            // Quit All wins; repeats must not erase an explicit menu scope.
-            if (self.pending_exit) |prior| {
-                if (prior.kind == .quit and exit.kind == .close) return;
-                if (prior.kind == exit.kind and exit.scope == null) return;
-            }
+            // Quit All wins; repeats must not erase the original scope.
+            if (self.pending_exit) |prior| if (prior.kind == .quit or prior.kind == exit.kind) return;
             self.pending_exit = exit;
+        } else if (gesture.input.kind == .tick and gesture.control == null and
+            (gesture.input.screen.x > 0 or gesture.input.handles.len != 0))
+        {
+            // Geometry changes and handle discovery share one ordered slot.
+            // A newer geometry-only tick must not erase unpublished HWNDs.
+            if (self.pending_display) |*old| {
+                if (gesture.input.handles.len == 0) {
+                    const handles = old.value.input.handles;
+                    old.value.input = gesture.input;
+                    old.value.input.handles = handles;
+                } else {
+                    const next_input = try Input.copy(.init(self.gpa), gesture);
+                    old.memory.deinit();
+                    old.* = next_input;
+                }
+            } else self.pending_display = try Input.copy(.init(self.gpa), gesture);
         } else {
             const full = self.jobs.len == self.jobs.buffer.len;
             var memory = Arena.init(self.gpa);
@@ -281,6 +309,26 @@ pub const Bridge = struct {
             }
             if (self.jobs.len == self.jobs.buffer.len) return;
             self.jobs.pushBackAssumeCapacity(.{ .input = try Input.copy(memory, gesture) });
+        }
+        self.wake.set(self.io);
+    }
+
+    // A saturated gesture FIFO must not strand a script waiting for movement.
+    // A scope waits for acknowledgement before the next move, except when
+    // switching Shells discards a whole generation of outstanding requests.
+    pub fn reportMovements(self: *Bridge, results: []const MoveResult) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        for (results) |result| {
+            for (self.movements[0..self.movement_count]) |*old| {
+                if (old.scope != result.scope) continue;
+                old.* = result;
+                break;
+            } else {
+                self.movements[self.movement_count] = result;
+                self.movement_count += 1;
+            }
         }
         self.wake.set(self.io);
     }
@@ -378,6 +426,16 @@ pub const Bridge = struct {
             self.pending_settings = null;
             return .{ .settings = update };
         }
+        if (self.pending_display) |entry| {
+            self.pending_display = null;
+            return .{ .input = entry };
+        }
+        if (self.movement_count != 0) {
+            const result = self.movements[0];
+            self.movement_count -= 1;
+            @memmove(self.movements[0..self.movement_count], self.movements[1 .. self.movement_count + 1]);
+            return .{ .movement = result };
+        }
         const item = self.jobs.popFront();
         if (self.pending_request) |request| {
             self.pending_request = null;
@@ -392,7 +450,7 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings => {},
+            .exit, .settings, .movement => {},
             .request => |r| r.done.set(self.io),
             .input => |value| {
                 var owner = value.memory;
@@ -485,17 +543,17 @@ test "menu, window and keyboard exits reach Session with a full gesture queue" {
     try bridge.post(.{ .input = .{ .kind = .down } });
     const Case = struct { gesture: Gesture, kind: @FieldType(t.Control, "kind"), scope: u32 };
     for ([_]Case{
-        .{ .gesture = .{ .input = .{ .kind = .close } }, .kind = .close, .scope = 3 },
-        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 'W' } }, .kind = .close, .scope = 3 },
-        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } }, .kind = .quit, .scope = 3 },
-        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 115 } }, .kind = .close, .scope = 3 },
+        .{ .gesture = .{ .input = .{ .kind = .close, .window = .{ .scope = 3 } } }, .kind = .close, .scope = 3 },
+        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 'W', .window = .{ .part = .balloon, .scope = 1 } } }, .kind = .close, .scope = 1 },
+        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } }, .kind = .quit, .scope = 0 },
+        .{ .gesture = .{ .input = .{ .kind = .key, .ctrl = true, .vk = 115, .window = .{ .scope = 4 } } }, .kind = .close, .scope = 4 },
         .{ .gesture = .{ .input = .{ .kind = .tick }, .control = .{ .kind = .close, .scope = 0 } }, .kind = .close, .scope = 0 },
         .{ .gesture = .{ .input = .{ .kind = .tick }, .control = .{ .kind = .quit, .scope = 5 } }, .kind = .quit, .scope = 5 },
     }) |case| {
         bridge.wake.reset();
         try bridge.post(case.gesture);
         try std.testing.expect(bridge.wake.isSet() and !bridge.stop.isSet());
-        const action = (bridge.next() orelse return error.MissingExit).exit.control(3);
+        const action = (bridge.next() orelse return error.MissingExit).exit.control();
         try std.testing.expectEqual(case.kind, action.kind);
         try std.testing.expectEqual(case.scope, action.scope);
     }
@@ -504,13 +562,69 @@ test "menu, window and keyboard exits reach Session with a full gesture queue" {
     try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .quit, .scope = 2 } });
     try bridge.post(.{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } });
     try bridge.post(.{ .input = .{ .kind = .close } });
-    const quit = (bridge.next() orelse return error.MissingExit).exit.control(3);
+    const quit = (bridge.next() orelse return error.MissingExit).exit.control();
     try std.testing.expectEqual(.quit, quit.kind);
     try std.testing.expectEqual(2, quit.scope);
     var click = (bridge.next() orelse return error.MissingInput).input;
     defer click.memory.deinit();
     try std.testing.expectEqual(.down, click.value.input.kind);
     try std.testing.expect(bridge.next() == null);
+}
+
+test "fresh moves supersede undrained completions from a discarded Shell without exhausting the mailbox" {
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&.{}) };
+    defer bridge.deinit();
+    var results: [t.max_scopes]MoveResult = undefined;
+    for (&results, 0..) |*r, i| r.* = .{ .scope = @intCast(i * 3), .serial = 1 + i, .canceled = false };
+    bridge.reportMovements(&results);
+    for (&results) |*r| r.serial += t.max_scopes;
+    bridge.reportMovements(&results);
+    for (results) |r| {
+        const result = (bridge.next() orelse return error.MissingCompletion).movement;
+        try std.testing.expectEqual(r.serial, result.serial);
+        try std.testing.expectEqual(r.scope, result.scope);
+    }
+    try std.testing.expect(bridge.next() == null);
+}
+
+test "a full input queue cannot stall a synchronous move or lose newly created window handles" {
+    var slots: [1]Job = undefined;
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&slots) };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .key, .key = "a" } });
+    var pair = [_]t.WindowHandles{.{ .scope = 2, .shell = 9, .balloon = 17 }};
+    try bridge.post(.{ .input = .{ .kind = .tick, .screen = .{ .x = 960 } } });
+    try bridge.post(.{ .input = .{ .kind = .tick, .screen = .{ .x = 800 }, .handles = &pair } });
+    pair[0].balloon = 24;
+    try bridge.post(.{ .input = .{ .kind = .tick, .screen = .{ .x = 1280 }, .offscreen = true } });
+    bridge.reportMovements(&.{.{ .scope = 2, .serial = 1, .canceled = false, .position = .{ .x = 20 }, .elapsed = 60 }});
+    var finished = false;
+    var notified = false;
+    var typed = false;
+    while (bridge.next()) |job| switch (job) {
+        .movement => |m| {
+            try std.testing.expect(!finished);
+            try std.testing.expectEqual(20, m.position.?.x);
+            finished = true;
+        },
+        .input => |entry| {
+            var memory = entry.memory;
+            defer memory.deinit();
+            const input = entry.value.input;
+            if (input.kind == .tick) {
+                try std.testing.expect(!notified and input.offscreen);
+                try std.testing.expectEqual(1280, input.screen.x);
+                try std.testing.expectEqual(17, input.handles[0].balloon);
+                notified = true;
+            } else {
+                try std.testing.expectEqualStrings("a", input.key);
+                typed = true;
+            }
+        },
+        else => return error.UnexpectedJob,
+    };
+    try std.testing.expect(finished and notified and typed);
 }
 
 test "finishing a saturated bridge releases the waiting pipe reader and refuses new requests" {

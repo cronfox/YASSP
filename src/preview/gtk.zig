@@ -13,7 +13,7 @@ const common = @import("common.zig");
 const Point = common.Point;
 const Rect = common.Rect;
 const Size = common.Size;
-const FrameAnchor = common.FrameAnchor;
+const Layer = @import("wayland.zig");
 const Zoom = common.Zoom;
 const Buttons = common.Buttons;
 const View = common.View(.fixed16);
@@ -22,8 +22,8 @@ fn onScreen(area: Rect, width: c_int, height: c_int) Rect {
     // RandR can advertise a larger mode than the actual X root.
     const x = @max(0, area.x);
     const y = @max(0, area.y);
-    const right = @min(width, area.x + area.w);
-    const bottom = @min(height, area.y + area.h);
+    const right = @min(width, area.x +| area.w);
+    const bottom = @min(height, area.y +| area.h);
     if (right <= x or bottom <= y) return .{ .x = 0, .y = 0, .w = width, .h = height };
     return .{ .x = x, .y = y, .w = right - x, .h = bottom - y };
 }
@@ -40,6 +40,7 @@ const EventKind = enum(c_int) {
     key_release = 9,
     leave = 11,
     focus = 12,
+    configure = 13,
     scroll = 31,
     window_state = 32,
     grab_broken = 35,
@@ -65,6 +66,10 @@ const Api = struct {
     gtk_window_group_add_window: *const fn (Handle, *W) callconv(.c) void,
     gtk_window_group_remove_window: *const fn (Handle, *W) callconv(.c) void,
     gtk_window_set_decorated: *const fn (*W, c_int) callconv(.c) void,
+    gtk_window_set_transient_for: *const fn (*W, *W) callconv(.c) void,
+    gtk_window_set_focus_on_map: *const fn (*W, c_int) callconv(.c) void,
+    gtk_window_set_skip_taskbar_hint: *const fn (*W, c_int) callconv(.c) void,
+    gtk_widget_hide: *const fn (*W) callconv(.c) void,
     gtk_window_set_titlebar: *const fn (*W, *W) callconv(.c) void,
     gtk_header_bar_new: *const fn () callconv(.c) *W,
     gtk_window_set_resizable: *const fn (*W, c_int) callconv(.c) void,
@@ -77,10 +82,12 @@ const Api = struct {
     gtk_widget_set_app_paintable: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_set_size_request: *const fn (*W, c_int, c_int) callconv(.c) void,
     gtk_widget_set_visual: *const fn (*W, Handle) callconv(.c) void,
-    gtk_widget_get_screen: *const fn (*W) callconv(.c) Handle,
-    gtk_widget_get_display: *const fn (*W) callconv(.c) Handle,
+    gdk_display_get_default_screen: *const fn (Handle) callconv(.c) Handle,
+    gdk_window_get_origin: *const fn (Handle, *c_int, *c_int) callconv(.c) c_int,
     gtk_widget_add_events: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_queue_draw: *const fn (*W) callconv(.c) void,
+    gtk_widget_add_tick_callback: *const fn (*W, *const fn (*W, Handle, *Window) callconv(.c) c_int, *Window, ?Handle) callconv(.c) c_uint,
+    gtk_widget_remove_tick_callback: *const fn (*W, c_uint) callconv(.c) void,
     g_type_name_from_instance: *const fn (Handle) callconv(.c) [*:0]const u8,
     gdk_screen_get_rgba_visual: *const fn (Handle) callconv(.c) ?Handle,
     gdk_screen_get_width: *const fn (Handle) callconv(.c) c_int,
@@ -96,6 +103,7 @@ const Api = struct {
     gdk_event_free: *const fn (*Event) callconv(.c) void,
     gdk_cursor_new_from_name: *const fn (Handle, [*:0]const u8) callconv(.c) ?Handle,
     gdk_window_set_cursor: *const fn (Handle, ?Handle) callconv(.c) void,
+    gdk_window_set_event_compression: *const fn (Handle, c_int) callconv(.c) void,
     gdk_window_input_shape_combine_region: *const fn (Handle, Handle, c_int, c_int) callconv(.c) void,
     gdk_window_shape_combine_region: *const fn (Handle, Handle, c_int, c_int) callconv(.c) void,
     gdk_window_set_opaque_region: *const fn (Handle, ?Handle) callconv(.c) void,
@@ -120,14 +128,14 @@ const Api = struct {
     gtk_im_context_focus_out: *const fn (Handle) callconv(.c) void,
     gtk_im_context_reset: *const fn (Handle) callconv(.c) void,
     gtk_im_context_filter_keypress: *const fn (Handle, *const Key) callconv(.c) c_int,
-    gtk_key_snooper_install: *const fn (*const fn (?*W, *const Key, *Window) callconv(.c) c_int, *Window) callconv(.c) u32,
+    gtk_key_snooper_install: *const fn (*const fn (?*W, *const Key, *Pump) callconv(.c) c_int, *Pump) callconv(.c) u32,
     gtk_key_snooper_remove: *const fn (u32) callconv(.c) void,
     gtk_drag_dest_set: *const fn (*W, c_int, ?Handle, c_int, c_int) callconv(.c) void,
     gtk_drag_dest_add_uri_targets: *const fn (*W) callconv(.c) void,
     gtk_selection_data_get_uris: *const fn (Handle) callconv(.c) ?Strings,
     g_filename_from_uri: *const fn ([*:0]const u8, *?[*:0]u8, ?Handle) callconv(.c) ?[*:0]u8,
     g_strfreev: *const fn (Strings) callconv(.c) void,
-    g_timeout_add: *const fn (u32, *const fn (*Window) callconv(.c) c_int, *Window) callconv(.c) u32,
+    g_timeout_add: *const fn (u32, *const fn (*Pump) callconv(.c) c_int, *Pump) callconv(.c) u32,
     g_source_remove: *const fn (u32) callconv(.c) c_int,
 };
 
@@ -245,94 +253,560 @@ fn virtualKey(key: u32, code: u16) u32 {
 
 const Mode = union(enum) { preview: Bitmap, desktop: t.Driver };
 
-const Window = struct {
+fn relativePosition(at: t.Point, origin: t.Point) t.Point {
+    return .{ .x = at.x -| origin.x, .y = at.y -| origin.y };
+}
+
+fn dragPosition(at: t.Point, anchor: t.Point, local: t.Point) t.Point {
+    const delta = relativePosition(local, anchor);
+    return .{ .x = at.x +| delta.x, .y = at.y +| delta.y };
+}
+
+fn workArea(rect: Rect) t.Area {
+    return .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h };
+}
+
+fn monitorPoint(bounds: t.Area) Point {
+    return .{ .x = bounds.x +| @divFloor(bounds.w, 2), .y = bounds.y +| @divFloor(bounds.h, 2) };
+}
+
+fn clipsShell(area: t.Area, shell: t.Area) bool {
+    return shell.x < area.x or shell.y < area.y or
+        @as(i64, shell.x) + shell.w > @as(i64, area.x) + area.w or
+        @as(i64, shell.y) + shell.h > @as(i64, area.y) + area.h;
+}
+
+const Sample = struct {
+    client: t.Point = .{},
+    root: ?t.Point = null,
+
+    // X11 reports physical pointer displacement even if a script moves the
+    // bitmap underneath the mouse. Keep client coordinates for SHIORI.
+    fn pointer(self: Sample) t.Point {
+        return self.root orelse self.client;
+    }
+};
+
+// GTK schedules layer margins and transient child offsets for a future
+// commit. All motion events before that commit share the same local origin.
+const PendingDrag = struct {
+    point: ?t.Point = null,
+    widget: *W = undefined,
+    tag: c_uint = undefined,
+
+    fn stage(self: *PendingDrag, point: t.Point) bool {
+        const first = self.point == null;
+        self.point = point;
+        return first;
+    }
+
+    fn take(self: *PendingDrag, at: t.Point, anchor: t.Point) ?t.Point {
+        const point = self.point orelse return null;
+        self.point = null;
+        return dragPosition(at, anchor, point);
+    }
+
+    fn cancel(self: *PendingDrag, api: *const Api) void {
+        if (self.point == null) return;
+        api.gtk_widget_remove_tick_callback(self.widget, self.tag);
+        self.point = null;
+    }
+};
+
+const Pump = struct {
     gpa: std.mem.Allocator,
     mode: Mode,
     api: *const Api,
-    widget: *W,
     display: Handle,
     screen: Handle,
     x11: bool,
+    layer: ?*const Layer,
+    // Only this pointer array changes order. Signal data stays at a fixed
+    // address until the corresponding GtkWindow is destroyed.
+    slots: [2 * t.max_scopes]?Window = @splat(null),
+    order: [2 * t.max_scopes]*Window = undefined,
+    count: usize = 0,
+    hand: ?Handle = null,
+    im: ?Handle = null,
+    focused: ?*Window = null,
+    text_input: bool = false,
+    topmost: bool = false,
+    popup: menu.Popup = .{},
+    popup_owner: ?*Window = null,
+    choosing: bool = false,
+    repeats: [256]u32 = @splat(0),
+    suppressed: [256]bool = @splat(false),
+    updating: bool = false,
+    done: bool = false,
+    failure: ?anyerror = null,
+
+    fn init(gpa: std.mem.Allocator, mode: Mode) !Pump {
+        switch (mode) {
+            .preview => try gtk.init(.preview),
+            .desktop => _ = try wx.get(),
+        }
+        const api = try gtk.load(Api);
+        const display = gtk.api.gdk_display_get_default();
+        const backend = std.mem.span(api.g_type_name_from_instance(display));
+        const x11 = std.mem.eql(u8, backend, "GdkX11Display");
+        if (!x11 and !std.mem.eql(u8, backend, "GdkWaylandDisplay")) return error.UnsupportedVideoDriver;
+        return .{
+            .gpa = gpa,
+            .mode = mode,
+            .api = api,
+            .display = display,
+            .screen = api.gdk_display_get_default_screen(display),
+            .x11 = x11,
+            .layer = if (!x11 and mode == .desktop) Layer.load() else null,
+        };
+    }
+
+    fn deinit(self: *Pump) void {
+        self.done = true;
+        self.popup.deinit();
+        if (self.im) |im| {
+            self.api.gtk_im_context_set_client_window(im, null);
+            gtk.api.g_object_unref(im);
+            self.im = null;
+        }
+        // Children are created after their Shell; tear them down first,
+        // including partially constructed snapshots on error.
+        var i = self.slots.len;
+        while (i != 0) {
+            i -= 1;
+            if (self.slots[i]) |*w| w.deinit();
+        }
+        if (self.hand) |hand| gtk.api.g_object_unref(hand);
+    }
+
+    fn fail(self: *Pump, err: anyerror) void {
+        self.failure = err;
+        self.done = true;
+    }
+
+    fn primaryMonitor(self: *const Pump) !Handle {
+        return self.api.gdk_display_get_primary_monitor(self.display) orelse
+            self.api.gdk_display_get_monitor(self.display, 0) orelse error.NoMonitor;
+    }
+
+    fn monitor(self: *const Pump, point: ?Point) !Handle {
+        if (point) |p| {
+            if (self.api.gdk_display_get_monitor_at_point(self.display, p.x, p.y)) |m| return m;
+        } else if (self.front()) |w| {
+            if (gtk.api.gtk_widget_get_window(w.widget)) |window| {
+                if (self.api.gdk_display_get_monitor_at_window(self.display, window)) |m| return m;
+            }
+        }
+        return self.primaryMonitor();
+    }
+
+    fn bounds(self: *const Pump, monitor_handle: Handle) Rect {
+        var area: Rect = undefined;
+        self.api.gdk_monitor_get_workarea(monitor_handle, &area);
+        if (!self.x11) return area;
+        return onScreen(area, self.api.gdk_screen_get_width(self.screen), self.api.gdk_screen_get_height(self.screen));
+    }
+
+    fn monitorArea(context: *anyopaque, rect: t.Area) ?t.Area {
+        const self: *Pump = @ptrCast(@alignCast(context));
+        const target = self.monitor(monitorPoint(rect)) catch return null;
+        return workArea(self.bounds(target));
+    }
+
+    fn front(self: *const Pump) ?*Window {
+        for (self.order[0..self.count]) |w| if (w.visible) return w;
+        return null;
+    }
+
+    fn find(self: *Pump, id: t.WindowId) ?*Window {
+        for (&self.slots) |*slot| {
+            if (slot.*) |*w| if (std.meta.eql(w.id, id)) return w;
+        }
+        return null;
+    }
+
+    fn create(self: *Pump, id: t.WindowId, title: [*:0]const u8, parent: ?*Window) !*Window {
+        for (&self.slots) |*slot| {
+            if (slot.* != null) continue;
+            const popup = parent != null and !self.x11 and self.layer == null;
+            slot.* = .{
+                .pump = self,
+                .id = id,
+                .api = self.api,
+                .widget = self.api.gtk_window_new(@intFromBool(popup)),
+            };
+            const w = &slot.*.?;
+            w.configure(title, parent);
+            return w;
+        }
+        return error.TooManyWindows;
+    }
+
+    fn sameWindows(self: *const Pump, frames: []const t.Frame) bool {
+        if (frames.len != self.count) return false;
+        for (frames, self.order[0..self.count]) |frame, w| {
+            if (!std.meta.eql(w.id, frame.id)) return false;
+        }
+        return true;
+    }
+
+    fn reconcile(self: *Pump, frames: []const t.Frame) !void {
+        // A scope owns two consecutive slots, even while one or both parts
+        // are hidden. No array is indexed by a potentially sparse scope ID.
+        var i = self.slots.len;
+        while (i != 0) {
+            i -= 1;
+            const w = if (self.slots[i]) |*w| w else continue;
+            for (frames) |frame| {
+                if (std.meta.eql(frame.id, w.id)) break;
+            } else {
+                if (self.popup_owner == w) {
+                    self.popup.deinit();
+                    self.popup_owner = null;
+                }
+                w.deinit();
+                self.slots[i] = null;
+            }
+        }
+        self.count = 0;
+        for (frames, 0..) |frame, index| {
+            const parent = if (frame.id.part == .balloon) self.order[index - 1] else null;
+            const w = self.find(frame.id) orelse blk: {
+                const title = try t.windowTitle(self.gpa, self.mode.desktop.title, frame.id);
+                defer self.gpa.free(title);
+                break :blk try self.create(frame.id, title, parent);
+            };
+            self.order[index] = w;
+            self.count += 1;
+        }
+    }
+
+    fn sync(self: *Pump, frames: []const t.Frame, repaint: bool) !void {
+        if (!self.sameWindows(frames)) try self.reconcile(frames);
+        var index: usize = 0;
+        while (index < frames.len) : (index += 2) {
+            const shell = self.order[index];
+            const balloon = self.order[index + 1];
+            const body = frames[index];
+            const speech = frames[index + 1];
+            // Unmap children first, but never show a subsurface before its
+            // parent is mapped. A focused layer disappearing after a choice
+            // would also lose the Ghost's keyboard: keep its existing focus
+            // on an input-empty surface until the user focuses elsewhere.
+            if (speech.bitmap == null) {
+                try balloon.hide(body.bitmap != null and self.layer != null and self.focused == balloon);
+                try shell.apply(body, null, false, repaint);
+            } else {
+                const keep_parent = shell.compositorMoved() or (self.layer != null and self.focused == shell);
+                try shell.apply(body, null, keep_parent, repaint);
+                try balloon.apply(speech, shell, false, repaint);
+            }
+        }
+    }
+
+    fn send(self: *Pump, input: t.Input) !void {
+        if (self.done or self.updating or self.mode != .desktop) return;
+        // Mapping/hiding a widget can synchronously emit GTK signals. Never
+        // re-enter the driver while converting its borrowed frame buffers.
+        self.updating = true;
+        defer self.updating = false;
+        const update = try self.mode.desktop.send(input);
+        self.done = update.done;
+        if (self.done) return;
+        if (update.topmost) |top| {
+            self.topmost = top;
+            for (self.order[0..self.count]) |w| w.setTopmost();
+        }
+        if (update.frames) |frames| try self.sync(frames, update.repaint);
+        self.mode.desktop.didPresent();
+        const source = if (input.kind != .tick) self.find(input.window) else null;
+        if (source) |w| {
+            if (input.kind == .down or input.kind == .double_click)
+                w.buttons.press(input.button, w.press.pointer(), update.draggable, input.kind == .double_click);
+            const hover = input.kind == .move or input.kind == .leave or input.kind == .focus_lost;
+            if (hover or update.pointer) w.setPointer(update.pointer);
+        }
+        if (update.activate) {
+            for (self.order[0..self.count]) |w| {
+                if (w.visible and !w.subsurface()) self.api.gtk_window_deiconify(w.widget);
+            }
+            if (self.front()) |w| gtk.api.gtk_window_present(w.widget);
+        }
+        if (update.text_input != self.text_input) {
+            self.text_input = update.text_input;
+            if (!self.text_input) self.api.gtk_im_context_reset(self.im.?);
+            if (self.focused != null) self.imFocus(self.text_input);
+        }
+        if (update.popup) |model_popup| {
+            const id: t.WindowId = .{ .scope = model_popup.options.scope };
+            const shell = self.find(id);
+            const balloon = self.find(.{ .scope = id.scope, .part = .balloon });
+            const owner = if (source != null and source.?.visible and source.?.id.scope == id.scope)
+                source.?
+            else if (shell != null and shell.?.visible)
+                shell.?
+            else if (balloon != null and balloon.?.visible)
+                balloon.?
+            else
+                self.front() orelse shell orelse return;
+            owner.clearButtons();
+            // A script may request a popup before any bitmap is visible.
+            if (!owner.mapped) try owner.showAnchor();
+            self.popup_owner = owner;
+            try self.popup.show(self.gpa, @intFromPtr(owner.widget), model_popup, self.pulse());
+        }
+    }
+
+    fn stop(context: ?*anyopaque) callconv(.c) c_int {
+        const self: *Pump = @ptrCast(@alignCast(context.?));
+        return @intFromBool(self.done or self.mode.desktop.stopping());
+    }
+
+    fn pulse(self: *Pump) wx.Pulse {
+        return .{ .context = self, .stop = stop };
+    }
+
+    fn selected(self: *Pump) !void {
+        const owner = self.popup_owner orelse return;
+        const install = try self.popup.dispatch(self.mode.desktop);
+        if (self.popup.handle != null) return;
+        self.popup_owner = null;
+        if (!owner.visible and owner.mapped and !(self.layer != null and self.focused == owner)) {
+            const child = self.find(.{ .scope = owner.id.scope, .part = .balloon });
+            if (!owner.compositorMoved() or child == null or !child.?.visible) try owner.hide(false);
+        }
+        if (!install) return;
+        // ShowModal pumps GLib too. Suppress recursive ticks, menu requests
+        // and canvas input while the chooser owns the gesture.
+        const paths = blk: {
+            self.choosing = true;
+            defer self.choosing = false;
+            const group = self.api.gtk_window_group_new();
+            defer gtk.api.g_object_unref(group);
+            for (self.order[0..self.count]) |w| self.api.gtk_window_group_add_window(group, w.widget);
+            defer for (self.order[0..self.count]) |w| self.api.gtk_window_group_remove_window(group, w.widget);
+            const selection = menu.archive(self.gpa, 0, self.pulse());
+            if (gtk.heldActivation()) |key| self.suppressed[virtualKey(key.symbol, key.code)] = true;
+            break :blk selection orelse return;
+        };
+        defer self.gpa.free(paths);
+        try owner.send(.{ .kind = .drop, .text = paths });
+    }
+
+    fn tick(self: *Pump) !void {
+        if (self.x11) {
+            for (self.order[0..self.count]) |w| {
+                if (!w.configured or !w.visible) continue;
+                w.configured = false;
+                // A queued ConfigureNotify may describe an earlier move.
+                // Query the server only after a configure, not on every tick.
+                var pos: t.Point = undefined;
+                const native = gtk.api.gtk_widget_get_window(w.widget) orelse continue;
+                if (self.api.gdk_window_get_origin(native, &pos.x, &pos.y) == 0 or std.meta.eql(pos, w.at)) continue;
+                w.at = pos;
+                try w.reposition(pos, .{ .x = pos.x, .y = pos.y });
+                if (self.done) return;
+            }
+        }
+        const current = try self.monitor(null);
+        const primary = try self.primaryMonitor();
+        var area: Rect = undefined;
+        self.api.gdk_monitor_get_geometry(current, &area);
+        const bounds_now = self.bounds(current);
+        var input: t.Input = .{
+            .kind = .tick,
+            .screen = .{ .x = area.w, .y = area.h },
+            .area = workArea(bounds_now),
+            .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
+            .can_position = self.x11 or self.layer != null,
+        };
+        if (input.can_position) {
+            input.monitors = .{ .context = self, .at = monitorArea };
+            for (self.order[0..self.count]) |w| {
+                if (!w.visible or w.id.part != .shell) continue;
+                const shell = w.rectangle(w.at);
+                const work = monitorArea(self, shell) orelse continue;
+                if (clipsShell(work, shell)) {
+                    input.offscreen = true;
+                    break;
+                }
+            }
+        }
+        try self.send(input);
+    }
+
+    fn timeout(self: *Pump) callconv(.c) c_int {
+        if (!self.done and !self.choosing and !self.updating and !self.popup.finished())
+            self.tick() catch |err| self.fail(err);
+        return 1;
+    }
+
+    fn imFocus(self: *Pump, active: bool) void {
+        const im = self.im orelse return;
+        if (active) self.api.gtk_im_context_focus_in(im) else self.api.gtk_im_context_focus_out(im);
+    }
+
+    fn commitText(_: Handle, text: [*:0]const u8, self: *Pump) callconv(.c) void {
+        if (self.done or !self.text_input or self.choosing or self.popup.handle != null) return;
+        const w = self.focused orelse return;
+        w.send(.{ .kind = .text, .text = std.mem.span(text) }) catch |err| self.fail(err);
+    }
+
+    // Quarantine a menu key through release, even when GTK destroys the
+    // grab first and returns focus to a different part of this Ghost.
+    fn observeKey(target: ?*W, key: *const Key, self: *Pump) callconv(.c) c_int {
+        const vk = virtualKey(key.value, key.code);
+        if (key.header.kind == .key_release) {
+            self.suppressed[vk] = false;
+            self.repeats[vk] = 0;
+        } else if (self.choosing or self.popup.handle != null) {
+            self.suppressed[vk] = true;
+        } else if (target) |widget| {
+            for (self.order[0..self.count]) |w| if (widget == w.widget) return 0;
+            self.suppressed[vk] = true;
+        }
+        return 0;
+    }
+
+    fn run(self: *Pump, io: std.Io, diagnostics: ?std.Io.File) !void {
+        switch (self.mode) {
+            .preview => |image| {
+                const w = try self.create(.{}, lang.text(.surface_title), null);
+                self.order[0] = w;
+                self.count = 1;
+                const size = Size.from(image);
+                if (self.x11) {
+                    const area = self.bounds(try self.monitor(null));
+                    w.move(area.place(area.center(), size));
+                }
+                try w.present(.{ .image = image, .size = size });
+                w.show();
+                w.visible = true;
+            },
+            .desktop => {
+                self.im = self.api.gtk_im_multicontext_new();
+                self.api.gtk_im_context_set_use_preedit(self.im.?, 0);
+                gtk.connect(self.im.?, "commit", commitText, self);
+                try self.tick();
+                if (self.done) return;
+            },
+        }
+        const desktop = self.mode == .desktop;
+        const observer = if (desktop) self.api.gtk_key_snooper_install(observeKey, self) else 0;
+        defer if (desktop) self.api.gtk_key_snooper_remove(observer);
+        const timer = if (desktop) self.api.g_timeout_add(20, timeout, self) else 0;
+        defer if (desktop) {
+            _ = self.api.g_source_remove(timer);
+        };
+        const size: Size = if (self.front()) |w| w.size else .{ .w = 0, .h = 0 };
+        common.announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", size);
+        if (desktop) self.mode.desktop.presented.set(io);
+        while (!self.done) {
+            _ = gtk.api.g_main_context_iteration(null, 1);
+            if (desktop and !self.done) try self.selected();
+        }
+        if (self.failure) |err| return err;
+    }
+};
+
+const Window = struct {
+    pump: *Pump,
+    id: t.WindowId,
+    api: *const Api,
+    widget: *W,
     size: Size = .{ .w = 0, .h = 0 },
     surface: ?Handle = null,
     region: ?Handle = null,
     rects: std.ArrayList(Rect) = .empty,
     zoom: Zoom = .{},
     wheel: f32 = 0,
-    origin: t.Point = .{},
-    anchor: ?FrameAnchor = null,
+    at: t.Point = .{},
+    relative: t.Point = .{},
     buttons: Buttons = .{},
-    hand: ?Handle = null,
+    press: Sample = .{},
+    pending: PendingDrag = .{},
     pointer: bool = false,
-    im: ?Handle = null,
-    focused: bool = false,
-    text_input: bool = false,
-    popup: menu.Popup = .{},
-    choosing: bool = false,
-    repeats: [256]u32 = @splat(0),
-    suppressed: [256]bool = @splat(false),
-    done: bool = false,
-    failure: ?anyerror = null,
+    visible: bool = false,
+    mapped: bool = false,
+    configured: bool = false,
 
-    fn init(gpa: std.mem.Allocator, mode: Mode, title: [*:0]const u8) !Window {
-        switch (mode) {
-            .preview => try gtk.init(.preview),
-            .desktop => _ = try wx.get(),
-        }
-        const api = try gtk.load(Api);
-        const widget = api.gtk_window_new(0);
-        errdefer gtk.api.gtk_widget_destroy(widget);
-        const display = api.gtk_widget_get_display(widget);
-        const screen = api.gtk_widget_get_screen(widget);
-        const backend = std.mem.span(api.g_type_name_from_instance(display));
-        const x11 = std.mem.eql(u8, backend, "GdkX11Display");
-        if (!x11 and !std.mem.eql(u8, backend, "GdkWaylandDisplay")) return error.UnsupportedVideoDriver;
-        if (api.gdk_screen_get_rgba_visual(screen)) |visual| api.gtk_widget_set_visual(widget, visual);
+    fn subsurface(self: *const Window) bool {
+        return self.id.part == .balloon and !self.pump.x11 and self.pump.layer == null;
+    }
+
+    fn compositorMoved(self: *const Window) bool {
+        return self.id.part == .shell and !self.pump.x11 and self.pump.layer == null;
+    }
+
+    fn configure(self: *Window, title: [*:0]const u8, parent: ?*Window) void {
+        const api = self.api;
+        const widget = self.widget;
+        if (api.gdk_screen_get_rgba_visual(self.pump.screen)) |visual| api.gtk_widget_set_visual(widget, visual);
         gtk.api.gtk_window_set_title(widget, title);
-        // GTK 3 otherwise negotiates server decoration on Wayland even for
-        // an undecorated role. Request client ownership, then hide it.
-        if (!x11) api.gtk_window_set_titlebar(widget, api.gtk_header_bar_new());
+        if (self.pump.layer) |layer| {
+            layer.configure(widget, title);
+        } else if (self.compositorMoved()) {
+            // Prevent GTK from negotiating a server decoration on Wayland.
+            api.gtk_window_set_titlebar(widget, api.gtk_header_bar_new());
+        }
+        if (parent) |shell| {
+            if (self.pump.layer == null) api.gtk_window_set_transient_for(widget, shell.widget);
+            api.gtk_window_set_skip_taskbar_hint(widget, 1);
+        }
+        if (parent != null or self.id.scope != 0) api.gtk_window_set_focus_on_map(widget, 0);
         api.gtk_window_set_decorated(widget, 0);
         api.gtk_window_set_resizable(widget, 0);
         api.gtk_widget_set_app_paintable(widget, 1);
-        // Motion, button and key transitions, leave/focus and both scroll modes.
         api.gtk_widget_add_events(widget, 0x004 | 0xf00 | 0x6000 | (1 << 21) | (1 << 23));
-        return .{ .gpa = gpa, .mode = mode, .api = api, .widget = widget, .display = display, .screen = screen, .x11 = x11 };
+        if (self.pump.mode == .desktop) {
+            self.setTopmost();
+            self.api.gtk_drag_dest_set(widget, 1 | 4, null, 0, 2); // motion + drop, copy only
+            self.api.gtk_drag_dest_add_uri_targets(widget);
+            gtk.connect(widget, "drag-data-received", received, self);
+        }
+        gtk.connect(widget, "draw", draw, self);
+        gtk.connect(widget, "size-allocate", allocated, self);
+        gtk.connect(widget, "event", onEvent, self);
     }
 
     fn deinit(self: *Window) void {
-        self.done = true;
-        self.popup.deinit();
-        if (self.im) |im| {
-            self.api.gtk_im_context_set_client_window(im, null);
-            gtk.api.g_object_unref(im);
-        }
+        self.clearButtons();
+        self.focus(false);
         gtk.api.gtk_widget_destroy(self.widget);
-        if (self.hand) |hand| gtk.api.g_object_unref(hand);
         if (self.region) |region| self.api.cairo_region_destroy(region);
         if (self.surface) |surface| self.api.cairo_surface_destroy(surface);
-        self.rects.deinit(self.gpa);
+        self.rects.deinit(self.pump.gpa);
     }
 
-    fn fail(self: *Window, err: anyerror) void {
-        self.failure = err;
-        self.done = true;
-    }
-
-    fn monitor(self: *const Window, point: ?Point) !Handle {
-        if (point) |p| {
-            if (self.api.gdk_display_get_monitor_at_point(self.display, p.x, p.y)) |m| return m;
-        } else if (gtk.api.gtk_widget_get_window(self.widget)) |window| {
-            if (self.api.gdk_display_get_monitor_at_window(self.display, window)) |m| return m;
+    fn setTopmost(self: *Window) void {
+        if (self.pump.layer) |layer| {
+            layer.topmost(self.widget, self.pump.topmost);
+        } else if (!self.subsurface()) {
+            self.api.gtk_window_set_keep_above(self.widget, @intFromBool(self.pump.topmost));
         }
-        return self.api.gdk_display_get_primary_monitor(self.display) orelse
-            self.api.gdk_display_get_monitor(self.display, 0) orelse error.NoMonitor;
     }
 
-    fn bounds(self: *const Window, point: ?Point) !Rect {
-        var area: Rect = undefined;
-        self.api.gdk_monitor_get_workarea(try self.monitor(point), &area);
-        return onScreen(area, self.api.gdk_screen_get_width(self.screen), self.api.gdk_screen_get_height(self.screen));
+    fn setPointer(self: *Window, enabled: bool) void {
+        if (enabled == self.pointer) return;
+        const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
+        if (enabled and self.pump.hand == null)
+            self.pump.hand = self.api.gdk_cursor_new_from_name(self.pump.display, "pointer");
+        self.api.gdk_window_set_cursor(native, if (enabled) self.pump.hand else null);
+        self.pointer = enabled;
+    }
+
+    fn focus(self: *Window, gained: bool) void {
+        const pump = self.pump;
+        if (gained) {
+            pump.focused = self;
+            if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, gtk.api.gtk_widget_get_window(self.widget));
+            if (pump.text_input) pump.imFocus(true);
+        } else if (pump.focused == self) {
+            if (pump.text_input) pump.imFocus(false);
+            if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, null);
+            pump.focused = null;
+            pump.repeats = @splat(0);
+        }
     }
 
     fn position(self: *const Window) Point {
@@ -343,6 +817,77 @@ const Window = struct {
 
     fn move(self: *Window, pos: Point) void {
         self.api.gtk_window_move(self.widget, pos.x, pos.y);
+    }
+
+    fn show(self: *Window) void {
+        if (self.mapped) return;
+        gtk.api.gtk_widget_show(self.widget);
+        self.mapped = true;
+        // GDK can hold the first motion queued with a press until another
+        // event arrives. PendingDrag already coalesces moves per commit.
+        if (!self.pump.x11 and self.pump.mode == .desktop) {
+            if (gtk.api.gtk_widget_get_window(self.widget)) |native|
+                self.api.gdk_window_set_event_compression(native, 0);
+        }
+        self.applyShape();
+    }
+
+    fn showAnchor(self: *Window) !void {
+        if (self.visible or !self.mapped) {
+            var pixel = [_]model.Pixel{.{ .r = 0, .g = 0, .b = 0, .a = 0 }};
+            try self.present(.{ .image = .{ .width = 1, .height = 1, .pixels = &pixel }, .size = .{ .w = 1, .h = 1 } });
+            self.show();
+        }
+    }
+
+    fn rectangle(self: *const Window, pos: t.Point) t.Area {
+        return .{ .x = pos.x, .y = pos.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
+    }
+
+    fn hide(self: *Window, keep_mapped: bool) !void {
+        self.clearButtons();
+        self.setPointer(false);
+        if (keep_mapped or self.pump.popup_owner == self) {
+            try self.showAnchor();
+        } else if (self.mapped) {
+            self.api.gtk_widget_hide(self.widget);
+            self.mapped = false;
+        }
+        self.visible = false;
+    }
+
+    fn apply(self: *Window, frame: t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
+        const moved = !self.visible or !std.meta.eql(self.at, frame.position);
+        self.at = frame.position;
+        const image = frame.bitmap orelse return self.hide(keep_mapped);
+        const size = Size.from(image);
+        const resized = !std.meta.eql(self.size, size);
+        if (repaint or !self.visible) try self.present(.{ .image = image, .size = size });
+        if (self.subsurface()) {
+            // GDK refuses to map a TEMP window when both coordinates are
+            // negative. Map at the parent origin first, then set the real
+            // (possibly negative) wl_subsurface position before painting.
+            const offset = relativePosition(self.at, parent.?.at);
+            if (!self.mapped or !std.meta.eql(offset, self.relative)) {
+                if (!self.mapped) {
+                    self.move(.{ .x = 0, .y = 0 });
+                    self.show();
+                }
+                self.move(.{ .x = offset.x, .y = offset.y });
+                self.relative = offset;
+            }
+        } else if (moved or (resized and self.pump.layer != null)) {
+            if (self.pump.layer) |layer| {
+                const monitor = try self.pump.monitor(monitorPoint(self.rectangle(self.at)));
+                var geometry: Rect = undefined;
+                self.api.gdk_monitor_get_geometry(monitor, &geometry);
+                layer.place(self.widget, monitor, relativePosition(self.at, .{ .x = geometry.x, .y = geometry.y }));
+            } else if (self.pump.x11) {
+                self.move(.{ .x = self.at.x, .y = self.at.y });
+            }
+        }
+        self.show();
+        self.visible = true;
     }
 
     // The next driver callback can invalidate the entire input frame. Keep
@@ -364,7 +909,7 @@ const Window = struct {
         api.cairo_surface_flush(surface);
         // ARGB32 rows have no padding beyond their four-byte pixels.
         const pixels: [*]u32 = @ptrCast(@alignCast(api.cairo_image_surface_get_data(surface)));
-        try render(view, self.gpa, pixels[0 .. size.w * size.h], &self.rects);
+        try render(view, self.pump.gpa, pixels[0 .. size.w * size.h], &self.rects);
         api.cairo_surface_mark_dirty(surface);
         if (self.region) |old| api.cairo_region_destroy(old);
         self.region = api.cairo_region_create_rectangles(self.rects.items.ptr, @intCast(self.rects.items.len));
@@ -381,16 +926,16 @@ const Window = struct {
         self.api.gdk_window_set_opaque_region(native, null);
         self.api.gdk_window_input_shape_combine_region(native, region, 0, 0);
         // X11 without a compositor also needs the bounding shape.
-        if (self.x11) self.api.gdk_window_shape_combine_region(native, region, 0, 0);
+        if (self.pump.x11) self.api.gdk_window_shape_combine_region(native, region, 0, 0);
     }
 
     fn allocated(_: *W, _: *const Rect, self: *Window) callconv(.c) void {
         // GtkWindow can reset its input region on a new size allocation.
-        if (!self.done) self.applyShape();
+        if (!self.pump.done) self.applyShape();
     }
 
     fn draw(_: *W, cr: Handle, self: *Window) callconv(.c) c_int {
-        if (self.done) return 1;
+        if (self.pump.done or self.surface == null) return 1;
         const api = self.api;
         api.cairo_set_operator(cr, 1); // SOURCE replaces old alpha, including holes.
         api.cairo_set_source_surface(cr, self.surface.?, 0, 0);
@@ -400,170 +945,47 @@ const Window = struct {
     }
 
     fn resizePreview(self: *Window, action: Zoom.Action) !void {
-        const image = self.mode.preview;
+        const image = self.pump.mode.preview;
         const size = self.zoom.resize(Size.from(image), action) orelse return;
-        if (self.x11) {
+        if (self.pump.x11) {
             const p = self.position();
             const old: Rect = .{ .x = p.x, .y = p.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
-            self.move((try self.bounds(null)).place(old.center(), size));
+            self.move(self.pump.bounds(try self.pump.monitor(null)).place(old.center(), size));
         }
         try self.present(.{ .image = image, .size = size });
     }
 
-    fn placeFrame(self: *Window, size: Size, origin: t.Point, reset: bool) !void {
-        defer self.origin = origin;
-        if (!self.x11) return;
-        if (reset) self.anchor = null;
-        if (self.anchor != null and std.meta.eql(self.size, size) and std.meta.eql(self.origin, origin)) return;
-        const area = try self.bounds(null);
-        if (self.anchor == null) self.anchor = FrameAnchor.centered(area, origin, size);
-        const pos = self.anchor.?.place(area, origin, size);
-        if (self.buttons.anchor) |*a| {
-            const old = self.position();
-            a.x += old.x - pos.x;
-            a.y += old.y - pos.y;
-        }
-        self.move(pos);
-    }
-
     fn send(self: *Window, input: t.Input) !void {
-        if (self.done or self.mode != .desktop) return;
-        const update = try self.mode.desktop.send(input);
-        self.done = update.done;
-        if (self.done) return;
-        if (input.kind == .down or input.kind == .double_click)
-            self.buttons.press(input.button, input.point, update.draggable, input.kind == .double_click);
-        if (update.frame) |frame| {
-            const size = Size.from(frame.bitmap);
-            try self.placeFrame(size, frame.origin, update.reset_position);
-            try self.present(.{ .image = frame.bitmap, .size = size });
-        } else if (update.reset_position) try self.placeFrame(self.size, self.origin, true);
-        if (update.topmost) |top| self.api.gtk_window_set_keep_above(self.widget, @intFromBool(top));
-        if (update.activate) {
-            self.api.gtk_window_deiconify(self.widget);
-            gtk.api.gtk_window_present(self.widget);
-        }
-        if (update.text_input != self.text_input) {
-            self.text_input = update.text_input;
-            if (self.im) |im| {
-                if (!self.text_input) self.api.gtk_im_context_reset(im);
-                if (self.focused) self.imFocus(self.text_input);
-            }
-        }
-        const hover = input.kind == .move or input.kind == .leave or input.kind == .focus_lost;
-        if ((hover or update.pointer) and update.pointer != self.pointer) {
-            if (self.hand == null) self.hand = self.api.gdk_cursor_new_from_name(self.display, "pointer");
-            self.api.gdk_window_set_cursor(gtk.api.gtk_widget_get_window(self.widget).?, if (update.pointer) self.hand else null);
-            self.pointer = update.pointer;
-        }
-        if (update.popup) |model_popup| {
-            self.buttons = .{};
-            // A script can request a popup in the very first snapshot.
-            if (gtk.api.gtk_widget_get_window(self.widget) == null) gtk.api.gtk_widget_show(self.widget);
-            try self.popup.show(self.gpa, @intFromPtr(self.widget), model_popup, self.pulse());
-        }
-    }
-
-    fn stop(context: ?*anyopaque) callconv(.c) c_int {
-        const self: *Window = @ptrCast(@alignCast(context.?));
-        return @intFromBool(self.done or self.mode.desktop.stopping());
-    }
-
-    fn pulse(self: *Window) wx.Pulse {
-        return .{ .context = self, .stop = stop };
-    }
-
-    fn selected(self: *Window) !void {
-        if (!try self.popup.dispatch(self.mode.desktop)) return;
-        // ShowModal pumps GLib too. Suppress recursive ticks, menu requests
-        // and canvas input while the chooser owns the gesture.
-        const paths = blk: {
-            self.choosing = true;
-            defer self.choosing = false;
-            // GTK drops GDK_DELETE for other windows in a modal grab's group.
-            // Let the resident receive close requests while the picker is open.
-            const group = self.api.gtk_window_group_new();
-            defer gtk.api.g_object_unref(group);
-            self.api.gtk_window_group_add_window(group, self.widget);
-            defer self.api.gtk_window_group_remove_window(group, self.widget);
-            const selection = menu.archive(self.gpa, 0, self.pulse());
-            // A portal may have received the initial press in another process.
-            // Quarantine its repeats on both acceptance and cancellation.
-            if (gtk.heldActivation()) |key| self.suppressed[virtualKey(key.symbol, key.code)] = true;
-            break :blk selection orelse return;
-        };
-        defer self.gpa.free(paths);
-        try self.send(.{ .kind = .drop, .text = paths });
-    }
-
-    fn tick(self: *Window) !void {
-        var area: Rect = undefined;
-        self.api.gdk_monitor_get_geometry(try self.monitor(null), &area);
-        var input: t.Input = .{ .kind = .tick, .screen = .{ .x = area.w, .y = area.h } };
-        if (self.x11 and self.surface != null) {
-            const p = self.position();
-            input.offscreen = p.x + @as(i32, @intCast(self.size.w)) <= area.x or
-                p.y + @as(i32, @intCast(self.size.h)) <= area.y or
-                p.x >= area.x + area.w or p.y >= area.y + area.h;
-        }
-        try self.send(input);
-    }
-
-    fn timeout(self: *Window) callconv(.c) c_int {
-        // A menu activation and the timeout may share one GLib iteration.
-        // Let the outer pump dispatch the retained command before a new frame.
-        if (!self.done and !self.choosing and !self.popup.finished())
-            self.tick() catch |err| self.fail(err);
-        return 1; // removed by run(), including error exits
-    }
-
-    fn imFocus(self: *Window, active: bool) void {
-        const im = self.im orelse return;
-        if (active) self.api.gtk_im_context_focus_in(im) else self.api.gtk_im_context_focus_out(im);
-    }
-
-    fn commitText(_: Handle, text: [*:0]const u8, self: *Window) callconv(.c) void {
-        if (self.done or !self.text_input or self.choosing or self.popup.handle != null) return;
-        self.send(.{ .kind = .text, .text = std.mem.span(text) }) catch |err| self.fail(err);
-    }
-
-    // A popup owns a key *through release*, even when activation or Escape
-    // destroys its grab before the key stops repeating. Observe GTK's grab
-    // target before dispatch, without consuming any of the widget's events.
-    fn observeKey(target: ?*W, key: *const Key, self: *Window) callconv(.c) c_int {
-        const vk = virtualKey(key.value, key.code);
-        if (key.header.kind == .key_release) {
-            self.suppressed[vk] = false;
-            self.repeats[vk] = 0;
-        } else if (self.choosing or self.popup.handle != null or (target != null and target != self.widget)) {
-            self.suppressed[vk] = true;
-        }
-        return 0;
+        var event_input = input;
+        event_input.window = self.id;
+        event_input.can_position = !self.compositorMoved();
+        try self.pump.send(event_input);
     }
 
     fn keyboard(self: *Window, key: *const Key) !void {
+        const pump = self.pump;
         const pressed = key.header.kind == .key_press;
-        if (self.mode == .preview) {
+        if (pump.mode == .preview) {
             if (!pressed) return;
             if (key.value == 0xff1b) {
-                self.done = true;
+                pump.done = true;
                 return;
             }
             return self.resizePreview(zoomKey(key.value) orelse return);
         }
         const vk = virtualKey(key.value, key.code);
-        if (self.suppressed[vk]) return;
+        if (pump.suppressed[vk]) return;
         const ctrl = key.state & 4 != 0;
-        if (self.text_input and !(ctrl and vk == 188)) {
-            if (self.api.gtk_im_context_filter_keypress(self.im.?, key) != 0) return;
+        if (pump.text_input and !(ctrl and vk == 188)) {
+            if (self.api.gtk_im_context_filter_keypress(pump.im.?, key) != 0) return;
         }
         if (!pressed or vk == 0) return;
-        self.repeats[vk] +|= 1;
+        pump.repeats[vk] +|= 1;
         try self.send(.{
             .kind = .key,
             .vk = vk,
             .key = @import("../interaction.zig").keyName(vk),
-            .repeat = self.repeats[vk],
+            .repeat = pump.repeats[vk],
             .ctrl = ctrl,
             .shift = key.state & 1 != 0,
             .alt = key.state & 8 != 0,
@@ -578,41 +1000,79 @@ const Window = struct {
         };
         const steps = detents(&self.wheel, y, @intFromBool(e.direction == 1));
         if (steps == 0) return;
-        if (self.mode == .preview) return self.resizePreview(.{ .steps = steps });
+        if (self.pump.mode == .preview) return self.resizePreview(.{ .steps = steps });
         try self.send(.{ .kind = .wheel, .point = local(e.x, e.y), .wheel = steps });
     }
 
     fn local(x: f64, y: f64) t.Point {
-        return .{ .x = @intFromFloat(@floor(x)), .y = @intFromFloat(@floor(y)) };
+        return .{ .x = std.math.lossyCast(i32, @floor(x)), .y = std.math.lossyCast(i32, @floor(y)) };
+    }
+
+    fn sample(self: *const Window, e: *const Event) Sample {
+        var result = Sample{ .client = local(e.mouse.x, e.mouse.y) };
+        if (self.pump.x11) {
+            var x: f64 = undefined;
+            var y: f64 = undefined;
+            if (self.api.gdk_event_get_root_coords(e, &x, &y) != 0) result.root = local(x, y);
+        }
+        return result;
+    }
+
+    fn reposition(self: *Window, pos: t.Point, pointer: Point) !void {
+        const monitor = try self.pump.monitor(pointer);
+        try self.send(.{ .kind = .reposition, .point = pos, .area = workArea(self.pump.bounds(monitor)) });
+    }
+
+    fn flushDrag(self: *Window) !void {
+        const pos = self.pending.take(self.at, self.press.client) orelse return;
+        try self.reposition(pos, monitorPoint(self.rectangle(pos)));
+    }
+
+    fn dragTick(_: *W, _: Handle, self: *Window) callconv(.c) c_int {
+        const pump = self.pump;
+        self.flushDrag() catch |err| pump.fail(err);
+        return 0; // one update, immediately before this frame's paint
     }
 
     fn motion(self: *Window, e: *const Event) !void {
-        const point = local(e.mouse.x, e.mouse.y);
-        const start = self.buttons.move(point);
+        const pump = self.pump;
+        if (self.buttons.anchor == null)
+            return self.send(.{ .kind = .move, .point = local(e.mouse.x, e.mouse.y) });
+        const current = self.sample(e);
+        const point = current.client;
+        const start = self.buttons.move(current.pointer());
         if (!self.buttons.dragging) return self.send(.{ .kind = .move, .point = point });
+        const anchor = self.press.client;
         if (start) {
-            try self.send(.{ .kind = .drag_start, .point = self.buttons.anchor.? });
-            if (self.done) return;
+            const id = self.id;
+            try self.send(.{ .kind = .drag_start, .point = anchor });
+            if (pump.done or pump.find(id) != self or !self.buttons.dragging) return;
         }
-        var x: f64 = undefined;
-        var y: f64 = undefined;
-        if (self.api.gdk_event_get_root_coords(e, &x, &y) == 0) return;
-        const root: Point = .{ .x = @intFromFloat(@floor(x)), .y = @intFromFloat(@floor(y)) };
-        if (!self.x11) {
-            // On Wayland only the compositor can move a toplevel. GDK owns
-            // the implicit grab serial from the original button press.
-            if (start) self.api.gtk_window_begin_move_drag(self.widget, 1, root.x, root.y, e.mouse.header.time);
+        if (self.compositorMoved()) {
+            // GDK has the button serial for the compositor's native move.
+            if (start) self.api.gtk_window_begin_move_drag(self.widget, 1, point.x, point.y, e.mouse.header.time);
             return;
         }
-        // X11 also works without a window manager (e.g. on Xvfb).
-        const area = try self.bounds(root);
-        const a = self.buttons.anchor.?;
-        const pos = area.fit(.{ .x = root.x - a.x, .y = root.y - a.y }, self.size);
-        self.move(pos);
-        self.anchor = FrameAnchor.from(pos, self.origin);
+        if (!pump.x11) {
+            if (self.pending.stage(point)) {
+                // wl_subsurface.set_position is applied on the parent's
+                // commit; layer surfaces commit on their own frame clock.
+                const target = if (self.subsurface()) pump.find(.{ .scope = self.id.scope }).? else self;
+                self.pending.widget = target.widget;
+                self.pending.tag = self.api.gtk_widget_add_tick_callback(target.widget, dragTick, self, null);
+            }
+            return;
+        }
+        const root = current.root orelse return;
+        const pos = relativePosition(root, anchor);
+        const pointer: Point = .{ .x = root.x, .y = root.y };
+        if (pump.mode == .preview) {
+            self.move(pump.bounds(try pump.monitor(pointer)).fit(.{ .x = pos.x, .y = pos.y }, self.size));
+        } else try self.reposition(pos, pointer);
     }
 
-    fn button(self: *Window, e: *const Mouse) !void {
+    fn button(self: *Window, raw: *const Event) !void {
+        const e = &raw.mouse;
         const b: u8 = switch (e.button) {
             1 => 0,
             3 => 1,
@@ -620,14 +1080,24 @@ const Window = struct {
             8, 9 => @intCast(e.button - 5),
             else => return,
         };
-        const point = local(e.x, e.y);
         if (e.header.kind == .button_release) {
-            if (self.buttons.release(b, point)) |input| try self.send(input);
+            // A fast drag may finish entirely between two frame callbacks.
+            if (b == 0 and self.pending.point != null) {
+                const pump = self.pump;
+                const id = self.id;
+                self.api.gtk_widget_remove_tick_callback(self.pending.widget, self.pending.tag);
+                try self.flushDrag();
+                if (pump.done or pump.find(id) != self) return;
+            }
+            if (self.buttons.release(b, local(e.x, e.y))) |input| try self.send(input);
             return;
         }
-        if (self.mode == .preview) {
-            const view: View = .{ .image = self.mode.preview, .size = self.size };
-            if (b == 0 and view.hit(point)) self.buttons.press(b, point, true, false);
+        const down = self.sample(raw);
+        if (b == 0) self.press = down;
+        const point = down.client;
+        if (self.pump.mode == .preview) {
+            const view: View = .{ .image = self.pump.mode.preview, .size = self.size };
+            if (b == 0 and view.hit(point)) self.buttons.press(b, down.pointer(), true, false);
             return;
         }
         // GDK queues a regular press immediately before its double press.
@@ -642,31 +1112,39 @@ const Window = struct {
         try self.send(.{ .kind = if (e.header.kind == .double_press) .double_click else .down, .button = b, .point = point });
     }
 
+    fn clearButtons(self: *Window) void {
+        self.pending.cancel(self.api);
+        self.buttons = .{};
+    }
+
     fn cancelDrag(self: *Window) !void {
         const dragging = self.buttons.dragging;
-        const anchor = self.buttons.anchor;
-        self.buttons = .{};
-        if (dragging) try self.send(.{ .kind = .drag_end, .point = anchor.? });
+        self.clearButtons();
+        if (dragging) try self.send(.{ .kind = .drag_end, .point = self.press.client });
     }
 
     fn event(self: *Window, e: *const Event) !bool {
+        const pump = self.pump;
         switch (e.kind) {
             .delete => { // the resident decides when to exit
-                if (self.mode == .preview) self.done = true else try self.send(.{ .kind = .close });
+                if (pump.mode == .preview) pump.done = true else try self.send(.{ .kind = .close });
                 return true;
             },
+            .configure => {
+                self.configured = true;
+                return false;
+            },
             .focus => {
-                self.focused = e.focus.gained != 0;
-                if (self.text_input) self.imFocus(self.focused);
-                if (!self.focused) {
-                    self.repeats = @splat(0);
+                self.focus(e.focus.gained != 0);
+                if (e.focus.gained == 0) {
+                    const id = self.id;
                     try self.cancelDrag();
-                    try self.send(.{ .kind = .focus_lost });
+                    if (pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
                 }
                 return false;
             },
             .window_state => { // GDK_WINDOW_STATE_ICONIFIED
-                if (e.state.changed & 2 != 0)
+                if (self.id.scope == 0 and self.id.part == .shell and e.state.changed & 2 != 0)
                     try self.send(.{ .kind = if (e.state.current & 2 != 0) .minimize else .restore });
                 return false;
             },
@@ -676,14 +1154,15 @@ const Window = struct {
             },
             else => {},
         }
-        if (self.choosing or self.popup.handle != null) return false;
+        if (pump.choosing or pump.popup.handle != null or pump.updating) return false;
         switch (e.kind) {
             .motion => try self.motion(e),
-            .button_press, .double_press, .button_release => try self.button(&e.mouse),
+            .button_press, .double_press, .button_release => try self.button(e),
             .key_press, .key_release => try self.keyboard(&e.key),
             .leave => {
-                if (!self.x11 and self.buttons.dragging) try self.cancelDrag();
-                try self.send(.{ .kind = .leave });
+                const id = self.id;
+                if (self.compositorMoved() and self.buttons.dragging) try self.cancelDrag();
+                if (pump.find(id) == self) try self.send(.{ .kind = .leave });
             },
             .scroll => try self.scroll(&e.scroll),
             else => return false,
@@ -692,19 +1171,21 @@ const Window = struct {
     }
 
     fn onEvent(_: *W, e: *const Event, self: *Window) callconv(.c) c_int {
-        if (self.done) return @intFromBool(e.kind == .delete);
+        const pump = self.pump;
+        if (pump.done) return @intFromBool(e.kind == .delete);
         const handled = self.event(e) catch |err| {
-            self.fail(err);
+            pump.fail(err);
             return 1;
         };
         return @intFromBool(handled);
     }
 
     fn drop(self: *Window, selection: Handle, point: t.Point) !void {
+        const pump = self.pump;
         const uris = self.api.gtk_selection_data_get_uris(selection) orelse return;
-        defer self.api.g_strfreev(uris);
+        defer pump.api.g_strfreev(uris);
         var paths: std.ArrayList(u8) = .empty;
-        defer paths.deinit(self.gpa);
+        defer paths.deinit(pump.gpa);
         var i: usize = 0;
         while (uris[i]) |uri| : (i += 1) {
             var host: ?[*:0]u8 = null;
@@ -712,76 +1193,91 @@ const Window = struct {
             const path = self.api.g_filename_from_uri(uri, &host, null) orelse continue;
             defer gtk.api.g_free(path);
             if (host) |h| if (h[0] != 0 and !std.ascii.eqlIgnoreCase(std.mem.span(h), "localhost")) continue;
-            try appendDrop(self.gpa, &paths, std.mem.span(path));
+            try appendDrop(self.pump.gpa, &paths, std.mem.span(path));
         }
         if (paths.items.len != 0) try self.send(.{ .kind = .drop, .point = point, .text = paths.items });
     }
 
     fn received(_: *W, _: Handle, x: c_int, y: c_int, selection: Handle, _: u32, _: u32, self: *Window) callconv(.c) void {
-        if (self.done or self.choosing or self.popup.handle != null) return;
-        self.drop(selection, .{ .x = x, .y = y }) catch |err| self.fail(err);
-    }
-
-    fn run(self: *Window, io: std.Io, diagnostics: ?std.Io.File) !void {
-        switch (self.mode) {
-            .preview => |image| {
-                const size = Size.from(image);
-                try self.placeFrame(size, .{}, false);
-                try self.present(.{ .image = image, .size = size });
-            },
-            .desktop => {
-                try self.tick();
-                if (self.done) return;
-                if (self.surface == null) return error.MissingInitialFrame;
-                self.im = self.api.gtk_im_multicontext_new();
-                self.api.gtk_im_context_set_use_preedit(self.im.?, 0);
-                gtk.connect(self.im.?, "commit", commitText, self);
-                self.api.gtk_drag_dest_set(self.widget, 1 | 4, null, 0, 2); // motion + drop, copy only
-                self.api.gtk_drag_dest_add_uri_targets(self.widget);
-                gtk.connect(self.widget, "drag-data-received", received, self);
-            },
-        }
-        gtk.connect(self.widget, "draw", draw, self);
-        gtk.connect(self.widget, "size-allocate", allocated, self);
-        gtk.connect(self.widget, "event", onEvent, self);
-        gtk.api.gtk_widget_show(self.widget);
-        self.applyShape();
-        if (self.im) |im| self.api.gtk_im_context_set_client_window(im, gtk.api.gtk_widget_get_window(self.widget));
-        const desktop = self.mode == .desktop;
-        const observer = if (desktop) self.api.gtk_key_snooper_install(observeKey, self) else 0;
-        defer if (desktop) self.api.gtk_key_snooper_remove(observer);
-        const timer = if (desktop) self.api.g_timeout_add(20, timeout, self) else 0;
-        defer if (desktop) {
-            _ = self.api.g_source_remove(timer);
-        };
-        common.announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", self.size);
-        if (desktop) self.mode.desktop.presented.set(io);
-        while (!self.done) {
-            _ = gtk.api.g_main_context_iteration(null, 1);
-            if (desktop and !self.done) try self.selected();
-        }
-        if (self.failure) |err| return err;
+        const pump = self.pump;
+        if (pump.done or pump.choosing or pump.popup.handle != null) return;
+        self.drop(selection, .{ .x = x, .y = y }) catch |err| pump.fail(err);
     }
 };
 
 pub fn show(io: std.Io, allocator: std.mem.Allocator, image: Bitmap) !void {
     const diagnostics = diagnosticStream();
-    var window = try Window.init(allocator, .{ .preview = image }, lang.text(.surface_title));
-    defer window.deinit();
-    try window.run(io, diagnostics);
+    var pump = try Pump.init(allocator, .{ .preview = image });
+    defer pump.deinit();
+    try pump.run(io, diagnostics);
 }
 
 pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     const diagnostics = diagnosticStream();
-    const title = try gpa.dupeSentinel(u8, driver.title, 0);
-    defer gpa.free(title);
-    var window = try Window.init(gpa, .{ .desktop = driver }, title);
-    defer window.deinit();
-    try window.run(io, diagnostics);
+    var pump = try Pump.init(gpa, .{ .desktop = driver });
+    defer pump.deinit();
+    try pump.run(io, diagnostics);
 }
 
 test {
     _ = common;
+}
+
+test "X11 drag threshold ignores script motion under a held pointer" {
+    var buttons: Buttons = .{};
+    const press = Sample{ .client = .{ .x = 15, .y = 30 }, .root = .{ .x = 315, .y = 430 } };
+    buttons.press(0, press.pointer(), true, false);
+    const slight = Sample{ .client = .{ .x = -50, .y = 30 }, .root = .{ .x = 316, .y = 430 } };
+    try std.testing.expect(!buttons.move(slight.pointer()));
+    const dragged = Sample{ .client = .{ .x = -55, .y = 30 }, .root = .{ .x = 320, .y = 430 } };
+    try std.testing.expect(buttons.move(dragged.pointer()));
+    try std.testing.expectEqual(t.Point{ .x = 305, .y = 400 }, relativePosition(dragged.root.?, press.client));
+}
+
+test "Wayland drag takes only the final sample before the owning surface commits" {
+    var drag: PendingDrag = .{};
+    const press: t.Point = .{ .x = 8, .y = 4 };
+    const origin: t.Point = .{ .x = 90, .y = 100 };
+    try std.testing.expect(drag.stage(.{ .x = 13, .y = 4 }));
+    try std.testing.expect(!drag.stage(.{ .x = 18, .y = 3 }));
+    const applied = drag.take(origin, press).?;
+    try std.testing.expectEqual(t.Point{ .x = 100, .y = 99 }, applied);
+    try std.testing.expect(drag.take(applied, press) == null);
+    try std.testing.expect(drag.stage(.{ .x = 9, .y = 4 }));
+    try std.testing.expectEqual(t.Point{ .x = 101, .y = 99 }, drag.take(applied, press).?);
+}
+
+test "monitor choice uses the Shell center and detects even partial clipping at signed desktop limits" {
+    const area: t.Area = .{ .x = -1920, .y = 22, .w = 1920, .h = 1058 };
+    const inside: t.Area = .{ .x = -201, .y = 22, .w = 201, .h = 1058 };
+    try std.testing.expectEqual(Point{ .x = -101, .y = 551 }, monitorPoint(inside));
+    try std.testing.expect(!clipsShell(area, inside));
+    var shell = inside;
+    shell.x += 1;
+    try std.testing.expect(clipsShell(area, shell));
+    shell.x = std.math.maxInt(i32) - 1;
+    shell.y = std.math.minInt(i32);
+    try std.testing.expectEqual(Point{ .x = std.math.maxInt(i32), .y = -2147483119 }, monitorPoint(shell));
+    try std.testing.expect(clipsShell(area, shell));
+}
+
+test "a Wayland Balloon drag uses local motion, including outside its Shell, without counting follow twice" {
+    const press: t.Point = .{ .x = 20, .y = 40 };
+    const start: t.Point = .{ .x = 240, .y = 90 };
+    const dragged = dragPosition(start, press, .{ .x = -30, .y = 15 });
+    try std.testing.expectEqual(t.Point{ .x = 190, .y = 65 }, dragged);
+    // Once the surface has moved the pointer is back at the anchor.
+    try std.testing.expectEqual(dragged, dragPosition(dragged, press, press));
+    const relative = relativePosition(dragged, .{ .x = 500, .y = 100 });
+    try std.testing.expectEqual(t.Point{ .x = -310, .y = -35 }, relative);
+    try std.testing.expectEqual(relative, relativePosition(.{ .x = 90, .y = 75 }, .{ .x = 400, .y = 110 }));
+}
+
+test "dragging a partly off-screen surface recovers from a saturated desktop coordinate" {
+    const start: t.Point = .{ .x = std.math.minInt(i32), .y = std.math.maxInt(i32) };
+    const press: t.Point = .{ .x = 30, .y = 30 };
+    try std.testing.expectEqual(start, dragPosition(start, press, .{ .x = 5, .y = 64 }));
+    try std.testing.expectEqual(t.Point{ .x = -2147483640, .y = 2147483637 }, dragPosition(start, press, .{ .x = 38, .y = 20 }));
 }
 
 test "live bitmap coordinates follow the blitter and preserve captured motion outside the window" {

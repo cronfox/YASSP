@@ -306,12 +306,33 @@ fn inflate(arena: Allocator, chunks: Bytes, f: *const Format, bitmap: model.Bitm
     if (adler.adler != z.container_metadata.zlib.adler or !input.onlyFinalPadding()) return error.InvalidPng;
 }
 
-pub fn decode(arena: Allocator, bytes: Bytes) !Decoded {
+fn readHeader(bytes: Bytes, pos: *usize) !Format {
     if (!std.mem.startsWith(u8, bytes, signature)) return error.InvalidPng;
-    var pos: usize = signature.len;
-    const first = try Chunk.next(bytes, &pos);
+    pos.* = signature.len;
+    const first = try Chunk.next(bytes, pos);
     if (first.kind != word("IHDR")) return error.InvalidPng;
-    var format = try Format.header(first.payload);
+    return Format.header(first.payload);
+}
+
+fn checkSize(width: u32, height: u32) !void {
+    if (width == 0 or height == 0 or width > 32768 or height > 32768 or
+        @as(u64, width) * height > 64 * 1024 * 1024) return error.InvalidImageSize;
+}
+
+pub const Header = [signature.len + 12 + 13]u8;
+pub const Size = struct { width: u32, height: u32 };
+
+/// Verify just the signature and IHDR (including its CRC), without inflating IDAT.
+pub fn headerSize(bytes: *const Header) !Size {
+    var pos: usize = undefined;
+    const format = try readHeader(bytes, &pos);
+    try checkSize(format.width, format.height);
+    return .{ .width = format.width, .height = format.height };
+}
+
+pub fn decode(arena: Allocator, bytes: Bytes) !Decoded {
+    var pos: usize = undefined;
+    var format = try readHeader(bytes, &pos);
     var start: usize = 0;
     var end: usize = 0;
     while (true) {
@@ -365,9 +386,8 @@ fn endChunk(w: *Writer, mark: usize) !void {
 pub fn encode(arena: Allocator, bitmap: model.Bitmap) !Bytes {
     const width = bitmap.width;
     const height = bitmap.height;
-    if (width == 0 or height == 0 or width > 32768 or height > 32768 or
-        @as(u64, width) * height > 64 * 1024 * 1024 or bitmap.pixels.len != width * height)
-        return error.InvalidImageSize;
+    try checkSize(width, height);
+    if (bitmap.pixels.len != width * height) return error.InvalidImageSize;
 
     var output = try Writer.Allocating.initCapacity(arena, 256);
     defer output.deinit();

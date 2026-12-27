@@ -1,4 +1,4 @@
-//! A live scene is painted and hit-tested in the same bitmap coordinates.
+//! Each live Shell and Balloon is painted and hit-tested in its own bitmap coordinates.
 const std = @import("std");
 const t = @import("live_types.zig");
 const shell = @import("surface.zig");
@@ -6,7 +6,6 @@ const sm = @import("surface/model.zig");
 const image = @import("surface/image.zig");
 const Engine = @import("gpu.zig").Engine;
 const balloon = @import("balloon.zig");
-const paint = @import("balloon/paint.zig");
 const positioning = @import("balloon/positioning.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -42,60 +41,76 @@ const Target = struct {
     }
 };
 
-const Layer = struct {
-    scope: u32,
-    bitmap: sm.Bitmap,
-    width: u32,
-    height: u32,
-    // Keep placement signed and wide until the final canvas has been checked.
-    x: i64,
-    y: i64,
-    content: union(enum) {
-        shell: struct { origin: t.Point, metadata: *const shell.Metadata },
-        balloon: []const Target,
-    },
+// One entry per pair of frames. The Shell metadata owns the original signed
+// canvas bounds; the Balloon's targets use its unscaled page coordinates.
+const HitMap = struct {
+    metadata: *const shell.Metadata = &.{},
+    balloon_width: u32 = 0,
+    balloon_height: u32 = 0,
+    targets: []const Target = &.{},
 
-    fn hit(self: *const Layer, p: t.Point) ?t.Hit {
-        const x = p.x - self.x;
-        const y = p.y - self.y;
-        if (x < 0 or y < 0 or x >= self.bitmap.width or y >= self.bitmap.height) return null;
-        if (self.bitmap.at(@intCast(x), @intCast(y)).a == 0) return null;
-        var point: t.Point = .{
-            .x = @intCast(@divTrunc(x * self.width, self.bitmap.width)),
-            .y = @intCast(@divTrunc(y * self.height, self.bitmap.height)),
+    fn axis(value: i32, logical: u32, displayed: u32, origin: i32) i32 {
+        const coordinate = @divFloor(@as(i64, value) * logical, displayed) + origin;
+        return @intCast(std.math.clamp(coordinate, std.math.minInt(i32), std.math.maxInt(i32)));
+    }
+
+    fn local(self: *const HitMap, frame: *const t.Frame, p: t.Point) t.Point {
+        const bitmap = frame.bitmap.?;
+        const meta = self.metadata;
+        return switch (frame.id.part) {
+            .shell => .{
+                .x = axis(p.x, meta.width, bitmap.width, meta.left),
+                .y = axis(p.y, meta.height, bitmap.height, meta.top),
+            },
+            .balloon => .{
+                .x = axis(p.x, self.balloon_width, bitmap.width, 0),
+                .y = axis(p.y, self.balloon_height, bitmap.height, 0),
+            },
         };
-        switch (self.content) {
-            .shell => |s| {
-                point.x +|= s.origin.x;
-                point.y +|= s.origin.y;
-                return .{ .part = .shell, .scope = self.scope, .point = point, .region = s.metadata.hit(point.x, point.y) };
-            },
-            .balloon => |targets| {
-                var result: t.Hit = .{ .part = .balloon, .scope = self.scope, .point = point };
-                for (targets) |target| {
-                    const b = target.bounds;
-                    if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
-                        result.label = target.label;
-                }
-                return result;
-            },
+    }
+
+    fn hit(self: *const HitMap, frame: *const t.Frame, p: t.Point) t.Hit {
+        const bitmap = frame.bitmap.?;
+        if (p.x < 0 or p.y < 0 or p.x >= bitmap.width or p.y >= bitmap.height) return .{};
+        if (bitmap.at(@intCast(p.x), @intCast(p.y)).a == 0) return .{};
+        const point = self.local(frame, p);
+        if (frame.id.part == .shell)
+            return .{ .part = .shell, .scope = frame.id.scope, .point = point, .region = self.metadata.hit(point.x, point.y) };
+        var result: t.Hit = .{ .part = .balloon, .scope = frame.id.scope, .point = point };
+        for (self.targets) |target| {
+            const b = target.bounds;
+            if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
+                result.label = target.label;
         }
+        return result;
     }
 };
 
 /// Borrows the frame arena and the renderer until the next draw.
 pub const View = struct {
-    frame: t.Frame,
+    frames: []t.Frame,
     sizes: []const Size,
-    layers: []const Layer,
+    hits: []const HitMap,
 
-    pub fn hit(self: *const View, p: t.Point) t.Hit {
-        var i = self.layers.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.layers[i].hit(p)) |result| return result;
+    fn visibleIndex(self: *const View, id: t.WindowId) ?usize {
+        const part: usize = @intFromBool(id.part == .balloon);
+        for (0..self.hits.len) |i| {
+            const index = 2 * i + part;
+            const frame = &self.frames[index];
+            if (frame.id.scope == id.scope) return if (frame.bitmap != null) index else null;
         }
-        return .{};
+        return null;
+    }
+
+    /// Captured gestures can continue over transparent pixels and outside the window.
+    pub fn local(self: *const View, id: t.WindowId, p: t.Point) ?t.Point {
+        const i = self.visibleIndex(id) orelse return null;
+        return self.hits[i / 2].local(&self.frames[i], p);
+    }
+
+    pub fn hit(self: *const View, id: t.WindowId, p: t.Point) t.Hit {
+        const i = self.visibleIndex(id) orelse return .{};
+        return self.hits[i / 2].hit(&self.frames[i], p);
     }
 };
 
@@ -107,17 +122,21 @@ fn displayScale(bitmap: sm.Bitmap, requested: u32) u32 {
     return @min(requested, 4096 * 100 / extent);
 }
 
-fn transform(engine: *Engine, gpa: Allocator, a: Allocator, bitmap: sm.Bitmap, percent: u32, alpha: u8) !sm.Bitmap {
-    if (percent == 100 and alpha == 255) return bitmap;
-    var buf: [4]u8 = undefined;
-    const value = std.fmt.bufPrint(&buf, "{d}%", .{percent}) catch unreachable;
-    const element = sm.Element{
+fn displayElement(buf: *[4]u8, percent: u32, alpha: u8) sm.Element {
+    const value = std.fmt.bufPrint(buf, "{d}%", .{percent}) catch unreachable;
+    return .{
         .id = 0,
         .method = "overlay",
         .file = "",
         .scale = if (percent == 100) null else .{ .x = value, .y = value },
         .alpha = alpha,
     };
+}
+
+fn transform(engine: *Engine, gpa: Allocator, a: Allocator, bitmap: sm.Bitmap, percent: u32, alpha: u8) !sm.Bitmap {
+    if (percent == 100 and alpha == 255) return bitmap;
+    var buf: [4]u8 = undefined;
+    const element = displayElement(&buf, percent, alpha);
     if (engine.mode != .cpu and percent != 100) {
         const size = try image.dimensions(bitmap, element);
         if (engine.wantsScale(bitmap, size)) {
@@ -316,8 +335,7 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
     return best orelse error.BalloonNotFound;
 }
 
-fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor) !?balloon.Result {
-    if (actor.balloon < 0 or (actor.text.len == 0 and actor.links.len == 0 and !actor.wait and !actor.marker)) return null;
+fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
         label.* = .{ .text = link.label, .kind = if (link.anchor) .anchor else .choice };
@@ -336,7 +354,7 @@ fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor) !?ba
     var id: u32 = @intCast(actor.balloon);
     if (path.len == 0) return try balloon.plain(a, id, options);
     while (true) {
-        return balloon.render(io, a, path, id, options) catch |err| switch (err) {
+        return balloon.renderFacing(io, a, path, id, options, facing) catch |err| switch (err) {
             error.BalloonNotFound => {
                 if (id != actor.balloon) return err;
                 id = try alternateBalloon(io, a, path, actor.scope, id);
@@ -352,113 +370,85 @@ fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor) !?ba
     }
 }
 
-const Layout = struct {
-    engine: *Engine,
-    gpa: Allocator,
-    layers: std.ArrayList(Layer),
-    sizes: std.ArrayList(Size),
-    baseline: ?i64 = null,
-    left: i64 = 0,
-    top: i64 = 0,
-    right: i64 = 0,
-    bottom: i64 = 0,
-    has_shell: bool = false,
+fn balloonOrigin(character: sm.Canvas, point: balloon.model.Point) !t.Point {
+    return .{
+        .x = std.math.add(i32, character.x, point.x) catch return error.InvalidBalloonOffset,
+        .y = std.math.add(i32, character.y, point.y) catch return error.InvalidBalloonOffset,
+    };
+}
 
-    fn add(self: *Layout, a: Allocator, actor: *const t.Actor, picture: ?*const Picture, character: sm.Canvas, bubble: ?balloon.Result, balloon_scale: u32) !void {
-        const visible = picture != null and actor.surface >= 0;
-        if (!visible and bubble == null) return;
-        const original = if (picture) |pic| pic.canvas else character;
-        var size: Size = .{
-            .scope = actor.scope,
-            .width = if (visible) original.bitmap.width else 0,
-            .height = if (visible) original.bitmap.height else 0,
+fn scaledOffset(point: balloon.model.Point, percent: u32) !balloon.model.Point {
+    return .{ .x = try scaled(point.x, percent), .y = try scaled(point.y, percent) };
+}
+
+fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: positioning.Placement, descriptor: t.Bytes, ghost: t.Bytes, surface: ?sm.Surface, actor: *const t.Actor, character: sm.Canvas, scale: u32) !void {
+    const other = b.alternate orelse {
+        // One-sided packs can reuse the same bitmap on either side.
+        if (placement.alternate) |alt| speech.alternate = try balloonOrigin(character, alt);
+        return;
+    };
+    var bitmap: sm.Bitmap = .{ .width = other.width, .height = other.height, .pixels = &.{} };
+    const percent = displayScale(bitmap, scale);
+    if (percent != 100) {
+        var buf: [4]u8 = undefined;
+        const size = try image.dimensions(bitmap, displayElement(&buf, percent, 255));
+        bitmap.width = size.width;
+        bitmap.height = size.height;
+    }
+    var geo = b.geometry;
+    geo.offset = try scaledOffset(other.offset, percent);
+    const opposite: t.Actor = .{
+        .scope = actor.scope,
+        .balloon_position = actor.balloon_position,
+        .balloon_right = !placement.right,
+    };
+    const alt = positioning.live(descriptor, ghost, surface, &opposite, b.id ^ 1, character, bitmap, geo) catch |err| switch (err) {
+        error.InvalidBalloonOffset => return,
+    };
+    speech.alternate = try balloonOrigin(character, alt.point);
+    const primary = speech.bitmap.?;
+    if (primary.width != bitmap.width or primary.height != bitmap.height)
+        speech.alternate_size = .{ .x = @intCast(bitmap.width), .y = @intCast(bitmap.height) };
+}
+
+// A speaking scope may never have had a picture. Keep only the decoded
+// descriptor, not the Loader's directory scan or the redraw arena.
+const ShellText = struct {
+    path: t.Bytes,
+    revision: u64,
+    text: t.Bytes,
+
+    fn read(io: Io, a: Allocator, path: t.Bytes) !t.Bytes {
+        if (path.len == 0) return "";
+        var loader = shell.Loader.open(io, a, path) catch |err| switch (err) {
+            error.FileNotFound => return "",
+            else => return err,
         };
-        if (self.baseline == null) self.baseline = @as(i64, character.y) + character.bitmap.height;
-        const start = self.layers.items.len;
-        if (visible) {
-            self.has_shell = true;
-            self.layers.appendAssumeCapacity(.{
-                .scope = actor.scope,
-                .bitmap = character.bitmap,
-                .width = size.width,
-                .height = size.height,
-                .x = 0,
-                .y = 0,
-                .content = .{ .shell = .{
-                    .origin = .{ .x = original.x, .y = original.y },
-                    .metadata = picture.?.metadata,
-                } },
-            });
-        }
-        if (bubble) |b| {
-            size.first = b.page.first;
-            size.lines = b.page.lines;
-            size.visible = b.page.visible;
-            const percent = displayScale(b.canvas.bitmap, balloon_scale);
-            const bitmap = try transform(self.engine, self.gpa, a, b.canvas.bitmap, percent, 255);
-            var geo = b.geometry;
-            geo.offset.x = try scaled(geo.offset.x, percent);
-            geo.offset.y = try scaled(geo.offset.y, percent);
-            const meta = if (picture) |pic| pic.metadata else &shell.Metadata{};
-            const pos = try positioning.place(meta.descriptor, meta.surface, actor.scope, b.id, character, bitmap, geo);
-            self.layers.appendAssumeCapacity(.{
-                .scope = actor.scope,
-                .bitmap = bitmap,
-                .width = b.canvas.bitmap.width,
-                .height = b.canvas.bitmap.height,
-                .x = @as(i64, pos.x) + actor.balloon_offset.x,
-                .y = @as(i64, pos.y) + actor.balloon_offset.y,
-                .content = .{ .balloon = try Target.collect(a, &b) },
-            });
-        }
-        self.sizes.appendAssumeCapacity(size);
-
-        // Each new character and its balloon fit to the left of the whole
-        // previous group. Scripted movement is applied after automatic layout.
-        const group = self.layers.items[start..];
-        var end: i64 = character.bitmap.width;
-        for (group) |layer| end = @max(end, layer.x + layer.bitmap.width);
-        const x = if (start == 0) @as(i64, character.x) else self.left - 12 - end;
-        const y = self.baseline.? - character.bitmap.height;
-        for (group, start..) |*layer, i| {
-            layer.x += x + actor.offset.x;
-            layer.y += y + actor.offset.y;
-            self.left = if (i == 0) layer.x else @min(self.left, layer.x);
-            self.top = if (i == 0) layer.y else @min(self.top, layer.y);
-            self.right = if (i == 0) layer.x + layer.bitmap.width else @max(self.right, layer.x + layer.bitmap.width);
-            self.bottom = if (i == 0) layer.y + layer.bitmap.height else @max(self.bottom, layer.y + layer.bitmap.height);
-        }
+        defer loader.close();
+        return try loader.textFile("descript.txt") orelse "";
     }
 
-    fn compose(self: *Layout, a: Allocator) !View {
-        const width = std.math.cast(u32, @max(1, self.right - self.left)) orelse return error.InvalidImageSize;
-        const height = std.math.cast(u32, @max(1, self.bottom - self.top)) orelse return error.InvalidImageSize;
-        const origin: t.Point = .{
-            .x = std.math.cast(i32, self.left) orelse return error.InvalidImageSize,
-            .y = std.math.cast(i32, self.top) orelse return error.InvalidImageSize,
-        };
-        const bitmap = try sm.Bitmap.init(a, width, height);
-        for (self.layers.items) |*layer| {
-            layer.x -= self.left;
-            layer.y -= self.top;
-        }
-        if (!self.engine.compose(bitmap, self.layers.items)) {
-            @memset(bitmap.pixels, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
-            for (self.layers.items) |layer| {
-                paint.image(bitmap, layer.bitmap, .{ .x = @intCast(layer.x), .y = @intCast(layer.y) }, true);
-            }
-        }
-        return .{ .frame = .{ .bitmap = bitmap, .origin = origin }, .sizes = self.sizes.items, .layers = self.layers.items };
+    fn load(io: Io, gpa: Allocator, a: Allocator, scene: t.Scene) !ShellText {
+        const text = try read(io, a, scene.shell);
+        const path = try gpa.dupe(u8, scene.shell);
+        errdefer gpa.free(path);
+        return .{ .path = path, .revision = scene.shell_revision, .text = try gpa.dupe(u8, text) };
+    }
+
+    fn deinit(self: ShellText, gpa: Allocator) void {
+        gpa.free(self.path);
+        gpa.free(self.text);
     }
 };
 
 pub const Renderer = struct {
     slots: std.array_hash_map.Auto(u32, Slot) = .empty,
-    started: bool = false,
     engine: Engine = .{},
+    shell_text: ?ShellText = null,
 
     pub fn deinit(self: *Renderer, gpa: Allocator) void {
         self.engine.deinit(gpa);
+        if (self.shell_text) |cached| cached.deinit(gpa);
         for (self.slots.values()) |*slot| slot.deinit(gpa);
         self.slots.deinit(gpa);
         self.* = .{};
@@ -469,47 +459,91 @@ pub const Renderer = struct {
     }
 
     pub fn draw(self: *Renderer, io: Io, gpa: Allocator, arena: Allocator, scene: t.Scene) !View {
-        return self.drawSized(io, gpa, arena, scene) catch |err| {
-            // Individually legal zoom levels can exceed the combined window
-            // budget. Keep the conversation usable at native size instead.
-            if (err != error.SceneTooLarge) return err;
-            if (scene.shell_scale <= 100 and scene.balloon_scale <= 100) return error.InvalidImageSize;
-            var reduced = scene;
-            reduced.shell_scale = @min(100, scene.shell_scale);
-            reduced.balloon_scale = @min(100, scene.balloon_scale);
-            return self.drawSized(io, gpa, arena, reduced) catch |retry_err| switch (retry_err) {
-                error.SceneTooLarge => error.InvalidImageSize,
-                else => retry_err,
-            };
-        };
-    }
-
-    fn drawSized(self: *Renderer, io: Io, gpa: Allocator, arena: Allocator, scene: t.Scene) !View {
-        const actors = try arena.alloc(*const t.Actor, scene.actors.len);
+        var order: [t.max_scopes]*const t.Actor = undefined;
+        if (scene.actors.len > order.len) return error.TooManyScopes;
+        const actors = order[0..scene.actors.len];
         for (actors, scene.actors) |*ptr, *actor| ptr.* = actor;
-        std.mem.sortUnstable(*const t.Actor, actors, {}, before);
-        var layout: Layout = .{
-            .engine = &self.engine,
-            .gpa = gpa,
-            .layers = .initBuffer(try arena.alloc(Layer, actors.len * 2)),
-            .sizes = .initBuffer(try arena.alloc(Size, actors.len)),
-        };
+        std.mem.sort(*const t.Actor, actors, {}, before);
+
+        if (self.shell_text) |cached| {
+            if (cached.revision != scene.shell_revision or !std.mem.eql(u8, cached.path, scene.shell)) {
+                cached.deinit(gpa);
+                self.shell_text = null;
+            }
+        }
+        var descriptor: ?t.Bytes = if (self.shell_text) |cached| cached.text else null;
+        const frames = try arena.alloc(t.Frame, 2 * actors.len);
+        const hits = try arena.alloc(HitMap, actors.len);
+        var sizes: std.ArrayList(Size) = .initBuffer(try arena.alloc(Size, actors.len));
         const shell_scale = std.math.clamp(scene.shell_scale, 25, 400);
         const balloon_scale = std.math.clamp(scene.balloon_scale, 25, 400);
         for (self.slots.values()) |*slot| slot.seen = false;
-        for (actors) |actor| {
+        for (actors, hits, 0..) |actor, *map, index| {
             const entry = try self.slots.getOrPut(gpa, actor.scope);
             const slot = entry.value_ptr;
             if (!entry.found_existing) slot.* = .{};
             if (slot.seen) return error.DuplicateScope;
             try slot.update(io, gpa, scene, actor);
-            const b = try renderSpeech(io, arena, scene.balloon, actor);
-            if (actor.surface < 0 and b == null) continue;
+
+            const body = &frames[2 * index];
+            const speech = &frames[2 * index + 1];
+            body.* = .{ .id = .{ .scope = actor.scope } };
+            speech.* = .{ .id = .{ .scope = actor.scope, .part = .balloon } };
+            map.* = .{};
+            if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
+            var bubble: ?balloon.Result = null;
+            if (actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker)) {
+                if (descriptor == null) {
+                    self.shell_text = try ShellText.load(io, gpa, arena, scene);
+                    descriptor = self.shell_text.?.text;
+                }
+                const facing: ?balloon.Facing = switch (positioning.alignment(descriptor.?, scene.ghost_descriptor, actor.scope, actor.balloon_position)) {
+                    .left => .{ .right = false },
+                    .right => .{ .right = true },
+                    .center, .bottom => null,
+                    .none => .{ .right = actor.balloon_right, .automatic = true },
+                };
+                bubble = renderSpeech(io, arena, scene.balloon, actor, facing) catch |err| switch (err) {
+                    error.BalloonNotFound => null,
+                    else => return err,
+                };
+            }
+            const visible = actor.surface >= 0 and slot.picture != null;
+            if (!visible and bubble == null) continue;
+
+            // A hidden Shell can still supply the placement geometry of its Balloon.
             const character: sm.Canvas = if (slot.picture) |*picture|
                 try picture.display(gpa, &self.engine, shell_scale, actor.alpha)
             else
                 .{ .bitmap = .{ .width = 0, .height = 0, .pixels = &.{} } };
-            try layout.add(arena, actor, if (slot.picture) |*picture| picture else null, character, b, balloon_scale);
+            const meta = if (slot.picture) |*picture| picture.metadata else &shell.Metadata{};
+            map.metadata = meta;
+            body.origin = .{ .x = character.x, .y = character.y };
+            if (visible) body.bitmap = character.bitmap;
+            var size: Size = .{
+                .scope = actor.scope,
+                .width = if (visible) meta.width else 0,
+                .height = if (visible) meta.height else 0,
+            };
+            if (bubble) |b| {
+                size.first = b.page.first;
+                size.lines = b.page.lines;
+                size.visible = b.page.visible;
+                const percent = displayScale(b.canvas.bitmap, balloon_scale);
+                const bitmap = try transform(&self.engine, gpa, arena, b.canvas.bitmap, percent, 255);
+                var geo = b.geometry;
+                geo.offset = try scaledOffset(geo.offset, percent);
+                const placement = try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, character, bitmap, geo);
+                speech.bitmap = bitmap;
+                speech.origin = try balloonOrigin(character, placement.point);
+                try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, character, balloon_scale);
+                speech.locked = placement.locked;
+                speech.right = placement.right;
+                map.balloon_width = b.canvas.bitmap.width;
+                map.balloon_height = b.canvas.bitmap.height;
+                map.targets = try Target.collect(arena, &b);
+            }
+            sizes.appendAssumeCapacity(size);
         }
         var i = self.slots.count();
         while (i > 0) {
@@ -520,13 +554,7 @@ pub const Renderer = struct {
                 self.slots.swapRemoveAt(i);
             }
         }
-        if (!self.started and !layout.has_shell) return error.SurfaceNotFound;
-        const view = layout.compose(arena) catch |err| switch (err) {
-            error.InvalidImageSize => return error.SceneTooLarge,
-            else => return err,
-        };
-        self.started = true;
-        return view;
+        return .{ .frames = frames, .sizes = sizes.items, .hits = hits };
     }
 };
 
@@ -553,13 +581,13 @@ test "scene refreshes cached artwork and hits when an installation replaces the 
     var scene: t.Scene = .{ .actors = &.{.{}}, .shell = path, .balloon = "", .alpha = "full" };
     try swatch(a, tmp.dir, "surface0.png", 2, 2, blue);
     const before = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(blue, before.frame.bitmap.at(0, 0).*);
+    try testing.expectEqual(blue, before.frames[0].bitmap.?.at(0, 0).*);
     try swatch(a, tmp.dir, "surface0.png", 2, 2, red);
     try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,New\n}\n" });
     scene.shell_revision += 1;
     const after = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(red, after.frame.bitmap.at(0, 0).*);
-    try testing.expectEqualStrings("New", after.hit(.{}).region.name);
+    try testing.expectEqual(red, after.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expectEqualStrings("New", after.hit(.{}, .{}).region.name);
 }
 
 test "scene signed shell hits survive arena reset; a same-size surface swap updates pixels and collisions" {
@@ -582,43 +610,46 @@ test "scene signed shell hits survive arena reset; a same-size surface swap upda
     });
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
-    var actors = [_]t.Actor{.{ .surface = 4, .offset = .{ .x = 7, .y = -6 } }};
+    var actors = [_]t.Actor{.{ .surface = 4 }};
     var scene: t.Scene = .{ .actors = &actors, .shell = try a.dupe(u8, path), .balloon = "", .alpha = "full" };
     const first = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(t.Point{ .x = 5, .y = -7 }, first.frame.origin);
-    try testing.expectEqual(t.Point{ .x = -2, .y = -1 }, first.hit(.{}).point);
-    try testing.expectEqual(3, first.frame.bitmap.width);
-    try testing.expectEqual(2, first.frame.bitmap.height);
-    try testing.expectEqual(blue, first.frame.bitmap.at(2, 1).*);
+    try testing.expectEqual(t.Point{ .x = -2, .y = -1 }, first.frames[0].origin);
+    try testing.expectEqual(t.Point{ .x = -2, .y = -1 }, first.hit(.{}, .{}).point);
+    try testing.expectEqual(3, first.frames[0].bitmap.?.width);
+    try testing.expectEqual(2, first.frames[0].bitmap.?.height);
+    try testing.expectEqual(blue, first.frames[0].bitmap.?.at(2, 1).*);
     _ = pool.reset(.free_all);
     scene.shell = path;
     try tmp.dir.deleteFile(io, "part.png");
     actors[0].alpha = 128;
     const cached = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(3, cached.frame.bitmap.width);
-    try testing.expectEqual(2, cached.frame.bitmap.height);
-    try testing.expectEqual(128, cached.frame.bitmap.at(2, 1).a);
-    try testing.expectEqualStrings("Head", cached.hit(.{ .x = 2, .y = 1 }).region.name);
+    try testing.expectEqual(3, cached.frames[0].bitmap.?.width);
+    try testing.expectEqual(2, cached.frames[0].bitmap.?.height);
+    try testing.expectEqual(128, cached.frames[0].bitmap.?.at(2, 1).a);
+    try testing.expectEqualStrings("Head", cached.hit(.{}, .{ .x = 2, .y = 1 }).region.name);
     actors[0].surface = 5;
     actors[0].alpha = 255;
     const swapped = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(3, swapped.frame.bitmap.width);
-    try testing.expectEqual(2, swapped.frame.bitmap.height);
-    try testing.expectEqual(red, swapped.frame.bitmap.at(2, 1).*);
-    try testing.expectEqual(.empty, swapped.hit(.{}).part);
-    try testing.expectEqualStrings("", swapped.hit(.{ .x = 2, .y = 1 }).region.name);
+    try testing.expectEqual(3, swapped.frames[0].bitmap.?.width);
+    try testing.expectEqual(2, swapped.frames[0].bitmap.?.height);
+    try testing.expectEqual(red, swapped.frames[0].bitmap.?.at(2, 1).*);
+    try testing.expectEqual(.empty, swapped.hit(.{}, .{}).part);
+    try testing.expectEqual(t.Point{ .x = -2, .y = -1 }, swapped.local(.{}, .{}).?);
+    try testing.expectEqualStrings("", swapped.hit(.{}, .{ .x = 2, .y = 1 }).region.name);
     actors[0].surface = 999;
     const retained = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(3, retained.frame.bitmap.width);
-    try testing.expectEqual(2, retained.frame.bitmap.height);
-    try testing.expectEqual(red, retained.frame.bitmap.at(2, 1).*);
+    try testing.expectEqual(3, retained.frames[0].bitmap.?.width);
+    try testing.expectEqual(2, retained.frames[0].bitmap.?.height);
+    try testing.expectEqual(red, retained.frames[0].bitmap.?.at(2, 1).*);
     actors[0].surface = -1;
     const hidden = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(0, hidden.frame.bitmap.at(0, 0).a);
-    try testing.expectEqual(.empty, hidden.hit(.{}).part);
+    try testing.expectEqual(2, hidden.frames.len);
+    try testing.expect(hidden.frames[0].bitmap == null and hidden.frames[1].bitmap == null);
+    try testing.expectEqual(.empty, hidden.hit(.{}, .{ .x = 2, .y = 1 }).part);
+    try testing.expectEqual(null, hidden.local(.{}, .{}));
 }
 
-test "scene reserves the scaled balloon between partners and hits only visible inline text" {
+test "scene routes local hits to the requested scaled window and only visible inline text" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -635,33 +666,42 @@ test "scene reserves the scaled balloon between partners and hits only visible i
     var actors = [_]t.Actor{ .{ .scope = 1, .surface = 10 }, .{ .balloon = 6 } };
     const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full", .shell_scale = 200, .balloon_scale = 150 };
     const initial = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(0, initial.frame.origin.x + @as(i32, @intCast(initial.frame.bitmap.width)) - 6);
-    try testing.expectEqual(.empty, initial.hit(.{}).part);
-    try testing.expectEqual(1, initial.hit(.{ .y = 4 }).scope);
+    const dialogue: t.WindowId = .{ .part = .balloon };
+    try testing.expectEqual(4, initial.frames.len);
+    try testing.expectEqual(6, initial.frames[0].bitmap.?.width);
+    try testing.expectEqual(.empty, initial.hit(dialogue, .{}).part);
+    try testing.expectEqual(1, initial.hit(.{ .scope = 1 }, .{}).scope);
+    try testing.expectEqual(.empty, initial.hit(.{ .scope = 2 }, .{}).part);
+    try testing.expectEqual(null, initial.local(.{ .scope = 2 }, .{}));
+    try testing.expectEqual(t.Point{ .x = 40, .y = -9 }, initial.local(.{}, .{ .x = 80, .y = -18 }).?);
     actors[1].wait = true;
     actors[1].text = "old\nGo";
     actors[1].links = &.{ .{ .id = "old", .label = "old" }, .{ .id = "go", .label = "Go", .anchor = true } };
     actors[1].spans = &.{ .{ .start = 0, .end = 3, .label = 0 }, .{ .start = 4, .end = 6, .label = 1 } };
     const view = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(2, view.sizes.len);
-    try testing.expectEqual(96, view.frame.bitmap.height);
-    try testing.expectEqual(red, view.frame.bitmap.at(0, 4).*);
-    try testing.expectEqual(1, view.hit(.{ .y = 4 }).scope);
+    try testing.expectEqual(96, view.frames[1].bitmap.?.height);
+    try testing.expectEqual(-144, view.frames[1].origin.x);
+    try testing.expectEqual(6, view.frames[1].alternate.?.x);
+    try testing.expectEqual(red, view.frames[2].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(.shell, view.hit(.{}, .{}).part);
+    try testing.expectEqual(.empty, view.hit(.{ .scope = 1 }, .{ .y = 4 }).part);
     try testing.expectEqual(3, view.sizes[0].width);
     try testing.expectEqual(2, view.sizes[0].lines);
     try testing.expectEqual(1, view.sizes[0].first);
     try testing.expectEqual(1, view.sizes[0].visible);
-    const x = -view.frame.origin.x;
-    try testing.expectEqual(t.Point{ .x = 2, .y = 3 }, view.hit(.{ .x = x + 5, .y = 7 }).point);
-    const link = view.hit(.{ .x = x - 144 + 9, .y = 9 });
+    try testing.expectEqual(t.Point{ .x = 2, .y = 3 }, view.hit(.{}, .{ .x = 5, .y = 7 }).point);
+    const link = view.hit(dialogue, .{ .x = 9, .y = 9 });
     try testing.expectEqual(.balloon, link.part);
     try testing.expectEqual(@as(?u32, 1), link.label);
     try testing.expectEqual(t.Point{ .x = 6, .y = 6 }, link.point);
-    try testing.expectEqual(null, view.hit(.{ .x = x - 144 + 9, .y = 17 }).label);
-    try testing.expectEqual(null, view.hit(.{ .x = x - 10, .y = 9 }).label);
+    try testing.expectEqual(t.Point{ .x = -6, .y = 80 }, view.local(dialogue, .{ .x = -9, .y = 120 }).?);
+    try testing.expectEqual(null, view.hit(dialogue, .{ .x = 9, .y = 17 }).label);
+    try testing.expectEqual(null, view.hit(dialogue, .{ .x = 134, .y = 9 }).label);
+    try testing.expectEqual(.empty, view.hit(.{}, .{ .x = 9, .y = 9 }).part);
 }
 
-test "scene omits absent buddy, permits balloon-only speech and requires a visible surface on launch" {
+test "scene retains hidden and missing frames from launch and permits balloon-only speech" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -673,18 +713,170 @@ test "scene omits absent buddy, permits balloon-only speech and requires a visib
     const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
-    try testing.expectError(error.SurfaceNotFound, renderer.draw(io, testing.allocator, a, scene));
+    const empty = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(4, empty.frames.len);
+    for (empty.frames) |frame| try testing.expect(frame.bitmap == null);
+    try testing.expectEqual(0, empty.sizes.len);
+    actors[1].text = "Hello";
+    const buddy = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(0, buddy.sizes[0].width);
+    try testing.expectEqual(1, buddy.sizes[0].scope);
+    try testing.expectEqual(.balloon, buddy.hit(.{ .scope = 1, .part = .balloon }, .{ .x = 20, .y = 20 }).part);
+    try testing.expectEqual(.empty, buddy.hit(.{ .scope = 1 }, .{ .x = 20, .y = 20 }).part);
+    actors[1].text = "";
     try swatch(a, tmp.dir, "surface0.png", 4, 4, red);
     actors[0].surface = 0;
     const alone = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(1, alone.sizes.len);
-    try testing.expectEqual(red, alone.frame.bitmap.at(0, 0).*);
+    try testing.expectEqual(red, alone.frames[0].bitmap.?.at(0, 0).*);
     actors[0].surface = -1;
     actors[0].text = "Hello";
     const speech = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(1, speech.sizes.len);
     try testing.expectEqual(1, speech.sizes[0].lines);
-    try testing.expectEqual(.balloon, speech.hit(.{ .x = 20, .y = 20 }).part);
+    try testing.expect(speech.frames[0].bitmap == null);
+    try testing.expectEqual(.balloon, speech.hit(.{ .part = .balloon }, .{ .x = 20, .y = 20 }).part);
+}
+
+test "scene retains Shell policy without any surface and reloads it on installation" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data =
+        \\balloon.dontmove,true
+        \\char2.balloon.alignment,right
+        \\char2.balloon.offsetxr,14
+        \\char2.balloon.offsetyr,-5
+    });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var scene: t.Scene = .{
+        .actors = &.{.{ .scope = 2, .surface = -1, .wait = true }},
+        .shell = path,
+        .balloon = "",
+        .ghost_descriptor = "char2.balloon.alignment,left\n",
+    };
+    const first = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(first.frames[1].locked and first.frames[1].right);
+    try testing.expectEqual(t.Point{ .x = -14, .y = -5 }, first.frames[1].origin);
+    _ = pool.reset(.free_all);
+    try tmp.dir.deleteFile(io, "descript.txt");
+    const cached = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(cached.frames[1].locked and cached.frames[1].right);
+    try testing.expectEqual(t.Point{ .x = -14, .y = -5 }, cached.frames[1].origin);
+    scene.shell_revision += 1;
+    const refreshed = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(!refreshed.frames[1].locked and !refreshed.frames[1].right);
+    try testing.expectEqual(-320, refreshed.frames[1].origin.x);
+}
+
+test "scene selects matching directional art, sidecar placement and local links" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,5\norigin.y,5\nfont.height,12\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons5s.txt", .data = "origin.x,25\norigin.y,8\nwindowposition.y,13\n" });
+    try swatch(a, tmp.dir, "surface0.png", 4, 6, red);
+    try swatch(a, tmp.dir, "balloons4.png", 96, 60, red);
+    try swatch(a, tmp.dir, "balloons5.png", 74, 64, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var actors = [_]t.Actor{.{
+        .balloon = 4,
+        .balloon_position = .{ .alignment = .right },
+        .balloon_right = false,
+        .text = "Go",
+        .links = &.{.{ .id = "go", .label = "Go" }},
+        .spans = &.{.{ .start = 0, .end = 2, .label = 0 }},
+    }};
+    const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full" };
+    const dialogue: t.WindowId = .{ .part = .balloon };
+    const forced = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(forced.frames[1].right and forced.frames[1].alternate == null);
+    try testing.expectEqual(t.Point{ .x = 4, .y = 13 }, forced.frames[1].origin);
+    try testing.expectEqual(blue, forced.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(74, forced.frames[1].bitmap.?.width);
+    try testing.expectEqual(@as(?u32, 0), forced.hit(dialogue, .{ .x = 26, .y = 9 }).label);
+    try testing.expectEqual(null, forced.hit(dialogue, .{ .x = 6, .y = 6 }).label);
+
+    actors[0].balloon = 5;
+    actors[0].balloon_position.alignment = .none;
+    const auto = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(!auto.frames[1].right and auto.frames[1].alternate != null);
+    try testing.expectEqual(-96, auto.frames[1].origin.x);
+    try testing.expectEqual(red, auto.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(@as(?u32, 0), auto.hit(dialogue, .{ .x = 6, .y = 6 }).label);
+
+    actors[0].balloon_position.alignment = .bottom;
+    const bottom = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(blue, bottom.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(19, bottom.frames[1].origin.y);
+    actors[0].balloon_position.alignment = .none;
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons5s.txt", .data = "windowposition.x,top\n" });
+    const top = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(blue, top.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(-64, top.frames[1].origin.y);
+
+    try tmp.dir.deleteFile(io, "balloons5.png");
+    try swatch(a, tmp.dir, "balloons1.png", 120, 64, blue);
+    actors[0].balloon = 4;
+    actors[0].balloon_right = true;
+    const missing = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(missing.frames[1].right);
+    try testing.expectEqual(red, missing.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(4, missing.frames[1].origin.x);
+    try testing.expectEqual(-96, missing.frames[1].alternate.?.x);
+    try testing.expectEqual(null, missing.frames[1].alternate_size);
+}
+
+test "scene predicts each automatic side from its own artwork before and after flipping" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons1s.txt", .data = "windowposition.x,30\nwindowposition.y,-9\n" });
+    try swatch(a, tmp.dir, "surface0.png", 80, 6, red);
+    try swatch(a, tmp.dir, "balloons0.png", 350, 64, red);
+    try swatch(a, tmp.dir, "balloons1.png", 350, 64, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var actors = [_]t.Actor{.{ .wait = true }};
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full" };
+
+    // At x=350 on an 800px monitor the left image fits exactly. The
+    // right one overflows by 10px, regardless of the currently painted side.
+    const initial = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = -350 }, initial.frames[1].origin);
+    try testing.expectEqual(t.Point{ .x = 110, .y = -9 }, initial.frames[1].alternate.?);
+    try testing.expectEqual(null, initial.frames[1].alternate_size);
+    actors[0].balloon_right = true;
+    const right = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 110, .y = -9 }, right.frames[1].origin);
+    try testing.expectEqual(t.Point{ .x = -350 }, right.frames[1].alternate.?);
+
+    try swatch(a, tmp.dir, "balloons1.png", 301, 81, blue);
+    scene.balloon_scale = 150;
+    actors[0].balloon_right = false;
+    const scaled_left = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 125, .y = -13 }, scaled_left.frames[1].alternate.?);
+    try testing.expectEqual(t.Point{ .x = 451, .y = 121 }, scaled_left.frames[1].alternate_size.?);
+    actors[0].balloon_right = true;
+    const scaled_right = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = -525 }, scaled_right.frames[1].alternate.?);
+    try testing.expectEqual(t.Point{ .x = 525, .y = 96 }, scaled_right.frames[1].alternate_size.?);
 }
 
 test "scene takes live animation and wardrobe selections only, including in-place changes" {
@@ -717,23 +909,23 @@ test "scene takes live animation and wardrobe selections only, including in-plac
     var actors = [_]t.Actor{.{}};
     const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
     const bare = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, bare.frame.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, bare.frames[0].bitmap.?.pixels);
     var frames = [_]sm.Frame{.{ .animation = 2, .pattern = 0 }};
     var binds = [_]u32{9};
     actors[0].frames = &frames;
     actors[0].binds = &binds;
     const active = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqualSlices(sm.Pixel, &.{ blue, blue }, active.frame.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, &.{ blue, blue }, active.frames[0].bitmap.?.pixels);
     frames[0].pattern = 1;
     const stopped = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqualSlices(sm.Pixel, &.{ blue, red }, stopped.frame.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, &.{ blue, red }, stopped.frames[0].bitmap.?.pixels);
     binds[0] = 3;
     const changed = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, changed.frame.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, changed.frames[0].bitmap.?.pixels);
     binds[0] = 9;
     actors[0].unbinds = &.{9};
     const unbound = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, unbound.frame.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, unbound.frames[0].bitmap.?.pixels);
 }
 
 test "scene bounds oversized display zoom independently for shell and balloon without moving hit targets" {
@@ -762,23 +954,32 @@ test "scene bounds oversized display zoom independently for shell and balloon wi
         .alpha = "full",
     };
     const initial = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(t.Point{ .x = -10, .y = -100 }, initial.frame.origin);
+    try testing.expectEqual(t.Point{ .y = -100 }, initial.frames[0].origin);
+    try testing.expectEqual(t.Point{ .x = -10, .y = 10 }, initial.frames[1].origin);
     scene.shell_scale = 300;
     scene.balloon_scale = 300;
     const zoomed = try renderer.draw(io, testing.allocator, a, scene);
     // A 273% Shell and 200% Balloon fit the resampler. The Balloon
     // remains 20 display pixels below logical Shell y=0.
-    try testing.expectEqual(t.Point{ .x = -20, .y = -273 }, zoomed.frame.origin);
-    try testing.expectEqual(.empty, zoomed.hit(.{ .x = 19, .y = 292 }).part);
-    try testing.expectEqual(.balloon, zoomed.hit(.{ .x = 19, .y = 293 }).part);
-    try testing.expectEqual(t.Point{ .x = 9, .y = 2047 }, zoomed.hit(.{ .x = 19, .y = 4388 }).point);
-    const bottom = zoomed.hit(.{ .x = 46, .y = 4094 });
+    const dialogue: t.WindowId = .{ .part = .balloon };
+    try testing.expectEqual(t.Point{ .y = -273 }, zoomed.frames[0].origin);
+    try testing.expectEqual(t.Point{ .x = -20, .y = 20 }, zoomed.frames[1].origin);
+    try testing.expectEqual(20, zoomed.frames[1].alternate.?.y);
+    try testing.expectEqual(.empty, zoomed.hit(dialogue, .{ .x = 19, .y = -1 }).part);
+    try testing.expectEqual(.balloon, zoomed.hit(dialogue, .{ .x = 19 }).part);
+    try testing.expectEqual(t.Point{ .x = 9, .y = 2047 }, zoomed.hit(dialogue, .{ .x = 19, .y = 4095 }).point);
+    const bottom = zoomed.hit(.{}, .{ .x = 26, .y = 4094 });
     try testing.expectEqual(.shell, bottom.part);
     try testing.expectEqual(t.Point{ .x = 9, .y = 1399 }, bottom.point);
-    try testing.expectEqual(.empty, zoomed.hit(.{ .x = 46, .y = 4095 }).part);
+    try testing.expectEqual(.empty, zoomed.hit(.{}, .{ .x = 26, .y = 4095 }).part);
+    scene.shell_scale = 50;
+    const small = try renderer.draw(io, testing.allocator, a, scene);
+    const extremes: t.Point = .{ .x = std.math.maxInt(i32), .y = std.math.minInt(i32) };
+    try testing.expectEqual(extremes, small.local(.{}, extremes).?);
+    try testing.expectEqual(t.Point{ .x = -16, .y = -120 }, small.local(.{}, .{ .x = -8, .y = -10 }).?);
 }
 
-test "excessive combined zoom leaves all actors visible and clickable at native size" {
+test "scene keeps full zoom for sixteen sparse scopes and a distant balloon without a shared canvas" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -787,20 +988,34 @@ test "excessive combined zoom leaves all actors visible and clickable at native 
     const a = pool.allocator();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     try swatch(a, tmp.dir, "surface0.png", 1024, 1, red);
-    var actors: [11]t.Actor = undefined;
-    for (&actors, 0..) |*actor, i| actor.* = .{ .scope = @intCast(i) };
+    try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\nsakura.balloon.offsetx,-100000\n" });
+    var actors: [16]t.Actor = undefined;
+    for (&actors, 0..) |*actor, i| actor.* = .{ .scope = @intCast(std.math.maxInt(u32) - i) };
+    actors[15] = .{ .wait = true, .balloon_position = .{ .locked = true } };
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
     const view = try renderer.draw(io, testing.allocator, a, .{
         .actors = &actors,
         .shell = path,
         .shell_scale = 300,
-        .balloon = "",
+        .balloon = path,
         .alpha = "full",
     });
-    try testing.expectEqual(11 * 1024 + 10 * 12, view.frame.bitmap.width);
-    try testing.expectEqual(10, view.hit(.{}).scope);
-    try testing.expectEqual(.shell, view.hit(.{ .x = 11 * 1024 + 10 * 12 - 1 }).part);
+    try testing.expectEqual(32, view.frames.len);
+    try testing.expectEqual(-100064, view.frames[1].origin.x);
+    try testing.expect(view.frames[1].locked);
+    try testing.expectEqual(.balloon, view.hit(.{ .part = .balloon }, .{}).part);
+    for (0..16) |i| {
+        const scope = actors[15 - i].scope;
+        const body = view.frames[2 * i];
+        try testing.expectEqual(t.WindowId{ .scope = scope }, body.id);
+        try testing.expectEqual(t.WindowId{ .scope = scope, .part = .balloon }, view.frames[2 * i + 1].id);
+        try testing.expectEqual(3072, body.bitmap.?.width);
+        const hit = view.hit(body.id, .{ .x = 3071 });
+        try testing.expectEqual(.shell, hit.part);
+        try testing.expectEqual(scope, hit.scope);
+    }
 }
 
 test "scene uses nearest installed buddy balloon when even the default image is missing" {
@@ -825,9 +1040,18 @@ test "scene uses nearest installed buddy balloon when even the default image is 
         .alpha = "full",
     };
     const view = try renderer.draw(io, testing.allocator, a, scene);
-    try testing.expectEqual(101, view.frame.bitmap.width);
-    try testing.expectEqual(blue, view.frame.bitmap.at(0, 0).*);
-    try testing.expectEqual(.balloon, view.hit(.{}).part);
-    try testing.expectEqual(1, view.hit(.{}).scope);
-    try testing.expectEqual(red, view.frame.bitmap.at(96, 0).*);
+    try testing.expectEqual(96, view.frames[1].bitmap.?.width);
+    try testing.expectEqual(blue, view.frames[1].bitmap.?.at(0, 0).*);
+    const hit = view.hit(.{ .scope = 1, .part = .balloon }, .{});
+    try testing.expectEqual(.balloon, hit.part);
+    try testing.expectEqual(1, hit.scope);
+    try testing.expectEqual(red, view.frames[0].bitmap.?.at(0, 0).*);
+
+    // An input-box image alone is not a usable fallback. Keep the Shell alive.
+    try tmp.dir.deleteFile(io, "BALLOONK6.PNG");
+    try tmp.dir.deleteFile(io, "balloonS3.png");
+    const missing = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(missing.frames[1].bitmap == null);
+    try testing.expectEqual(.shell, missing.hit(.{ .scope = 1 }, .{}).part);
+    try testing.expectEqual(.empty, missing.hit(.{ .scope = 1, .part = .balloon }, .{}).part);
 }

@@ -7,6 +7,7 @@ const Menu = @import("menu.zig");
 const Player = @import("player.zig").Player;
 const Wardrobe = @import("wardrobe.zig").Wardrobe;
 const Motion = @import("motion.zig").Motion;
+const Moves = @import("window_move.zig").Moves;
 const Prompt = @import("prompt.zig").Prompt;
 const Ghost = @import("ghost.zig").Ghost;
 const sm = @import("surface/model.zig");
@@ -139,11 +140,13 @@ pub const Stage = struct {
     display: relay.Display,
     dirty: bool = true,
     reset: bool = false,
+    reset_balloons: bool = false,
+    moves: Moves = .{},
     generation: u64 = 1,
     revision: u64 = 0,
     shell_revision: u64 = 0,
-    lengths: [16]usize = @splat(0),
-    waiting: ?struct { scope: u32, id: u32 } = null,
+    lengths: [t.max_scopes]usize = @splat(0),
+    waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64 } = null,
 
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         const info = bridge.config.identity;
@@ -175,6 +178,7 @@ pub const Stage = struct {
     }
 
     pub fn deinit(self: *Stage) void {
+        self.moves.discard(self.bridge.gpa);
         self.prompt.deinit(self.bridge.gpa);
         self.player.deinit();
         self.outfit.deinit(self.bridge.gpa);
@@ -205,6 +209,7 @@ pub const Stage = struct {
         self.outfit = fresh;
         self.info.shell = pack;
         self.shell_revision +%= 1;
+        self.moves.discard(self.bridge.gpa);
         self.waiting = null;
         try self.activate(a, now);
     }
@@ -262,16 +267,25 @@ pub const Stage = struct {
         } else {
             const only_wait = std.mem.eql(u8, c.args[0], "animation");
             if (!only_wait) try motion.trigger(self.bridge.gpa, c.scope, c.value, now);
-            if (only_wait or (c.args.len >= 2 and std.mem.eql(u8, c.args[1], "wait"))) self.waiting = .{ .scope = c.scope, .id = c.number };
+            if (only_wait or (c.args.len >= 2 and std.mem.eql(u8, c.args[1], "wait")))
+                self.waiting = .{ .animation = .{ .scope = c.scope, .id = c.number } };
         }
         self.dirty = true;
     }
 
     pub fn ready(self: *Stage, now: u64) bool {
+        // This gate survives a talk interruption, unlike the synchronous
+        // wait below: the display still owes the previous move's result.
+        if (self.moves.stopping()) return false;
         if (self.waiting) |wait| {
-            var buf: [10]u8 = undefined;
-            const id = std.fmt.bufPrint(&buf, "{d}", .{wait.id}) catch unreachable;
-            if (self.outfit.motion.running(wait.scope, id)) return false;
+            switch (wait) {
+                .animation => |anim| {
+                    var buf: [10]u8 = undefined;
+                    const id = std.fmt.bufPrint(&buf, "{d}", .{anim.id}) catch unreachable;
+                    if (self.outfit.motion.running(anim.scope, id)) return false;
+                },
+                .movement => |serial| if (self.moves.running(serial)) return false,
+            }
             self.waiting = null;
             self.player.due = @max(self.player.due, now);
         }
@@ -320,6 +334,7 @@ pub const Stage = struct {
             .input = self.prompt.active(),
             .topmost = self.display.topmost,
             .reset = self.reset,
+            .reset_balloons = self.reset_balloons,
         };
         errdefer data.memory.deinit();
         const a = data.memory.allocator();
@@ -329,6 +344,8 @@ pub const Stage = struct {
         data.balloon = try copyPack(a, self.info.balloon);
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
+        data.scene.ghost_descriptor = self.g.balloon_descriptor;
+        data.scene.moves = try self.moves.snapshot(a);
         const actors = try self.player.actors(a);
         if (data.input) {
             try self.prompt.appendEditor(a, &actors[0]);
@@ -362,5 +379,6 @@ pub const Stage = struct {
         self.bridge.publish(data);
         self.dirty = false;
         self.reset = false;
+        self.reset_balloons = false;
     }
 };

@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本页对应 v0.2.1。旧版本请看 [v0.2.0 使用指南](https://github.com/cronfox/YASSP/blob/v0.2.0/docs/usage.md)。版本差异见[更新日志](../CHANGELOGS.MD)。
+本页对应当前源码。已发布版本请看 [v0.2.1 使用指南](https://github.com/cronfox/YASSP/blob/v0.2.1/docs/usage.md)。版本差异见[更新日志](../CHANGELOGS.MD)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -38,6 +38,32 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 `--ghost` 之后可以跟多个目录或已安装包的名称。双击角色触发 `OnMouseDoubleClick`，常见 Ghost 会在气球里给出自己的菜单。右键先交给 Ghost；没有脚本处理时，宿主菜单提供缩放、对话、换装、切换或呼叫其他 Ghost、关闭等操作。伙伴菜单较短。方向键和回车选择，Esc 关闭菜单。`Ctrl+W` 关闭当前 Ghost，`Ctrl+Q` 全部退出。点击选项或锚点可继续对话；点击等待中的气球继续 `\x`，输入框按回车提交或 Esc 取消。不要把静态 `preview` 的快捷键当成角色按键。
 
 常驻模式自动发送初始化、启动、时钟和关闭事件。`OnFirstBoot` 返回 204 时转到 `OnBoot`；`\![raise,OnExample,A,,C]` 产生三个按位置编号的参数，非空新回复替换当前脚本。`embed` 在当前位置插入回复，`notify` 忽略普通 `Value`。事件指令按播放时刻执行，不会预先执行 `\e` 后的内容。秒、分钟事件在说话或等待选择时以 `NOTIFY` 发送。`--headless` 不创建窗口，仍运行同一事件循环。
+
+## 独立窗口和移动
+
+常驻模式下，每个角色都有自己的外壳（Shell）窗口和气球（Balloon）窗口。双人 Ghost 的主角和搭档可以放在不同位置，不会随着对方的台词重新排队。
+
+- 拖动角色，只有它的气球跟随。拖动气球的空白处，只调整这个气球相对角色的位置。松开鼠标不会跳过对话或选中链接。
+- 拖动偏移保留到本次运行结束，换表情、换页、隐藏再显示气球都不会清除。右键主角 →「功能」→「重置位置」恢复角色布局并清除拖动偏移。
+- 选项、锚点和 `nodrag` 区域不启动拖动。Ghost 可用 `\![lock,balloonmove]` / `\![unlock,balloonmove]` 管理当前角色的气球拖动；描述文件的 `balloon.dontmove` 限制仍有效。
+
+本地 Ghost 可以用下面的 SakuraScript 测试移动：
+
+```text
+\0\![move,--base=me,--X=100,--time=500]向右移动后说话。\e
+\1\![moveasync,--base=me,--Y=-40,--time=600,--event=slide]边移动边说话。\e
+\0\![set,balloonalign,top]\![set,balloonoffset,@0,@-20]把气球再往上移。\e
+```
+
+`move` 等待完成，`moveasync` 不等待；`\![moveasync,cancel]` 停止当前角色的移动。省略坐标表示该轴不动，`0` 则指向基准点。支持工作区、主屏工作区、全局坐标、自身和同一 Ghost 的其他角色作为基准。指定 `--event=` 才发送完成或中断事件，详见[事件表](shiori-events.md)。外部 SSTP 脚本不能直接控制窗口移动。
+
+`balloonoffset` 的普通数值覆盖描述文件偏移，前缀 `@` 表示在原偏移上累加；两个方向都另外保留用户的拖动偏移。`\![set,balloonoffset]` 取消脚本偏移，`\![execute,resetballoonpos]` 清除所有气球的拖动偏移，`\![execute,resetwindowpos]` 只恢复角色位置。
+
+Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-layer-shell`（Ubuntu：`libgtk-layer-shell0`）且合成器支持 layer-shell v4 时可独立定位。关闭设置后，如果合成器没有把键盘焦点还给角色，先点击角色再用快捷键。
+
+没有相应库或协议时，Wayland 下每个角色使用一个普通顶层窗口，气球是跟随该角色的独立子表面。仍可分别拖动，但合成器掌握角色的桌面位置，脚本移动角色会得到取消结果。此模式不会自动切换到 XWayland。
+
+静态 `balloon --shell … --preview` 和 PNG 导出仍是一张合成图，不能像常驻窗口那样分别拖动。
 
 ## 本体设置
 
@@ -189,7 +215,7 @@ Linux 的透明角色窗口和 `preview` 使用系统 GTK 3.24（`libgtk-3.so.0`
 
 ### 位图渲染与 GPU
 
-常驻窗口可以用 OpenGL 4.3 计算着色器缩放 Shell 和 Balloon、按显示顺序合成透明图层。角色命中、气球链接与穿透使用同一份像素结果。PNG 解码、SERIKO、文字排版、字形栅格化及静态图片导出仍在 CPU 上完成。Linux 需支持无窗口 EGL，Windows 使用 WGL。
+常驻窗口可以用 OpenGL 4.3 计算着色器分别缩放 Shell 和 Balloon；各窗口由系统合成，每个窗口独立按透明度决定穿透区域。PNG 解码、SERIKO、文字排版、字形栅格化及静态图片导出仍在 CPU 上完成。Linux 需支持无窗口 EGL，Windows 使用 WGL。
 
 - `YASSP_RENDERER=auto`：按画面大小决定是否启用，避免小图来回传输的开销。
 - `YASSP_RENDERER=cpu`：不加载图形计算后端，适合比较显示差异。

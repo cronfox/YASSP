@@ -295,3 +295,10 @@ jobs:
             touch $XDG_RUNTIME_DIR/passed
           '"
           test -f "$XDG_RUNTIME_DIR/passed"
+          # Also exercise independent layer surfaces on the same compositor.
+          sudo apt-get install -y --no-install-recommends libgtk-layer-shell0
+          labwc -C "$XDG_RUNTIME_DIR" -S "sh -ec '
+            python3 tests/desktop_smoke.py zig-out/bin/yassp wayland
+            touch $XDG_RUNTIME_DIR/layer-passed
+          '"
+          test -f "$XDG_RUNTIME_DIR/layer-passed"
