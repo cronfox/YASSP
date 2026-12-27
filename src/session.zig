@@ -923,6 +923,119 @@ test "resident system samples notify before boot and deliver load edges only onc
     try std.testing.expectEqual(4, capture.edges);
 }
 
+test "resident dictionary resolves each legacy word once in speaking text and never plays word headers" {
+    const Peer = struct {
+        const kinds = [_]Bytes{ "\\ms", "\\mz", "\\ml", "\\mc", "\\mh", "\\mt", "\\me", "\\mp", "\\m?", "\\dms", "\\ms" };
+        count: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const req = try @import("protocol.zig").parse(a, raw);
+            if (is(req.get("Event") orelse "", "OnBoot"))
+                return "SHIORI/2.5 200 OK\r\nSentence: \\0\\%ms\\_!%me\\_!\\_?%mp\\_?\\![unknown,%mz]%mx\\_q%ms%mz%ml%mc%mh%mt%me%mp%m?%dms\\?%ms\\e%ms\r\n\r\n";
+            try std.testing.expectEqualStrings("GET Word", req.method.?);
+            try std.testing.expectEqualStrings("2.5", req.version);
+            try std.testing.expect(self.count < kinds.len);
+            try std.testing.expectEqualStrings(kinds[self.count], req.get("Type") orelse "");
+            self.count += 1;
+            return switch (self.count) {
+                1 => "SHIORI/2.5 200 OK\r\nWord: Alice[1]\\![raise,OnBad]%ms%*\\-\r\nValueNotify: \\![raise,OnBad]\r\nSentence: wrong\r\n\r\n",
+                2 => "SHIORI/2.5 204 No Content\r\nWord: wrong\r\n\r\n",
+                3 => "SHIORI/2.5 200 OK\r\nWord: \r\n\r\n",
+                4 => "SHIORI/2.5 200 OK\r\nValue: wrong\r\n\r\n",
+                5 => "SHIORI/2.5 500 Error\r\nWord: wrong\r\n\r\n",
+                11 => "SHIORI/2.5 200 OK\r\nWord: Alice\r\n\r\n",
+                else => try a.print("SHIORI/2.5 200 OK\r\nWord: {d}\r\n\r\n", .{self.count}),
+            };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .legacy = "2.5", .context = &peer, .call = Peer.call };
+    s.stage.info.legacy = true;
+    var event_pool = Arena.init(std.testing.allocator);
+    defer event_pool.deinit();
+    _ = try s.send(event_pool.allocator(), .{ .id = "OnBoot" });
+    _ = event_pool.reset(.free_all);
+    try s.advance(s.stage.player.due);
+    const actor = (try s.stage.player.actors(a))[0];
+    // The unknown punctuation command before the last word must not
+    // consume Alice as part of its extension name.
+    try std.testing.expectEqualStrings("%ms%me%mpAlice[1]\\![raise,OnBad]%ms%*\\-678910Alice", actor.text);
+    try std.testing.expect(!actor.marker and !s.done and actor.links.len == 0);
+    try std.testing.expectEqual(Peer.kinds.len, peer.count);
+}
+
+test "resident dictionary rejects external input, stops on downgrade and shares the event budget" {
+    const Peer = struct {
+        const answer = "SHIORI/2.5 200 OK\r\nWord: [script:bad]\r\n\r\n";
+        count: usize = 0,
+        restricted: bool = false,
+
+        fn call(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.startsWith(u8, raw, "GET Sentence ")) return "SHIORI/2.5 200 OK\r\nSentence: X%ms\r\n\r\n";
+            try std.testing.expect(std.mem.startsWith(u8, raw, "GET Word "));
+            self.count += 1;
+            if (self.restricted) return "SHIORI/2.5 200 OK\r\nWord: first\r\nSecurityLevel: external\r\n\r\n";
+            return answer;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .legacy = "2.5", .context = &peer, .call = Peer.call };
+    s.stage.info.legacy = true;
+    const local: t.Event = .{ .id = "" };
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "%ms" } });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTalk\r\nSecurityLevel: local\r\n\r\n" } });
+    try s.play(a, .{ .id = "OnTalk", .sender_type = "external,raise" }, "%ms", .replace, 0);
+    try std.testing.expectEqual(0, peer.count);
+
+    s.exchanges_left = 1;
+    s.bytes_left = Peer.answer.len;
+    try s.play(a, local, "\\_a%ms%*", .replace, 0);
+    try s.advance(s.stage.player.due);
+    const actor = (try s.stage.player.actors(a))[0];
+    try std.testing.expectEqualStrings("[script:bad]", actor.text);
+    try std.testing.expect(actor.marker and actor.links.len == 0);
+    try std.testing.expectEqual(0, s.bytes_left);
+    try std.testing.expectError(error.EventChainLimit, s.play(a, local, "%ms", .replace, 0));
+    try std.testing.expectEqual(1, peer.count);
+    s.exchanges_left = 3;
+    s.bytes_left = Peer.answer.len - 1;
+    try std.testing.expectError(error.EventChainLimit, s.play(a, local, "%ms", .replace, 0));
+    try std.testing.expectEqual(2, peer.count);
+
+    s.bytes_left = ipc.max_payload;
+    peer.restricted = true;
+    try s.play(a, local, "%ms%ms\\-%selfname%*%mp", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqual(3, peer.count);
+    const downgraded = (try s.stage.player.actors(a))[0];
+    try std.testing.expectEqualStrings("firstA", downgraded.text);
+    try std.testing.expect(downgraded.marker);
+    try std.testing.expect(s.stage.player.external and !s.done);
+    s.bridge.stop.set(s.io);
+    try s.play(a, local, "%ms", .replace, 0);
+    try std.testing.expectEqual(3, peer.count);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1556,6 +1669,22 @@ const Session = struct {
         external: bool,
         depth: u8,
 
+        // A word consumes the same per-turn limits as an event, but cannot
+        // start a talk, relay a target or dispatch ValueNotify.
+        fn word(ctx: *anyopaque, a: Allocator, kind: events.Word) anyerror!Bytes {
+            const self: *Translation = @ptrCast(@alignCast(ctx));
+            const s = self.owner;
+            if (self.external or s.bridge.stop.isSet()) return "";
+            if (self.depth >= max_depth or s.nesting >= 8 or s.exchanges_left == 0 or s.bytes_left == 0)
+                return error.EventChainLimit;
+            s.exchanges_left -= 1;
+            const response = try s.client.word(a, kind);
+            if (response.raw.len > s.bytes_left) return error.EventChainLimit;
+            s.bytes_left -= response.raw.len;
+            self.external = response.external;
+            return response.value orelse "";
+        }
+
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             const response = try self.owner.client.request(a, event);
@@ -1570,7 +1699,13 @@ const Session = struct {
         if (text.len > 256 * 1024) return error.ScriptLimit;
         var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth };
         const vars = try self.variables(a);
-        const script = if (self.stage.info.legacy) try translate.expand(a, text, vars) else try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
+        const script = if (self.stage.info.legacy)
+            try translate.expandWithWords(a, text, vars, if (!ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
+                .{ .context = &state, .call = Translation.word }
+            else
+                null)
+        else
+            try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         const now = relay.time(self.io);
         if (mode == .replace) {
             try self.finishTalk(a, true);

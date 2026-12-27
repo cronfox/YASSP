@@ -73,6 +73,9 @@ fn references(a: Allocator, msg: protocol.Message, prefix: []const ?Bytes) ![]co
     return refs;
 }
 
+/// The complete set of Type values for SHIORI/2.0 GET Word, without '\'.
+pub const Word = enum { ms, mz, ml, mc, mh, mt, me, mp, @"m?", dms };
+
 fn methodName(method: wire.Method) Bytes {
     return switch (method) {
         .get => "GET",
@@ -125,6 +128,7 @@ fn encode(a: Allocator, ev: t.Event, encoding: Bytes, version: Bytes, method: wi
             refs = &.{};
         },
         .string => try header(a, &out, "ID", ev.id),
+        .word => try out.print(a, "Type: \\{s}\r\n", .{ev.id}),
         .teach => if (refs.len != 0) {
             if (refs[0]) |word| try header(a, &out, "Word", word);
             refs = refs[1..];
@@ -184,7 +188,9 @@ const Incoming = struct {
             .get, .notify, .string => id orelse return error.InvalidShioriRequest,
             .version => "version",
             .status => "status",
-            .word => "word",
+            // Only a local script may query the dictionary. Never translate
+            // an incoming legacy noun into a modern event named "word".
+            .word => return error.InvalidShioriRequest,
             .sentence => event orelse "OnCommunicate",
             .communicate => "OnCommunicate",
             .teach => "OnTeach",
@@ -267,6 +273,14 @@ pub const Client = struct {
         return self.exchange(a, raw, methodName(kind), req, self.charset, ev.external);
     }
 
+    pub fn word(self: *Client, a: Allocator, kind: Word) !t.Answer {
+        const version = self.legacy orelse return error.UnsupportedVersion;
+        if (!wire.legacy(version)) return error.UnsupportedVersion;
+        const name = @tagName(kind);
+        const raw = try encode(a, .{ .id = name }, self.charset, version, .word);
+        return self.exchange(a, raw, methodName(.word), .{ .method = .word, .id = name }, self.charset, false);
+    }
+
     pub fn incoming(self: *Client, a: Allocator, raw: Bytes) !t.Event {
         const input = try Incoming.parse(a, raw, self.charset);
         const msg = input.msg;
@@ -310,7 +324,7 @@ pub const Client = struct {
         var notifies: std.ArrayList(Bytes) = .empty;
         for (msg.headers) |h| {
             if (is(h.name, "SecurityLevel") and !is(h.value, "local")) answer.external = true;
-            if (success and is(h.name, "ValueNotify")) try notifies.append(a, h.value);
+            if (req.method != .word and success and is(h.name, "ValueNotify")) try notifies.append(a, h.value);
         }
         answer.notifies = notifies.items;
         if (req.scriptHeader(msg, status)) |name| {
@@ -331,7 +345,7 @@ pub const Client = struct {
                 .get => msg.get("Value"),
                 .string => msg.get("String"),
                 .version => msg.get("Version"),
-                .word => msg.get("Word"),
+                .word => if (status == 200) msg.get("Word") else null,
                 .status => msg.get("Status"),
                 else => null,
             };
@@ -505,6 +519,35 @@ test "event client maps legacy sentences, silent timers, data and ghost lists" {
     try expectText("Owner", owner.get("Ghost"));
     _ = try client.request(a, .{ .id = "otherghostname", .notify = true, .refs = &.{ "One\x010\x0110", "Two\x012\x0110" } });
     try testing.expect(std.mem.endsWith(u8, try required(peer.sent), "GhostEx: One\x010\x0110\r\nGhostEx: Two\x012\x0110\r\n\r\n"));
+}
+
+test "GET Word is local legacy data, not an event, script or notification" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/2.0 200 OK\r\nWord: \x95\x5c\\e\r\nSentence: bad\r\nValueNotify: bad\r\nTo: Bob\r\nAge: invalid\r\n\r\n" };
+    var client = peer.client();
+    try testing.expectError(error.UnsupportedVersion, client.word(a, .ms));
+    const incoming = "GET Word SHIORI/2.0\r\nType: \\ms\r\nSecurityLevel: local\r\n\r\n";
+    try testing.expectError(error.InvalidShioriRequest, client.incoming(a, incoming));
+    client.legacy = "2.0";
+    try testing.expectError(error.InvalidShioriRequest, client.sendRaw(a, incoming));
+    try testing.expect(peer.sent == null);
+
+    client.charset = "Shift_JIS";
+    const answer = try client.word(a, .ms);
+    try expectText("GET Word SHIORI/2.0\r\nCharset: Shift_JIS\r\nSender: YASSP\r\nSecurityLevel: local\r\nType: \\ms\r\n\r\n", peer.sent);
+    try expectText("表\\e", answer.value);
+    try testing.expect(answer.script == null and answer.notifies.len == 0 and answer.target == null);
+    peer.response = "SHIORI/2.0 200 OK\r\nCharset: UTF-8\r\nWord: 雪\r\nSecurityLevel: external\r\n\r\n";
+    const restricted = try client.word(a, .@"m?");
+    try expectText("雪", restricted.value);
+    try testing.expect(restricted.external);
+    peer.response = "SHIORI/2.0 200 OK\r\nWord: \x81\r\n\r\n";
+    try testing.expectError(error.InvalidEncoding, client.word(a, .mp));
+    peer.response = "SHIORI/2.0 200 OK\r\nSentence: ordinary\r\nWord: other\r\n\r\n";
+    try expectText("ordinary", (try client.request(a, .{ .id = "word" })).script);
+    try expectText("GET Sentence", (try protocol.parse(a, peer.sent.?)).method);
 }
 
 test "event client shifts legacy teach and communicate extras and preserves external security" {
