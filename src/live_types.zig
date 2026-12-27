@@ -211,6 +211,8 @@ pub const Span = struct {
 pub const Link = struct {
     label: Bytes,
     id: Bytes,
+    // Unique for this choice and caption within the scope's current page.
+    revision: u64 = 0,
     refs: []const Bytes = &.{},
     anchor: bool = false,
     visited: bool = false,
@@ -291,6 +293,7 @@ pub const Hit = struct {
     editor_serial: u64 = 0,
     label: ?u32 = null,
     link_revision: u64 = 0,
+    choice_revision: u64 = 0,
 };
 pub const Area = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
 /// A UI-thread lookup, valid for the lifetime of the native pump.
@@ -374,7 +377,8 @@ pub const Update = struct {
     activate: bool = false,
     minimize: bool = false,
     draggable: bool = false,
-    pointer: bool = false,
+    feedback: ?@import("preview/feedback.zig").Display = null,
+    clear_pointer: ?WindowId = null,
     text_input: bool = false,
     popup: ?@import("menu.zig").Popup = null,
     topmost: ?bool = null,

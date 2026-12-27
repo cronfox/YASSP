@@ -170,6 +170,16 @@ pub fn key(a: Allocator, input: t.Input, scope: u32) !t.Event {
 
 const buttons = [_]Bytes{ "0", "1", "middle", "xbutton1", "xbutton2" };
 
+pub fn tooltip(a: Allocator, hit: t.Hit) !t.Event {
+    const refs = try a.create([6]?Bytes);
+    refs.* = .{ try number(a, hit.point.x), try number(a, hit.point.y), "0", try number(a, hit.scope), hit.region.name, "0" };
+    return .{ .id = "tooltip", .refs = refs };
+}
+
+pub fn choiceTooltip(a: Allocator, link: t.Link) !t.Event {
+    return .{ .id = "balloon_tooltip", .refs = try linkRefs(a, link, false), .external = link.external };
+}
+
 pub fn mouse(a: Allocator, id: Bytes, input: t.Input, hit: t.Hit) !t.Event {
     return mouseEvent(a, id, input, hit, null);
 }

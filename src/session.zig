@@ -390,6 +390,7 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
         const turns = [_]Turn{
             .{ .id = "OnFirstBoot", .fields = "BaseID: OnBoot\r\n", .script = "\\q[First,OnWrong]\\_w[250]\\t\\xWelcome\\x\\q[Next,OnNextPage]\\xWrong" },
             .{ .id = "OnChoiceEnter", .fields = "Reference0: First\r\nReference1: OnWrong\r\n" },
+            .{ .id = "balloon_tooltip", .fields = "Reference0: First\r\nReference1: OnWrong\r\n" },
             .{ .id = "OnNextPage", .script = "Ready" },
             .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Name?\\q[Skip,skip]\\![set,choicetimeout,0]\\![open,inputbox,OnAlias,-1]" },
             .{ .id = "inputbox.autocomplete", .opening = "opening(input)", .fields = "Reference0: inputbox\r\nReference1: OnAlias\r\n", .script = "青空\x01青海" },
@@ -495,7 +496,7 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     // section. A release from the old page must not select a reused index.
     const first_page = stage.generation;
     const first_link = t.Hit{ .part = .balloon, .label = 0 };
-    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = first_link, .generation = first_page });
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = first_link, .generation = first_page, .feedback_id = 1 });
     const hover_due = s.hover.?.at.?;
     try s.advance(stage.player.due);
     try std.testing.expect(stage.player.waiting and stage.player.critical);
@@ -891,7 +892,7 @@ test "CP932 link callbacks keep ID fallback and omit unencodable captions and li
         const now = relay.time(s.io);
         try s.stage.start(case[1], true, now);
         try s.advance(now);
-        const hit = t.Hit{ .part = .balloon, .label = 0 };
+        const hit = t.Hit{ .part = .balloon, .label = 0, .choice_revision = s.stage.player.link(0, 0).?.revision };
         try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = s.stage.generation });
         try s.fireHover(a, s.hover.?.at.?);
         try std.testing.expectEqualStrings(case[2], s.stage.player.link(0, 0).?.label);
@@ -3565,7 +3566,7 @@ test "dialogue hover and selection use current link arguments and defer the hour
     try s.advance(50);
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = stale });
     anchor.link_revision = stage.player.linkRevision(0);
-    const choice = t.Hit{ .part = .balloon, .label = 1, .link_revision = anchor.link_revision };
+    const choice = t.Hit{ .part = .balloon, .label = 1, .link_revision = anchor.link_revision, .choice_revision = stage.player.link(0, 1).?.revision };
     const gen = stage.generation;
     try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = anchor, .generation = gen });
     try s.fireHover(a, s.hover.?.at.?);
@@ -3632,6 +3633,8 @@ test "dialogue idle ValueNotify balloon changes refresh hit revisions without di
         fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const id = (try @import("protocol.zig").parse(a, frame)).get("ID").?;
+            if (is(id, "OnChoiceSelectEx")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,property,currentghost.balloon.scope(0).num,-1]\\![set,property,currentghost.balloon.scope(0).num,0]\r\n\r\n";
+            if (is(id, "OnChoiceSelect")) return error.StaleFallback;
             if (is(id, "HidePartner")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,property,currentghost.balloon.scope(1).num,-1]\r\n\r\n";
             if (is(id, "RefreshPrimary")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,property,currentghost.balloon.scope(0).num,-1]\\![set,property,currentghost.balloon.scope(0).num,0]\r\n\r\n";
             if (is(id, "OnChoose")) self.chosen = true;
@@ -3676,6 +3679,15 @@ test "dialogue idle ValueNotify balloon changes refresh hit revisions without di
     hit.link_revision = refreshed.scene.actors[0].link_revision;
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = refreshed.generation });
     try std.testing.expect(peer.chosen);
+
+    // A nested ValueNotify can retire a choice without replacing the script.
+    const now = relay.time(s.io);
+    try stage.start("\\q[Choose,ordinary]\\_w[1000]", false, now);
+    try s.advance(now);
+    hit.link_revision = stage.player.linkRevision(0);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = stage.generation });
+    try std.testing.expectEqualStrings("ordinary", stage.player.link(0, 0).?.id);
+    try std.testing.expect(hit.link_revision != stage.player.linkRevision(0));
 }
 
 test "dialogue confidential dismissal keeps raised and delayed replies out of other Ghost talk" {
@@ -3929,7 +3941,7 @@ test "desktop frozen partner edits leave primary choices live and reject stale p
         try stage.publish(&s.properties, null, 0, &.{});
         _ = try Desktop.update(&ui, tick);
     }
-    try std.testing.expect((try Desktop.update(&ui, .{ .kind = .move, .window = partner, .point = point })).pointer);
+    try std.testing.expect((try Desktop.update(&ui, .{ .kind = .move, .window = partner, .point = point })).feedback.?.cursor.shape == .finger);
     _ = try Desktop.update(&ui, .{ .kind = .up, .window = primary, .point = point });
     try drainGestures(a, s);
     try std.testing.expectEqual(0, recorder.entered);
@@ -4269,6 +4281,397 @@ test "resident pointer gestures retain their origin across captures, suppress cl
     try peer.arguments(2, &.{ "10", "20", "12", "0", "xxx", "0", "touch" });
     try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseWheel", "OnMouseGesture", "OnMouseUp" });
     try std.testing.expect(fixture.bridge.take() == null);
+}
+
+test "pointer resources prefer shell metadata, preserve literal replies and refresh after edits and shell changes" {
+    const Peer = struct {
+        shell_calls: usize = 0,
+        choices: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "tooltip")) {
+                self.shell_calls += 1;
+                try std.testing.expect(std.mem.find(u8, raw, "Reference0: -2\r\nReference1: 17\r\nReference2: 0\r\nReference3: 42\r\nReference4: Face\r\nReference5: 0\r\n") != null);
+                try std.testing.expect(msg.get("Reference6") == null);
+            } else if (is(id, "balloon_tooltip")) {
+                self.choices += 1;
+                try std.testing.expect(std.mem.find(u8, raw, "Reference0: More\r\nReference1: OnMore\r\nReference2: x,y\r\nReference3: z\r\n") != null);
+                try std.testing.expectEqualStrings("external", msg.get("SecurityLevel").?);
+            } else return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try std.testing.expectEqualStrings("GET", msg.method.?);
+            return "SHIORI/3.0 200 OK\r\nValue: \\s[77]%username\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\sakura.tooltips
+        \\{
+        \\Face,wrong
+        \\}
+        \\char42.tooltips
+        \\{
+        \\Face,look, here
+        \\Hand,touch
+        \\}
+        \\char42.cursor
+        \\{
+        \\mouseup8,Face,system:cross
+        \\mousedown3,Face,system:grip
+        \\mousehover1,Face,system:help
+        \\mousewheel2,Face,system:move
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: Peer = .{};
+    const s = &fixture.session;
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    var g: relay.Gesture = .{ .input = .{ .kind = .move }, .hit = .{ .scope = 42, .part = .shell, .region = .{ .name = "Face" }, .point = .{ .x = -2, .y = 17 } }, .feedback_id = 1 };
+    try s.gesture(a, g);
+    var first = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer first.memory.deinit();
+    try std.testing.expectEqualStrings("look, here", first.tip);
+    try std.testing.expect(first.up.shape == .cross and first.down.shape == .grip and first.hover.shape == .help and first.wheel.shape == .move);
+    try std.testing.expectEqual(0, peer.shell_calls);
+    const tip = "currentghost.seriko.tooltip.scope(42).textlist";
+    const up = "currentghost.seriko.cursor.scope(42).mouseuplist";
+    try s.stage.start("\\![set,property," ++ tip ++ ".index(0).text,edited]\\![set,property," ++ up ++ "(Face).path,system:no]", false, 0);
+    try s.advance(0);
+    const vars = try s.variables(a, false, null);
+    try std.testing.expectEqualStrings("2/Face/edited/1/Face/system:no", try translate.expand(a, "%property[" ++ tip ++ ".count]/%property[" ++ tip ++ "(Face).name]/%property[" ++ tip ++ "(Face).text]/%property[" ++ up ++ ".count]/%property[" ++ up ++ ".index(0).name]/%property[" ++ up ++ ".index(0).path]", vars));
+    g.feedback_id += 1;
+    try s.gesture(a, g);
+    var edited = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer edited.memory.deinit();
+    try std.testing.expectEqualStrings("edited", edited.tip);
+    try std.testing.expect(edited.up.shape == .no);
+    try s.stage.start("\\![set,property," ++ tip ++ "(Face).text,]\\![set,property," ++ up ++ ".index(0).path,]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("1/Hand/0", try translate.expand(a, "%property[" ++ tip ++ ".count]/%property[" ++ tip ++ ".index(0).name]/%property[" ++ up ++ ".count]", try s.variables(a, false, null)));
+    g.feedback_id += 1;
+    try s.gesture(a, g);
+    var removed = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer removed.memory.deinit();
+    try std.testing.expectEqualStrings("", removed.tip);
+    try std.testing.expect(removed.up.shape == .finger);
+    try std.testing.expectEqual(0, peer.shell_calls);
+
+    try tmp.dir.createDirPath(io, "night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "night/descript.txt", .data = "mousecursor,system:help\n" });
+    try s.stage.changeShell(a, .{ .name = "Night", .path = try tmp.dir.realPathFileAlloc(io, "night", a) }, 0);
+    g.feedback_id += 1;
+    try s.gesture(a, g);
+    var night = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer night.memory.deinit();
+    try std.testing.expectEqual(1, peer.shell_calls);
+    try std.testing.expectEqualStrings("\\s[77]%username", night.tip);
+    try std.testing.expect(night.up.shape == .help and night.hover.shape == .arrow);
+    try std.testing.expectEqualStrings("0", try translate.expand(a, "%property[" ++ tip ++ ".count]", try s.variables(a, false, null)));
+
+    const now = relay.time(s.io);
+    try s.stage.start("\\q[More,OnMore,\"x,y\",z]", true, now);
+    try s.advance(now);
+    g.generation = s.stage.generation;
+    g.hit = .{ .part = .balloon, .label = 0 };
+    g.feedback_id += 1;
+    try s.gesture(a, g);
+    try s.gesture(a, g);
+    var choice = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer choice.memory.deinit();
+    try std.testing.expectEqualStrings("\\s[77]%username", choice.tip);
+    try std.testing.expectEqual(1, peer.choices);
+    try std.testing.expectEqual(g.generation, s.stage.generation);
+}
+
+test "pointer frozen feedback follows the displayed page and refreshes a reused choice on unlock" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [8]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const stage = &s.stage;
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    try stage.start("\\q[Go,OnOld]\\_w[1000]", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const b = ui.view.hits[0].targets[0].bounds;
+    const motion: t.Input = .{ .kind = .move, .window = .{ .part = .balloon }, .point = .{ .x = b.left, .y = b.top } };
+    _ = try Desktop.update(&ui, motion);
+    try drainGestures(a, s);
+    try peer.arguments(1, &.{ "Go", "OnOld" });
+    try peer.expect(&.{ "OnChoiceEnter", "balloon_tooltip" });
+
+    // Both pages have index 0 with the same caption and initial revision.
+    try stage.start("\\![lock,balloonrepaint]\\q[Go,OnNew]\\_w[10]\\![unlock,balloonrepaint]\\_w[1000]", false, 10);
+    try s.advance(10);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try drainGestures(a, s);
+    try peer.expect(&.{});
+    try s.advance(20);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try drainGestures(a, s);
+    try peer.expect(&.{"balloon_tooltip"});
+}
+
+test "pointer feedback replaces a stationary choice after a same-step clear reuses its index" {
+    for ([_]Bytes{ "\\c", "\\b[-1]\\c\\b[0]" }) |erase| try stationaryReuse(erase);
+}
+
+fn stationaryReuse(erase: Bytes) !void {
+    const Peer = struct {
+        fn call(_: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(a, raw);
+            if (!is(msg.get("ID") orelse "", "balloon_tooltip")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            const id = msg.get("Reference1") orelse return error.MissingChoice;
+            if (is(id, "OnFirst")) return "SHIORI/3.0 200 OK\r\nValue: old\r\n\r\n";
+            try std.testing.expectEqualStrings("OnOther", id);
+            return "SHIORI/3.0 200 OK\r\nValue: new\r\n\r\n";
+        }
+    };
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = Peer.call;
+    const stage = &s.stage;
+    const now = relay.time(s.io);
+    try stage.start(try a.print("\\q[First,OnFirst]\\_w[2000]{s}\\q[Other,OnOther]", .{erase}), false, now);
+    try s.advance(now);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var first = fixture.bridge.take() orelse return error.MissingFrame;
+    defer first.memory.deinit();
+    var tracker: @import("preview/feedback.zig").Tracker = .{};
+    defer tracker.deinit(gpa);
+    const motion = t.Input{ .kind = .move, .window = .{ .part = .balloon } };
+    var hit = t.Hit{ .part = .balloon, .label = 0, .link_revision = first.scene.actors[0].link_revision };
+    var result = t.Update{};
+    const serial = try tracker.observe(gpa, motion, hit, 0, &result);
+    const old = relay.Gesture{ .input = motion, .hit = hit, .generation = first.generation, .feedback_id = serial };
+    try s.gesture(a, old);
+    tracker.tick(fixture.bridge.takeFeedback(), 500, false, &result);
+    try std.testing.expectEqualStrings("old", result.feedback.?.tip);
+    try s.advance(now + 2000);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var next = fixture.bridge.take() orelse return error.MissingFrame;
+    defer next.memory.deinit();
+    try std.testing.expectEqual(first.generation, next.generation);
+    hit.link_revision = next.scene.actors[0].link_revision;
+    tracker.sync(&first, &next);
+    result = .{};
+    const current = try tracker.observe(gpa, motion, hit, 2000, &result);
+    try std.testing.expect(result.feedback != null and result.feedback.?.tip.len == 0);
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .feedback_only = true, .hit = hit, .generation = next.generation, .feedback_id = current });
+    // A stale queued target must not replace the fresh UI packet.
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .feedback_only = true, .hit = old.hit, .generation = old.generation, .feedback_id = old.feedback_id });
+    tracker.tick(fixture.bridge.takeFeedback(), 2500, false, &result);
+    try std.testing.expectEqualStrings("new", result.feedback.?.tip);
+}
+
+test "pointer held and hovered Go remains live when a sibling caption extends" {
+    const Peer = struct {
+        hovered: bool = false,
+        selected: bool = false,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnOther")) return error.StaleChoiceDispatched;
+            if (is(id, "OnGo")) self.selected = true;
+            if (is(id, "OnChoiceHover")) {
+                try std.testing.expectEqualStrings("OnGo", msg.get("Reference1").?);
+                self.hovered = true;
+            }
+            if (is(id, "balloon_tooltip")) {
+                try std.testing.expectEqualStrings("OnGo", msg.get("Reference1").?);
+                return "SHIORI/3.0 200 OK\r\nValue: Go tip\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer = Peer{};
+    const s = &fixture.session;
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    const now = relay.time(s.io);
+    try s.stage.start("\\q[Go,OnGo]\\__q[OnOther]A\\_w[2000]B\\__q", false, now);
+    try s.advance(now);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var frame = fixture.bridge.take() orelse return error.MissingFrame;
+    defer frame.memory.deinit();
+    const actor = frame.scene.actors[0];
+    const go = t.Hit{ .part = .balloon, .label = 0, .link_revision = actor.link_revision, .choice_revision = actor.links[0].revision };
+    const other = t.Hit{ .part = .balloon, .label = 1, .link_revision = actor.link_revision, .choice_revision = actor.links[1].revision };
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = go, .generation = frame.generation, .feedback_id = 1 });
+    const due = s.hover.?.at.?;
+    try s.gesture(a, .{ .input = .{ .kind = .down }, .hit = go, .generation = frame.generation, .feedback_id = 1 });
+    try s.advance(now + 2000);
+    try s.fireHover(a, due);
+    try std.testing.expect(peer.hovered);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = other, .generation = frame.generation, .feedback_id = 2 });
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = go, .generation = frame.generation, .feedback_id = 1 });
+    try std.testing.expect(peer.selected);
+    var result = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer result.memory.deinit();
+    try std.testing.expectEqualStrings("Go tip", result.tip);
+}
+
+test "pointer malformed resource preserves button input, permits recovery and uses independent action defaults" {
+    const Peer = struct {
+        malformed: bool = true,
+        pressed: bool = false,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "tooltip")) {
+                if (self.malformed) {
+                    self.malformed = false;
+                    return "SHIORI/3.0 200 OK\r\nBroken header\r\n\r\n";
+                }
+                return "SHIORI/3.0 200 OK\r\nValue: recovered\r\n\r\n";
+            }
+            if (is(id, "OnMouseDown")) {
+                try std.testing.expectEqualStrings("Head", msg.get("Reference4").?);
+                self.pressed = true;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surfaces.txt", .data = "sakura.cursor\n{\nmouseup0,Head,system:cross\nmousedown0,Head,system:grip\n}\n" });
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer = Peer{};
+    const s = &fixture.session;
+    s.client.context = &peer;
+    s.client.call = Peer.call;
+    var tracker: @import("preview/feedback.zig").Tracker = .{};
+    defer tracker.deinit(gpa);
+    const hit = t.Hit{ .part = .shell, .region = .{ .name = "Head" } };
+    var result = t.Update{};
+    const id = try tracker.observe(gpa, .{ .kind = .down }, hit, 0, &result);
+    try s.gesture(a, .{ .input = .{ .kind = .down }, .hit = hit, .feedback_id = id });
+    try std.testing.expect(peer.pressed);
+    tracker.tick(fixture.bridge.takeFeedback(), 10, false, &result);
+    try std.testing.expect(result.feedback.?.tip.len == 0 and result.feedback.?.cursor.shape == .grip);
+    _ = try tracker.observe(gpa, .{ .kind = .up }, hit, 20, &result);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .feedback_id = id });
+    tracker.tick(fixture.bridge.takeFeedback(), 30, false, &result);
+    try std.testing.expectEqualStrings("recovered", result.feedback.?.tip);
+    try std.testing.expect(result.feedback.?.cursor.shape == .cross);
+    tracker.tick(null, 550, false, &result);
+    try std.testing.expect(result.feedback.?.cursor.shape == .arrow);
+    _ = try tracker.observe(gpa, .{ .kind = .move }, hit, 560, &result);
+    try std.testing.expect(result.feedback.?.cursor.shape == .cross);
+    _ = try tracker.observe(gpa, .{ .kind = .wheel, .wheel = 1 }, hit, 570, &result);
+    try std.testing.expect(result.feedback.?.cursor.shape == .arrow);
+    _ = try tracker.observe(gpa, .{ .kind = .down, .button = 1 }, hit, 580, &result);
+    try std.testing.expect(result.feedback.?.cursor.shape == .finger);
+}
+
+test "pointer files use the shell before ghost master and remain owned after package changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "icons");
+    try tmp.dir.createDirPath(io, "master/icons");
+    // A one-pixel 32bpp DIB with a padded AND mask.
+    const header = "\x00\x00\x02\x00\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x30\x00\x00\x00\x16\x00\x00\x00" ++
+        "\x28\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x01\x00\x20\x00" ++ @as([24]u8, @splat(0));
+    const shell = header ++ "\x00\x00\xff\xff\x00\x00\x00\x00";
+    const ghost = header ++ "\xff\x00\x00\xff\x00\x00\x00\x00";
+    try tmp.dir.writeFile(io, .{ .sub_path = "icons/Only.cur", .data = shell });
+    try tmp.dir.writeFile(io, .{ .sub_path = "master/icons/only.cur", .data = ghost });
+    try tmp.dir.writeFile(io, .{ .sub_path = "master/icons/down.cur", .data = ghost });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.master = try tmp.dir.realPathFileAlloc(io, "master", a);
+    const s = &fixture.session;
+    try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.mousecursor", "Icons\\Only.CUR" } }, 0);
+    try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.seriko.cursor.scope(0).mousedownlist(Arm).path", "icons/down.cur" } }, 0);
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .shell, .region = .{ .name = "Arm" } }, .feedback_id = 1 });
+    var packet = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+    defer packet.memory.deinit();
+    try s.stage.changeShell(a, s.stage.info.shell, 0);
+    try std.testing.expectEqualSlices(u8, shell, packet.up.file);
+    try std.testing.expectEqualSlices(u8, ghost, packet.down.file);
+}
+
+test "pointer properties restore defaults and reject invalid selectors and readonly fields" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const fields = [_]Bytes{ "mousecursor", "mousecursor.text", "mousecursor.wait", "mousecursor.hand", "mousecursor.grip", "mousecursor.arrow", "balloon.mousecursor", "balloon.mousecursor.text", "balloon.mousecursor.wait", "balloon.mousecursor.arrow" };
+    for (fields, [_]Bytes{ "system:finger", "system:text", "system:wait", "system:hand", "system:grip", "system:arrow", "system:finger", "system:text", "system:wait", "system:arrow" }) |field, default| {
+        const key = try a.print("currentghost.{s}", .{field});
+        const script = try a.print("%property[{s}]", .{key});
+        for ([_]Bytes{ "system:cross", "" }, [_]Bytes{ "system:cross", default }) |value, expected| {
+            try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", key, value } }, 0);
+            try std.testing.expectEqualStrings(expected, try translate.expand(a, script, try s.variables(a, false, null)));
+        }
+    }
+    const list = "currentghost.seriko.cursor.scope(2).mousedownlist";
+    for ([_]Bytes{ "(Arm).name", ".count", ".index(7).path", ".index(-1).path", "().path", "(Arm).path.extra", "(Arm).path" }) |suffix| {
+        const key = try a.print("{s}{s}", .{ list, suffix });
+        try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", key, "../other.cur" } }, 0);
+    }
+    try std.testing.expectEqualStrings("0", try translate.expand(a, "%property[" ++ list ++ ".count]", try s.variables(a, false, null)));
 }
 
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
@@ -5101,7 +5504,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -5177,6 +5580,7 @@ const Session = struct {
     pointer_at: ?u64 = null,
     clicks: pointing.Clicks = .{},
     stroke: pointing.Stroke = .{},
+    feedback_id: ?u64 = null,
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
@@ -5292,6 +5696,7 @@ const Session = struct {
     }
 
     fn variables(self: *Session, a: Allocator, external: bool, confidential: ?*bool) !t.Variables {
+        self.properties.pointer = self.stage.pointerState();
         self.properties.balloon_stage = &self.stage;
         return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
             .player = &self.stage.player,
@@ -5344,7 +5749,11 @@ const Session = struct {
         self.confidential_context = ev.confidential;
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
-        const answer = try self.client.request(a, ev);
+        const answer = blk: {
+            self.bridge.requesting_since.store(relay.time(self.io), .release);
+            defer self.bridge.requesting_since.store(0, .release);
+            break :blk try self.client.request(a, ev);
+        };
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
         self.bytes_left -= answer.raw.len;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
@@ -5580,7 +5989,9 @@ const Session = struct {
             };
         }
         const vars = try self.variables(a, false, null);
-        if (try self.properties.command(self.gpa, a, c, vars, self.dispatcher())) |ev| _ = try self.fire(a, ev, .replace, depth + 1);
+        const version = self.stage.outfit.pointer_state.version;
+        if (try self.properties.command(self.gpa, a, c, vars, self.dispatcher())) |ev| _ = try self.fire(a, try detached(a, ev), .replace, depth + 1);
+        if (version != self.stage.outfit.pointer_state.version) self.stage.dirty = true;
     }
 
     fn pose(self: *Session, a: Allocator, scope: u32) !void {
@@ -6038,7 +6449,7 @@ const Session = struct {
         _ = try self.send(a, event);
     }
 
-    fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link) !bool {
+    fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link, g: relay.Gesture) !bool {
         const confidential = self.confidential_talk;
         // A public \C continuation can leave a private choice on the page.
         const private = link.biff;
@@ -6049,7 +6460,7 @@ const Session = struct {
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
             var event = try detached(a, candidate orelse continue);
             event.confidential = confidential;
-            if (try self.handled(a, biff.protect(event, private))) return true;
+            if (speaks(try self.send(a, biff.protect(event, private))) or !self.currentBalloon(g)) return true;
         }
         return false;
     }
@@ -6141,10 +6552,71 @@ const Session = struct {
         return true;
     }
 
+    // A valid 204 is cacheable. A malformed optional resource is not: still
+    // deliver this gesture and let a subsequent gesture refresh the same hit.
+    fn tooltipValue(self: *Session, a: Allocator, event: t.Event) !?Bytes {
+        const answer = self.send(a, event) catch |err| switch (err) {
+            error.InvalidShioriResponse,
+            error.InvalidStartLine,
+            error.IncompleteMessage,
+            error.InvalidBody,
+            error.TrailingData,
+            error.InvalidHeader,
+            error.InvalidContentLength,
+            error.UnknownProtocol,
+            error.UnsupportedVersion,
+            error.UnsupportedCharset,
+            error.InvalidEncoding,
+            error.InvalidUtf8,
+            error.UnrepresentableCharacter,
+            => return null,
+            else => return err,
+        };
+        return answer.value orelse "";
+    }
+
+    fn currentLink(self: *const Session, scope: u32, index: u32, revision: u64, choice_revision: u64) ?t.Link {
+        const player = &self.stage.player;
+        if (revision != player.linkRevision(scope)) return null;
+        const link = player.link(scope, index) orelse return null;
+        return if (link.revision == choice_revision) link else null;
+    }
+
+    fn currentBalloon(self: *const Session, g: relay.Gesture) bool {
+        if (g.generation != self.stage.generation) return false;
+        const hit = g.hit;
+        return self.currentLink(hit.scope, hit.label orelse return true, hit.link_revision, hit.choice_revision) != null;
+    }
+
+    fn feedback(self: *Session, a: Allocator, g: relay.Gesture) !void {
+        const hit = g.hit;
+        if (hit.part == .empty) {
+            self.feedback_id = null;
+            return;
+        }
+        if (hit.part == .balloon and !self.currentBalloon(g)) return;
+        if (self.feedback_id == g.feedback_id) return;
+        const tip: ?Bytes = if (hit.part == .shell) shell: {
+            if (self.stage.pointerState().lookup(hit.scope, .text, hit.region.name)) |text| break :shell text;
+            if (self.stage.player.critical) break :shell "";
+            break :shell try self.tooltipValue(a, try interaction.tooltip(a, hit));
+        } else balloon: {
+            if (self.stage.player.critical or self.confidential_talk) break :balloon "";
+            const link = self.stage.player.link(hit.scope, hit.label orelse break :balloon "") orelse break :balloon "";
+            if (link.anchor) break :balloon "";
+            const value = try self.tooltipValue(a, try detached(a, try interaction.choiceTooltip(a, try self.callbackLink(link))));
+            if (!self.currentBalloon(g)) return;
+            break :balloon value;
+        };
+        self.bridge.publishFeedback(try @import("preview/feedback.zig").Feedback.create(self.io, self.gpa, &self.stage, hit, g.feedback_id, tip orelse ""));
+        self.feedback_id = if (tip != null) g.feedback_id else null;
+    }
+
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
         const input = g.input;
         var hit = g.hit;
         const now = relay.time(self.io);
+        if (g.feedback_only) return self.feedback(a, g);
         if (input.kind != .tick) self.idle_from = now;
         if (g.control) |cmd| return self.userControl(a, cmd);
         if (input.kind == .key or input.kind == .text) {
@@ -6222,14 +6694,17 @@ const Session = struct {
                     if (input.kind == .focus_lost or player.critical) self.stroke.cancel();
                 }
                 if (player.critical) {
+                    if (g.feedback_id != 0) try self.feedback(a, g);
                     self.hover = null;
                     self.pointer.part = .empty;
                     return;
                 }
                 try self.move(a, g, now);
+                if (g.feedback_id != 0 or hit.part == .empty) try self.feedback(a, g);
                 if (input.kind == .move) _ = try self.sampleStroke(a, input, hit);
             },
             .wheel => {
+                if (g.feedback_id != 0) try self.feedback(a, g);
                 // Scrolling is independent of button capture, even if the
                 // native pump routes it to a different window.
                 self.pointer_at = null;
@@ -6238,6 +6713,7 @@ const Session = struct {
                     _ = try self.send(a, try interaction.mouse(a, "OnMouseWheel", input, hit));
             },
             .down, .up, .double_click, .drag_start, .drag_end => {
+                if (g.feedback_id != 0) try self.feedback(a, g);
                 self.pointer_at = null;
                 if (player.critical or hit.part == .balloon or input.kind == .drag_start or input.kind == .drag_end) {
                     self.stroke.cancel();
@@ -6265,8 +6741,7 @@ const Session = struct {
                 if (player.critical and !(hit.part == .balloon and input.button == 0 and
                     (hit.label != null or player.waiting))) return;
                 if (hit.part == .balloon) {
-                    if (input.kind != .up or g.moved or g.generation != self.stage.generation or
-                        hit.link_revision != player.linkRevision(hit.scope)) return;
+                    if (input.kind != .up or g.moved or !self.currentBalloon(g)) return;
                     if (try self.expiredBeforeInput(a, now)) return;
                     if (input.button == 1) {
                         if (!player.no_break) try self.dismiss(a, hit.scope);
@@ -6275,7 +6750,7 @@ const Session = struct {
                             if (player.activateLink(hit.scope, index)) |link| {
                                 if (link.anchor and !link.visited) self.stage.dirty = true;
                                 const target = try interaction.select(a, try self.callbackLink(link));
-                                if (!try self.choose(a, target, link) and !link.anchor) try self.interrupt(a);
+                                if (!try self.choose(a, target, link, g) and !link.anchor) try self.interrupt(a);
                             }
                         } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.dismiss(a, hit.scope);
                     }
@@ -6298,20 +6773,19 @@ const Session = struct {
     fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
         const hit = g.hit;
         const input = g.input;
-        if (hit.part == .balloon and (g.generation != self.stage.generation or
-            hit.link_revision != self.stage.player.linkRevision(hit.scope))) return;
+        if (hit.part == .balloon and !self.currentBalloon(g)) return;
         _ = try self.expiredBeforeInput(a, now);
-        if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label) {
+        if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label or hit.link_revision != h.revision or hit.choice_revision != h.choice_revision) {
             self.hover = null;
             var leave = try interaction.hover(a, null, h.anchor, false);
             leave.external = h.external;
             leave.confidential = self.confidential_talk;
             _ = try self.send(a, biff.protect(leave, h.biff));
         };
-        if (hit.label) |index| if (g.generation == self.stage.generation and hit.link_revision == self.stage.player.linkRevision(hit.scope)) {
+        if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff };
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = self.confidential_talk;
                     _ = try self.send(a, try detached(a, biff.protect(enter, link.biff)));
@@ -6760,7 +7234,7 @@ const Session = struct {
 
     fn invalidateStaleHover(self: *Session) void {
         const h = self.hover orelse return;
-        if (h.revision != self.stage.player.linkRevision(h.scope)) self.hover = null;
+        if (self.currentLink(h.scope, h.label, h.revision, h.choice_revision) == null) self.hover = null;
     }
 
     fn fireHover(self: *Session, a: Allocator, now: u64) !void {
@@ -6777,7 +7251,7 @@ const Session = struct {
         if (now < (hover.at orelse return) or self.bridge.pointerQueued()) return;
         self.hover.?.at = null;
         if (self.stage.player.critical) return;
-        const link = self.stage.player.link(hover.scope, hover.label) orelse return;
+        const link = self.currentLink(hover.scope, hover.label, hover.revision, hover.choice_revision) orelse return;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
         event.confidential = self.confidential_talk;
         _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
@@ -6888,6 +7362,7 @@ const Session = struct {
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
             const effect = stage.player.step(now) catch |err| {
+                stage.dirty = true;
                 self.hover = null;
                 return err;
             };

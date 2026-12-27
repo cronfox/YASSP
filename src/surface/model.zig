@@ -99,6 +99,7 @@ pub const Surface = struct {
     ascend: bool = false,
 };
 pub const Shell = struct {
+    pointer: @import("pointer.zig").Metadata = .{},
     surfaces: std.AutoHashMapUnmanaged(u32, Surface) = .empty,
     names: std.StringHashMapUnmanaged(u32) = .empty,
     collision_options: std.array_hash_map.Auto(CollisionOption, Bytes) = .empty,

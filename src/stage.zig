@@ -14,6 +14,7 @@ const Moves = @import("window_move.zig").Moves;
 const Prompt = @import("prompt.zig").Prompt;
 const Ghost = @import("ghost.zig").Ghost;
 const sm = @import("surface/model.zig");
+const pointer = @import("surface/pointer.zig");
 const surface = @import("surface.zig");
 const lists = @import("surface_lists.zig");
 const charset = @import("charset.zig");
@@ -28,6 +29,7 @@ const Outfit = struct {
     definitions: sm.Shell,
     ids: t.SurfaceLists,
     descriptor: Bytes,
+    pointer_state: pointer.State = .{},
     wardrobe: Wardrobe,
     characters: @import("property_metadata.zig").Characters,
     motion: Motion = .{},
@@ -38,7 +40,7 @@ const Outfit = struct {
         var pool = Arena.init(gpa);
         errdefer pool.deinit();
         const a = pool.allocator();
-        const defs = try surface.readDefinitions(io, a, shell.path);
+        var defs = try surface.readDefinitions(io, a, shell.path);
         const dir = try Io.Dir.openDirAbsolute(io, shell.path, .{ .iterate = true, .follow_symlinks = false });
         defer dir.close(io);
         const data = library.descriptor(io, a, dir) catch |err| switch (err) {
@@ -49,12 +51,17 @@ const Outfit = struct {
         // while decoding the descriptor or parsing a large bind menu.
         const text = try charset.text(a, data);
         const wardrobe = try Wardrobe.init(a, text);
+        defs.pointer.defaults = pointer.descriptor(text);
+        if (defs.pointer.defaults[0] == null) {
+            if (library.childName(io, a, dir, "cursor.cur")) |name| defs.pointer.defaults[0] = name else |_| {}
+        }
         const characters = try @import("property_metadata.zig").Characters.init(a, owner, text);
         const ids = try lists.shell(gpa, a, &defs);
         return .{ .pool = pool, .definitions = defs, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
+        self.pointer_state.deinit(gpa);
         self.motion.deinit(gpa);
         self.pool.deinit();
     }
@@ -210,6 +217,9 @@ pub const Stage = struct {
     dress_pool: Arena,
     dress: std.ArrayList(Dress) = .empty,
     outfit: Outfit,
+    ghost_cursors: pointer.Defaults = @splat(null),
+    balloon_cursors: pointer.Defaults = @splat(null),
+    cursor_pool: Arena,
     player: Player,
     balloon_metrics: @import("balloon/metrics.zig").Cache = .{},
     prompt: Prompt = .{},
@@ -266,7 +276,9 @@ pub const Stage = struct {
         outfit.wardrobe.restore(info.shell.path, personal.dress);
         var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
         player.configure(settings);
-        return .{
+        var stage = Stage{
+            .ghost_cursors = pointer.descriptor(g.balloon_descriptor),
+            .cursor_pool = .init(bridge.gpa),
             .bridge = bridge,
             .g = g,
             .ghost_menu = settings.ghost_menu,
@@ -281,6 +293,27 @@ pub const Stage = struct {
             .outfit = outfit,
             .player = player,
         };
+        stage.loadBalloonCursors();
+        return stage;
+    }
+
+    pub fn loadBalloonCursors(self: *Stage) void {
+        _ = self.cursor_pool.reset(.free_all);
+        self.balloon_cursors = @splat(null);
+        defer self.outfit.pointer_state.balloon(self.balloon_cursors);
+        if (self.info.balloon.path.len == 0) return;
+        const io = self.bridge.io;
+        const a = self.cursor_pool.allocator();
+        const dir = Io.Dir.openDirAbsolute(io, self.info.balloon.path, .{ .iterate = true, .follow_symlinks = false }) catch return;
+        defer dir.close(io);
+        const bytes = library.descriptor(io, a, dir) catch return;
+        self.balloon_cursors = pointer.descriptor(charset.text(a, bytes) catch return);
+    }
+
+    pub fn pointerState(self: *Stage) *pointer.State {
+        const state = &self.outfit.pointer_state;
+        state.bind(&self.outfit.definitions.pointer, self.ghost_cursors);
+        return state;
     }
 
     pub fn applyGhostOptions(self: *Stage, settings: *const Settings, edit: preferences.DisplayEdit, epoch: Settings.DisplayRevision) void {
@@ -321,6 +354,7 @@ pub const Stage = struct {
         self.bridge.gpa.free(self.info.balloon_ids);
         self.catalog.deinit();
         self.dress_pool.deinit();
+        self.cursor_pool.deinit();
     }
 
     pub fn refresh(self: *Stage, snapshot: ?*const t.Inventory, installed: @import("nar/types.zig").Result) !void {
@@ -391,6 +425,7 @@ pub const Stage = struct {
         self.bridge.gpa.free(self.info.balloon_ids);
         self.info.balloon_ids = ids;
         self.info.balloon = pack;
+        self.loadBalloonCursors();
         self.balloon_metrics = .{};
         self.dirty = true;
     }
@@ -401,6 +436,7 @@ pub const Stage = struct {
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
         self.balloon_metrics = .{};
+        self.outfit.pointer_state.balloon(self.balloon_cursors);
         self.info.shell = pack;
         self.info.surfaces = fresh.ids;
         self.shell_revision +%= 1;
@@ -550,6 +586,7 @@ pub const Stage = struct {
             .balloon = self.info.balloon,
             .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.display.shell_scale, .balloon_scale = self.display.balloon_scale },
             .generation = self.generation,
+            .pointer_version = self.outfit.pointer_state.version,
             .input = self.prompt.active() and self.player.balloon_lock == .unlocked,
             .topmost = self.display.topmost,
             .show_taskbar = self.show_taskbar,

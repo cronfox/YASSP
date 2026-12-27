@@ -26,7 +26,9 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
                 try settings.read(block.body);
             } else if (std.mem.cutScalar(u8, block.header, '.')) |parts| {
                 const scope = scopeOf(parts[0]) orelse continue;
-                if (eq(parts[1], "collisionoption")) {
+                if (eq(parts[1], "tooltips") or eq(parts[1], "cursor")) {
+                    try shell.pointer.read(allocator, scope, eq(parts[1], "tooltips"), block.body);
+                } else if (eq(parts[1], "collisionoption")) {
                     try readOptions(allocator, &shell, scope, block.body);
                 } else if (eq(parts[1], "surface.alias")) {
                     var lines = std.mem.tokenizeAny(u8, block.body, "\r\n");

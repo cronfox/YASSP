@@ -10,6 +10,7 @@ const Handle = *anyopaque;
 const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
 const common = @import("common.zig");
+const feedback = @import("feedback.zig");
 const Point = common.Point;
 const Rect = common.Rect;
 const Size = common.Size;
@@ -114,6 +115,17 @@ const Api = struct {
     gdk_event_peek: *const fn () callconv(.c) ?*Event,
     gdk_event_free: *const fn (*Event) callconv(.c) void,
     gdk_cursor_new_from_name: *const fn (Handle, [*:0]const u8) callconv(.c) ?Handle,
+    gdk_cursor_new_from_pixbuf: *const fn (Handle, Handle, c_int, c_int) callconv(.c) ?Handle,
+    gdk_pixbuf_loader_new_with_type: *const fn ([*:0]const u8, ?Handle) callconv(.c) ?Handle,
+    gdk_pixbuf_loader_write: *const fn (Handle, [*]const u8, usize, ?Handle) callconv(.c) c_int,
+    gdk_pixbuf_loader_close: *const fn (Handle, ?Handle) callconv(.c) c_int,
+    gdk_pixbuf_loader_get_pixbuf: *const fn (Handle) callconv(.c) ?Handle,
+    gdk_pixbuf_loader_get_animation: *const fn (Handle) callconv(.c) ?Handle,
+    gdk_pixbuf_animation_get_iter: *const fn (Handle, ?Handle) callconv(.c) ?Handle,
+    gdk_pixbuf_animation_iter_advance: *const fn (Handle, ?Handle) callconv(.c) c_int,
+    gdk_pixbuf_animation_iter_get_pixbuf: *const fn (Handle) callconv(.c) ?Handle,
+    gtk_widget_trigger_tooltip_query: *const fn (*W) callconv(.c) void,
+    gtk_widget_set_tooltip_text: *const fn (*W, ?[*:0]const u8) callconv(.c) void,
     gdk_window_set_cursor: *const fn (Handle, ?Handle) callconv(.c) void,
     gdk_window_set_event_compression: *const fn (Handle, c_int) callconv(.c) void,
     gdk_window_input_shape_combine_region: *const fn (Handle, Handle, c_int, c_int) callconv(.c) void,
@@ -352,7 +364,7 @@ const Pump = struct {
     slots: [2 * t.max_scopes]?Window = @splat(null),
     order: [2 * t.max_scopes]*Window = undefined,
     count: usize = 0,
-    hand: ?Handle = null,
+    cursors: std.EnumArray(@import("../surface/pointer.zig").Shape, ?Handle) = .initFill(null),
     im: ?Handle = null,
     focused: ?*Window = null,
     text_input: bool = false,
@@ -409,7 +421,7 @@ const Pump = struct {
         }
         for (self.outputs.items) |output| output.deinit();
         self.outputs.deinit(self.gpa);
-        if (self.hand) |hand| gtk.api.g_object_unref(hand);
+        for (self.cursors.values) |cursor| if (cursor) |handle| gtk.api.g_object_unref(handle);
     }
 
     fn fail(self: *Pump, err: anyerror) void {
@@ -646,9 +658,10 @@ const Pump = struct {
         if (source) |w| {
             if (input.kind == .down or input.kind == .double_click)
                 w.buttons.press(input.button, w.press.pointer(), update.draggable, input.kind == .double_click);
-            const hover = input.kind == .move or input.kind == .leave or input.kind == .focus_lost;
-            if (hover or update.pointer) w.setPointer(update.pointer);
         }
+        if (update.clear_pointer) |id| if (self.find(id)) |w| w.setPointer(.{ .window = id });
+        if (update.feedback) |display| if (self.find(display.window)) |w| w.setPointer(display);
+        if (input.kind == .tick) for (self.order[0..self.count]) |w| w.animateCursor();
         if (update.minimize) {
             if (self.task) |*task| {
                 self.api.gtk_window_iconify(task.widget);
@@ -876,7 +889,8 @@ const Window = struct {
     touch: bool = false,
     press: Sample = .{},
     pending: PendingDrag = .{},
-    pointer: bool = false,
+    has_pointer: bool = false,
+    animation: ?Handle = null,
     visible: bool = false,
     mapped: bool = false,
     configured: bool = false,
@@ -926,6 +940,7 @@ const Window = struct {
     }
 
     fn deinit(self: *Window) void {
+        if (self.animation) |iter| gtk.api.g_object_unref(iter);
         self.clearButtons();
         self.focus(false);
         gtk.api.gtk_widget_destroy(self.widget);
@@ -942,13 +957,65 @@ const Window = struct {
         }
     }
 
-    fn setPointer(self: *Window, enabled: bool) void {
-        if (enabled == self.pointer) return;
+    fn customCursor(self: *Window, data: []const u8) ?Handle {
+        const api = self.api;
+        const kind: [*:0]const u8 = if (std.mem.startsWith(u8, data, "RIFF")) "ani" else "ico";
+        const loader = api.gdk_pixbuf_loader_new_with_type(kind, null) orelse return null;
+        defer gtk.api.g_object_unref(loader);
+        const ok = api.gdk_pixbuf_loader_write(loader, data.ptr, data.len, null);
+        if (api.gdk_pixbuf_loader_close(loader, null) == 0 or ok == 0) return null;
+        if (kind[0] == 'a') {
+            if (api.gdk_pixbuf_loader_get_animation(loader)) |animation| {
+                self.animation = api.gdk_pixbuf_animation_get_iter(animation, null);
+            }
+        }
+        const pixels = api.gdk_pixbuf_loader_get_pixbuf(loader) orelse return null;
+        // -1 selects the hotspot recorded in the CUR pixbuf options.
+        return api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1);
+    }
+
+    fn animateCursor(self: *Window) void {
+        const iter = self.animation orelse return;
+        if (self.api.gdk_pixbuf_animation_iter_advance(iter, null) == 0) return;
         const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
-        if (enabled and self.pump.hand == null)
-            self.pump.hand = self.api.gdk_cursor_new_from_name(self.pump.display, "pointer");
-        self.api.gdk_window_set_cursor(native, if (enabled) self.pump.hand else null);
-        self.pointer = enabled;
+        const pixels = self.api.gdk_pixbuf_animation_iter_get_pixbuf(iter) orelse return;
+        const cursor = self.api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1) orelse return;
+        defer gtk.api.g_object_unref(cursor);
+        self.api.gdk_window_set_cursor(native, cursor);
+    }
+
+    fn setPointer(self: *Window, display: feedback.Display) void {
+        if (self.animation) |iter| gtk.api.g_object_unref(iter);
+        self.animation = null;
+        if (display.tip_changed)
+            self.api.gtk_widget_set_tooltip_text(self.widget, if (display.tip.len == 0) null else display.tip.ptr);
+        if (display.stationary and display.tip.len != 0) self.api.gtk_widget_trigger_tooltip_query(self.widget);
+        const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
+        self.has_pointer = display.tip.len != 0 or display.cursor.file.len != 0 or display.cursor.shape != .arrow;
+        if (display.cursor.file.len != 0) {
+            if (self.customCursor(display.cursor.file)) |cursor| {
+                defer gtk.api.g_object_unref(cursor);
+                self.api.gdk_window_set_cursor(native, cursor);
+                return;
+            }
+        }
+        const name: ?[*:0]const u8 = switch (display.cursor.shape) {
+            .arrow => null,
+            .cross => "crosshair",
+            .no => "not-allowed",
+            .hand => "grab",
+            .grip => "grabbing",
+            .finger => "pointer",
+            .wait => "wait",
+            .text => "text",
+            .move => "move",
+            .help => "help",
+        };
+        const cursor = self.pump.cursors.getPtr(display.cursor.shape);
+        if (name) |key| {
+            if (cursor.* == null) cursor.* = self.api.gdk_cursor_new_from_name(self.pump.display, key);
+        }
+        self.api.gdk_window_set_cursor(native, cursor.*);
     }
 
     fn focus(self: *Window, gained: bool) void {
@@ -1017,7 +1084,7 @@ const Window = struct {
 
     fn hide(self: *Window, keep_mapped: bool) !void {
         self.clearButtons();
-        self.setPointer(false);
+        if (self.has_pointer) self.setPointer(.{ .window = self.id });
         if (keep_mapped or self.pump.popup_owner == self) {
             try self.showAnchor();
         } else if (self.mapped) {

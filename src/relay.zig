@@ -8,6 +8,7 @@ const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
 const MoveResult = @import("window_move.zig").Result;
+const Feedback = @import("preview/feedback.zig").Feedback;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -124,6 +125,8 @@ pub const Request = struct {
 };
 
 pub const Gesture = struct {
+    feedback_id: u64 = 0,
+    feedback_only: bool = false,
     input: t.Input,
     // Capture click time before queueing: SHIORI may still be speaking.
     at: ?u64 = null,
@@ -214,6 +217,7 @@ pub const Snapshot = struct {
     shell: t.Pack,
     balloon: t.Pack,
     generation: u64,
+    pointer_version: u64 = 0,
     input: bool = false,
     editor_serial: u64 = 0,
     topmost: bool = false,
@@ -266,9 +270,8 @@ pub const Snapshot = struct {
             }
             actor.spans = spans;
             const links = try a.alloc(t.Link, actor.links.len);
-            // The renderer only needs labels. The actual callback targets live
-            // exclusively on the interpreter thread and are generation-checked.
-            for (links, actor.links) |*dst, src| dst.* = .{ .label = try a.dupe(u8, src.label), .anchor = src.anchor, .visited = src.visited, .id = "" };
+            // Retain the displayed revision, never the callback ID or its arguments.
+            for (links, actor.links) |*dst, src| dst.* = .{ .label = try a.dupe(u8, src.label), .anchor = src.anchor, .revision = src.revision, .visited = src.visited, .id = "" };
             actor.links = links;
         }
     }
@@ -331,6 +334,8 @@ pub const Bridge = struct {
     mutex: Io.Mutex = .init,
     pending: ?Snapshot = null,
     pending_menu: ?Snapshot = null,
+    pending_feedback: ?Feedback = null,
+    requesting_since: std.atomic.Value(u64) = .init(0),
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,
@@ -348,6 +353,7 @@ pub const Bridge = struct {
         self.calendar.deinit();
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
+        if (self.pending_feedback) |*f| f.memory.deinit();
         if (self.pending_display) |*entry| entry.memory.deinit();
         self.outbox.deinit(self.gpa);
     }
@@ -410,6 +416,22 @@ pub const Bridge = struct {
         const slot = if (self.pending_menu != null) &self.pending_menu else &self.pending;
         const result = slot.*;
         slot.* = null;
+        return result;
+    }
+
+    pub fn publishFeedback(self: *Bridge, value: Feedback) void {
+        self.mutex.lockUncancelable(self.io);
+        var old = self.pending_feedback;
+        self.pending_feedback = value;
+        self.mutex.unlock(self.io);
+        if (old) |*f| f.memory.deinit();
+    }
+
+    pub fn takeFeedback(self: *Bridge) ?Feedback {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const result = self.pending_feedback;
+        self.pending_feedback = null;
         return result;
     }
 

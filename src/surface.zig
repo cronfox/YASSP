@@ -386,15 +386,16 @@ pub const Loader = struct {
         return data;
     }
 
-    fn load(context: *anyopaque, _: Allocator, path: Bytes, asis: bool) anyerror!model.Bitmap {
-        const self: *Loader = @ptrCast(@alignCast(context));
+    const Resource = struct { dir: Io.Dir, entries: []Entry, entry: *Entry };
+
+    fn locate(self: *Loader, path: Bytes) !Resource {
         if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[0] == '\\' or
             std.mem.findAny(u8, path, ":\x00") != null) return error.UnsafeShellPath;
 
         // Open one component at a time beneath an already-open directory. A
         // no-follow flag on a multi-component path protects only its last name.
         var dir = self.root;
-        defer if (dir.handle != self.root.handle) dir.close(self.io);
+        errdefer if (dir.handle != self.root.handle) dir.close(self.io);
         var entries = self.entries;
         var parts = std.mem.tokenizeAny(u8, path, "/\\");
         var name = parts.next() orelse return error.UnsafeShellPath;
@@ -415,6 +416,23 @@ pub const Loader = struct {
             const id = surfaceId(name) orelse return error.FileNotFound;
             break :blk self.images.get(id) orelse return error.FileNotFound;
         };
+        return .{ .dir = dir, .entries = entries, .entry = entry };
+    }
+
+    pub fn cursor(self: *Loader, path: Bytes) !Bytes {
+        if (!std.ascii.endsWithIgnoreCase(path, ".cur") and !std.ascii.endsWithIgnoreCase(path, ".ani")) return error.UnsafeShellPath;
+        const item = try self.locate(path);
+        defer if (item.dir.handle != self.root.handle) item.dir.close(self.io);
+        return self.readFile(item.dir, item.entry, 1 << 20, &self.bytes_left);
+    }
+
+    fn load(context: *anyopaque, _: Allocator, path: Bytes, asis: bool) anyerror!model.Bitmap {
+        const self: *Loader = @ptrCast(@alignCast(context));
+        const item = try self.locate(path);
+        const dir = item.dir;
+        defer if (dir.handle != self.root.handle) dir.close(self.io);
+        const entry = item.entry;
+        const entries = item.entries;
         const key: CacheKey = .{ .entry = entry, .asis = asis };
         if (self.cache.get(key)) |bitmap| return bitmap;
         if (self.cache.count() >= 4096) return error.TooManyShellFiles;

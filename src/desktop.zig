@@ -29,6 +29,89 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     });
 }
 
+test "pointer held choice survives ordinary and partner edits, not hidden reuse or label edits" {
+    try heldChoice("\\1\\q[Stay,OnStay]\\0\\q[Go,OnGo]X\\_w[2000]\\c[char,1]\\_w[2000]\\1\\c\\0\\_w[2000]\\b[-1]\\c\\b[0]\\q[Got,OnOther]\\_w[2000]\\c[char,1]", 0, &.{ false, false, true, true });
+}
+
+test "pointer held choice ignores edits to a sibling link but rejects edits and substitution of the pressed link" {
+    const two = "\\q[Go,OnGo]\\__q[OnOther]A\\_w[2000]B\\__q";
+    try heldChoice(two, 0, &.{false});
+    try heldChoice(two, 1, &.{true});
+    try heldChoice("\\q[Go,OnGo]\\q[Go,OnOther]\\_w[2000]\\c[char,2,0]", 0, &.{true});
+    try heldChoice("\\q[Go,OnGo]\\q[Other,OnOther]\\_w[2000]\\c[char,1]", 0, &.{false});
+}
+
+fn heldChoice(script: t.Bytes, index: u32, moved: []const bool) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const g: ghost.Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "B", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var jobs: [16]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
+            .settings = .{ .text_speed = 0 },
+        },
+    };
+    defer bridge.deinit();
+    defer while (bridge.next()) |job| {
+        var memory = job.input.memory;
+        memory.deinit();
+    };
+    var stage = try @import("stage.zig").Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var ui = Desktop.init(&bridge, .{ .name = "Test", .path = path });
+    defer ui.deinit();
+    const window: t.WindowId = .{ .part = .balloon };
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 1024, .h = 768 } };
+    try stage.start(script, false, 0);
+    var point: ?t.Point = null;
+    for (0..moved.len + 1) |step| {
+        const now = step * 2000;
+        _ = try stage.player.step(now);
+        stage.updateSpeech(now, !stage.player.busy);
+        try stage.publish(&.{}, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+        if (point == null) {
+            const bitmap = ui.view.frames[1].bitmap orelse return error.MissingBalloon;
+            outer: for (0..bitmap.height) |y| {
+                for (0..bitmap.width) |x| {
+                    const p = t.Point{ .x = @intCast(x), .y = @intCast(y) };
+                    if (ui.view.hit(window, p).label == index) {
+                        point = p;
+                        break :outer;
+                    }
+                }
+            }
+        }
+        const p = point orelse return error.MissingChoice;
+        if (now != 0) {
+            _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = p });
+            var release: ?bool = null;
+            while (bridge.next()) |job| {
+                var input = job.input;
+                defer input.memory.deinit();
+                if (input.value.input.kind != .up) continue;
+                try std.testing.expectEqual(@as(?u32, index), input.value.hit.label);
+                release = input.value.moved;
+            }
+            try std.testing.expectEqual(moved[step - 1], release orelse return error.MissingRelease);
+        }
+        if (step < moved.len) _ = try Desktop.update(&ui, .{ .kind = .down, .window = window, .point = p });
+    }
+}
+
 test "first frame shell recovery delivers the script minimize exactly once" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -106,6 +189,7 @@ test "editor button release crossing a same-page replacement is not a click" {
     defer ui.canvas.deinit();
     defer ui.current.?.memory.deinit();
     defer ui.press_name.deinit(bridge.gpa);
+    defer ui.pointer.deinit(bridge.gpa);
     for ([_]u64{ 3, 4, 4, 4 }, 0..) |serial, i| {
         ui.view = .{ .frames = &frames, .sizes = &.{}, .hits = &.{.{
             .balloon_width = 1,
@@ -114,7 +198,8 @@ test "editor button release crossing a same-page replacement is not a click" {
             .editor_serial = serial,
             .buttons = .{ .ok = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } },
         }} };
-        _ = try Desktop.update(&ui, .{ .kind = if (i % 2 == 0) .down else .up, .window = window });
+        const result = try Desktop.update(&ui, .{ .kind = if (i % 2 == 0) .down else .up, .window = window });
+        if (i == 0) try testing.expectEqual(.finger, result.feedback.?.cursor.shape);
         var job = bridge.next().?.input;
         defer job.memory.deinit();
         if (i % 2 == 1) {
@@ -232,6 +317,7 @@ test "held choice survives partner erasure but not replacement in its own balloo
     defer ui.canvas.deinit();
     defer ui.renderer.deinit(gpa);
     defer ui.press_name.deinit(gpa);
+    defer ui.pointer.deinit(gpa);
     defer if (ui.current) |*data| data.memory.deinit();
     const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
     const window: t.WindowId = .{ .part = .balloon };
@@ -287,7 +373,8 @@ pub const Desktop = struct {
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
-    hover: ?struct { scope: u32, index: u32, revision: u64 } = null,
+    pointer: @import("preview/feedback.zig").Tracker = .{},
+    hover: ?struct { scope: u32, index: u32, revision: u64, choice_revision: u64 } = null,
     scroll: ?struct { scope: u32, page: u64, first: u32 } = null,
 
     pub fn init(bridge: *relay.Bridge, pack: t.Pack) Desktop {
@@ -297,6 +384,7 @@ pub const Desktop = struct {
     pub fn deinit(self: *Desktop) void {
         if (self.current) |*data| data.memory.deinit();
         self.sound_windows.deinit();
+        self.pointer.deinit(self.bridge.gpa);
         self.press_name.deinit(self.bridge.gpa);
         self.renderer.deinit(self.bridge.gpa);
         self.canvas.deinit();
@@ -347,10 +435,9 @@ pub const Desktop = struct {
         var adjusted = false;
         for (state.actors, 0..) |*source, i| {
             const side = self.layout.side(source.scope);
-            if (self.hover) |h| {
-                if (h.scope == source.scope and h.revision != source.link_revision) self.hover = null;
-            }
-            const hover = if (self.hover) |h| h.scope == source.scope and h.index < source.links.len else false;
+            const hover = if (self.hover) |h| h.scope == source.scope and h.revision == source.link_revision and
+                h.index < source.links.len and h.choice_revision == source.links[h.index].revision else false;
+            if (!state.balloon_locked and !hover and self.hover != null and self.hover.?.scope == source.scope) self.hover = null;
             const scroll = if (self.scroll) |s| s.scope == source.scope and s.page == source.scroll_page else false;
             if (!hover and !scroll and side == null) continue;
             if (!adjusted) {
@@ -425,6 +512,7 @@ pub const Desktop = struct {
         };
         const first = self.current == null;
         if (self.current) |*old| {
+            self.pointer.sync(old, &data);
             if (old.generation != data.generation) self.hover = null;
             // With auto-scroll disabled the renderer already remembers the
             // clamped row per page. Never carry a wheel request across \c.
@@ -477,7 +565,20 @@ pub const Desktop = struct {
         }
         const data = if (self.current) |*s| s else return if (bridge.ended.isSet()) .{ .done = true } else error.MissingDesktopFrame;
         result.text_input = data.input;
-        if (input.kind == .tick) return result;
+        if (input.kind == .tick) {
+            const now = relay.time(bridge.io);
+            if (result.repaint) if (self.pointer.window) |window| {
+                const hit = self.view.hit(window, self.pointer.point);
+                if (self.pointer.changedTarget(hit)) {
+                    const motion = t.Input{ .kind = .move, .window = window, .point = self.pointer.point };
+                    const id = try self.pointer.observe(bridge.gpa, motion, hit, now, &result);
+                    if (id != 0) try bridge.post(.{ .input = .{ .kind = .tick }, .hit = hit, .feedback_only = true, .feedback_id = id, .generation = if (hit.part == .balloon) self.balloon_generation else data.generation });
+                }
+            };
+            const since = bridge.requesting_since.load(.acquire);
+            self.pointer.tick(bridge.takeFeedback(), now, since != 0 and now -| since >= 500, &result);
+            return result;
+        }
         if (input.kind == .reposition) {
             const frames = self.view.frames;
             if (self.layout.reposition(frames, input.window, input.point, input.area, relay.time(bridge.io)))
@@ -548,6 +649,7 @@ pub const Desktop = struct {
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
                         hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or
+                        hit.choice_revision != press.hit.choice_revision or
                         hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
                         (hit.part == .balloon and press.generation != generation);
                     if (outside and press.hit.region.nodrag and (!press.stroke or !press.moved)) {
@@ -567,12 +669,13 @@ pub const Desktop = struct {
                 break;
             };
         }
-        result.pointer = hit.label != null or hit.region.name.len != 0 or hit.editor == .ok or hit.editor == .cancel;
-        const at = if (input.kind == .up or input.kind == .double_click) relay.time(bridge.io) else null;
-        try bridge.post(.{ .input = input, .at = at, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
+        const now = relay.time(bridge.io);
+        const feedback_id = try self.pointer.observe(bridge.gpa, input, hit, now, &result);
+        const at = if (input.kind == .up or input.kind == .double_click) now else null;
+        try bridge.post(.{ .input = input, .at = at, .feedback_id = feedback_id, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
         if (input.kind == .move or input.kind == .leave or input.kind == .focus_lost) {
             const old = self.hover;
-            self.hover = if (generation == data.generation and hit.label != null) .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision } else null;
+            self.hover = if (generation == data.generation and hit.label != null) .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision, .choice_revision = hit.choice_revision } else null;
             if (!data.scene.balloon_locked and !std.meta.eql(old, self.hover)) {
                 try self.redraw(&result, false, false);
             }
@@ -582,6 +685,12 @@ pub const Desktop = struct {
                 const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
                 self.scroll = .{ .scope = hit.scope, .page = size.scroll_page, .first = first };
                 try self.redraw(&result, false, false);
+                // The wheel may replace the choice under a stationary pointer.
+                const visible = self.view.hit(input.window, input.point);
+                if (self.pointer.changedTarget(visible)) {
+                    const id = try self.pointer.observe(bridge.gpa, input, visible, relay.time(bridge.io), &result);
+                    if (id != 0) try bridge.post(.{ .input = .{ .kind = .tick }, .hit = visible, .feedback_only = true, .feedback_id = id, .generation = data.generation });
+                }
                 break;
             }
         }
@@ -822,7 +931,7 @@ test "frozen balloon tracks hover departures without repaint and protects the di
     const bounds = ui.view.hits[0].targets[0].bounds;
     const point = t.Point{ .x = bounds.left, .y = bounds.top };
     const move: t.Input = .{ .kind = .move, .window = balloon, .point = point };
-    try testing.expect((try Desktop.update(&ui, move)).pointer);
+    try testing.expect((try Desktop.update(&ui, move)).feedback.?.cursor.shape == .finger);
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(normal), std.mem.sliceAsBytes(ui.view.frames[1].bitmap.?.pixels)));
     const selected = ui.view.frames[1].bitmap_id;
     try playTo(&stage, &ui, 10);
@@ -881,6 +990,7 @@ test "captured pointer paths preserve scaled outside coordinates and distinct tu
         .view = .{ .frames = &frames, .sizes = &.{}, .hits = &.{.{ .metadata = &metadata }} },
     };
     defer desktop.press_name.deinit(gpa);
+    defer desktop.pointer.deinit(gpa);
     defer desktop.canvas.deinit();
     defer desktop.current.?.memory.deinit();
     const id = frames[0].id;

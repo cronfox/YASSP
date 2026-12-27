@@ -248,6 +248,8 @@ const Scope = struct {
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
     links: std.ArrayList(t.Link) = .empty,
+    link_revision: u64 = 0,
+    next_choice_revision: u64 = 0,
     captions: std.ArrayList(Caption) = .empty,
     joined: std.ArrayList(u8) = .empty,
     position_bytes: usize = 0,
@@ -258,7 +260,6 @@ const Scope = struct {
     alignment: t.TextAlignment = .{},
     markers: @import("sakura/link_style.zig").State = .{},
     active: ?u32 = null,
-    link_revision: u64 = 0,
 
     fn init(gpa: Allocator, id: u32, pose: i32) Scope {
         return .{ .id = id, .pose = pose, .metadata = .init(gpa) };
@@ -289,6 +290,7 @@ const Scope = struct {
         s.text.clearRetainingCapacity();
         s.spans.clearRetainingCapacity();
         s.links.clearRetainingCapacity();
+        s.next_choice_revision = 0;
         s.captions.clearRetainingCapacity();
         s.joined.clearRetainingCapacity();
         s.position_bytes = 0;
@@ -309,6 +311,9 @@ const Scope = struct {
         var fresh = std.heap.ArenaAllocator.init(gpa);
         errdefer fresh.deinit();
         if (style.name) |name| style.name = try fresh.allocator().dupe(u8, name);
+        // Visibility only controls repaint; even hidden choices may be
+        // replaced before the next frame reaches the desktop.
+        if (s.next_choice_revision != 0) s.link_revision +%= 1;
         s.clear();
         s.metadata = fresh;
         fresh = .init(gpa);
@@ -394,6 +399,11 @@ const Scope = struct {
             } else {
                 span.start = shifted(old.start, from, to);
                 span.end = shifted(old.end, from, to);
+                // Moving the span because unrelated text disappeared does not
+                // change the choice. Removing any of its caption does.
+                if (old.label) |index| {
+                    if (span.end - span.start != old.end - old.start) s.links.items[index].revision = s.issueChoiceRevision();
+                }
                 if (span.start == span.end and layoutTag(span.layout) != .alignment) continue;
             }
             if (layoutTag(span.layout) == .position) s.position_bytes += span.end - span.start;
@@ -511,6 +521,14 @@ const Scope = struct {
         }
     }
 
+    // The array index can be recycled during compaction. A new or edited
+    // link must never inherit a previous occupant's pending input.
+    fn issueChoiceRevision(s: *Scope) u64 {
+        const revision = s.next_choice_revision;
+        s.next_choice_revision +%= 1;
+        return revision;
+    }
+
     fn beginLink(s: *Scope, gpa: Allocator, target: t.Link) !void {
         s.endLink();
         if (s.links.items.len >= 4096 or s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
@@ -522,6 +540,7 @@ const Scope = struct {
         const refs = try arena.alloc(Bytes, target.refs.len);
         for (refs, target.refs) |*copy, ref| copy.* = try arena.dupe(u8, ref);
         owned.refs = refs;
+        owned.revision = s.issueChoiceRevision();
         s.active = @intCast(s.links.items.len);
         s.links.appendAssumeCapacity(owned);
         s.captions.appendAssumeCapacity(.{});
@@ -624,7 +643,10 @@ const Scope = struct {
         const capacity = s.text.capacity;
         try s.text.appendSlice(gpa, bytes);
         if (capacity != s.text.capacity) s.rebind(false);
-        if (label) |index| s.extendCaption(index, start, end, tag == .picture);
+        if (label) |index| {
+            if (s.captions.items[index].offset != null) s.links.items[index].revision = s.issueChoiceRevision();
+            s.extendCaption(index, start, end, tag == .picture);
+        }
         if (tag == .position) s.position_bytes += bytes.len;
         if (movesCursor(layout) or tag == .newline or std.mem.findAny(u8, bytes, "\r\n") != null)
             s.alignment.horizontal = .left;
@@ -736,7 +758,7 @@ pub const Player = struct {
         const i = try p.slot(scope);
         const s = &p.scopes[i];
         if (s.balloon == id) return;
-        if (id < 0 and s.visible() and s.shownLinks().len != 0) s.link_revision +%= 1;
+        if (id < 0 and s.shownLinks().len != 0) s.link_revision +%= 1;
         if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current)) p.revision +%= 1;
         s.balloon = id;
     }
@@ -1072,11 +1094,7 @@ pub const Player = struct {
             const img = markup.picture(token) orelse return null;
             try p.write("\u{fffc}", .{ .picture = img });
         } else if (is(name, "c")) {
-            // An emptied active choice remains allocated until its closing
-            // tag, but its visible index is already available for reuse.
-            const previous_count = if (s.visible()) s.shownLinks().len else 0;
             if (try s.erase(p.gpa, args)) p.revision +%= 1;
-            if (s.shownLinks().len < previous_count) s.link_revision +%= 1;
         } else if (is(name, "f")) {
             const previous = s.alignment;
             try s.font(p.gpa, args, p.external);

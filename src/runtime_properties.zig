@@ -333,6 +333,7 @@ const Snapshot = struct {
         if (is(field, "seriko.surfacelist.all")) return info.surfaces.all;
         if (is(field, "seriko.surfacelist.defined")) return info.surfaces.defined;
         if (is(field, "shelllist.count")) return decimal(buf, info.shells.len);
+        if (s.owner.pointer) |pointer| if (pointer.read(field, buf)) |value| return value;
         if (after(field, "balloon.")) |name| {
             if (s.owner.balloon_stage) |stage| {
                 if (is(name, "count")) return decimal(buf, stage.player.count);
@@ -407,6 +408,7 @@ pub fn expandValue(a: Allocator, vars: t.Variables, key: Bytes, buf: *[32]u8) !?
 pub const Properties = struct {
     system: ?Monitor = null,
     balloon_stage: ?*@import("stage.zig").Stage = null,
+    pointer: ?*@import("surface/pointer.zig").State = null,
     menus: std.ArrayList(Menu) = .empty,
 
     pub fn deinit(self: *Properties, gpa: Allocator) void {
@@ -518,7 +520,9 @@ pub const Properties = struct {
                     .id = "property.set",
                     .refs = &.{ try a.dupe(u8, name), try a.dupe(u8, args[3]) },
                 });
-            } else if (s.menu(field)) |k| try self.setMenu(gpa, k, args[3]);
+            } else if (s.menu(field)) |k| {
+                try self.setMenu(gpa, k, args[3]);
+            } else if (self.pointer) |pointer| try pointer.write(gpa, field, args[3]);
             return null;
         }
         if (std.mem.trim(u8, args[2], " \t").len == 0) return null;

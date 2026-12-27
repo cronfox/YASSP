@@ -11,6 +11,7 @@ const wx = @import("../ui/wx.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const common = @import("common.zig");
+const feedback = @import("feedback.zig");
 const Size = common.Size;
 const Point = common.Point;
 const Zoom = common.Zoom;
@@ -538,6 +539,36 @@ fn taskbarStyle(style: usize, primary: bool, enabled: bool) usize {
     return (style & ~(app_window | tool_window)) | (if (primary and enabled) app_window else tool_window);
 }
 
+// Track explicitly: the layered-window loop consumes WM_MOUSEMOVE rather
+// than dispatching it to a tooltip subclass.
+const ToolInfo = extern struct {
+    size: u32 = @sizeOf(ToolInfo),
+    flags: u32 = 0x01 | 0x20 | 0x80 | 0x100, // IDISHWND | TRACK | ABSOLUTE | TRANSPARENT
+    owner: usize,
+    id: usize,
+    rect: Rect = .{ .left = 0, .right = 0, .top = 0, .bottom = 0 },
+    instance: usize = 0,
+    text: [*:0]const u16,
+    param: isize = 0,
+    reserved: usize = 0,
+};
+
+fn customCursor(gpa: std.mem.Allocator, data: []const u8) ?win.HCURSOR {
+    if (std.mem.startsWith(u8, data, "RIFF"))
+        return CreateIconFromResourceEx(data.ptr, @intCast(data.len), 0, 0x30000, 0, 0, 0);
+    // A CUR directory entry stores the hotspot separately from its DIB.
+    // A Win32 RT_CURSOR resource instead prefixes the DIB with those words.
+    if (data.len < 22 or std.mem.readInt(u16, data[4..6], .little) == 0) return null;
+    const len = std.mem.readInt(u32, data[14..18], .little);
+    const offset = std.mem.readInt(u32, data[18..22], .little);
+    if (offset > data.len or len == 0 or len > data.len - offset) return null;
+    const resource = gpa.alloc(u8, len + 4) catch return null;
+    defer gpa.free(resource);
+    @memcpy(resource[0..4], data[10..14]);
+    @memcpy(resource[4..], data[offset..][0..len]);
+    return CreateIconFromResourceEx(resource.ptr, @intCast(resource.len), 0, 0x30000, 0, 0, 0);
+}
+
 const Part = struct {
     app: *Live,
     hwnd: usize,
@@ -549,6 +580,9 @@ const Part = struct {
     wheel: i32 = 0,
     frame: t.Frame,
     uploaded: u64 = 0,
+    custom: ?win.HCURSOR = null,
+    tooltip: usize = 0,
+    tip_text: ?[:0]u16 = null,
 
     fn init(self: *Part, app: *Live, id: t.WindowId, owner: usize) !void {
         const primary = id.scope == 0 and id.part == .shell;
@@ -578,9 +612,60 @@ const Part = struct {
     }
 
     fn deinit(self: *Part) void {
+        self.clearTip();
+        if (self.custom) |cursor| {
+            if (self.tracking) _ = SetCursor(self.app.arrow);
+            _ = DestroyCursor(cursor);
+        }
         _ = setWindowLong(self.hwnd, 0, 0);
         _ = user.DestroyWindow(self.hwnd);
         self.layer.deinit();
+    }
+
+    fn clearTip(self: *Part) void {
+        if (self.tooltip != 0) _ = user.DestroyWindow(self.tooltip);
+        if (self.tip_text) |text| self.app.gpa.free(text);
+        self.tooltip = 0;
+        self.tip_text = null;
+    }
+
+    fn setPointer(self: *Part, display: feedback.Display) void {
+        const old = self.custom;
+        self.custom = if (display.cursor.file.len != 0) customCursor(self.app.gpa, display.cursor.file) else null;
+        const stock: usize = switch (display.cursor.shape) {
+            .arrow => 32512,
+            .text => 32513,
+            .wait => 32514,
+            .cross => 32515,
+            .grip, .move => 32646,
+            .no => 32648,
+            .hand, .finger => 32649,
+            .help => 32651,
+        };
+        self.signals.cursor = self.custom orelse switch (stock) {
+            32512 => self.app.arrow,
+            32649 => self.app.hand,
+            else => LoadCursorW(null, @ptrFromInt(stock)) orelse self.app.arrow,
+        };
+        if (self.tracking) _ = SetCursor(self.signals.cursor);
+        if (old) |cursor| _ = DestroyCursor(cursor);
+
+        if (!display.stationary or display.tip.len == 0 or !self.tracking) return self.clearTip();
+        self.clearTip();
+        var p: Point = undefined;
+        if (GetCursorPos(&p) == 0 or WindowFromPoint(p) != self.hwnd) return;
+        const text = std.unicode.utf8ToUtf16LeAllocZ(self.app.gpa, display.tip) catch return;
+        self.tip_text = text;
+        self.tooltip = CreateWindowExW(0x08000008, wide("tooltips_class32"), null, 0x80000003, 0, 0, 0, 0, self.hwnd, null, self.app.class.instance, null);
+        if (self.tooltip == 0) return self.clearTip();
+        const info: ToolInfo = .{ .owner = self.hwnd, .id = self.hwnd, .text = text.ptr };
+        const ptr: isize = @bitCast(@intFromPtr(&info));
+        if (SendMessageW(self.tooltip, 0x432, 0, ptr) == 0) return self.clearTip(); // TTM_ADDTOOLW
+        _ = SendMessageW(self.tooltip, 0x418, 0, 480); // TTM_SETMAXTIPWIDTH
+        const xy = @as(u32, @as(u16, @truncate(@as(u32, @bitCast(p.x +| 12))))) |
+            (@as(u32, @bitCast(p.y +| 20)) << 16);
+        _ = SendMessageW(self.tooltip, 0x412, 0, @as(i32, @bitCast(xy))); // TTM_TRACKPOSITION
+        _ = SendMessageW(self.tooltip, 0x411, 1, ptr); // TTM_TRACKACTIVATE
     }
 
     fn syncTopmost(self: *Part) !void {
@@ -600,6 +685,7 @@ const Part = struct {
             // layered HWND after SW_HIDE can remap the old pixels under Wine.
             if (!self.signals.visible) return;
             self.signals.visible = false;
+            self.clearTip();
             self.signals.pending_move = null;
             if (GetCapture() == self.hwnd) _ = ReleaseCapture();
             _ = ShowWindow(self.hwnd, 0); // SW_HIDE
@@ -1052,13 +1138,10 @@ const Live = struct {
             for (self.windows()) |*part| part.keys.high = null;
         }
         self.text_input = update.text_input;
-        switch (input.kind) {
-            .move, .down, .up, .double_click, .leave, .drag_end => {
-                const part = source.?;
-                part.signals.cursor = if (update.pointer) self.hand else self.arrow;
-                if (part.tracking) _ = SetCursor(part.signals.cursor);
-            },
-            else => {},
+        if (update.clear_pointer) |id| if (self.byId(id)) |part| part.setPointer(.{ .window = id });
+        if (update.feedback) |display| {
+            const target = if (source != null and std.meta.eql(source.?.frame.id, display.window)) source else self.byId(display.window);
+            if (target) |part| part.setPointer(display);
         }
         return update.draggable;
     }
@@ -1260,6 +1343,10 @@ extern "user32" fn MonitorFromPoint(Point, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn MonitorFromRect(*const Rect, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn WindowFromPoint(Point) callconv(.winapi) usize;
 extern "user32" fn SetCursor(win.HCURSOR) callconv(.winapi) ?win.HCURSOR;
+extern "user32" fn DestroyCursor(win.HCURSOR) callconv(.winapi) i32;
+extern "user32" fn CreateIconFromResourceEx([*]const u8, u32, i32, u32, i32, i32, u32) callconv(.winapi) ?win.HCURSOR;
+extern "user32" fn SendMessageW(usize, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
 extern "user32" fn TrackMouseEvent(*TrackMouse) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(usize, *Point) callconv(.winapi) i32;
 extern "user32" fn SetCapture(usize) callconv(.winapi) usize;

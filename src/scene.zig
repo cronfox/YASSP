@@ -25,8 +25,9 @@ pub const Size = struct {
 const Target = struct {
     bounds: balloon.model.Rect,
     label: u32,
+    choice_revision: u64,
 
-    fn collect(a: Allocator, result: *const balloon.Result) ![]const Target {
+    fn collect(a: Allocator, result: *const balloon.Result, links: []const t.Link) ![]const Target {
         const clip = result.geometry.valid;
         var targets: std.ArrayList(Target) = .empty;
         for (result.page.runs) |run| {
@@ -39,7 +40,7 @@ const Target = struct {
                 .bottom = @min(clip.bottom, cell.bottom),
             };
             if (bounds.left < bounds.right and bounds.top < bounds.bottom)
-                try targets.append(a, .{ .bounds = bounds, .label = label });
+                try targets.append(a, .{ .bounds = bounds, .label = label, .choice_revision = links[label].revision });
         }
         return targets.items;
     }
@@ -103,6 +104,7 @@ const HitMap = struct {
             const b = target.bounds;
             if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom) {
                 result.label = target.label;
+                result.choice_revision = target.choice_revision;
             }
         }
         return result;
@@ -723,7 +725,7 @@ pub const Renderer = struct {
                     .frame = speech.*,
                     .width = b.canvas.bitmap.width,
                     .height = b.canvas.bitmap.height,
-                    .targets = try Target.collect(speech_arena, &b),
+                    .targets = try Target.collect(speech_arena, &b, actor.links),
                     .link_revision = actor.link_revision,
                     .buttons = b.buttons,
                     .editor_height = b.editor_height,
@@ -1193,7 +1195,7 @@ test "script link palette vertical hit targets cover wide glyphs and narrow mark
     page.page.runs = &runs;
     const dst = page.canvas.bitmap;
     const frame: t.Frame = .{ .id = .{ .part = .balloon }, .bitmap = dst };
-    const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page) };
+    const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page, &.{ .{ .label = "W", .id = "wide" }, .{ .label = "i", .id = "thin" } }) };
     for ([_]i32{ 18, 31 }) |x| try testing.expectEqual(0, map.hit(&frame, .{ .x = x, .y = 25 }).label);
     for ([_]i32{ 20, 29 }) |x| try testing.expectEqual(1, map.hit(&frame, .{ .x = x, .y = 35 }).label);
     try testing.expectEqual(null, map.hit(&frame, .{ .x = 32, .y = 25 }).label);
@@ -1374,7 +1376,7 @@ test "script typography moves painted choice and hit target together during a wa
             else => return err,
         };
         const bitmap = result.canvas.bitmap;
-        views[i] = .{ .targets = try Target.collect(a, &result), .balloon_width = bitmap.width, .balloon_height = bitmap.height };
+        views[i] = .{ .targets = try Target.collect(a, &result, actors[0].links), .balloon_width = bitmap.width, .balloon_height = bitmap.height };
         frames[i] = .{ .id = .{ .part = .balloon }, .bitmap = bitmap };
         const x = if (i == 0) result.geometry.origin.x else result.geometry.wrap - 1;
         const y = result.geometry.origin.y + 17;
