@@ -59,7 +59,6 @@ test {
     _ = @import("wardrobe.zig");
     _ = @import("motion.zig");
     _ = @import("scene.zig");
-    _ = @import("desktop.zig");
     _ = @import("menu.zig");
     _ = @import("media.zig");
     _ = @import("settings.zig");
@@ -67,6 +66,7 @@ test {
     _ = @import("settings/personal.zig");
     _ = @import("platform/win32.zig");
     _ = @import("platform/os_events.zig");
+    _ = @import("platform/power.zig");
     _ = @import("i18n.zig");
     _ = @import("runtime_properties.zig");
     _ = @import("plugin_events.zig");

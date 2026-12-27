@@ -6107,6 +6107,7 @@ const Session = struct {
     movement_peers: []const window_move.Peer = &.{},
     movement_memory: ?Arena = null,
     observer: Arena,
+    power: @import("platform/power.zig").Monitor = .{},
     reserved_packages: []const Bytes = &.{},
     reservation_memory: ?Arena = null,
     pending_shell: ?struct { path: Bytes, generation: u64, user: bool, cause: u8 } = null,
@@ -6168,6 +6169,7 @@ const Session = struct {
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
+        self.power.deinit(self.io);
         self.cancelShell();
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
@@ -6215,6 +6217,7 @@ const Session = struct {
         self.clock_second = Io.Clock.real.now(self.io).toSeconds();
         self.plugins.dispatcher = self.dispatcher();
         const monitor = self.properties.monitor(self.io);
+        self.power.start(self.io, self.gpa) catch |err| std.log.warn("power monitor: {t}", .{err});
         try self.stage.activate(a, now);
         try lifecycle.initialize(a, self.dispatcher(), self.stage.info);
         if (!self.stage.info.legacy) {
@@ -6224,6 +6227,7 @@ const Session = struct {
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
             if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
         }
+        try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
         const name = try self.send(a, .{ .id = "username" });
         if (name.value) |value| {
             self.username = try self.gpa.dupe(u8, value);
@@ -7965,6 +7969,7 @@ const Session = struct {
             if (elapsed_minutes != 0) try self.timeEvent(a, now, "OnMinuteChange");
         }
         if (self.hour_pending) try self.timeEvent(a, now, "OnHourTimeSignal");
+        try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, false);
         // Bound any one pass even if several hundred timers expire together.
         for (0..16) |_| {
             const d = try self.timers.pop(self.gpa, a, now) orelse break;
