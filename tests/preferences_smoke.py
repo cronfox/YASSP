@@ -159,6 +159,18 @@ def exercise(exe, tmp):
     if sum(event["ID"] == "OnBoot" for event in read_events(master)[start:]) != 1:
         raise RuntimeError("recovering a broken picture booted the Ghost twice")
 
+    # The implicit original Shell is usable without a catalog name. An
+    # oversized replacement must take the same safe path as a malformed PNG.
+    (damaged.parent / "master/descript.txt").write_text("charset,UTF-8\n", encoding="utf-8")
+    (damaged / "surface0.png").write_bytes(bytes(12) + b"IHDR" + bytes([255]) * 8)
+    start = len(read_events(master))
+    with launch(exe, tmp / "oversized", home) as (proc, _):
+        event("OnBoot", Reference0="Night")
+        shell = window("YASSP .*Loop")
+        if geometry(shell)[2:] != dragged[2:]:
+            raise RuntimeError("could not restore a default Shell without a catalog name")
+        quit_desktop()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

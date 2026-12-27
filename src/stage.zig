@@ -203,6 +203,16 @@ pub const Stage = struct {
     lengths: [t.max_scopes]usize = @splat(0),
     waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64 } = null,
 
+    /// An implicit master Shell without a named descriptor can be used by
+    /// its Ghost even though it isn't a selectable catalog item.
+    pub fn defaultShell(g: *const Ghost, shells: []const t.Pack) t.Pack {
+        return library.match(shells, g.shell) orelse .{
+            .name = g.shell_name,
+            .path = g.shell,
+            .folder = std.fs.path.basename(g.shell),
+        };
+    }
+
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         var info = bridge.config.identity;
         const settings = &bridge.config.settings;
@@ -216,11 +226,7 @@ pub const Stage = struct {
             // A valid catalog descriptor doesn't guarantee readable resources.
             // Only undo an actual preference; never open a stored path directly.
             if (!library.samePath(info.shell.path, personal.shell) or library.samePath(info.shell.path, g.shell)) return err;
-            info.shell = library.match(info.shells, g.shell) orelse .{
-                .name = g.shell_name,
-                .path = g.shell,
-                .folder = std.fs.path.basename(g.shell),
-            };
+            info.shell = defaultShell(g, info.shells);
             break :fallback try Outfit.load(bridge.io, bridge.gpa, info.shell);
         };
         outfit.wardrobe.restore(info.shell.path, personal.dress);

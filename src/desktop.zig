@@ -173,7 +173,7 @@ const Desktop = struct {
             // Definitions can be valid even after a partial reinstall left
             // a broken bitmap. Recover once, without booting SHIORI twice.
             switch (err) {
-                error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.EndOfStream, error.FileTooBig => {},
+                error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => {},
                 else => return err,
             }
             if (!first or !std.mem.eql(u8, data.shell.path, self.bridge.config.personal.shell)) return err;

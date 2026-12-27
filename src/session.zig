@@ -1181,7 +1181,7 @@ const Session = struct {
                 const stage = &self.stage;
                 if (stage.shell_revision != 0 or !library.samePath(stage.info.shell.path, self.bridge.config.personal.shell) or
                     library.samePath(stage.info.shell.path, stage.g.shell)) return error.InvalidShell;
-                const original = library.match(stage.info.shells, stage.g.shell) orelse return error.InvalidShell;
+                const original = Stage.defaultShell(stage.g, stage.info.shells);
                 try stage.changeShell(a, original, relay.time(self.io));
                 try stage.publish(&self.properties, null, 0, &.{});
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
