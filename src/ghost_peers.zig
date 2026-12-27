@@ -1,5 +1,6 @@
 //! Peer lifecycle messages travel on the private supervisor channel only.
 const std = @import("std");
+const charset = @import("charset.zig");
 const relay = @import("relay.zig");
 const t = @import("live_types.zig");
 const Allocator = std.mem.Allocator;
@@ -12,11 +13,16 @@ pub fn requested(a: Allocator, d: t.Dispatcher, msg: relay.Notice) !t.Answer {
     return d.send(a, .{
         .id = if (change) "OnGhostChanging" else "OnGhostCalling",
         .base = if (change) "OnClose" else null,
-        .refs = &.{ target.sakura, if (msg.trigger == .manual) "manual" else "automatic", target.name, target.path },
+        .refs = &.{
+            charset.metadata(target.sakura, d.charset),
+            if (msg.trigger == .manual) "manual" else "automatic",
+            charset.metadata(target.name, d.charset),
+            charset.metadata(target.path, d.charset),
+        },
     });
 }
 
-/// Drop only optional script fields which the recipient could not round-trip.
+/// Omit unrepresentable scripts and leave unrepresentable metadata empty.
 /// The original event may still be sent intact to a different Ghost.
 pub fn forRecipient(a: Allocator, event: t.Event, encoding: Bytes) !t.Event {
     if (event.external or std.ascii.eqlIgnoreCase(encoding, "UTF-8")) return event;
@@ -26,14 +32,12 @@ pub fn forRecipient(a: Allocator, event: t.Event, encoding: Bytes) !t.Event {
         !eql(u8, event.id, "OnGhostCallComplete") and !eql(u8, event.id, "OnOtherGhostBooted") and
         !eql(u8, event.id, "OnOtherGhostClosed")) return event;
     var adjusted: ?[]?Bytes = null;
-    var i: usize = if (change) 2 else 1;
-    const end: usize = if (change) 4 else 2;
-    while (i < @min(end, event.refs.len)) : (i += 1) {
-        const script = event.refs[i] orelse continue;
-        @import("charset.zig").check(script, encoding) catch |err| switch (err) {
+    for (event.refs, 0..) |ref, i| {
+        charset.check(ref orelse continue, encoding) catch |err| switch (err) {
             error.UnrepresentableCharacter => {
                 if (adjusted == null) adjusted = try a.dupe(?Bytes, event.refs);
-                adjusted.?[i] = null;
+                const script = if (change) i == 2 or i == 3 else i == 1;
+                adjusted.?[i] = if (script) null else "";
             },
             else => return err,
         };

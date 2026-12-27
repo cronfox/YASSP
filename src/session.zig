@@ -8685,6 +8685,74 @@ test "Ghost lifecycle unknown and valid raised calls serialize before the script
     try std.testing.expect(s.done);
 }
 
+test "Ghost lifecycle mixed charset requests preserve the trigger and usable target fields" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var probe = CallProbe{};
+    s.client.charset = "Shift_JIS";
+    probe.attach(s);
+    _ = try s.handle(a, .{ .signal = &.{
+        .kind = .call_ghost,
+        .trigger = .manual,
+        .destination = .{ .sakura = "B", .name = "Second\u{1f600}", .path = "/b" },
+    } });
+    try std.testing.expect(std.mem.find(u8, probe.last, "ID: OnGhostCalling\r\nReference0: B\r\nReference1: manual\r\nReference2: \r\nReference3: /b\r\n") != null);
+    probe.answer = "SHIORI/3.0 200 OK\r\nValue: Bye\\e\r\n\r\n";
+    _ = try s.handle(a, .{ .signal = &.{
+        .kind = .switch_ghost,
+        .trigger = .automatic,
+        .destination = .{ .sakura = "\u{1f600}", .name = "Second", .path = "/\u{1f600}" },
+    } });
+    const msg = try @import("protocol.zig").parse(a, probe.last);
+    try std.testing.expectEqualStrings("OnGhostChanging", msg.get("ID").?);
+    try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+    try std.testing.expectEqualStrings("automatic", msg.get("Reference1").?);
+    try std.testing.expectEqualStrings("Second", msg.get("Reference2").?);
+    try std.testing.expectEqualStrings("", msg.get("Reference3").?);
+}
+
+test "Ghost lifecycle mixed charset announcements preserve scripts and original metadata for other recipients" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var probe = CallProbe{};
+    s.client.charset = "Shift_JIS";
+    probe.attach(s);
+    var info = s.stage.info;
+    info.origin = .{ .kind = .change, .sakura = "\u{1f600}", .name = "Previous", .path = "/prev", .script = "bye", .shell = "Night\u{1f600}" };
+    info.name = "Next\u{1f600}";
+    const event = try ghost_peers.booted(a, info, "hello");
+    try s.notice(a, .{ .kind = .event, .event = event });
+    const msg = try @import("protocol.zig").parse(a, probe.last);
+    try std.testing.expectEqualStrings("OnOtherGhostChanged", msg.get("ID").?);
+    try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+    try std.testing.expectEqualStrings("A", msg.get("Reference1").?);
+    try std.testing.expectEqualStrings("bye", msg.get("Reference2").?);
+    try std.testing.expectEqualStrings("hello", msg.get("Reference3").?);
+    try std.testing.expectEqualStrings("Previous", msg.get("Reference4").?);
+    try std.testing.expectEqualStrings("", msg.get("Reference5").?);
+    try std.testing.expectEqualStrings("", msg.get("Reference14").?);
+    try std.testing.expectEqualStrings("Day", msg.get("Reference15").?);
+    s.client.charset = "UTF-8";
+    try s.notice(a, .{ .kind = .event, .event = event });
+    const original = try @import("protocol.zig").parse(a, probe.last);
+    try std.testing.expectEqualStrings("Next\u{1f600}", original.get("Reference5").?);
+    try std.testing.expectEqualStrings("Night\u{1f600}", original.get("Reference14").?);
+}
+
 test "Ghost lifecycle unrepresentable scripts do not abort a Shift_JIS recipient or shift other references" {
     const Capture = struct {
         received: u32 = 0,

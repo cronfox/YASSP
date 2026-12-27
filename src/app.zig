@@ -1257,6 +1257,67 @@ test "resident calls: a stopped worker awaiting its final poll is notfound, not 
     try std.testing.expectEqualDeep(@as([]const ?Bytes, &.{ "notfound", "C", "OnLast" }), result.?.event.?.refs);
 }
 
+test "Ghost lifecycle activation of a retiring resident declines only waiting requests" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const attempts = [_]relay.Notice{
+        .{ .kind = .call_ghost, .trigger = .manual, .target = "/b" },
+        .{ .kind = .call_ghost, .trigger = .automatic, .target = "B" },
+        .{ .kind = .switch_ghost, .trigger = .script, .target = "B" },
+    };
+    {
+        const replies = try tmp.dir.createFile(io, "replies", .{});
+        defer replies.close(io);
+        try ipc.send(io, replies, .failure, "GhostStopped");
+        for (0..2) |_| {
+            try ipc.send(io, replies, .failure, "GhostStopped");
+            try ipc.send(io, replies, .response, "");
+        }
+    }
+    const replies = try tmp.dir.openFile(io, "replies", .{});
+    defer replies.close(io);
+    const caller = try tmp.dir.createFile(io, "caller", .{});
+    defer caller.close(io);
+    const target = try tmp.dir.createFile(io, "target", .{});
+    defer target.close(io);
+    var residents: [2]Instance = undefined;
+    var app: App = undefined;
+    app.count = 2;
+    app.quitting = false;
+    app.manager.job = null;
+    app.inventory.ghosts = &.{.{ .name = "B", .path = "/b" }};
+    for (&residents, [_]Io.File{ caller, target }, [_]Bytes{ "/a", "/b" }, 0..) |*inst, input, path, i| {
+        inst.io = io;
+        inst.id = @splat(@intCast(i));
+        inst.g.root = path;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+        inst.client.child.id = null;
+        inst.client.child.stdin = input;
+        inst.client.child.stdout = replies;
+        app.instances[i] = inst;
+    }
+    var net: Network = undefined;
+    for (attempts) |request| try std.testing.expect(!try app.message(&net, a, 0, request));
+    try std.testing.expect(app.count == 2 and !app.quitting and !residents[0].closing);
+    const signals = [_]@FieldType(relay.Notice, "kind"){ .peer_declined, .activate };
+    for ([_]Bytes{ "caller", "target" }, [_]usize{ 2, 3 }, signals) |file, count, signal| {
+        const inbox = try tmp.dir.openFile(io, file, .{});
+        defer inbox.close(io);
+        for (0..count) |_| {
+            const frame = try ipc.receive(io, a, inbox) orelse return error.MissingPeerSignal;
+            const notice = try relay.decode(relay.Notice, a, frame.payload);
+            try std.testing.expectEqual(signal, notice.kind);
+        }
+        try std.testing.expect(try ipc.receive(io, a, inbox) == null);
+    }
+}
+
 // Do not tear down SSTP until all active residents permit a user Quit All.
 // A failed query must not become permission. Emergency and host exits never
 // depend on a query; a single-Ghost Close was checked by its own session.
@@ -3120,7 +3181,13 @@ const App = struct {
                 if (self.manager.reserved(next.path)) return false;
                 if (self.residentAt(next.path)) |live| {
                     if (live != inst or msg.kind == .call_ghost) {
-                        if (!live.closing and !live.disconnected) try live.send(a, .{ .kind = .activate });
+                        // The target can stop before its final poll. Leave
+                        // removal to that poll and resume any waiting caller.
+                        if (!live.closing and !live.disconnected) {
+                            live.send(a, .{ .kind = .activate }) catch |err| {
+                                if (err != error.GhostStopped) std.log.warn("activate Ghost: {t}", .{err});
+                            };
+                        }
                         return false;
                     }
                 }
