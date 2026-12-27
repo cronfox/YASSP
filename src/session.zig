@@ -17585,6 +17585,7 @@ const Session = struct {
                 .deferred => |raw| self.deferredNotice(a, raw) catch |err| std.log.warn("deferred notice: {t}", .{err}),
                 .release_packages => self.releasePackages(),
                 .reset_declined => self.display_reset_pending = false,
+                .manager_proxy => |enabled| self.stage.manager_proxy = enabled,
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);

@@ -28,9 +28,10 @@ pub const Backlog = struct {
     redraw: bool = false,
     release_packages: bool = false,
     reset_declined: bool = false,
+    manager_proxy: ?bool = null,
 
     pub fn busy(self: *const Backlog) bool {
-        return self.running or self.release_packages or self.reset_declined or self.len != 0;
+        return self.running or self.release_packages or self.reset_declined or self.manager_proxy != null or self.len != 0;
     }
 
     pub fn discard(self: *Backlog, gpa: Allocator) void {

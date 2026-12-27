@@ -280,7 +280,7 @@ const Exit = struct {
 };
 
 pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages, reset_declined };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages, reset_declined, manager_proxy: bool };
 
 test "inspector reset survives developer mode being re-enabled before the interpreter wakes" {
     var bridge: Bridge = .{
@@ -608,6 +608,9 @@ pub const Bridge = struct {
                 if (msg.overrides != null) return error.PackageBusy;
                 self.deferred.reset_declined = true;
             },
+            // The supervisor broadcasts the current checkmark, not a toggle.
+            // Keep only its latest value even when the notice FIFO is full.
+            .manager_proxy => self.deferred.manager_proxy = msg.manager_proxy orelse return error.InvalidWorkerCommand,
             .event,
             .talk_before,
             .talk_after,
@@ -1080,6 +1083,11 @@ pub const Bridge = struct {
                 self.messengerDrained();
                 return .reset_declined;
             }
+            if (self.deferred.manager_proxy) |enabled| {
+                self.deferred.manager_proxy = null;
+                self.messengerDrained();
+                return .{ .manager_proxy = enabled };
+            }
             if (self.deferred.pop()) |raw| {
                 self.deferred.running = true;
                 return .{ .deferred = raw };
@@ -1143,7 +1151,7 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings, .movement, .ai_graph, .release_packages, .reset_declined => {},
+            .exit, .settings, .movement, .ai_graph, .release_packages, .reset_declined, .manager_proxy => {},
             .messenger => |queued| self.releaseMessenger(queued),
             .deferred => |raw| self.releaseDeferred(raw),
             .request => |r| r.done.set(self.io),
@@ -1179,6 +1187,44 @@ test "local messenger keeps one credit through processing and releases unsent dr
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     try std.testing.expectEqualStrings(stopped_notice, try bridge.poll(pool.allocator()));
+}
+
+test "local messenger coalesces manager proxy broadcasts across message and deferred releases" {
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    const enable: Notice = .{ .kind = .manager_proxy, .manager_proxy = true };
+    const disable: Notice = .{ .kind = .manager_proxy, .manager_proxy = false };
+    const on = "{\"kind\":\"manager_proxy\",\"manager_proxy\":true}";
+    const off = "{\"kind\":\"manager_proxy\",\"manager_proxy\":false}";
+    const capacity = bridge.deferred.frames.len;
+    try bridge.queueMessenger(.{ .serial = 1, .body = "held" });
+    try std.testing.expect(try bridge.deferForMessenger(&enable, on));
+    {
+        const held = bridge.next().?.messenger;
+        defer bridge.releaseMessenger(held);
+        for (0..capacity) |_| try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .talk_before }, "{\"kind\":\"talk_before\"}"));
+        try std.testing.expect(try bridge.deferForMessenger(&disable, off));
+        try std.testing.expect(bridge.next() == null);
+    }
+    const update = bridge.next() orelse return error.LostProxy;
+    try std.testing.expect(!update.manager_proxy);
+    for (0..capacity) |i| {
+        const raw = bridge.next().?.deferred;
+        defer bridge.releaseDeferred(raw);
+        try std.testing.expectEqualStrings("{\"kind\":\"talk_before\"}", raw);
+        if (i + 1 == capacity) try std.testing.expect(try bridge.deferForMessenger(&enable, on));
+    }
+    const second: messenger.Request = .{ .serial = 2, .body = "next" };
+    try std.testing.expectError(error.MessengerBusy, bridge.queueMessenger(second));
+    try std.testing.expect(bridge.next().?.manager_proxy);
+    try std.testing.expect(bridge.next() == null);
+    try bridge.queueMessenger(second);
 }
 
 test "local messenger bounds deferred peer traffic and always admits a pending quit" {
