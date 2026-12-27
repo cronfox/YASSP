@@ -9,7 +9,23 @@
 #include <algorithm>
 #include <climits>
 #include <iterator>
+#include <memory>
 #include <string_view>
+#include <vector>
+
+struct YasspWxReader {
+    struct Page { wxString body, url; };
+    std::vector<Page> pages;
+    wxTextCtrl *text = nullptr;
+    wxDialog dialog;
+    size_t selected = 0;
+
+    void show(size_t index) {
+        selected = index;
+        text->ChangeValue(pages.at(index).body);
+        text->ShowPosition(0);
+    }
+};
 
 namespace yassp {
 namespace {
@@ -20,11 +36,11 @@ struct Choice {
     wxStaticText heading;
     wxButton cancel, accept;
 
-    bool create(const char *title, const char *prompt, const char *no, const char *yes) {
+    bool create(const char *title, const char *prompt, const char *no, const char *yes, bool separateDecline = false) {
         if (!dialog.Create(settingsParent(), wxID_ANY, wxString::FromUTF8(title),
                            wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) ||
             !heading.Create(&dialog, wxID_ANY, wxEmptyString) ||
-            !cancel.Create(&dialog, wxID_CANCEL) || !accept.Create(&dialog, wxID_ANY)) return false;
+            !cancel.Create(&dialog, separateDecline ? wxID_NO : wxID_CANCEL) || !accept.Create(&dialog, wxID_ANY)) return false;
 
         const auto negative = wxString::FromUTF8(no);
         const auto positive = wxString::FromUTF8(yes);
@@ -35,7 +51,12 @@ struct Choice {
             negative == positive || cancel.GetLabelText() != negative || accept.GetLabelText() != positive)
             return false;
 
-        dialog.SetEscapeId(wxID_CANCEL);
+        if (separateDecline) {
+            // A title-bar close must not synthesize a click on Decline.
+            dialog.SetEscapeId(wxID_NONE);
+            dialog.Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { dialog.EndModal(wxID_CANCEL); });
+            cancel.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.EndModal(wxID_NO); });
+        } else dialog.SetEscapeId(wxID_CANCEL);
         dialog.SetAffirmativeId(wxID_NONE);
         accept.Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.EndModal(wxID_YES); });
         return true;
@@ -168,7 +189,8 @@ void alert(const char *title, const char *message) noexcept try {
     // Alerts are best-effort; the host already reports startup errors on stderr.
 }
 
-int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept try {
+static int agreement(const YasspWxTerms *labels, const char *text, size_t length, bool ghost,
+                     YasspWxPulse pulse) noexcept try {
 #ifdef __WXMSW__
     DialogDpi dpi;
 #endif
@@ -178,7 +200,7 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
     if (body.empty()) return -1;
     Choice choice;
     wxTextCtrl view;
-    if (!choice.create(labels->title, labels->heading, labels->decline, labels->accept) ||
+    if (!choice.create(labels->title, labels->heading, labels->decline, labels->accept, ghost) ||
         !view.Create(&choice.dialog, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
                      wxTE_MULTILINE | wxTE_READONLY | wxTE_BESTWRAP)) return -1;
 #ifdef __WXGTK3__
@@ -202,7 +224,11 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
         if (!event.GetActive()) choice.cancel.SetFocus();
         event.Skip();
     });
-    choice.dialog.Bind(wxEVT_CHAR_HOOK, [&choice, &view](wxKeyEvent& event) {
+    choice.dialog.Bind(wxEVT_CHAR_HOOK, [&choice, &view, ghost](wxKeyEvent& event) {
+        if (ghost && event.GetKeyCode() == WXK_ESCAPE) {
+            choice.dialog.EndModal(wxID_CANCEL);
+            return;
+        }
         // Keep reading keys from moving focus from Decline to Accept.
         if (view.HasFocus()) {
             event.Skip();
@@ -211,7 +237,7 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
         switch (event.GetKeyCode()) {
             case WXK_RETURN:
             case WXK_NUMPAD_ENTER:
-                choice.dialog.EndModal(choice.accept.HasFocus() ? wxID_YES : wxID_CANCEL);
+                choice.dialog.EndModal(choice.accept.HasFocus() ? wxID_YES : choice.cancel.GetId());
                 return;
             case WXK_HOME: view.ShowPosition(0); return;
             case WXK_END: view.ShowPosition(view.GetLastPosition()); return;
@@ -222,9 +248,10 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
             default: event.Skip();
         }
     });
-    switch (choice.dialog.ShowModal()) {
+    switch (ghost ? runModal(choice.dialog, pulse) : choice.dialog.ShowModal()) {
         case wxID_YES: return 1;
-        case wxID_CANCEL: return 0;
+        case wxID_NO: return 0;
+        case wxID_CANCEL: return ghost ? 2 : 0;
         default: return -1;
     }
 } catch (...) {
@@ -268,6 +295,93 @@ int addressBar(const YasspWxAddress *labels, YasspWxPulse pulse, void *context, 
     }
 } catch (...) {
     return -1;
+}
+
+int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept {
+    return agreement(labels, text, length, false, {});
+}
+
+int ghostTerms(const YasspWxTerms *labels, const char *text, size_t length, YasspWxPulse pulse) noexcept {
+    return agreement(labels, text, length, true, pulse);
+}
+
+void bell() noexcept {
+    wxBell();
+}
+
+// Modeless and independent of Settings/Explorer lifetimes. Like Calendar,
+// hide in callbacks and release only from the supervisor's outer pump.
+YasspWxReader *reader(const char *title, const YasspWxDocument *pages, size_t count, size_t selected,
+                      const char *online, const char *close) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    if (!count || selected >= count) return nullptr;
+    auto holder = std::make_unique<YasspWxReader>();
+    auto *view = holder.get();
+    auto& dialog = view->dialog;
+    if (!dialog.Create(nullptr, wxID_ANY, wxString::FromUTF8(title), wxDefaultPosition, wxDefaultSize,
+                       wxDEFAULT_DIALOG_STYLE | wxDIALOG_NO_PARENT | wxRESIZE_BORDER | wxMINIMIZE_BOX))
+        return nullptr;
+    const int gap = dialog.FromDIP(10);
+    auto *box = new wxBoxSizer(wxVERTICAL);
+    dialog.SetSizer(box);
+    auto *choice = count > 1 ? new wxChoice(&dialog, wxID_ANY) : nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (choice) choice->Append(wxString::FromUTF8(pages[i].title));
+        view->pages.push_back({wxString::FromUTF8(pages[i].body),
+                               pages[i].url ? wxString::FromUTF8(pages[i].url) : wxString()});
+    }
+    if (choice) {
+        box->Add(choice, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, gap);
+        choice->SetSelection(static_cast<int>(selected));
+        choice->Bind(wxEVT_CHOICE, [view](wxCommandEvent& event) {
+            try { view->show(event.GetSelection()); } catch (...) { view->dialog.Hide(); }
+        });
+    }
+    view->text = new wxTextCtrl(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                                wxTE_MULTILINE | wxTE_READONLY | wxTE_BESTWRAP);
+#ifdef __WXMSW__
+    view->text->SetMaxLength(16 * 1024 * 1024);
+#endif
+    box->Add(view->text, 1, wxEXPAND | wxALL, gap);
+    auto *buttons = new wxBoxSizer(wxHORIZONTAL);
+    box->Add(buttons, 0, wxALIGN_RIGHT | wxBOTTOM | wxRIGHT, gap);
+    if (online) {
+        auto *link = new wxButton(&dialog, wxID_ANY);
+        link->SetLabelText(wxString::FromUTF8(online));
+        buttons->Add(link, 0, wxRIGHT, gap);
+        link->Bind(wxEVT_BUTTON, [view](wxCommandEvent&) {
+            const auto& url = view->pages[view->selected].url;
+            if (!url.empty() && !wxLaunchDefaultBrowser(url)) wxBell();
+        });
+    }
+    auto *done = new wxButton(&dialog, wxID_ANY);
+    done->SetLabelText(wxString::FromUTF8(close));
+    buttons->Add(done);
+    dialog.SetEscapeId(done->GetId());
+    done->Bind(wxEVT_BUTTON, [view](wxCommandEvent&) { view->dialog.Hide(); });
+    dialog.Bind(wxEVT_CLOSE_WINDOW, [view](wxCloseEvent&) { view->dialog.Hide(); });
+    auto size = dialog.FromDIP(wxSize(720, 485));
+    size.DecTo(wxDisplay(&dialog).GetClientArea().GetSize());
+    dialog.SetSize(size);
+    dialog.Centre();
+    view->show(selected);
+    if (!dialog.Show()) return nullptr;
+    return holder.release();
+} catch (...) {
+    return nullptr;
+}
+
+int readerVisible(YasspWxReader *view) noexcept {
+    return view->dialog.IsShown();
+}
+
+void readerDestroy(YasspWxReader *view) noexcept {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    delete view;
 }
 
 int prefix(const char *title, const char *heading, const char *cancel, const char *ok,

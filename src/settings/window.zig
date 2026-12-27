@@ -7,6 +7,7 @@ const Adapter = @import("wx.zig").Adapter;
 const wx = @import("../ui/wx.zig");
 const files = @import("../ui/files.zig");
 const model = @import("model.zig");
+const help = @import("help.zig");
 const Allocator = std.mem.Allocator;
 const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .topmost, .show_taskbar, .trace_shiori };
 const project = "https://github.com/cronfox/YASSP";
@@ -18,11 +19,14 @@ pub const Window = struct {
     done: bool = false,
     import_requested: bool = false,
     wine_requested: bool = false,
+    help_requested: bool = false,
+    topic: ?help.Topic = null,
 
-    pub fn open(initial: Settings) !Window {
+    pub fn open(initial: Settings, selected: help.Selection) !Window {
         var self = Window{
             .native = try Adapter.open(),
-            .state = .{ .developer = initial.developer },
+            .state = .{ .developer = initial.developer, .page = selected.page },
+            .topic = selected.topic,
             .list = .init(lang.choices(), initial.language),
         };
         errdefer self.deinit();
@@ -61,7 +65,19 @@ pub const Window = struct {
         try self.navigation(labels);
     }
 
+    pub fn selection(self: *const Window) help.Selection {
+        return .{ .page = self.state.page, .topic = self.topic };
+    }
+
+    pub fn navigate(self: *Window, selected: help.Selection) !void {
+        self.state.navigate(selected.page);
+        self.topic = selected.topic;
+        try self.navigation(.{});
+    }
+
     fn navigation(self: *Window, labels: model.Labels) !void {
+        if (self.state.page == .ssp) try self.native.label("ssp_heading", self.selection().heading(labels));
+        if (self.state.page == .general) try self.native.label("general_heading", self.selection().heading(labels));
         try self.native.categories(self.state.pages(), self.state.page, labels);
         self.native.showPage(self.state.page);
         try self.showMessage(labels);
@@ -75,6 +91,20 @@ pub const Window = struct {
         var buf: [prefix.len + lang.max_label_bytes + 1]u8 = undefined;
         const notice = std.fmt.bufPrintSentinel(&buf, prefix ++ "{s}", .{text}, 0) catch unreachable;
         try self.native.message(notice);
+    }
+
+    pub fn takeHelp(self: *Window, a: Allocator, has_owner: bool, pulse: wx.Pulse) !?help.Choice {
+        if (!self.help_requested) return null;
+        self.help_requested = false;
+        if (has_owner) {
+            const selected = self.selection();
+            const items = try selected.items(a);
+            const choice = try self.native.helpItem(a, items, pulse);
+            if (choice == 0 or !std.meta.eql(selected, self.selection())) return null;
+            if (choice > 1) return .{ .page = selected, .item = items[choice - 2] };
+        }
+        self.native.openUrl(project ++ "/blob/master/docs/usage.md") catch try self.native.importStatus(lang.text(.link_failed));
+        return null;
     }
 
     pub fn takeWine(self: *Window) bool {
@@ -160,19 +190,22 @@ pub const Window = struct {
             .import_language => self.import_requested = true,
             .wine_settings => self.wine_requested = true,
             .invalid_drop => try self.imported(.invalid),
-            .help => self.native.openUrl(project ++ "/blob/master/docs/usage.md") catch try self.native.importStatus(lang.text(.link_failed)),
+            .help => self.help_requested = true,
+            .ssp => {},
+            .ssp_online => if (self.state.page == .ssp) {
+                self.native.openUrl(self.topic.?.url()) catch try self.native.importStatus(lang.text(.link_failed));
+            },
             inline .general, .playback, .display, .dialogue, .developer, .about => |which| {
                 const page = @field(model.Page, @tagName(which));
                 if (page == self.state.page or (page == .developer and !self.state.developer)) return null;
-                self.state.navigate(page);
-                self.native.showPage(page);
-                try self.native.message("");
+                try self.navigate(.{ .page = page });
             },
             .version, .copy_info, .project_home, .latest_release, .third_party => {
                 if (self.state.page == .about) return self.aboutAction(action);
             },
             .disable_developer => if (self.state.page == .developer) {
                 self.state.disable();
+                self.topic = null;
                 self.native.check(.trace_shiori, false);
                 try self.navigation(.{});
                 return .{ .developer = false };

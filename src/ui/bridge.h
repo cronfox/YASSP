@@ -13,6 +13,11 @@ extern "C" {
 
 typedef struct YasspWxView YasspWxView;
 typedef struct YasspWxMenu YasspWxMenu;
+typedef struct YasspWxReader YasspWxReader;
+
+typedef struct {
+    const char *title, *body, *url; // url is null for package documents
+} YasspWxDocument;
 
 typedef struct {
     const char *label;
@@ -112,6 +117,15 @@ typedef struct {
     // Blank URL field: 1 submitted, 0 cancelled, -1 unavailable.
     int (*address_bar)(const YasspWxAddress *, YasspWxPulse, void *context, YasspWxPath receive);
     const YasspStatisticsApi *statistics;
+    // One-based menu selection; 0 cancels. Documents are copied before return.
+    int (*help_item)(YasspWxView *, const char *const *items, size_t count, YasspWxPulse pulse);
+    YasspWxReader *(*reader)(const char *title, const YasspWxDocument *, size_t count, size_t selected,
+                            const char *online, const char *close);
+    int (*reader_visible)(YasspWxReader *);
+    void (*reader_destroy)(YasspWxReader *);
+    // 1 accept, 0 decline, 2 dismissed without a choice, negative on failure.
+    int (*ghost_terms)(const YasspWxTerms *, const char *text, size_t length, YasspWxPulse pulse);
+    void (*bell)(void);
 } YasspWxApi;
 
 #ifdef _WIN32

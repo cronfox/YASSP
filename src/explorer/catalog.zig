@@ -71,6 +71,16 @@ pub const Entry = struct {
     // selected fields, not entire (potentially transcoded) descriptors.
     pub fn fromDescriptor(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: n.Kind, pack: Pack, group: Bytes, text: Bytes) !Entry {
         var entry = try directoryInfo(io, dir, pack, group);
+        entry.parseFields(kind, text);
+        entry.readme = try findReadme(io, a, scratch, dir, pack.path, entry.readme, .explorer);
+        inline for (.{ "id", "author", "craftmanname", "url", "homeurl", "website", "readme_charset" }) |key| {
+            const value = &@field(entry, key);
+            if (value.len != 0) value.* = try a.dupe(u8, value.*);
+        }
+        return entry;
+    }
+
+    fn parseFields(entry: *Entry, kind: n.Kind, text: Bytes) void {
         var author: Bytes = "";
         var author_w: Bytes = "";
         var source: Bytes = "";
@@ -96,14 +106,16 @@ pub const Entry = struct {
         }
         entry.author = if (author_w.len != 0) author_w else author;
         if (entry.website.len == 0) entry.website = source;
-        entry.readme = try findReadme(io, a, scratch, dir, pack.path, entry.readme);
-        inline for (.{ "id", "author", "craftmanname", "url", "homeurl", "website", "readme_charset" }) |key| {
-            const value = &@field(entry, key);
-            if (value.len != 0) value.* = try a.dupe(u8, value.*);
-        }
-        return entry;
     }
 };
+
+pub fn scriptReadme(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind, pack: Pack, text: Bytes) !Bytes {
+    var entry = Entry{ .pack = pack };
+    entry.parseFields(kind, text);
+    const filename = try findReadme(io, a, a, dir, pack.path, entry.readme, .script);
+    if (filename.len == 0) return error.FileNotFound;
+    return @import("files.zig").readme(io, a, pack.path, filename, entry.readme_charset);
+}
 
 fn readmePath(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, name: Bytes) !?Bytes {
     if (name.len == 0 or name.len > Io.Dir.max_path_bytes) return null;
@@ -130,8 +142,12 @@ fn readmePath(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes
     return null;
 }
 
-fn findReadme(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, declared: Bytes) !Bytes {
-    for ([_]Bytes{ declared, "readme.md", "readme.txt" }) |name| {
+fn findReadme(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, declared: Bytes, viewer: enum { explorer, script }) !Bytes {
+    const names: [3]Bytes = switch (viewer) {
+        .explorer => .{ declared, "readme.md", "readme.txt" },
+        .script => .{ declared, "readme.txt", "readme.md" },
+    };
+    for (names) |name| {
         // The built-in viewer renders plain text, not RTF control words.
         if (std.ascii.endsWithIgnoreCase(name, ".rtf")) continue;
         const found = readmePath(io, a, scratch, dir, root, name) catch |err| switch (err) {

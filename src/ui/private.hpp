@@ -19,6 +19,12 @@ struct DialogDpi {
 wxWindow *settingsParent() noexcept;
 void alert(const char *title, const char *message) noexcept;
 int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept;
+int ghostTerms(const YasspWxTerms *labels, const char *text, size_t length, YasspWxPulse pulse) noexcept;
+YasspWxReader *reader(const char *title, const YasspWxDocument *pages, size_t count, size_t selected,
+                      const char *online, const char *close) noexcept;
+int readerVisible(YasspWxReader *) noexcept;
+void readerDestroy(YasspWxReader *) noexcept;
+void bell() noexcept;
 int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
            const char *const *paths, size_t count, const char *global_label, int *global) noexcept;
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,

@@ -72,7 +72,7 @@ fn readText(io: Io, scratch: Allocator, dir: Io.Dir, actual: Bytes, limit: usize
     const file = try dir.openFile(io, actual, .{ .follow_symlinks = false });
     defer file.close(io);
     const stat = try file.stat(io);
-    if (stat.nlink > 1) return error.UnsafePath;
+    if (stat.kind != .file or stat.nlink != 1) return error.UnsafePath;
     if (stat.size > limit) return error.PackageTooLarge;
     const raw = try scratch.alloc(u8, @intCast(stat.size));
     if (try file.readPositionalAll(io, raw, 0) != raw.len) return invalid;
@@ -266,6 +266,16 @@ fn termsBody(text: Bytes) Bytes {
     return text[end + newline ..];
 }
 
+/// Read one complete agreement. Running Ghosts use only terms.txt;
+/// installation separately assembles its own list of package agreements.
+pub fn readTermsFile(io: Io, scratch: Allocator, dir: Io.Dir, filename: Bytes) !?Bytes {
+    const actual = try lookup(io, scratch, dir, filename, .file) orelse return null;
+    const body = termsBody(try readText(io, scratch, dir, actual, max_terms, error.InvalidPackage));
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0) return null;
+    if (!displayable(body, true)) return error.InvalidPackage;
+    return body;
+}
+
 const Builder = struct {
     io: Io,
     gpa: Allocator,
@@ -280,10 +290,7 @@ const Builder = struct {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
             const scratch = arena.allocator();
-            const actual = try lookup(self.io, scratch, dir, filename, .file) orelse continue;
-            const body = termsBody(try readText(self.io, scratch, dir, actual, max_terms, error.InvalidPackage));
-            if (std.mem.trim(u8, body, " \t\r\n").len == 0) continue;
-            if (!displayable(body, true)) return error.InvalidPackage;
+            const body = try readTermsFile(self.io, scratch, dir, filename) orelse continue;
 
             // Include the normalized byte count so a heading inside a file
             // cannot encode the same agreement as two separate products.

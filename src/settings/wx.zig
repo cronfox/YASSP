@@ -75,7 +75,7 @@ pub const Adapter = struct {
         }
     }
 
-    fn label(self: *Adapter, id: String, text: [:0]const u8) !void {
+    pub fn label(self: *Adapter, id: String, text: [:0]const u8) !void {
         if (self.api.label.?(self.view, id, text.ptr) == 0) return error.SettingsDialogFailed;
     }
 
@@ -141,6 +141,15 @@ pub const Adapter = struct {
 
     pub fn selectedLanguage(self: *Adapter) !usize {
         return std.math.cast(usize, self.api.selected_language.?(self.view)) orelse error.InvalidSelection;
+    }
+
+    pub fn helpItem(self: *Adapter, a: Allocator, items: []const @import("help.zig").Item, pulse: wx.Pulse) !usize {
+        const labels = try a.alloc(String, items.len + 1);
+        labels[0] = "YASSP".ptr;
+        for (items, labels[1..]) |item, *slot| slot.* = lang.text(item.caption).ptr;
+        const choice = self.api.help_item.?(self.view, labels.ptr, labels.len, pulse);
+        if (choice < 0 or choice > labels.len) return error.SettingsDialogFailed;
+        return @intCast(choice);
     }
 
     pub fn message(self: *Adapter, text: [:0]const u8) !void {

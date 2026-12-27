@@ -8507,6 +8507,41 @@ test "statistics commands stay local and AI resources use numbered GETs without 
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     try std.testing.expectError(error.GhostStopped, session.graphValue(a, query));
 }
+
+test "script documents preserve page and package names only for local interactive playback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const script = "\\![open,configurationdialog,talk]\\![open,help,display]\\![open,readme,ghost,Emily/Phase4]\\![open,terms]";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try session.stage.start(script, false, 1);
+    try session.advance(1);
+    var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    const settings = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingSettings);
+    try std.testing.expectEqual(.open_settings, settings.kind);
+    try std.testing.expectEqualStrings("talk", settings.target);
+    const help = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingHelp);
+    try std.testing.expectEqual(.open_help, help.kind);
+    try std.testing.expectEqualStrings("display", help.target);
+    const doc = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingReadme);
+    try std.testing.expectEqual(.open_readme, doc.kind);
+    try std.testing.expectEqualStrings("ghost", doc.reason);
+    try std.testing.expectEqualStrings("Emily/Phase4", doc.target);
+    try std.testing.expectEqual(.open_ghost_terms, (try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingTerms)).kind);
+    try std.testing.expect(packets.next() == null);
+    fixture.bridge.config.headless = true;
+    try session.stage.start(script, false, 2);
+    try session.advance(2);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11089,7 +11124,19 @@ const Session = struct {
                 };
                 return true;
             },
-            .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
+            .settings, .settings_help, .package_readme, .ghost_terms => {
+                if (self.bridge.config.headless or self.close_by != null) return false;
+                if (c.kind == .settings and c.args.len == 0) {
+                    self.bridge.open_settings.store(true, .release);
+                } else try self.bridge.signal(a, switch (c.kind) {
+                    .settings => .{ .kind = .open_settings, .target = c.value },
+                    .settings_help => .{ .kind = .open_help, .target = c.value },
+                    .package_readme => .{ .kind = .open_readme, .reason = c.value, .target = if (c.args.len == 4) c.args[3] else "" },
+                    .ghost_terms => .{ .kind = .open_ghost_terms },
+                    else => unreachable,
+                });
+                return true;
+            },
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
                 try self.bridge.signal(a, .{ .kind = .open_ghost_options });

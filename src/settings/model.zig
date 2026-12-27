@@ -33,6 +33,8 @@ pub const Action = enum(usize) {
     playback,
     display,
     dialogue,
+    ssp,
+    ssp_online,
     developer,
     about,
     language_changed,
@@ -56,6 +58,7 @@ pub const Page = enum {
     playback,
     display,
     dialogue,
+    ssp,
     developer,
     about,
 
@@ -80,7 +83,8 @@ pub const State = struct {
     message: ?lang.Key = null,
 
     pub fn pages(self: State) []const Page {
-        return if (self.developer) std.enums.values(Page) else &.{ .general, .playback, .display, .dialogue, .about };
+        if (self.page == .ssp) return if (self.developer) std.enums.values(Page) else &.{ .general, .playback, .display, .dialogue, .ssp, .about };
+        return if (self.developer) &.{ .general, .playback, .display, .dialogue, .developer, .about } else &.{ .general, .playback, .display, .dialogue, .about };
     }
 
     pub fn navigate(self: *State, page: Page) void {

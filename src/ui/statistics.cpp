@@ -109,7 +109,6 @@ int update(View *view, const YasspGraphForm *form, int raise) noexcept try {
 } catch (...) { return 0; }
 
 int poll(View *view) noexcept try {
-    if (yassp::explorerApi()->poll(nullptr, nullptr) < 0) return -1;
     if (!view->dialog.IsShown()) return 2;
     if (!view->requested) return 0;
     view->requested = false;

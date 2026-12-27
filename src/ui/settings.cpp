@@ -568,6 +568,43 @@ struct YasspWxView {
         }
     };
 
+    int helpItem(const char *const *items, size_t count, YasspWxPulse pulse) {
+        auto *button = fields.at("help").input;
+        wxMenu menu;
+        for (size_t i = 0; i < count; ++i) {
+            if (i == 1) menu.AppendSeparator();
+            auto caption = wxString::FromUTF8(items[i]);
+            caption.Replace("&", "&&");
+            menu.Append(wxID_HIGHEST + 1 + static_cast<int>(i), caption);
+        }
+        // The native popup runs a nested event loop. Keep the supervisor
+        // servicing inbox and resident traffic, not the settings pump itself.
+        struct Tracker final : wxTimer {
+            wxMenu& menu;
+            YasspWxPulse pulse;
+            bool busy = false, cancelled = false;
+
+            Tracker(wxMenu& menu, YasspWxPulse pulse) : menu(menu), pulse(pulse) {}
+            void Notify() override {
+                if (busy) return;
+                busy = true;
+                if (!cancelled) cancelled = pulse.stop(pulse.context) != 0;
+                if (cancelled) {
+#ifdef __WXGTK3__
+                    gtk_menu_shell_cancel(GTK_MENU_SHELL(menu.m_menu));
+#else
+                    EndMenu();
+#endif
+                }
+                busy = false;
+            }
+        } tracker(menu, pulse);
+        if (pulse.stop && !tracker.Start(60)) return 0;
+        const int selected = button->GetPopupMenuSelectionFromUser(menu, 0, button->GetSize().y);
+        tracker.Stop();
+        return tracker.cancelled || selected == wxID_NONE ? 0 : selected - wxID_HIGHEST;
+    }
+
     int copy(const char *value) {
         wxClipboardLocker lock;
         if (!lock) return 0;
@@ -663,6 +700,8 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
         yassp::ghostOptions(),
         yassp::addressBar,
         yassp::statistics(),
+        invoke<&View::helpItem>, yassp::reader, yassp::readerVisible, yassp::readerDestroy,
+        yassp::ghostTerms, yassp::bell,
     };
     return &api;
 }

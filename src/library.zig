@@ -120,7 +120,7 @@ pub fn descriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
     return readRegular(io, scratch, dir, try childName(io, scratch, dir, "descript.txt"));
 }
 
-fn ghostDescriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
+pub fn ghostDescriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
     const ghost = try dir.openDir(io, try childName(io, scratch, dir, "ghost"), dir_options);
     defer ghost.close(io);
     const master = try ghost.openDir(io, try childName(io, scratch, ghost, "master"), dir_options);

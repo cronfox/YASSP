@@ -1440,7 +1440,11 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             .teachbox => .teach,
             else => .input,
         };
-        if (is(subject, "configurationdialog")) c.kind = .settings;
+        if (is(subject, "configurationdialog") and args.len <= 3) c.kind = .settings;
+        if (is(subject, "help") and args.len <= 3) c.kind = .settings_help;
+        if (is(subject, "terms") and args.len == 2) c.kind = .ghost_terms;
+        if (is(subject, "readme") and (args.len == 2 or (args.len == 4 and value.len != 0 and args[3].len != 0)))
+            c.kind = .package_readme;
         if (is(subject, "aigraph")) return .{ .kind = .statistics, .graph = .ai };
         if (is(subject, "rateofusegraph")) return .{ .kind = .statistics, .graph = .ghost };
         if (is(subject, "rateofusegraphballoon")) return .{ .kind = .statistics, .graph = .balloon };

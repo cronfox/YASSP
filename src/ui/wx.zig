@@ -73,15 +73,8 @@ fn load(dir: []const u8) !Api {
 /// Clipboard owners and OLE helpers outlive the last visible window.
 pub fn idle() void {
     if (loaded == null) return;
-    if (builtin.os.tag == .linux) return gtk.idle();
-    const user = @import("../platform/win32.zig");
-    var msg: user.Message = undefined;
-    for (0..8) |_| {
-        if (user.PeekMessageW(&msg, 0, 0, 0, user.pm_remove) == 0) return;
-        if (msg.message == user.wm_quit) {
-            user.PostQuitMessage(@bitCast(@as(u32, @truncate(msg.wparam))));
-            return;
-        }
-        _ = user.DispatchMessageW(&msg);
-    }
+    // A standalone reader still needs wxMSW's dialog preprocessing for
+    // traversal, accelerators and Escape. A null Explorer pumps only wx.
+    const bridge: *const c.YasspExplorerApi = loaded.?.explorer;
+    _ = bridge.poll.?(null, null);
 }

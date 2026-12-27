@@ -72,6 +72,12 @@ pub fn sections(comptime page: Page) []const Section {
                 .{ .kind = .note, .id = "timeout_help" },
             } },
         },
+        .ssp => &.{
+            .{ .title = .ssp, .rows = &.{
+                .{ .kind = .note, .id = "ssp_note" },
+                .{ .kind = .button, .id = "ssp_online" },
+            } },
+        },
         .developer => &.{
             .{ .title = .diagnostics_group, .rows = &.{
                 .{ .kind = .check, .id = "trace_shiori" },

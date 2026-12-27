@@ -34,6 +34,8 @@ const sensing = @import("explorer/headline/request.zig");
 const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
 const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
+const settings_help = @import("settings/help.zig");
+const documents = @import("terms/documents.zig");
 const media = @import("media.zig");
 const dialogs = @import("system_dialog.zig");
 const Io = std.Io;
@@ -472,6 +474,7 @@ const Instance = struct {
     closing: bool = false,
     disconnected: bool = false,
     ai_graph: GraphWindow = .{},
+    terms_pending: bool = false,
 
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
@@ -643,6 +646,9 @@ const App = struct {
     lifetime: Allocator,
     settings_window: ?SettingsWindow = null,
     prompt_depth: usize = 0,
+    settings_owner: ?model.Id = null,
+    last_settings_page: settings_help.Selection = .{},
+    readers: documents.Windows = .{},
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
     reserved_packages: []const Bytes = &.{},
@@ -813,6 +819,7 @@ const App = struct {
         inst.closing = false;
         inst.disconnected = false;
         inst.ai_graph = .{};
+        inst.terms_pending = false;
         const shells = try library.list(self.io, a, g.root, .shell);
         const choices = personal.load(self.io, a, self.base, g.root, self.settings.display_revision) catch |err| blk: {
             std.log.warn("cannot read Ghost preferences: {t}", .{err});
@@ -1347,10 +1354,15 @@ const App = struct {
 
     // All native settings UI is owned by the supervisor's main thread. A
     // Ghost requests the window, but cannot submit its own preference values.
-    fn openSettings(self: *App) !void {
+    fn openSettings(self: *App, owner: ?model.Id, target: Bytes) !void {
         if (SettingsWindow == void or self.opts.headless or self.quitting) return;
-        if (self.settings_window) |*window| return window.raise();
-        self.settingsOpened(try SettingsWindow.open(self.settings));
+        if (self.settings_window) |*window| {
+            if (target.len != 0) try window.navigate(window.selection().request(target, self.settings.developer));
+            window.raise();
+        } else {
+            self.settingsOpened(try SettingsWindow.open(self.settings, self.last_settings_page.request(target, self.settings.developer)));
+        }
+        self.settings_owner = owner;
     }
 
     fn settingsOpened(self: *App, window: SettingsWindow) void {
@@ -1423,8 +1435,12 @@ const App = struct {
 
     fn closeSettings(self: *App) void {
         if (SettingsWindow == void) return;
-        if (self.settings_window) |*window| window.deinit();
+        if (self.settings_window) |*window| {
+            self.last_settings_page = window.selection();
+            window.deinit();
+        }
         self.settings_window = null;
+        self.settings_owner = null;
     }
 
     // wxFileDialog owns a nested event loop. Keep servicing Ghosts and
@@ -1434,6 +1450,8 @@ const App = struct {
         net: *Network,
         failure: ?anyerror = null,
         owner: ?model.Id = null,
+        terms_owner: ?model.Id = null,
+        help_owner: ?model.Id = null,
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
@@ -1450,6 +1468,8 @@ const App = struct {
             if (self.app.pickers.active) |item| {
                 if (item.cancelled or self.app.residentIndex(item.owner) == null) return 1;
             }
+            if (self.terms_owner != null and self.app.residentIndex(self.terms_owner) == null) return 1;
+            if (self.help_owner) |id| if (self.app.helpRecipient(id) == null) return 1;
             self.app.playback(a) catch |err| {
                 self.failure = err;
                 return 1;
@@ -1458,12 +1478,27 @@ const App = struct {
         }
     };
 
+    fn helpRecipient(self: *App, requested: model.Id) ?*Instance {
+        const owner = self.settings_owner orelse return null;
+        if (!is(&owner, &requested)) return null;
+        return self.instances[self.residentIndex(owner) orelse return null];
+    }
+
+    fn settingsHelp(self: *App, window: *SettingsWindow, a: Allocator, modal: *Modal) !void {
+        if (!window.help_requested) return;
+        const owner = self.settings_owner;
+        if (self.residentIndex(owner) != null) modal.help_owner = owner;
+        defer modal.help_owner = null;
+        const choice = try window.takeHelp(a, modal.help_owner != null, .{ .context = modal, .stop = Modal.stop }) orelse return;
+        // The popup's nested pump may have removed or reordered residents.
+        const recipient = self.helpRecipient(owner orelse return) orelse return;
+        const event = try choice.page.event(a, choice.item, .{}, recipient.g.charset);
+        try recipient.send(a, .{ .kind = .event, .event = event });
+    }
+
     fn pumpSettings(self: *App, net: *Network, a: Allocator) !void {
         if (SettingsWindow == void) return;
-        const window = if (self.settings_window) |*value| value else {
-            if (!self.windowsVisible()) ui.wx.idle();
-            return;
-        };
+        const window = if (self.settings_window) |*value| value else return;
         const next = window.poll() catch |err| {
             self.closeSettings();
             std.log.warn("settings window: {t}", .{err});
@@ -1473,6 +1508,9 @@ const App = struct {
             self.closeSettings();
         } else {
             var modal = Modal{ .app = self, .net = net };
+            self.settingsHelp(window, a, &modal) catch |err| std.log.warn("settings help: {t}", .{err});
+            if (modal.failure) |err| return err;
+            if (self.quitting or self.count == 0) return;
             self.handleImport(window, a, &modal) catch |err| std.log.warn("language import: {t}", .{err});
             if (modal.failure) |err| return err;
             if (builtin.os.tag == .linux and window.takeWine()) self.openGhostOptions(a, null) catch |err| self.explorerError(a, err);
@@ -1768,8 +1806,19 @@ const App = struct {
             .open_calendar => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.showCalendar(inst.id, true) catch |err| self.explorerError(a, err);
             },
+            .open_help => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                self.readers.openHelp(a, msg.target) catch |err| std.log.warn("SSP help: {t}", .{err});
+            },
+            .open_readme => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                var pool = Arena.init(self.gpa);
+                defer pool.deinit();
+                self.readers.openReadme(self.io, pool.allocator(), self.base, .{ .name = inst.g.name, .path = inst.g.root }, msg.reason, msg.target) catch |err| std.log.warn("README: {t}", .{err});
+            },
+            .open_ghost_terms => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                inst.terms_pending = true;
+            },
             .open_settings => if (!inst.closing) {
-                self.openSettings() catch |err| {
+                self.openSettings(inst.id, msg.target) catch |err| {
                     std.log.warn("settings window: {t}", .{err});
                     alert(lang.text(.settings_open_failed));
                 };
@@ -1913,6 +1962,7 @@ const App = struct {
                 if (keep) {
                     inst.address_bar = null;
                     inst.ai_graph.close();
+                    inst.terms_pending = false;
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
                 } else self.remove(i);
@@ -2123,9 +2173,8 @@ const App = struct {
         const owner = self.manager.owner;
         if (language and self.settings_window != null) return error.SettingsOpen;
         var modal = Modal{ .app = self, .net = net };
-        const suspended = self.settings_window != null;
-        if (suspended) self.settings_window.?.suspendDialog();
-        defer if (suspended) self.settings_window.?.resumeDialog();
+        self.beginPrompt();
+        defer self.endPrompt();
         const selected = if (drop.len > 0) drop else blk: {
             const picked = try @import("ui/files.zig").choose(a, if (language) .language else .archive, 0, if (self.count == 0)
                 .{ .context = null, .stop = null }
@@ -2167,7 +2216,7 @@ const App = struct {
         switch (effect) {
             .none => {},
             .refresh => self.manager.rescan = true,
-            .settings => try self.openSettings(),
+            .settings => try self.openSettings(self.manager.owner, ""),
             .ghost_options => |pack| try self.openGhostOptions(a, pack),
             .install => |drop| try self.selectFiles(net, a, false, drop),
             .import_language => try self.selectFiles(net, a, true, ""),
@@ -2497,7 +2546,7 @@ const App = struct {
 
     fn windowsVisible(self: *App) bool {
         if (self.settings_window != null or self.ghost_window != null or self.manager.visible() or
-            self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
+            self.readers.count != 0 or self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
         for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible()) return true;
         return false;
     }
@@ -2521,7 +2570,37 @@ const App = struct {
         self.balloon_usage.pumpUsage(a, .balloon, &self.activity, self.io) catch |err| std.log.warn("Balloon usage: {t}", .{err});
     }
 
+    // A pulse may remove the requester, replace it or shut down the profile.
+    // Never keep an Instance pointer across the modal loop or re-enter it
+    // from service(). At most one pending prompt per running Ghost.
+    fn pumpTerms(self: *App, net: *Network, a: Allocator) !void {
+        if (SettingsWindow == void or self.opts.headless) return;
+        for (self.instances[0..self.count]) |inst| {
+            if (!inst.terms_pending or inst.closing or inst.disconnected) continue;
+            inst.terms_pending = false;
+            var modal = Modal{ .app = self, .net = net, .terms_owner = inst.id };
+            self.beginPrompt();
+            defer self.endPrompt();
+            const response = documents.prompt(self.io, a, .{ .name = inst.g.name, .path = inst.g.root }, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+                std.log.warn("Ghost terms: {t}", .{err});
+                return;
+            };
+            if (modal.failure) |err| return err;
+            if (self.quitting) return;
+            const i = self.residentIndex(modal.terms_owner) orelse return;
+            self.instances[i].terms_pending = false;
+            if (response) |event| self.instances[i].send(a, .{ .kind = .event, .event = event }) catch |err| std.log.warn("Ghost terms event: {t}", .{err});
+            return;
+        }
+    }
+
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
+        // Settings, Ghost options and Explorer already pump wx. Standalone
+        // readers and charts share one bounded pump, never one per window.
+        if (ui != void and self.settings_window == null and self.ghost_window == null and !self.manager.visible()) ui.wx.idle();
+        self.readers.reap();
+        try self.pumpTerms(net, a);
+        if (self.quitting or self.count == 0) return;
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless) {
@@ -2553,6 +2632,7 @@ const App = struct {
         defer self.balloon_usage.close();
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
+        defer self.readers.deinit();
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
@@ -2637,7 +2717,7 @@ test "package menu balances Preferences opened during address confirmation, canc
                 try Preferences.expectSuspended(app);
                 // A second resident requesting the window must not raise it
                 // or acquire a suspension that outlives this prompt.
-                try app.openSettings();
+                try app.openSettings(null, "");
                 app.beginPrompt();
                 app.endPrompt();
                 try Preferences.expectSuspended(app);
@@ -2922,6 +3002,32 @@ test "script install headless request refuses to inspect a selected file even wh
     app.download = null;
     try std.testing.expectError(error.ChildDisconnected, app.requestInstall(a, &inst, .{ .kind = .request_install, .others = &.{ "path", path } }));
     try std.testing.expectError(error.GhostNotFound, app.openEventLink(a, "x-ukagaka-link:type=event&ghost=Nobody&info=hello"));
+}
+
+test "context help follows the same resident through reordering but not owner replacement or close" {
+    var first: Instance = undefined;
+    first.id = @splat('A');
+    first.closing = false;
+    first.disconnected = false;
+    var second: Instance = undefined;
+    second.id = @splat('B');
+    second.closing = false;
+    second.disconnected = false;
+    var app: App = undefined;
+    app.count = 2;
+    app.instances[0] = &first;
+    app.instances[1] = &second;
+    app.settings_owner = first.id;
+    const requested = app.settings_owner.?;
+    std.mem.swap(*Instance, &app.instances[0], &app.instances[1]);
+    try std.testing.expect(app.helpRecipient(requested) == &first);
+    app.settings_owner = second.id;
+    try std.testing.expect(app.helpRecipient(requested) == null);
+    app.settings_owner = first.id;
+    first.closing = true;
+    try std.testing.expect(app.helpRecipient(requested) == null);
+    app.count = 1;
+    try std.testing.expect(app.helpRecipient(requested) == null);
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {
