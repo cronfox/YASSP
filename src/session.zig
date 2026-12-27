@@ -2713,6 +2713,76 @@ test "resident properties report live sparse scopes, shell defaults and SHIORI s
     try std.testing.expectEqual(2, after.dress.len);
 }
 
+test "selfname2 follows even a hidden Shell in OnShellChanged without replacing the Ghost identity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    f.ghost.balloon_descriptor = "name,Test\nsakura.name,A\n";
+    s.stage.info.selfname2 = "Launch";
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.createDirPath(io, "shell/plain");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "charset,CP932\r\nname,Night\r\nmenu,hidden\r\nsakura.name,Shadow\r\nSakura.Name2,\x95\x5c\\%selfname\r\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/plain/descript.txt", .data = "name,Plain\nkero.name2,Wrong\n" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night, "" } },
+        .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night }, .reply = "%selfname2:%selfname:%property[currentghost.sakuraname]" },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\![change,shell,Night]", false, 0);
+    try s.advance(0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("表%selfname:Shadow:A", (try s.stage.player.actors(a))[0].text);
+
+    try s.stage.player.setSurface(0, -1);
+    try std.testing.expectEqualStrings("表%selfname", (try s.variables(a, false, null)).selfname2);
+    try s.stage.changeShell(a, library.match(s.stage.info.shells, "Plain").?, 0);
+    try std.testing.expectEqualStrings("A::A", try translate.expand(a, "%selfname:%selfname2:%property[currentghost.sakuraname]", try s.variables(a, false, null)));
+}
+
+test "selfname2 respects Ghost override changes and clears removed aliases on descriptor reload" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    try tmp.dir.createDirPath(io, "ghost/master");
+    f.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    const path = "ghost/master/descript.txt";
+    const base = "charset,CP932\nname,Test\nsakura.name,A\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base ++ "sakura.name2,\x82\xa0\nname.allowoverride,0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\nsakura.name2,Sun\n" });
+    try s.stage.start("\\![reload,descript,ghost shell]\\![reload,shell]", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("A:あ", try translate.expand(a, "%selfname:%selfname2", try s.variables(a, false, null)));
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base ++ "sakura.name2,Moon\n" });
+    try s.stage.start("\\![reload,descript,ghost]", false, 1);
+    try s.advance(1);
+    try std.testing.expectEqualStrings("Sun", (try s.variables(a, false, null)).selfname2);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\n" });
+    try s.stage.start("\\![reload,descript,shell]", false, 2);
+    try s.advance(2);
+    try std.testing.expectEqualStrings("Moon", (try s.variables(a, false, null)).selfname2);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base });
+    try s.stage.start("\\![reload,descript,ghost]", false, 3);
+    try s.advance(3);
+    try std.testing.expectEqualStrings("", (try s.variables(a, false, null)).selfname2);
+}
+
 test "resident properties switch both character names and defaults without inheriting the launch shell" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

@@ -6,6 +6,7 @@ const relay = @import("relay.zig");
 const Menu = @import("menu.zig");
 const Player = @import("player.zig").Player;
 const Wardrobe = @import("wardrobe.zig").Wardrobe;
+const Characters = @import("property_metadata.zig").Characters;
 const Settings = @import("settings.zig");
 const preferences = @import("settings/personal.zig");
 const Dress = preferences.Dress;
@@ -52,13 +53,13 @@ const Outfit = struct {
     pointer_state: pointer.State = .{},
     wardrobe_pool: Arena,
     wardrobe: Wardrobe,
-    characters: @import("property_metadata.zig").Characters,
+    characters: Characters,
     groups: Groups,
     motion: Motion = .{},
     poses: std.AutoHashMapUnmanaged(u32, i32) = .empty,
     dimensions: std.AutoHashMapUnmanaged(u64, t.Point) = .empty,
 
-    fn load(io: Io, gpa: Allocator, shell: t.Pack, owner: Bytes) !Outfit {
+    fn load(io: Io, gpa: Allocator, shell: t.Pack, owner: ?Bytes) !Outfit {
         var pool = Arena.init(gpa);
         errdefer pool.deinit();
         const a = pool.allocator();
@@ -67,7 +68,7 @@ const Outfit = struct {
         errdefer wardrobe_pool.deinit();
         const text = try descriptor(io, wardrobe_pool.allocator(), shell.path, &defs.pointer.defaults);
         const wardrobe = try Wardrobe.init(wardrobe_pool.allocator(), text);
-        const characters = try @import("property_metadata.zig").Characters.init(wardrobe_pool.allocator(), owner, text);
+        const characters: Characters = if (owner) |data| try Characters.init(wardrobe_pool.allocator(), data, text) else .{};
         const ids = try lists.shell(gpa, a, &defs);
         return .{ .pool = pool, .definitions = defs, .wardrobe_pool = wardrobe_pool, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
     }
@@ -389,7 +390,11 @@ pub const Stage = struct {
             if (try ghost.descriptorName(scratch, text)) |name| info.balloon.name = try a.dupe(u8, name);
         }
 
-        var fresh: ?Outfit = if (mode != .descriptors) try Outfit.load(io, gpa, info.shell, self.g.balloon_descriptor) else null;
+        // Character names borrow descriptor bytes. When replacing the Ghost
+        // arena, build them only from the replacement, even on a Shell reload.
+        const refresh_appearance = selection.ghost or (selection.shell and self.g.balloon_descriptor.len != 0);
+        const owner = if (refresh_appearance) null else self.g.balloon_descriptor;
+        var fresh: ?Outfit = if (mode != .descriptors) try Outfit.load(io, gpa, info.shell, owner) else null;
         defer if (fresh) |*outfit| outfit.deinit(gpa);
         var wardrobe_pool = Arena.init(gpa);
         defer wardrobe_pool.deinit();
@@ -412,7 +417,7 @@ pub const Stage = struct {
         const balloon_ids = if (selection.balloon) try lists.balloon(io, gpa, info.balloon.path) else null;
         var pending_ids = balloon_ids;
         defer if (pending_ids) |ids| gpa.free(ids);
-        if (selection.ghost or (selection.shell and self.g.balloon_descriptor.len != 0)) {
+        if (refresh_appearance) {
             var memory = Arena.init(gpa);
             errdefer memory.deinit();
             const updated = try memory.allocator().create(Ghost);
@@ -425,10 +430,8 @@ pub const Stage = struct {
                 try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, updated.balloon_descriptor)
             else
                 null;
-            if (fresh == null or selection.ghost) {
-                const characters = try @import("property_metadata.zig").Characters.init(memory.allocator(), updated.balloon_descriptor, text);
-                if (fresh) |*outfit| outfit.characters = characters else self.outfit.characters = characters;
-            }
+            const target = if (fresh) |*outfit| outfit else &self.outfit;
+            target.characters = try Characters.init(memory.allocator(), updated.balloon_descriptor, text);
             if (self.appearance_pool) |*old| old.deinit();
             self.appearance_pool = memory;
             self.g = updated;
@@ -436,7 +439,7 @@ pub const Stage = struct {
             self.player.defaults = .{ std.math.cast(i32, updated.default_surface) orelse -1, if (updated.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
             self.outfit.dimensions.clearRetainingCapacity();
         } else if (selection.shell and fresh == null) {
-            self.outfit.characters = try @import("property_metadata.zig").Characters.init(wardrobe_pool.allocator(), "", text);
+            self.outfit.characters = try Characters.init(wardrobe_pool.allocator(), "", text);
         }
         if (balloon_ids) |ids| {
             gpa.free(info.balloon_ids);

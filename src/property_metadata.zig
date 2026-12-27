@@ -97,11 +97,15 @@ pub fn scopeId(prefix: Bytes) ?u32 {
 pub const Characters = struct {
     items: std.AutoHashMapUnmanaged(u32, Character) = .empty,
     allow_override: bool = true,
+    // null only for a view without an outfit. An unnamed outfit must clear
+    // any alias that came from the launch Shell.
+    selfname2: ?Bytes = null,
 
     pub fn init(a: Allocator, owner: Bytes, shell: Bytes) !Characters {
         var result: Characters = .{};
         try result.read(a, owner, false);
         try result.read(a, shell, true);
+        result.selfname2 = try ghost.displayName(a, result.selfname2 orelse "");
         return result;
     }
 
@@ -121,6 +125,10 @@ pub const Characters = struct {
             if (!shell and eq(key, "name.allowoverride")) self.allow_override = !eq(value, "0");
             const prefix, const tag = std.mem.cutScalar(u8, key, '.') orelse continue;
             const id = scopeId(prefix) orelse continue;
+            if (id == 0 and eq(tag, "name2")) {
+                if (!shell or self.allow_override) self.selfname2 = value;
+                continue;
+            }
             if (!eq(tag, "name") and !eq(tag, "seriko.defaultsurface") and !(shell and eq(tag, "menu"))) continue;
             const item = (try self.items.getOrPutValue(a, id, .{})).value_ptr;
             if (eq(tag, "name")) {

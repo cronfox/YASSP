@@ -506,7 +506,7 @@ pub const Properties = struct {
             // Display names follow the outfit. Keep the selector identity in
             // snap.info identical to the supervisor's active Ghost roster.
             .selfname = live.characters.get(0).name orelse info.sakura,
-            .selfname2 = info.selfname2,
+            .selfname2 = live.characters.selfname2 orelse info.selfname2,
             .keroname = live.characters.get(1).name orelse info.kero,
             .screen_width = @intCast(@max(0, screen.x)),
             .screen_height = @intCast(@max(0, screen.y)),
