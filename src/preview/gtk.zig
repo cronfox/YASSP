@@ -109,6 +109,8 @@ const Api = struct {
     gdk_monitor_get_workarea: *const fn (Handle, *Rect) callconv(.c) void,
     gdk_monitor_get_geometry: *const fn (Handle, *Rect) callconv(.c) void,
     gdk_event_get_root_coords: *const fn (*const Event, *f64, *f64) callconv(.c) c_int,
+    gdk_event_get_source_device: *const fn (*const Event) callconv(.c) ?Handle,
+    gdk_device_get_source: *const fn (Handle) callconv(.c) c_int,
     gdk_event_peek: *const fn () callconv(.c) ?*Event,
     gdk_event_free: *const fn (*Event) callconv(.c) void,
     gdk_cursor_new_from_name: *const fn (Handle, [*:0]const u8) callconv(.c) ?Handle,
@@ -871,6 +873,7 @@ const Window = struct {
     placement: ?Layer.Placement = null,
     relative: t.Point = .{},
     buttons: Buttons = .{},
+    touch: bool = false,
     press: Sample = .{},
     pending: PendingDrag = .{},
     pointer: bool = false,
@@ -1143,6 +1146,10 @@ const Window = struct {
     fn send(self: *Window, input: t.Input) !void {
         var event_input = input;
         event_input.window = self.id;
+        switch (input.kind) {
+            .move, .down, .up, .double_click, .wheel, .drag_start, .drag_end => event_input.touch = self.touch,
+            else => {},
+        }
         event_input.can_position = !self.compositorMoved();
         try self.pump.send(event_input);
     }
@@ -1347,12 +1354,26 @@ const Window = struct {
                 return false;
             },
             .grab_broken => {
+                const captured = self.buttons.down != 0;
+                const id = self.id;
                 try self.cancelDrag();
+                if (captured and pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
                 return false;
             },
             else => {},
         }
         if (pump.choosing or pump.popup.handle != null or pump.updating) return false;
+        // Without GDK_TOUCH_MASK, GTK promotes the primary contact to a
+        // pointer stream. Check the physical source, not the virtual master.
+        switch (e.kind) {
+            .motion, .button_press, .double_press, .button_release, .scroll => {
+                self.touch = if (self.api.gdk_event_get_source_device(e)) |device|
+                    self.api.gdk_device_get_source(device) == 5 // GDK_SOURCE_TOUCHSCREEN
+                else
+                    false;
+            },
+            else => {},
+        }
         switch (e.kind) {
             .motion => try self.motion(e),
             .button_press, .double_press, .button_release => try self.button(e),

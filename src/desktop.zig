@@ -284,7 +284,7 @@ pub const Desktop = struct {
     handle_count: usize = 0,
     offscreen: bool = false,
     overlapping: bool = false,
-    press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, moved: bool = false } = null,
+    press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
     hover: ?struct { scope: u32, index: u32, revision: u64 } = null,
@@ -503,7 +503,14 @@ pub const Desktop = struct {
         if (input.kind == .down) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
-            self.press = .{ .window = input.window, .hit = hit, .point = input.point, .button = input.button, .generation = generation };
+            self.press = .{
+                .window = input.window,
+                .hit = hit,
+                .point = input.point,
+                .button = input.button,
+                .generation = generation,
+                .stroke = @import("pointer.zig").captures(input, hit),
+            };
             self.press.?.hit.region.name = self.press_name.items;
         } else if (input.kind == .drag_start or input.kind == .drag_end) {
             // A pointer grab can carry the cursor over a transparent hole or
@@ -529,21 +536,31 @@ pub const Desktop = struct {
                 const dx = @as(i64, input.point.x) - press.point.x;
                 const dy = @as(i64, input.point.y) - press.point.y;
                 press.moved = press.moved or @abs(dx) >= 4 or @abs(dy) >= 4;
+                const captured = std.meta.eql(press.window, input.window);
+                const outside = captured and hit.part == .empty;
+                if (captured and press.stroke and input.kind == .move) moved = press.moved;
+                // Project captured samples without inventing a collision at
+                // the end of a gesture or treating an outside release as a click.
+                if (outside and (press.stroke or (input.kind == .up and press.hit.region.nodrag))) {
+                    hit.scope = press.hit.scope;
+                    hit.point = self.view.local(input.window, input.point) orelse press.hit.point;
+                }
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
                         hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or
                         hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
                         (hit.part == .balloon and press.generation != generation);
-                    if (hit.part == .empty and press.hit.region.nodrag and std.meta.eql(press.window, input.window)) {
-                        hit = press.hit;
-                        hit.point = self.view.local(input.window, input.point) orelse hit.point;
+                    if (outside and press.hit.region.nodrag and (!press.stroke or !press.moved)) {
+                        hit.part = press.hit.part;
+                        hit.region = press.hit.region;
                     }
                     hit.region.nocontextmenu = press.hit.region.nocontextmenu;
                     self.press = null;
                 }
             }
         }
-        result.draggable = hit.part != .empty and hit.label == null and !hit.region.nodrag and !data.input;
+        result.draggable = hit.part != .empty and hit.label == null and !hit.region.nodrag and !data.input and
+            !(input.touch and hit.part == .shell);
         if (result.draggable) {
             for (self.view.frames) |*frame| if (std.meta.eql(frame.id, input.window)) {
                 result.draggable = !frame.locked;
@@ -551,7 +568,8 @@ pub const Desktop = struct {
             };
         }
         result.pointer = hit.label != null or hit.region.name.len != 0 or hit.editor == .ok or hit.editor == .cancel;
-        try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
+        const at = if (input.kind == .up or input.kind == .double_click) relay.time(bridge.io) else null;
+        try bridge.post(.{ .input = input, .at = at, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
         if (input.kind == .move or input.kind == .leave or input.kind == .focus_lost) {
             const old = self.hover;
             self.hover = if (generation == data.generation and hit.label != null) .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision } else null;
@@ -841,4 +859,59 @@ test "frozen balloon tracks hover departures without repaint and protects the di
     var fresh = (bridge.next() orelse return error.MissingKey).input;
     defer fresh.memory.deinit();
     try testing.expectEqual(0, fresh.value.editor_serial);
+}
+
+test "captured pointer paths preserve scaled outside coordinates and distinct turns without moving a touch target" {
+    const gpa = std.testing.allocator;
+    var slots: [12]relay.Job = undefined;
+    var bridge: relay.Bridge = .{ .io = std.testing.io, .gpa = gpa, .config = undefined, .jobs = .initBuffer(&slots) };
+    defer bridge.deinit();
+    defer bridge.finish();
+    const pack: t.Pack = .{ .name = "Test", .path = "" };
+    var pixels = [_]@import("surface/model.zig").Pixel{.{ .r = 0, .g = 0, .b = 0, .a = 255 }};
+    var frames = [_]t.Frame{.{ .id = .{ .scope = 2 }, .bitmap = .{ .width = 1, .height = 1, .pixels = &pixels } }};
+    var metadata: @import("surface.zig").Metadata = .{ .width = 2, .height = 2, .left = -3, .scope = 2 };
+    defer metadata.options.deinit(gpa);
+    var desktop: Desktop = .{
+        .bridge = &bridge,
+        .layout = .{ .bridge = &bridge },
+        .pack = pack,
+        .canvas = .init(gpa),
+        .current = .{ .memory = .init(gpa), .scene = .{ .actors = &.{}, .shell = "", .balloon = "" }, .shell = pack, .balloon = pack, .generation = 1 },
+        .view = .{ .frames = &frames, .sizes = &.{}, .hits = &.{.{ .metadata = &metadata }} },
+    };
+    defer desktop.press_name.deinit(gpa);
+    defer desktop.canvas.deinit();
+    defer desktop.current.?.memory.deinit();
+    const id = frames[0].id;
+    const down = try Desktop.update(&desktop, .{ .kind = .down, .window = id, .touch = true });
+    try std.testing.expect(!down.draggable);
+    _ = try Desktop.update(&desktop, .{ .kind = .move, .window = id, .touch = true, .point = .{ .x = -5 } });
+    _ = try Desktop.update(&desktop, .{ .kind = .move, .window = id, .touch = true, .point = .{ .x = -5, .y = 6 } });
+    _ = try Desktop.update(&desktop, .{ .kind = .up, .window = id, .touch = true, .point = .{ .x = -4, .y = 6 } });
+    for ([_]i32{ -3, -13, -13, -11 }, [_]i32{ 0, 0, 12, 12 }, 0..) |x, y, i| {
+        var posted = (bridge.next() orelse return error.MissingGesture).input;
+        defer posted.memory.deinit();
+        try std.testing.expectEqual(t.Point{ .x = x, .y = y }, posted.value.hit.point);
+        try std.testing.expectEqual(2, posted.value.hit.scope);
+        if (i == 3) try std.testing.expect(posted.value.moved);
+    }
+
+    // A one-pixel slip off a nodrag region has no gesture samples. Keep
+    // the release and its scaled coordinates, but do not turn it into a click.
+    metadata.layout.base = &.{.{ .id = 0, .name = "Arm", .shape = .{ .rect = .{ .left = -3, .top = 0, .right = -1, .bottom = 2 } } }};
+    try metadata.options.put(gpa, .{ .scope = 2, .id = 0, .kind = .nodrag }, "Arm");
+    _ = try Desktop.update(&desktop, .{ .kind = .down, .window = id, .touch = true });
+    _ = try Desktop.update(&desktop, .{ .kind = .up, .window = id, .touch = true, .point = .{ .x = -1 } });
+    var press = (bridge.next() orelse return error.MissingDown).input;
+    defer press.memory.deinit();
+    try std.testing.expect(press.value.hit.region.nodrag);
+    var release = (bridge.next() orelse return error.MissingUp).input;
+    defer release.memory.deinit();
+    try std.testing.expectEqual(.up, release.value.input.kind);
+    try std.testing.expect(release.value.input.touch and release.value.moved);
+    try std.testing.expectEqual(.shell, release.value.hit.part);
+    try std.testing.expectEqual(2, release.value.hit.scope);
+    try std.testing.expectEqualStrings("Arm", release.value.hit.region.name);
+    try std.testing.expectEqual(-5, release.value.hit.point.x);
 }

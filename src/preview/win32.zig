@@ -291,6 +291,33 @@ fn clientPoint(lp: usize) t.Point {
     return .{ .x = signedWord(lp), .y = signedWord(lp >> 16) };
 }
 
+// WM_XBUTTON* carries XBUTTON1/2 above the modifier and button state.
+const Button = struct {
+    button: u8,
+    kind: @FieldType(t.Input, "kind"),
+
+    fn decode(msg: u32, wp: usize) ?Button {
+        const extra = msg >= 0x020b;
+        const button: u8 = if (extra) switch (@as(u16, @truncate(wp >> 16))) {
+            1 => 3,
+            2 => 4,
+            else => return null,
+        } else @intCast((msg - 0x0201) / 3);
+        const operation = if (extra) msg - 0x020b else (msg - 0x0201) % 3;
+        return .{ .button = button, .kind = switch (operation) {
+            0 => .down,
+            1 => .up,
+            2 => .double_click,
+            else => unreachable,
+        } };
+    }
+};
+
+fn isTouch(extra: usize) bool {
+    // MI_WP_SIGNATURE with the touch flag; pen and touchpad stay mouse.
+    return extra & 0xffffff80 == 0xff515780;
+}
+
 const Mouse = struct {
     buttons: common.Buttons = .{},
     pending: ?Point = null,
@@ -643,16 +670,15 @@ const Part = struct {
         if (self.mouse.buttons.dragging) self.app.pending_drag = self;
     }
 
-    fn buttonEvent(self: *Part, msg: u32, point: t.Point, screen: Point) !void {
-        const button: u8 = @intCast((msg - 0x0201) / 3); // left, right, middle
-        const operation = (msg - 0x0201) % 3; // down, up, double
-        if (operation != 1) {
+    fn buttonEvent(self: *Part, event: Button, point: t.Point, screen: Point, touch: bool) !void {
+        const button = event.button;
+        if (event.kind != .up) {
             if (self.mouse.buttons.down == 0) {
                 _ = SetCapture(self.hwnd);
                 if (GetCapture() != self.hwnd) return error.MouseCaptureFailed;
             }
-            const double = operation == 2 and self.mouse.buttons.acceptsDouble(button);
-            const draggable = try self.send(.{ .kind = if (double) .double_click else .down, .button = button, .point = point });
+            const double = event.kind == .double_click and self.mouse.buttons.acceptsDouble(button);
+            const draggable = try self.send(.{ .kind = if (double) .double_click else .down, .button = button, .point = point, .touch = touch });
             self.mouse.press(button, double, screen, point, draggable);
             return;
         }
@@ -666,7 +692,11 @@ const Part = struct {
         }
         const release = self.mouse.buttons.release(button, end);
         if (self.mouse.buttons.down == 0 and GetCapture() == self.hwnd) _ = ReleaseCapture();
-        if (release) |input| _ = try self.send(input);
+        if (release) |value| {
+            var input = value;
+            input.touch = touch;
+            _ = try self.send(input);
+        }
     }
 
     fn cancelMouse(self: *Part) !void {
@@ -675,6 +705,7 @@ const Part = struct {
         self.mouse = .{};
         if (GetCapture() == self.hwnd) _ = ReleaseCapture();
         if (mouse.buttons.dragging) _ = try self.send(.{ .kind = .drag_end, .point = mouse.drag_point });
+        if (!self.app.done and mouse.buttons.down != 0) _ = try self.send(.{ .kind = .focus_lost });
     }
 
     fn drop(self: *Part, hdrop: usize) !void {
@@ -769,6 +800,7 @@ const Part = struct {
                 }
             },
             0x0200 => { // WM_MOUSEMOVE
+                const touch = isTouch(GetMessageExtraInfo());
                 if (!self.tracking) {
                     var track = TrackMouse{ .hwnd = self.hwnd };
                     if (TrackMouseEvent(&track) == 0) return error.MouseTrackingFailed;
@@ -778,15 +810,18 @@ const Part = struct {
                 // MSG.pt is the screen position at input time. Reprojecting
                 // lParam through a since-moved HWND can feed motion back in.
                 if (self.mouse.buttons.anchor != null) try self.drag(.{ .x = msg.x, .y = msg.y });
-                if (!self.mouse.buttons.dragging and !self.app.done) _ = try self.send(.{ .kind = .move, .point = point });
+                if (!self.mouse.buttons.dragging and !self.app.done) _ = try self.send(.{ .kind = .move, .point = point, .touch = touch });
             },
-            0x0201...0x0209 => try self.buttonEvent(msg.message, clientPoint(lp), .{ .x = msg.x, .y = msg.y }),
+            0x0201...0x0209, 0x020b...0x020d => {
+                const event = Button.decode(msg.message, wp) orelse return;
+                try self.buttonEvent(event, clientPoint(lp), .{ .x = msg.x, .y = msg.y }, isTouch(GetMessageExtraInfo()));
+            },
             0x020a => { // WM_MOUSEWHEEL positions are in screen coordinates.
                 const steps = wheelSteps(&self.wheel, signedWord(wp >> 16));
                 if (steps == 0) return;
                 const screen = clientPoint(lp);
                 const point = try self.localPoint(.{ .x = screen.x, .y = screen.y });
-                _ = try self.send(.{ .kind = .wheel, .point = point, .wheel = steps });
+                _ = try self.send(.{ .kind = .wheel, .point = point, .wheel = steps, .touch = isTouch(GetMessageExtraInfo()) });
             },
             0x02a3 => { // WM_MOUSELEAVE
                 self.tracking = false;
@@ -1214,6 +1249,7 @@ const TrackMouse = extern struct {
 
 extern "user32" fn PostMessageW(usize, u32, usize, isize) callconv(.winapi) i32;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+extern "user32" fn GetMessageExtraInfo() callconv(.winapi) usize;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) usize;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;
@@ -1419,6 +1455,23 @@ test "late lower scopes publish ordered pairs without mixing up previous balloon
     }, handles.slice());
 }
 
+test "native X buttons use the high word for down, double and release, ignoring modifier bits" {
+    for ([_]u8{ 3, 4 }) |button| {
+        const wp: usize = (@as(usize, button - 2) << 16) | 0x0c;
+        const press = Button.decode(0x020b, wp).?;
+        const release = Button.decode(0x020c, wp).?;
+        const double = Button.decode(0x020d, wp).?;
+        try std.testing.expectEqual(button, press.button);
+        try std.testing.expectEqual(.down, press.kind);
+        try std.testing.expectEqual(button, release.button);
+        try std.testing.expectEqual(.up, release.kind);
+        try std.testing.expectEqual(button, double.button);
+        try std.testing.expectEqual(.double_click, double.kind);
+    }
+    try std.testing.expect(Button.decode(0x020b, 0x20) == null);
+    try std.testing.expect(isTouch(0xff515781));
+    try std.testing.expect(!isTouch(0xff515701)); // pen
+}
 test "double-click up is suppressed without losing an independent button or the next click" {
     var buttons: common.Buttons = .{};
     buttons.press(1, .{}, false, true);

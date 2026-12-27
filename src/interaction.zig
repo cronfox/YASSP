@@ -171,9 +171,17 @@ pub fn key(a: Allocator, input: t.Input, scope: u32) !t.Event {
 const buttons = [_]Bytes{ "0", "1", "middle", "xbutton1", "xbutton2" };
 
 pub fn mouse(a: Allocator, id: Bytes, input: t.Input, hit: t.Hit) !t.Event {
+    return mouseEvent(a, id, input, hit, null);
+}
+
+pub fn multiple(a: Allocator, input: t.Input, hit: t.Hit, count: u32) !t.Event {
+    return mouseEvent(a, "OnMouseMultipleClick", input, hit, count);
+}
+
+fn mouseEvent(a: Allocator, id: Bytes, input: t.Input, hit: t.Hit, count: ?u32) !t.Event {
     var event_id = id;
     var button: Bytes = "0";
-    inline for (.{ "OnMouseDown", "OnMouseUp", "OnMouseClick", "OnMouseDoubleClick" }) |base| {
+    inline for (.{ "OnMouseDown", "OnMouseUp", "OnMouseClick", "OnMouseDoubleClick", "OnMouseMultipleClick" }) |base| {
         if (std.mem.eql(u8, id, base)) {
             if (input.button < buttons.len) {
                 button = buttons[input.button];
@@ -184,17 +192,32 @@ pub fn mouse(a: Allocator, id: Bytes, input: t.Input, hit: t.Hit) !t.Event {
     }
     if (input.button == 1 and (std.mem.eql(u8, id, "OnMouseDragStart") or std.mem.eql(u8, id, "OnMouseDragEnd"))) button = "1";
 
-    const refs = try a.create([7]?Bytes);
-    refs.* = .{
+    const refs = try a.alloc(?Bytes, if (count == null) 7 else 8);
+    refs[0..7].* = .{
         try number(a, hit.point.x),
         try number(a, hit.point.y),
         if (std.mem.eql(u8, id, "OnMouseWheel")) try number(a, input.wheel) else "0",
         try number(a, hit.scope),
         hit.region.name,
         button,
-        "mouse",
+        if (input.touch) "touch" else "mouse",
     };
+    if (count) |n| refs[7] = try number(a, n);
     return .{ .id = event_id, .refs = refs };
+}
+
+pub fn gesture(a: Allocator, origin: t.Hit, hit: t.Hit, direction: Bytes, angle: i32) !t.Event {
+    const refs = try a.create([7]?Bytes);
+    refs.* = .{
+        try number(a, origin.scope),
+        try a.print("{d}\x01{d}", .{ hit.point.x, hit.point.y }),
+        hit.region.name,
+        try a.print("{d}\x01{d}", .{ origin.point.x, origin.point.y }),
+        origin.region.name,
+        direction,
+        try number(a, angle),
+    };
+    return .{ .id = "OnMouseGesture", .refs = refs };
 }
 
 pub fn release(a: Allocator, input: t.Input, hit: t.Hit) !Selection {

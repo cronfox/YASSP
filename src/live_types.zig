@@ -343,6 +343,8 @@ pub const Input = struct {
     // Local bitmap coordinates except .reposition: desired desktop top-left.
     point: Point = .{},
     button: u8 = 0,
+    // Touchscreen-promoted pointer input only; a touchpad is a mouse.
+    touch: bool = false,
     wheel: i32 = 0,
     key: Bytes = "",
     vk: u32 = 0,

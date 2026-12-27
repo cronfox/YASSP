@@ -125,6 +125,8 @@ pub const Request = struct {
 
 pub const Gesture = struct {
     input: t.Input,
+    // Capture click time before queueing: SHIORI may still be speaking.
+    at: ?u64 = null,
     hit: t.Hit = .{},
     moved: bool = false,
     generation: u64 = 0,
@@ -443,11 +445,13 @@ pub const Bridge = struct {
         } else {
             const full = self.jobs.len == self.jobs.buffer.len;
             var memory = Arena.init(self.gpa);
-            // Replace only the tail, never a move preceding a click, leave
-            // or IPC request. At capacity a discrete event wins that slot.
+            // Preserve turns of a captured stroke until the queue is half
+            // full. Plain motion still coalesces; a discrete event wins at
+            // capacity. Never replace a move preceding a pending request.
+            const coalesce = gesture.input.kind == .move and (!gesture.moved or self.jobs.len >= self.jobs.buffer.len / 2);
             if (self.jobs.backPtr()) |tail| {
                 if (tail.* == .input and tail.input.value.input.kind == .move and
-                    self.pending_request == null and (gesture.input.kind == .move or full))
+                    self.pending_request == null and (coalesce or full))
                 {
                     memory = self.jobs.popBack().?.input.memory;
                     _ = memory.reset(.retain_capacity);
@@ -560,6 +564,22 @@ pub const Bridge = struct {
     pub fn shutdown(self: *Bridge) void {
         self.stop.set(self.io);
         self.wake.set(self.io);
+    }
+
+    // A synchronous SHIORI call can outlast the hover timer. Inspect the
+    // bounded queue only at expiry, without consuming or reordering jobs.
+    pub fn pointerQueued(self: *Bridge) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (0..self.jobs.len) |i| {
+            const job = self.jobs.atPtr(i);
+            if (job.* != .input) continue;
+            switch (job.input.value.input.kind) {
+                .move, .leave, .focus_lost, .minimize, .down, .up, .double_click, .wheel, .drag_start, .drag_end => return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     pub fn next(self: *Bridge) ?Job {

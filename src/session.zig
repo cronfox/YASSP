@@ -19,6 +19,7 @@ const directives = @import("directives.zig");
 const translate = @import("translate.zig");
 const sakura = @import("sakura.zig");
 const interaction = @import("interaction.zig");
+const pointing = @import("pointer.zig");
 const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const lang = @import("i18n.zig");
@@ -821,7 +822,7 @@ const ExplorerTest = struct {
             .bridge = .{
                 .io = io,
                 .gpa = gpa,
-                .jobs = undefined,
+                .jobs = .empty,
                 .config = .{
                     .base = path,
                     .headless = false,
@@ -3956,6 +3957,320 @@ test "desktop frozen partner edits leave primary choices live and reject stale p
     try std.testing.expectEqual(1, recorder.replacement);
 }
 
+const PointerPeer = struct {
+    frames: std.ArrayList(@import("protocol.zig").Message) = .empty,
+    reply: Bytes = "",
+    leave_on_move: ?*relay.Bridge = null,
+
+    fn connect(self: *@This(), fixture: *ExplorerTest) *Session {
+        fixture.session.client = .{ .charset = "UTF-8", .context = self, .call = exchange };
+        fixture.session.stage.ghost_menu = false;
+        return &fixture.session;
+    }
+
+    fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const msg = try @import("protocol.zig").parse(a, raw);
+        const id = msg.get("ID") orelse return error.MissingEvent;
+        if (!is(id, "OnTranslate")) try self.frames.append(a, msg);
+        if (is(id, "OnMouseMove")) {
+            if (self.leave_on_move) |bridge| try bridge.post(.{ .input = .{ .kind = .leave } });
+        }
+        if (is(id, "OnMouseUp") and is(self.reply, "OnNested"))
+            return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![raise,OnNested]\r\n\r\n";
+        if (is(id, self.reply)) return "SHIORI/3.0 200 OK\r\nValue: handled\r\n\r\n";
+        return "SHIORI/3.0 204 No Content\r\n\r\n";
+    }
+
+    fn expect(self: *@This(), ids: []const Bytes) !void {
+        try std.testing.expectEqual(ids.len, self.frames.items.len);
+        for (self.frames.items, ids) |msg, id| try std.testing.expectEqualStrings(id, msg.get("ID").?);
+        self.frames.clearRetainingCapacity();
+    }
+
+    fn arguments(self: *@This(), index: usize, expected: []const Bytes) !void {
+        const msg = self.frames.items[index];
+        var buf: [32]u8 = undefined;
+        for (expected, 0..) |value, i| {
+            const name = try std.fmt.bufPrint(&buf, "Reference{d}", .{i});
+            try std.testing.expectEqualStrings(value, msg.get(name) orelse return error.MissingArgument);
+        }
+        try std.testing.expect(msg.get(try std.fmt.bufPrint(&buf, "Reference{d}", .{expected.len})) == null);
+    }
+};
+
+test "resident pointer dispatches Ex first, preserves middle compatibility and honors replies before clicks and menus" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const hit: t.Hit = .{ .part = .shell, .scope = 2, .point = .{ .x = 5, .y = 8 }, .region = .{ .name = "Hat" } };
+    for ([_]u8{ 2, 3, 4 }) |b| {
+        try s.gesture(a, .{ .input = .{ .kind = .down, .button = b }, .hit = hit });
+        try s.gesture(a, .{ .input = .{ .kind = .up, .button = b }, .hit = hit });
+        if (b == 2) {
+            try peer.arguments(0, &.{ "5", "8", "0", "2", "Hat", "middle", "mouse" });
+            try peer.arguments(5, &.{ "5", "8", "0", "2", "Hat", "2", "mouse" });
+            try peer.expect(&.{ "OnMouseDownEx", "OnMouseDown", "OnMouseUpEx", "OnMouseUp", "OnMouseClickEx", "OnMouseClick" });
+        } else {
+            try peer.arguments(2, &.{ "5", "8", "0", "2", "Hat", if (b == 3) "xbutton1" else "xbutton2", "mouse" });
+            try peer.expect(&.{ "OnMouseDownEx", "OnMouseUpEx", "OnMouseClickEx" });
+        }
+    }
+    peer.reply = "OnMouseUpEx";
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 2 }, .hit = hit });
+    try peer.expect(&.{"OnMouseUpEx"});
+    peer.reply = "OnMouseClickEx";
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 2 }, .hit = hit });
+    try peer.expect(&.{ "OnMouseUpEx", "OnMouseUp", "OnMouseClickEx" });
+    peer.reply = "OnMouseUp";
+    const right: relay.Gesture = .{ .input = .{ .kind = .up, .button = 1, .point = .{ .x = 17 } }, .hit = hit };
+    try s.gesture(a, right);
+    try peer.expect(&.{"OnMouseUp"});
+    try std.testing.expect(fixture.bridge.take() == null);
+    peer.reply = "OnNested";
+    try s.gesture(a, right);
+    try peer.expect(&.{ "OnMouseUp", "OnNested" });
+    try std.testing.expect(fixture.bridge.take() == null);
+    peer.reply = "";
+    var blocked = right;
+    blocked.hit.region.nocontextmenu = true;
+    try s.gesture(a, blocked);
+    try peer.expect(&.{ "OnMouseUp", "OnMouseClick" });
+    try std.testing.expect(fixture.bridge.take() == null);
+    try s.gesture(a, right);
+    try peer.expect(&.{ "OnMouseUp", "OnMouseClick", "sakura.defaultx", "sakura.defaultleft", "sakura.defaulty", "sakura.defaulttop" });
+    var view = fixture.bridge.take() orelse return error.MissingMenu;
+    defer view.memory.deinit();
+    try std.testing.expectEqual(2, view.popup.?.scope);
+    try std.testing.expectEqual(17, view.popup.?.point.x);
+
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 'G', .ctrl = true, .alt = true, .repeat = 5, .window = .{ .scope = 3 } } });
+    try peer.arguments(0, &.{ "g", "71", "5", "3", "ctrl,alt" });
+    try peer.expect(&.{"OnKeyPress"});
+}
+
+test "resident pointer extends native pairs, falls back by parity, stops on reply and resets on a drag or timeout" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const hit: t.Hit = .{ .part = .shell };
+    const up: relay.Gesture = .{ .input = .{ .kind = .up, .button = 4 }, .hit = hit, .at = 120 };
+    const pair: relay.Gesture = .{ .input = .{ .kind = .double_click, .button = 4 }, .hit = hit, .at = 120 };
+    try s.gesture(a, up);
+    try s.gesture(a, pair);
+    try s.gesture(a, up);
+    try s.gesture(a, pair);
+    try peer.arguments(4, &.{ "0", "0", "0", "0", "", "xbutton2", "mouse", "3" });
+    try peer.arguments(6, &.{ "0", "0", "0", "0", "", "xbutton2", "mouse", "4" });
+    try peer.expect(&.{ "OnMouseUpEx", "OnMouseClickEx", "OnMouseDoubleClickEx", "OnMouseUpEx", "OnMouseMultipleClickEx", "OnMouseClickEx", "OnMouseMultipleClickEx", "OnMouseDoubleClickEx" });
+    peer.reply = "OnMouseMultipleClickEx";
+    try s.gesture(a, up);
+    try peer.arguments(1, &.{ "0", "0", "0", "0", "", "xbutton2", "mouse", "5" });
+    try peer.expect(&.{ "OnMouseUpEx", "OnMouseMultipleClickEx" });
+    var late = up;
+    late.at = 3000;
+    try s.gesture(a, late);
+    try peer.expect(&.{ "OnMouseUpEx", "OnMouseClickEx" });
+
+    const left: relay.Gesture = .{ .input = .{ .kind = .up }, .hit = hit, .at = 3100 };
+    try s.gesture(a, .{ .input = .{ .kind = .double_click }, .hit = hit, .at = 3050 });
+    try s.gesture(a, left);
+    try peer.arguments(2, &.{ "0", "0", "0", "0", "", "0", "mouse", "3" });
+    try peer.expect(&.{ "OnMouseDoubleClick", "OnMouseUp", "OnMouseMultipleClick", "OnMouseClick" });
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .moved = true, .at = 3100 });
+    try s.gesture(a, left);
+    try peer.expect(&.{ "OnMouseUp", "OnMouseUp", "OnMouseClick" });
+}
+
+test "resident pointer hover owns the last region, fires once and disarms on leave, lost focus or critical input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    var name = "Hat".*;
+    var motion: relay.Gesture = .{ .input = .{ .kind = .move }, .hit = .{ .part = .shell, .scope = 1, .region = .{ .name = &name } } };
+    try s.move(a, motion, 0);
+    motion.hit.point.x = 10;
+    try s.move(a, motion, 400);
+    @memset(&name, 'x');
+    try s.fireHover(a, 500);
+    try peer.expect(&.{ "OnMouseEnterAll", "OnMouseEnter", "OnMouseMove", "OnMouseMove" });
+    try s.fireHover(a, 900);
+    try s.fireHover(a, 2000);
+    try peer.arguments(0, &.{ "10", "0", "0", "1", "Hat", "0", "mouse" });
+    try peer.expect(&.{"OnMouseHover"});
+
+    motion.hit.region.name = "Hat";
+    for ([_]@FieldType(t.Input, "kind"){ .leave, .focus_lost }) |kind| {
+        motion.hit.point.x += 1;
+        try s.gesture(a, motion);
+        try s.gesture(a, .{ .input = .{ .kind = kind } });
+        try s.fireHover(a, std.math.maxInt(u64));
+        if (kind == .leave) try peer.expect(&.{ "OnMouseMove", "OnMouseLeave", "OnMouseLeaveAll" }) else try peer.expect(&.{ "OnMouseEnterAll", "OnMouseEnter", "OnMouseMove", "OnMouseLeave", "OnMouseLeaveAll" });
+    }
+    try s.gesture(a, motion);
+    s.stage.player.critical = true;
+    try s.gesture(a, .{ .input = .{ .kind = .leave } });
+    s.stage.player.critical = false;
+    try s.fireHover(a, std.math.maxInt(u64));
+    try peer.expect(&.{ "OnMouseEnterAll", "OnMouseEnter", "OnMouseMove" });
+}
+
+test "resident pointer skips an expired hover when a leave queued during OnMouseMove" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [4]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var peer: PointerPeer = .{ .leave_on_move = &fixture.bridge };
+    const s = peer.connect(&fixture);
+
+    // A synchronous SHIORI response can finish after the deadline but
+    // before the next FIFO job is consumed by the interpreter.
+    try s.move(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .shell } }, 100);
+    try s.fireHover(a, 700);
+    try peer.expect(&.{ "OnMouseEnterAll", "OnMouseMove" });
+    try drainGestures(a, s);
+    try s.fireHover(a, 1200);
+    try peer.expect(&.{"OnMouseLeaveAll"});
+
+    peer.leave_on_move = null;
+    try s.move(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .shell } }, 1300);
+    try s.fireHover(a, 1800);
+    try peer.expect(&.{ "OnMouseEnterAll", "OnMouseMove", "OnMouseHover" });
+
+    try s.stage.start("\\q[Next,OnNext]\\_w[1000]", false, 1800);
+    try s.advance(1800);
+    try s.move(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .balloon, .label = 0 }, .generation = s.stage.generation }, 1900);
+    try peer.expect(&.{ "OnChoiceEnter", "OnMouseLeaveAll" });
+    try fixture.bridge.post(.{ .input = .{ .kind = .leave } });
+    try s.fireHover(a, 2500);
+    try peer.expect(&.{});
+    try drainGestures(a, s);
+    try peer.expect(&.{"OnChoiceEnter"});
+}
+
+test "resident pointer nodrag suppresses left but not right drag notifications and preserves outside touch releases" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const edge: t.Hit = .{ .part = .shell, .scope = 2, .point = .{ .x = -3 }, .region = .{ .name = "Arm", .nodrag = true } };
+    const down: relay.Gesture = .{ .input = .{ .kind = .down, .touch = true }, .hit = edge };
+    const other: t.Hit = .{ .part = .shell, .scope = 2, .point = .{ .x = 13 } };
+    try s.gesture(a, down);
+    try s.gesture(a, .{ .input = .{ .kind = .up, .touch = true, .point = .{ .x = 8 } }, .hit = other, .moved = true });
+    try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseGesture", "OnMouseUp" });
+
+    // The same collision only blocks left-button window movement.
+    try s.gesture(a, .{ .input = .{ .kind = .down, .button = 1 }, .hit = edge });
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 1, .point = .{ .x = 8 } }, .hit = other, .moved = true });
+    try peer.expect(&.{ "OnMouseDown", "OnMouseDragStart", "OnMouseGesture", "OnMouseGesture", "OnMouseDragEnd", "OnMouseUp" });
+    try std.testing.expect(fixture.bridge.take() == null);
+
+    var release = edge;
+    release.point.x = -5;
+    try s.gesture(a, down);
+    try s.gesture(a, .{ .input = .{ .kind = .up, .touch = true, .point = .{ .x = -1 } }, .hit = release, .moved = true });
+    try peer.arguments(1, &.{ "-5", "0", "0", "2", "Arm", "0", "touch" });
+    try peer.expect(&.{ "OnMouseDown", "OnMouseUp" });
+}
+
+test "resident pointer gestures retain their origin across captures, suppress click and honor passive and touch fallback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    var start = "Arm".*;
+    const down: t.Hit = .{ .part = .shell, .point = .{ .x = 10, .y = 20 }, .region = .{ .name = &start } };
+    const outside: t.Hit = .{ .point = .{ .x = 30, .y = 0 } };
+    try s.gesture(a, .{ .input = .{ .kind = .down, .button = 1, .point = down.point }, .hit = down });
+    @memset(&start, 'x');
+    try s.gesture(a, .{ .input = .{ .kind = .move, .point = outside.point }, .hit = outside });
+    try s.gesture(a, .{ .input = .{ .kind = .wheel, .wheel = 1 }, .hit = .{ .part = .shell } });
+    try s.gesture(a, .{ .input = .{ .kind = .wheel, .wheel = -1 }, .hit = .{ .part = .balloon } });
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 1, .point = outside.point }, .hit = outside, .moved = true });
+    try peer.arguments(1, &.{ "10", "20", "0", "0", "Arm", "1", "mouse" });
+    try peer.arguments(2, &.{ "0", "30\x010", "", "10\x0120", "Arm", "right_up", "45" });
+    try peer.arguments(3, &.{ "0", "0", "1", "0", "", "0", "mouse" });
+    try peer.arguments(4, &.{ "0", "30\x010", "", "10\x0120", "Arm", "end", "45" });
+    try peer.expect(&.{ "OnMouseDown", "OnMouseDragStart", "OnMouseGesture", "OnMouseWheel", "OnMouseGesture", "OnMouseDragEnd", "OnMouseUp" });
+    try std.testing.expect(fixture.bridge.take() == null);
+
+    s.passive = true;
+    const end: t.Hit = .{ .part = .shell, .point = .{ .x = 10, .y = 32 }, .region = .{ .name = "Hand" } };
+    for ([_]u8{ 1, 2 }) |button| {
+        // Even if motion was compressed away, the up itself can end a drag.
+        try s.gesture(a, .{ .input = .{ .kind = .down, .button = button, .point = down.point }, .hit = down });
+        try s.gesture(a, .{ .input = .{ .kind = .up, .button = button, .point = end.point }, .hit = end, .moved = true });
+        if (button == 1) try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseGesture", "OnMouseUp" }) else try peer.expect(&.{ "OnMouseDownEx", "OnMouseDown", "OnMouseGesture", "OnMouseGesture", "OnMouseUpEx", "OnMouseUp" });
+    }
+    // A path returning to its start must not reopen the menu.
+    for ([_]Bytes{ "circle.cw", "circle.ccw" }, [_]i32{ 20, -20 }) |circle, dy| {
+        try s.gesture(a, .{ .input = .{ .kind = .down, .button = 1, .point = down.point }, .hit = down });
+        for ([_]t.Point{ .{ .x = 30, .y = 20 }, .{ .x = 30, .y = 20 + dy }, .{ .x = 10, .y = 20 + dy }, down.point }) |p| {
+            try s.gesture(a, .{ .input = .{ .kind = .move, .point = p }, .hit = .{ .point = p } });
+        }
+        try s.gesture(a, .{ .input = .{ .kind = .up, .button = 1, .point = down.point }, .hit = down });
+        try std.testing.expectEqualStrings(circle, peer.frames.items[4].get("Reference5").?);
+        try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseGesture", "OnMouseGesture", "OnMouseGesture", "OnMouseGesture", "OnMouseUp" });
+    }
+    for ([_]bool{ false, true }) |handled| {
+        peer.reply = if (handled) "OnMouseGesture" else "";
+        try s.gesture(a, .{ .input = .{ .kind = .down, .point = down.point, .touch = true }, .hit = down });
+        try s.gesture(a, .{ .input = .{ .kind = .up, .point = end.point, .touch = true }, .hit = end, .moved = true });
+        try peer.arguments(1, &.{ "0", "10\x0132", "Hand", "10\x0120", "xxx", "down", "270" });
+        if (!handled) {
+            try peer.arguments(2, &.{ "10", "32", "-12", "0", "Hand", "0", "touch" });
+            try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseWheel", "OnMouseGesture", "OnMouseUp" });
+        } else try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseGesture", "OnMouseUp" });
+    }
+    peer.reply = "";
+    try s.gesture(a, .{ .input = .{ .kind = .down, .point = end.point, .touch = true }, .hit = end });
+    try s.gesture(a, .{ .input = .{ .kind = .up, .point = down.point, .touch = true }, .hit = down, .moved = true });
+    try peer.arguments(2, &.{ "10", "20", "12", "0", "xxx", "0", "touch" });
+    try peer.expect(&.{ "OnMouseDown", "OnMouseGesture", "OnMouseWheel", "OnMouseGesture", "OnMouseUp" });
+    try std.testing.expect(fixture.bridge.take() == null);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4858,6 +5173,10 @@ const Session = struct {
     exchanges_left: u16 = 128,
     bytes_left: usize = ipc.max_payload,
     pointer: t.Hit = .{},
+    pointer_touch: bool = false,
+    pointer_at: ?u64 = null,
+    clicks: pointing.Clicks = .{},
+    stroke: pointing.Stroke = .{},
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
@@ -4877,6 +5196,7 @@ const Session = struct {
         self.observer.deinit();
         self.gpa.free(self.username);
         self.gpa.free(self.pointer.region.name);
+        self.stroke.name.deinit(self.gpa);
     }
 
     fn dispatcher(self: *Session) t.Dispatcher {
@@ -5718,20 +6038,18 @@ const Session = struct {
         _ = try self.send(a, event);
     }
 
-    fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: ?t.Link) !bool {
-        const confidential = link != null and self.confidential_talk;
+    fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link) !bool {
+        const confidential = self.confidential_talk;
         // A public \C continuation can leave a private choice on the page.
-        const private = if (link) |l| l.biff else false;
+        const private = link.biff;
         if (target.script) |script| {
-            try self.play(a, biff.protect(.{ .id = "", .external = link.?.external, .confidential = confidential }, private), try a.dupe(u8, script), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = link.external, .confidential = confidential }, private), try a.dupe(u8, script), .replace, 0);
             return true;
         }
-        const generation = self.stage.generation;
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
             var event = try detached(a, candidate orelse continue);
             event.confidential = confidential;
-            // A nested ValueNotify may already have replaced the target.
-            if (speaks(try self.send(a, biff.protect(event, private))) or generation != self.stage.generation) return true;
+            if (try self.handled(a, biff.protect(event, private))) return true;
         }
         return false;
     }
@@ -5755,9 +6073,77 @@ const Session = struct {
         self.stage.player.advance(now);
     }
 
+    fn handled(self: *Session, a: Allocator, event: t.Event) !bool {
+        // A nested ValueNotify may replace the target without a Value.
+        const generation = self.stage.generation;
+        return speaks(try self.send(a, event)) or generation != self.stage.generation;
+    }
+
+    // Only Down, Up and Click have a pre-Ex middle-button form. The
+    // corresponding Ex handler always has first refusal.
+    fn button(self: *Session, a: Allocator, event: t.Event, b: u8) !bool {
+        if (try self.handled(a, event)) return true;
+        if (b != 2) return false;
+        var args = event.refs[0..7].*;
+        args[5] = "2";
+        return self.handled(a, .{ .id = event.id[0 .. event.id.len - "Ex".len], .refs = &args });
+    }
+
+    fn click(self: *Session, a: Allocator, input: t.Input, hit: t.Hit, moved: bool, now: u64) !void {
+        if (moved) {
+            self.clicks = .{};
+            _ = try self.button(a, try interaction.mouse(a, "OnMouseUp", input, hit), input.button);
+            return;
+        }
+        const count = self.clicks.record(input, hit, now);
+        var single: ?t.Event = null;
+        if (input.kind == .up) {
+            const sequence = try interaction.release(a, input, hit);
+            if (try self.button(a, sequence.primary.?, input.button)) return;
+            single = sequence.fallback;
+        }
+        if (count >= 3 and try self.handled(a, try interaction.multiple(a, input, hit, count))) return;
+        if (count % 2 == 0) {
+            _ = try self.send(a, try interaction.mouse(a, "OnMouseDoubleClick", input, hit));
+        } else {
+            const event = single orelse try interaction.mouse(a, "OnMouseClick", input, hit);
+            if (!try self.button(a, event, input.button) and input.button == 1 and !hit.region.nocontextmenu)
+                try self.openMenu(a, input.point, hit.scope);
+        }
+    }
+
+    fn sampleStroke(self: *Session, a: Allocator, input: t.Input, hit: t.Hit) !bool {
+        const stroke = &self.stroke;
+        if (stroke.origin.part != .shell or (input.kind == .up and input.button != stroke.button)) return false;
+        if (hit.part == .balloon or hit.scope != stroke.origin.scope) {
+            stroke.cancel();
+            return false;
+        }
+        defer if (input.kind == .up) stroke.cancel();
+        var source = input;
+        source.button = stroke.button;
+        source.touch = stroke.touch;
+        const drag = !self.passive and (stroke.button == 1 or (stroke.button == 0 and !stroke.origin.region.nodrag));
+        const first = stroke.angle == null;
+        if (stroke.sample(input.point, hit.point)) |step| {
+            if (first and drag) _ = try self.send(a, try interaction.mouse(a, "OnMouseDragStart", source, stroke.origin));
+            const answer = try self.send(a, try interaction.gesture(a, stroke.origin, hit, step.direction, stroke.angle.?));
+            if (step.wheel != 0 and answer.status == 204) {
+                source.wheel = step.wheel;
+                _ = try self.send(a, try interaction.mouse(a, "OnMouseWheel", source, hit));
+            }
+        }
+        const angle = stroke.angle orelse return false;
+        if (input.kind == .up) {
+            _ = try self.send(a, try interaction.gesture(a, stroke.origin, hit, "end", angle));
+            if (drag) _ = try self.send(a, try interaction.mouse(a, "OnMouseDragEnd", source, hit));
+        }
+        return true;
+    }
+
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
         const input = g.input;
-        const hit = g.hit;
+        var hit = g.hit;
         const now = relay.time(self.io);
         if (input.kind != .tick) self.idle_from = now;
         if (g.control) |cmd| return self.userControl(a, cmd);
@@ -5790,6 +6176,11 @@ const Session = struct {
             .minimize, .restore => {
                 if (self.minimized == (input.kind == .minimize)) return;
                 self.minimized = input.kind == .minimize;
+                if (self.minimized) {
+                    self.pointer_at = null;
+                    self.clicks = .{};
+                    self.stroke.cancel();
+                }
                 const reason: Bytes = if (self.script_minimize) "script" else "system";
                 if (!self.minimized) self.script_minimize = false;
                 _ = try self.send(a, .{
@@ -5824,8 +6215,40 @@ const Session = struct {
                     if (!speaks(result)) _ = try self.send(a, .{ .id = "OnFileDrop", .refs = &.{names} });
                 }
             },
-            .move, .leave, .focus_lost => if (!player.critical) try self.move(a, g, now),
-            .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
+            .move, .leave, .focus_lost => {
+                if (input.kind != .move or player.critical) {
+                    self.pointer_at = null;
+                    self.clicks = .{};
+                    if (input.kind == .focus_lost or player.critical) self.stroke.cancel();
+                }
+                if (player.critical) {
+                    self.hover = null;
+                    self.pointer.part = .empty;
+                    return;
+                }
+                try self.move(a, g, now);
+                if (input.kind == .move) _ = try self.sampleStroke(a, input, hit);
+            },
+            .wheel => {
+                // Scrolling is independent of button capture, even if the
+                // native pump routes it to a different window.
+                self.pointer_at = null;
+                self.clicks = .{};
+                if (!player.critical and hit.part == .shell)
+                    _ = try self.send(a, try interaction.mouse(a, "OnMouseWheel", input, hit));
+            },
+            .down, .up, .double_click, .drag_start, .drag_end => {
+                self.pointer_at = null;
+                if (player.critical or hit.part == .balloon or input.kind == .drag_start or input.kind == .drag_end) {
+                    self.stroke.cancel();
+                    self.clicks = .{};
+                }
+                if (input.kind == .double_click) self.stroke.cancel();
+                var moved = g.moved;
+                if (input.kind == .up and try self.sampleStroke(a, input, hit)) {
+                    moved = true;
+                    hit.part = .shell;
+                }
                 if (hit.part == .empty) return;
                 if (hit.editor != .none) {
                     if (player.balloon_lock != .unlocked or !self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
@@ -5858,24 +6281,14 @@ const Session = struct {
                     }
                     return;
                 }
-                if (input.kind == .up) {
-                    if (g.moved) {
-                        _ = try self.send(a, try interaction.mouse(a, "OnMouseUp", input, hit));
-                        return;
-                    }
-                    const handled = try self.choose(a, try interaction.release(a, input, hit), null);
-                    if (!handled and input.button == 1 and !hit.region.nocontextmenu) try self.openMenu(a, input.point, hit.scope);
+                if (input.kind == .up or input.kind == .double_click) return self.click(a, input, hit, moved, g.at orelse now);
+                if (input.kind == .down) {
+                    try self.stroke.begin(self.gpa, input, hit);
+                    _ = try self.button(a, try interaction.mouse(a, "OnMouseDown", input, hit), input.button);
                     return;
                 }
-                const id: Bytes = switch (input.kind) {
-                    .down => "OnMouseDown",
-                    .double_click => "OnMouseDoubleClick",
-                    .wheel => "OnMouseWheel",
-                    .drag_start => "OnMouseDragStart",
-                    .drag_end => "OnMouseDragEnd",
-                    else => unreachable,
-                };
-                if (self.passive and (input.kind == .drag_start or input.kind == .drag_end)) return;
+                if (self.passive) return;
+                const id: Bytes = if (input.kind == .drag_start) "OnMouseDragStart" else "OnMouseDragEnd";
                 _ = try self.send(a, try interaction.mouse(a, id, input, hit));
             },
             .close, .text, .reposition => {},
@@ -5908,9 +6321,16 @@ const Session = struct {
         const prev = self.pointer;
         const owner_changed = prev.part != hit.part or prev.scope != hit.scope;
         const changed = owner_changed or !is(prev.region.name, hit.region.name);
-        if (prev.part == .shell) {
-            if (changed and prev.region.name.len != 0) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeave", input, prev));
-            if (owner_changed) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeaveAll", input, prev));
+        if (hit.part != .shell or self.stroke.origin.part == .shell or g.moved) {
+            self.pointer_at = null;
+        } else if (changed or !std.meta.eql(prev.point, hit.point) or input.touch != self.pointer_touch) {
+            self.pointer_at = now +| 500;
+        }
+        if (changed and prev.part == .shell) {
+            var leave = input;
+            leave.touch = self.pointer_touch;
+            if (prev.region.name.len != 0) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeave", leave, prev));
+            if (owner_changed) _ = try self.send(a, try interaction.mouse(a, "OnMouseLeaveAll", leave, prev));
         }
         if (hit.part == .shell) {
             if (owner_changed) _ = try self.send(a, try interaction.mouse(a, "OnMouseEnterAll", input, hit));
@@ -5921,6 +6341,7 @@ const Session = struct {
         if (changed) self.gpa.free(prev.region.name);
         self.pointer = hit;
         self.pointer.region.name = name;
+        self.pointer_touch = input.touch;
     }
 
     fn installation(self: *Session, a: Allocator, msg: relay.Notice) !void {
@@ -6343,8 +6764,17 @@ const Session = struct {
     }
 
     fn fireHover(self: *Session, a: Allocator, now: u64) !void {
+        if (self.pointer_at) |at| if (now >= at) {
+            // Let already queued motion rearm or cancel this deadline first.
+            if (self.bridge.pointerQueued()) return;
+            self.pointer_at = null;
+            if (!self.stage.player.critical) {
+                const input: t.Input = .{ .kind = .move, .touch = self.pointer_touch };
+                _ = try self.send(a, try interaction.mouse(a, "OnMouseHover", input, self.pointer));
+            }
+        };
         const hover = self.hover orelse return;
-        if (now < (hover.at orelse return)) return;
+        if (now < (hover.at orelse return) or self.bridge.pointerQueued()) return;
         self.hover.?.at = null;
         if (self.stage.player.critical) return;
         const link = self.stage.player.link(hover.scope, hover.label) orelse return;
@@ -6544,7 +6974,7 @@ const Session = struct {
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, self.pointer_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);
