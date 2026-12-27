@@ -42,7 +42,6 @@ test {
     _ = @import("window_move.zig");
     _ = @import("preview/win32.zig");
     _ = @import("relay.zig");
-    _ = @import("desktop.zig");
     _ = @import("session.zig");
     _ = @import("stage.zig");
     _ = @import("roster_net.zig");

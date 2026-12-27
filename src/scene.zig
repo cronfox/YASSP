@@ -56,6 +56,7 @@ const HitMap = struct {
     buttons: balloon.Buttons = .{},
     editor_height: u32 = 0,
     editor_serial: u64 = 0,
+    link_revision: u64 = 0,
 
     fn axis(value: i32, logical: u32, displayed: u32, origin: i32, flip: bool) i32 {
         const pixel: i64 = if (flip) @as(i64, displayed) - 1 - value else value;
@@ -85,7 +86,7 @@ const HitMap = struct {
         const point = self.local(frame, p);
         if (frame.id.part == .shell)
             return .{ .part = .shell, .scope = frame.id.scope, .point = point, .region = self.metadata.hit(point.x, point.y) };
-        var result: t.Hit = .{ .part = .balloon, .scope = frame.id.scope, .point = point };
+        var result: t.Hit = .{ .part = .balloon, .scope = frame.id.scope, .point = point, .link_revision = self.link_revision };
         if (point.y < self.editor_height) {
             result.editor = .field;
             result.editor_serial = self.editor_serial;
@@ -682,6 +683,7 @@ pub const Renderer = struct {
                 map.balloon_width = b.canvas.bitmap.width;
                 map.balloon_height = b.canvas.bitmap.height;
                 map.targets = try Target.collect(arena, &b);
+                map.link_revision = actor.link_revision;
             }
             sizes.appendAssumeCapacity(size);
         }

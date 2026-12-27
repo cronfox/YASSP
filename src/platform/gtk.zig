@@ -75,6 +75,36 @@ pub fn idle() void {
     }
 }
 
+// Called only on the GTK thread with an X11 display. libXss installs Xlib
+// hooks, so retain it alongside GTK rather than unloading between queries.
+pub fn x11IdleMs(display: *anyopaque) ?u64 {
+    const X11 = struct {
+        gdk_x11_display_get_xdisplay: *const fn (*anyopaque) callconv(.c) *anyopaque,
+        XDefaultRootWindow: *const fn (*anyopaque) callconv(.c) c_ulong,
+        g_get_monotonic_time: *const fn () callconv(.c) i64,
+    };
+    const Info = extern struct { window: c_ulong, state: c_int, kind: c_int, until: c_ulong, idle: c_ulong, mask: c_ulong };
+    const Query = *const fn (*anyopaque, c_ulong, *Info) callconv(.c) c_int;
+    const Cache = struct {
+        var next: i64 = 0;
+        var xss: ?std.DynLib = null;
+        var query: ?Query = null;
+    };
+    const x = load(X11) catch return null;
+    const now = x.g_get_monotonic_time();
+    if (now < Cache.next) return null;
+    if (Cache.query == null) {
+        Cache.next = std.math.maxInt(i64);
+        Cache.xss = std.DynLib.open("libXss.so.1") catch return null;
+        Cache.query = Cache.xss.?.lookup(Query, "XScreenSaverQueryInfo") orelse return null;
+    }
+    Cache.next = now + std.time.us_per_s;
+    const native = x.gdk_x11_display_get_xdisplay(display);
+    var info: Info = undefined;
+    if (Cache.query.?(native, x.XDefaultRootWindow(native), &info) == 0) return null;
+    return info.idle;
+}
+
 /// An external XDG portal owns the initial key press in a different process.
 /// X11 can deliver its repeats to the parent as soon as the chooser closes.
 /// Sample only at that handoff; in-process grabs are covered by GTK signals.

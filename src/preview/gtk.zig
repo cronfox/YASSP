@@ -758,6 +758,7 @@ const Pump = struct {
             .area = workArea(bounds_now),
             .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
             .can_position = self.x11 or self.layer != null,
+            .idle_ms = if (self.x11 and self.mode == .desktop) gtk.x11IdleMs(self.display) else null,
         };
         if (input.can_position) {
             input.monitors = .{ .context = self, .at = monitorArea };

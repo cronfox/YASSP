@@ -29,6 +29,16 @@ pub const Message = extern struct {
     reserved: u32,
 };
 
+const LastInput = extern struct { size: u32 = @sizeOf(LastInput), tick: u32 = 0 };
+extern "user32" fn GetLastInputInfo(*LastInput) callconv(.winapi) i32;
+
+pub fn idleSeconds() ?u64 {
+    var input: LastInput = .{};
+    if (GetLastInputInfo(&input) == 0) return null;
+    const tick: u32 = @truncate(GetTickCount64());
+    return (tick -% input.tick) / 1000;
+}
+
 pub const wm_copydata = 0x004a;
 pub const wm_close = 0x0010;
 pub const wm_quit = 0x0012;

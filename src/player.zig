@@ -257,6 +257,7 @@ const Scope = struct {
     alignment: t.TextAlignment = .{},
     markers: @import("sakura/link_style.zig").State = .{},
     active: ?u32 = null,
+    link_revision: u64 = 0,
 
     fn init(gpa: Allocator, id: u32, pose: i32) Scope {
         return .{ .id = id, .pose = pose, .metadata = .init(gpa) };
@@ -662,6 +663,7 @@ pub const Player = struct {
     no_break: bool = false,
     choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
     balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
+    keep_balloon: bool = false,
     source: Bytes = "",
 
     pub fn init(gpa: Allocator, primary: u32, partner: ?u32) Player {
@@ -727,6 +729,7 @@ pub const Player = struct {
         const i = try p.slot(scope);
         const s = &p.scopes[i];
         if (s.balloon == id) return;
+        if (id < 0 and s.visible() and s.shownLinks().len != 0) s.link_revision +%= 1;
         if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current)) p.revision +%= 1;
         s.balloon = id;
     }
@@ -762,9 +765,14 @@ pub const Player = struct {
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
                 .spans = if (s.text.items.len == s.position_bytes) &.{} else s.spans.items,
                 .links = s.shownLinks(),
+                .link_revision = s.link_revision,
             };
         }
         return result;
+    }
+
+    pub fn linkRevision(p: *const Player, scope: u32) u64 {
+        return p.scopes[p.index(scope) orelse return 0].link_revision;
     }
 
     pub fn link(p: *const Player, scope: u32, n: u32) ?t.Link {
@@ -782,6 +790,28 @@ pub const Player = struct {
             p.revision +%= 1;
         }
         return clicked;
+    }
+
+    pub fn hasBalloon(p: *const Player) bool {
+        for (p.scopes[0..p.count]) |*s| if (s.visible()) return true;
+        return false;
+    }
+
+    /// Count the original script only on interruption. While embedded, the
+    /// outer cursor is already past the embedding tag, not in the child text.
+    pub fn position(p: *const Player) usize {
+        const root = &p.programs[0];
+        if (p.depth == 0 or root.pc == root.tokens.len)
+            return std.unicode.utf8CountCodepoints(p.source) catch unreachable;
+        const token = root.tokens[root.pc];
+        var offset = token.offset;
+        if (token.raw.len == token.text.len) {
+            offset += root.byte;
+        } else {
+            // Decoded text has one byte removed from each \\ or \% pair.
+            for (0..root.byte) |_| offset += if (p.source[offset] == '\\') @as(usize, 2) else 1;
+        }
+        return std.unicode.utf8CountCodepoints(p.source[0..offset]) catch unreachable;
     }
 
     pub fn choices(p: *const Player) bool {
@@ -879,6 +909,7 @@ pub const Player = struct {
         p.glyph_ms = p.timing.glyph_ms;
         p.choice_timeout = timeout(p.timing.choice_seconds);
         p.balloon_timeout = timeout(p.timing.balloon_seconds);
+        p.keep_balloon = false;
     }
 
     /// A web callback is its own reply: its terminator must not discard the
@@ -1023,7 +1054,9 @@ pub const Player = struct {
             const img = markup.picture(token) orelse return null;
             try p.write("\u{fffc}", .{ .picture = img });
         } else if (is(name, "c")) {
+            const previous_count = if (s.visible()) s.shownLinks().len else 0;
             if (try s.erase(p.gpa, args)) p.revision +%= 1;
+            if (s.shownLinks().len < previous_count) s.link_revision +%= 1;
         } else if (is(name, "f")) {
             const previous = s.alignment;
             try s.font(p.gpa, args, p.external);
@@ -1118,6 +1151,11 @@ pub const Player = struct {
             p.choice_timeout = duration(value, p.timing.choice_seconds, p.choice_timeout);
         } else if (is(verb, "set") and is(subject, "balloontimeout")) {
             p.balloon_timeout = duration(value, p.timing.balloon_seconds, p.balloon_timeout);
+            if (value.len == 0 or is(value, "default")) {
+                p.keep_balloon = false;
+            } else if (std.fmt.parseInt(i64, value, 10)) |ms| {
+                p.keep_balloon = ms <= 0;
+            } else |_| {}
         } else if (is(verb, "set") and is(subject, "balloonwait")) {
             p.glyph_ms = speed(value, p.timing.glyph_ms, p.glyph_ms);
         } else if (!p.external) {

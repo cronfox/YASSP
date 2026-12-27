@@ -41,6 +41,10 @@ const Calendar = extern struct {
 };
 extern "kernel32" fn GetLocalTime(*Calendar) callconv(.winapi) void;
 
+pub fn localMinute(ms: i64) !u16 {
+    return (try calendar(ms)).minute;
+}
+
 fn calendar(ms: i64) !Calendar {
     if (windows) {
         var time: Calendar = undefined;

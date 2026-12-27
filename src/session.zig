@@ -416,8 +416,8 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
             .{ .id = "OnDay", .fields = "Reference0: 2024,2,29\r\nReference1: \r\nReference2: date\r\n" },
             .{ .id = "OnUserInputCancel", .fields = "Reference0: OnTimer\r\nReference1: close\r\nReference2: \r\n" },
             .{ .id = "OnUserInputCancel", .fields = "Reference0: silence\r\nReference1: timeout\r\nReference2: \r\n", .script = "Expired" },
-            .{ .id = "OnPromptRestart", .script = "\\![open,passwordinput,OnPass,--text=\"private\"]\\![set,balloontimeout,100]" },
-            .{ .id = "OnBalloonTimeout", .opening = "opening(input)", .fields = "Reference0: \\![open,passwordinput,OnPass,--text=\"private\"]", .script = "Done" },
+            .{ .id = "OnPromptRestart", .script = "Password?\\![open,passwordinput,OnPass,--text=\"private\"]\\![set,balloontimeout,100]" },
+            .{ .id = "OnBalloonTimeout", .opening = "opening(input)", .fields = "Reference0: Password?\\![open,passwordinput,OnPass,--text=\"private\"]", .script = "Done" },
         };
         next: usize = 0,
 
@@ -887,8 +887,9 @@ test "CP932 link callbacks keep ID fallback and omit unencodable captions and li
         .{ "Anchor", "\\_a[price]A\\_m[13]B\\&[NewLine]\\_u[0x8868]\\_a", "AB表", "AB\x95\x5c" },
     }) |case| {
         peer.requests.clearRetainingCapacity();
-        try s.stage.start(case[1], true, 0);
-        try s.advance(0);
+        const now = relay.time(s.io);
+        try s.stage.start(case[1], true, now);
+        try s.advance(now);
         const hit = t.Hit{ .part = .balloon, .label = 0 };
         try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = s.stage.generation });
         try s.fireHover(a, s.hover.?.at.?);
@@ -3381,6 +3382,344 @@ test "resident web sync plays each progress reply before the next one and before
     try std.testing.expect(!s.stage.player.external and !s.confidential_talk and s.depth == 0);
 }
 
+test "dialogue dismissal preserves source progress and callback playback across SSTP and pages" {
+    const Peer = struct {
+        const turns = [_]struct { id: Bytes, refs: []const Bytes, external: bool = false, script: Bytes = "" }{
+            .{ .id = "OnSurfaceChange", .refs = &.{ "0", "-1", "0,0,0,0" } },
+            .{ .id = "OnBalloonBreak", .refs = &.{ "\\s[0]あいうえお", "0", "6" }, .script = "reply" },
+            .{ .id = "OnBalloonClose", .refs = &.{"reply"} },
+            .{ .id = "OnSSTPBreak", .refs = &.{ "\\p[42]星\\%次", "42", "9" }, .external = true, .script = "remote" },
+            .{ .id = "OnBalloonBreak", .refs = &.{ "page\\x次\\xend", "0", "9" }, .external = true },
+        };
+        next: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID").?;
+            if (is(id, "OnTranslate")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (self.next >= turns.len) return error.UnexpectedEvent;
+            const turn = turns[self.next];
+            self.next += 1;
+            try std.testing.expectEqualStrings(turn.id, id);
+            try std.testing.expectEqual(turn.external, is(msg.get("SecurityLevel").?, "external"));
+            for (turn.refs, 0..) |ref, i| try std.testing.expectEqualStrings(ref, msg.get(try a.print("Reference{d}", .{i})).?);
+            try std.testing.expect(msg.get(try a.print("Reference{d}", .{turn.refs.len})) == null);
+            if (turn.script.len == 0) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{turn.script});
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer = Peer{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    const stage = &s.stage;
+    const player = &stage.player;
+    player.configure(&.{ .text_speed = 20 });
+    try stage.start("\\s[0]あいうえお", false, 0);
+    try s.advance(0);
+    const release = relay.Gesture{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = stage.generation };
+    try s.gesture(a, release);
+    try s.gesture(a, release);
+    try std.testing.expectEqualStrings("reply", player.source);
+    try s.advance(player.due + 100);
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "\\p[42]星\\%次" } });
+    try s.advance(player.due + 20);
+    try s.gesture(a, .{ .input = release.input, .hit = .{ .part = .balloon, .scope = 42 }, .generation = stage.generation });
+    try std.testing.expect(player.busy and player.external);
+    try std.testing.expectEqualStrings("remote", player.source);
+    player.configure(&.{ .text_speed = 0 });
+    try s.play(a, .{ .id = "remote", .external = true }, "page\\x次\\xend", .replace, 0);
+    try s.advance(player.due);
+    try s.gesture(a, .{ .input = release.input, .hit = release.hit, .generation = stage.generation });
+    try s.advance(player.due);
+    try std.testing.expect(player.waiting and s.timeout_at == null);
+    try s.gesture(a, .{ .input = .{ .kind = .up, .button = 1 }, .hit = release.hit, .generation = stage.generation });
+    try std.testing.expectEqual(Peer.turns.len, peer.next);
+}
+
+test "dialogue deadlines reject expired choices and restore only the latest talk once" {
+    const Peer = struct {
+        events: std.ArrayList(u8) = .empty,
+        restore_reply: bool = true,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID").?;
+            if (is(id, "OnTranslate") or is(id, "OnSecondChange") or is(id, "OnMinuteChange") or is(id, "OnHourTimeSignal")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try self.events.print(a, "{s}:{s}:{s};", .{ id, msg.get("Reference0") orelse "", msg.get("Reference1") orelse "" });
+            if (is(id, "OnChoiceTimeout")) return "SHIORI/3.0 200 OK\r\nValue: next\\![set,balloontimeout,30]\r\n\r\n";
+            if (is(id, "OnBalloonTimeout")) return "SHIORI/3.0 200 OK\r\nValue: \\e\r\n\r\n";
+            if (is(id, "OnSurfaceRestore") and self.restore_reply)
+                return "SHIORI/3.0 200 OK\r\nValue: \\s[0]\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer = Peer{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    s.clock_second = Io.Clock.real.now(s.io).toSeconds();
+    const stage = &s.stage;
+    const player = &stage.player;
+    try stage.start("\\q[Old,OnExpired]\\![set,choicetimeout,1]", false, 0);
+    try s.advance(0);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0 }, .generation = stage.generation });
+    try std.testing.expectEqualStrings("OnChoiceTimeout:\\q[Old,OnExpired]\\![set,choicetimeout,1]:;", peer.events.items);
+    const now = player.due;
+    try s.advance(now);
+    try s.scheduled(a, now + 29);
+    try std.testing.expect(player.source.len != 0);
+    try s.scheduled(a, now + 31);
+    try std.testing.expect(std.mem.endsWith(u8, peer.events.items, "OnBalloonTimeout:next\\![set,balloontimeout,30]:0;"));
+    try s.advance(player.due);
+    peer.events.clearRetainingCapacity();
+    try s.scheduled(a, now + 15029);
+    try std.testing.expectEqualStrings("", peer.events.items);
+    try s.scheduled(a, now + 15030);
+    try s.advance(player.due);
+    try s.scheduled(a, now + 45030);
+    try std.testing.expectEqualStrings("OnSurfaceRestore:0:-1;OnSurfaceChange:0:-1;", peer.events.items);
+    peer.events.clearRetainingCapacity();
+    player.configure(&.{ .text_speed = 0, .balloon_timeout = 0 });
+    try s.play(a, .{ .id = "OnNew" }, "stay", .replace, 0);
+    try s.advance(now + 46000);
+    try s.scheduled(a, now + 60999);
+    try std.testing.expectEqualStrings("stay", player.source);
+    try s.scheduled(a, now + 61000);
+    try s.advance(player.due);
+    try s.scheduled(a, now + 76000);
+    try std.testing.expect(!player.hasBalloon() and s.restore_at == null);
+    try std.testing.expectEqualStrings("OnSurfaceRestore:0:-1;", peer.events.items);
+
+    peer.events.clearRetainingCapacity();
+    peer.restore_reply = false;
+    try s.play(a, .{ .id = "OnPinned" }, "pinned\\![set,balloontimeout,0]", .replace, 0);
+    try s.advance(now + 77000);
+    try s.scheduled(a, now + 92000);
+    try std.testing.expectEqualStrings("pinned", (try player.actors(a))[0].text);
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    try s.scheduled(a, now + 107000);
+    try std.testing.expectEqualStrings("OnSurfaceRestore:0:-1;OnBalloonClose:pinned\\![set,balloontimeout,0]:;", peer.events.items);
+}
+
+test "dialogue hover and selection use current link arguments and defer the hourly signal" {
+    const Peer = struct {
+        trace: std.ArrayList(u8) = .empty,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID").?;
+            if (is(id, "OnTranslate")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnMinuteChange") or is(id, "OnHourTimeSignal")) {
+                try self.trace.print(a, "{s}:{s}:{s}:{s};", .{ msg.method.?, id, msg.get("Reference2").?, msg.get("Reference3").? });
+            } else {
+                try self.trace.print(a, "{s}:{s}:{s}:{s};", .{ id, msg.get("Reference0") orelse "", msg.get("Reference1") orelse "", msg.get("Reference2") orelse "" });
+            }
+            if (is(id, "OnMinuteChange")) return "SHIORI/3.0 200 OK\r\nValue: ignored\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer = Peer{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    const stage = &s.stage;
+    try stage.start("\\q[old,OnWrong]\\w1\\c\\_a[hint,1]A\\_a\\q[B,pick,2]\\*", false, 0);
+    const stale = stage.generation;
+    try s.advance(0);
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .overlapping = true } });
+    s.hour_pending = true;
+    try s.timeEvent(a, 0, "OnMinuteChange");
+    try s.timeEvent(a, 0, "OnHourTimeSignal");
+    try std.testing.expect(s.hour_pending);
+    var anchor = t.Hit{ .part = .balloon, .label = 0 };
+    try s.advance(50);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = stale });
+    anchor.link_revision = stage.player.linkRevision(0);
+    const choice = t.Hit{ .part = .balloon, .label = 1, .link_revision = anchor.link_revision };
+    const gen = stage.generation;
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = anchor, .generation = gen });
+    try s.fireHover(a, s.hover.?.at.?);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = gen });
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = choice, .generation = gen });
+    try s.fireHover(a, s.hover.?.at.?);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = choice, .generation = gen });
+    try s.timeEvent(a, 1, "OnHourTimeSignal");
+    try std.testing.expect(!s.hour_pending);
+    try std.testing.expectEqualStrings("NOTIFY:OnMinuteChange:1:0;OnAnchorEnter:A:hint:1;OnAnchorHover:A:hint:1;OnAnchorSelectEx:A:hint:1;OnAnchorSelect:hint::;OnAnchorEnter:::;OnChoiceEnter:B:pick:2;OnChoiceHover:B:pick:2;OnChoiceSelectEx:B:pick:2;OnChoiceSelect:pick::;GET:OnHourTimeSignal:1:1;", peer.trace.items);
+}
+
+test "dialogue erasing a hidden or unrelated choice preserves the visible page and stationary hover" {
+    const Peer = struct {
+        hovered: usize = 0,
+        chosen: usize = 0,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = (try @import("protocol.zig").parse(a, frame)).get("ID").?;
+            if (is(id, "OnChoiceHover")) self.hovered += 1;
+            if (is(id, "OnA")) self.chosen += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var peer = Peer{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    const hit: t.Hit = .{ .part = .balloon, .label = 0 };
+    for ([_]Bytes{ "\\q[A,OnA]\\1\\b[-1]\\q[B,OnB]\\w9\\c\\x", "\\q[A,OnA]\\1\\q[B,OnB]\\w9\\c\\x" }, 1..) |script, n| {
+        try stage.start(script, false, 0);
+        try s.advance(0);
+        try stage.publish(&s.properties, null, 0, &.{});
+        var first = fixture.bridge.take().?;
+        defer first.memory.deinit();
+        try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = first.generation });
+        const due = s.hover.?.at.?;
+        try s.advance(450);
+        try stage.publish(&s.properties, null, 0, &.{});
+        const generation = if (fixture.bridge.take()) |snapshot| blk: {
+            var next = snapshot;
+            defer next.memory.deinit();
+            break :blk next.generation;
+        } else first.generation;
+        try std.testing.expectEqual(first.generation, generation);
+        try s.fireHover(a, due);
+        try std.testing.expectEqual(n, peer.hovered);
+        try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = generation });
+        try std.testing.expectEqual(n, peer.chosen);
+    }
+}
+
+test "dialogue idle ValueNotify balloon changes refresh hit revisions without disturbing other scopes" {
+    const Peer = struct {
+        chosen: bool = false,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = (try @import("protocol.zig").parse(a, frame)).get("ID").?;
+            if (is(id, "HidePartner")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,property,currentghost.balloon.scope(1).num,-1]\r\n\r\n";
+            if (is(id, "RefreshPrimary")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,property,currentghost.balloon.scope(0).num,-1]\\![set,property,currentghost.balloon.scope(0).num,0]\r\n\r\n";
+            if (is(id, "OnChoose")) self.chosen = true;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var peer = Peer{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    try stage.start("\\q[Choose,OnChoose]\\1\\q[Other,OnOther]\\*", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var initial = fixture.bridge.take().?;
+    defer initial.memory.deinit();
+    var hit: t.Hit = .{ .part = .balloon, .label = 0, .link_revision = initial.scene.actors[0].link_revision };
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = initial.generation });
+    _ = try s.send(a, .{ .id = "HidePartner" });
+    try s.advance(1);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var hidden = fixture.bridge.take() orelse return error.MissingHiddenFrame;
+    defer hidden.memory.deinit();
+    try std.testing.expectEqual(-1, hidden.scene.actors[1].balloon);
+    try std.testing.expect(s.hover != null);
+    _ = try s.send(a, .{ .id = "RefreshPrimary" });
+    try s.advance(2);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var refreshed = fixture.bridge.take() orelse return error.MissingRestoredFrame;
+    defer refreshed.memory.deinit();
+    try std.testing.expectEqual(0, refreshed.scene.actors[0].balloon);
+    try std.testing.expect(s.hover == null);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = initial.generation });
+    try std.testing.expect(!peer.chosen);
+    hit.link_revision = refreshed.scene.actors[0].link_revision;
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = refreshed.generation });
+    try std.testing.expect(peer.chosen);
+}
+
+test "dialogue confidential dismissal keeps raised and delayed replies out of other Ghost talk" {
+    const Peer = struct {
+        followed: bool = false,
+        delayed: bool = false,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID").?;
+            if (is(id, "OnBalloonClose")) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![raise,OnFollow,private]\r\n\r\n";
+            if (is(id, "OnFollow")) {
+                self.followed = is(msg.get("Reference0") orelse "", "private");
+                return "SHIORI/3.0 200 OK\r\nValue: next\\![timerraise,50,1,OnLater,private]\r\n\r\n";
+            }
+            if (is(id, "OnLater")) {
+                self.delayed = is(msg.get("Reference0") orelse "", "private");
+                return "SHIORI/3.0 200 OK\r\nValue: done\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer = Peer{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    s.stage.info.others = &.{"Listener"};
+    try s.play(a, .{ .id = "OnCode", .confidential = true }, "private", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    try std.testing.expect(peer.followed);
+    try s.advance(s.stage.player.due);
+    try s.play(a, .{ .id = "OnPublic" }, "visible", .replace, 0);
+    try s.advance(s.stage.player.due);
+    const visible = try fixture.bridge.poll(a);
+    try std.testing.expect(std.mem.find(u8, visible, "OnPublic") != null and std.mem.find(u8, visible, "private") == null);
+    try s.scheduled(a, s.timers.next().?);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(peer.delayed);
+    try std.testing.expect((try fixture.bridge.poll(a)).len == 0);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3899,6 +4238,7 @@ test "resident Explorer queues the last speaking page beyond the IPC arena and c
     try session.scheduled(a, now + 199);
     try std.testing.expectEqualStrings("handled", (try session.stage.player.actors(a))[0].text);
     try std.testing.expectEqual(1, fixture.pages);
+    try session.move(a, .{ .input = .{ .kind = .move } }, now + 200);
     try session.scheduled(a, now + 200);
     try session.advance(now + 200);
     try std.testing.expectEqualStrings("final", (try session.stage.player.actors(a))[0].text);
@@ -4210,7 +4550,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
 }
 
-const Hover = struct { scope: u32, label: u32, anchor: bool, at: ?u64, biff: bool = false };
+const Hover = struct { scope: u32, label: u32, revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -4253,12 +4593,14 @@ const Session = struct {
     screen: t.Point = .{},
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
+    overlapping: bool = false,
     passive: bool = false,
     minimized: bool = false,
     script_minimize: bool = false,
     placed_scopes: usize = 0,
     timeout_at: ?u64 = null,
-    // A timeout repeats the original script, which may echo masked input.
+    sstp_talk: bool = false,
+    // Dismissal callbacks repeat the script, which may echo masked input.
     confidential_talk: bool = false,
     pending_biff: ?struct {
         memory: Arena,
@@ -4266,6 +4608,9 @@ const Session = struct {
         depth: u8,
         due: ?u64 = null,
     } = null,
+    // Stack-scoped, unlike the current page: a nested handler can replace
+    // that page while its caller still has ValueNotify commands to process.
+    confidential_context: bool = false,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     done: bool = false,
@@ -4438,6 +4783,10 @@ const Session = struct {
         defer self.cause = old_cause;
         var ev = event;
         if (ev.update_started) self.stage.clearBalloonCaption(.number);
+        const prior_private = self.confidential_context;
+        ev.confidential = ev.confidential or prior_private or privateReferences(ev.refs);
+        self.confidential_context = ev.confidential;
+        defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
         const answer = try self.client.request(a, ev);
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
@@ -4498,7 +4847,10 @@ const Session = struct {
     fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len == 0) return;
         if (text.len > 256 * 1024) return error.ScriptLimit;
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = ev.confidential };
+        const prior_private = self.confidential_context;
+        self.confidential_context = prior_private or ev.confidential or privateScript(text);
+        defer self.confidential_context = prior_private;
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context };
         const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
         const script = if (self.stage.info.legacy)
             try translate.expandWithWords(a, text, vars, if (!ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
@@ -4515,9 +4867,11 @@ const Session = struct {
             self.web_root = if (mode == .web_reply) self.stage.generation else null;
             self.confidential_talk = private;
             self.stage.player.biff = biff.privateEvent(ev);
+            self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
             self.hover = null;
             self.timeout_at = null;
-            self.restore_at = null;
+            // Only visible speech replaces the last restoration deadline.
+            // A timeout handler may play commands alone (even just \e).
             if (!self.confidential_talk and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
@@ -4525,11 +4879,8 @@ const Session = struct {
             self.web_caller = .{ .depth = self.depth, .confidential = self.confidential_talk };
             self.confidential_talk = true;
         } else {
-            const restarting = mode == .restart and self.stage.player.busy and script.len != 0;
             try self.stage.player.embed(script, state.external, mode == .restart);
-            // A restart replaces the source later supplied to timeout events,
-            // but remains part of the current talk and inherits its privacy.
-            if (restarting) self.confidential_talk = self.confidential_talk or private;
+            self.confidential_talk = self.confidential_talk or private;
         }
         self.depth = depth;
     }
@@ -4603,7 +4954,15 @@ const Session = struct {
     }
 
     fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8) anyerror!void {
-        if (d.delay != null) return self.timers.set(self.gpa, relay.time(self.io), d);
+        const prior_private = self.confidential_context;
+        self.confidential_context = prior_private or d.confidential;
+        defer self.confidential_context = prior_private;
+        if (self.confidential_context and (d.plugin or d.target != null)) return;
+        if (d.delay != null) {
+            var timer = d;
+            timer.confidential = self.confidential_context;
+            return self.timers.set(self.gpa, relay.time(self.io), timer);
+        }
         if (depth >= max_depth) return error.EventChainLimit;
         if (d.plugin) {
             if (d.external) return;
@@ -4642,7 +5001,13 @@ const Session = struct {
             if (rest) |tail| if (std.mem.cutScalar(u8, tail, ')')) |pair| {
                 const scope = std.fmt.parseUnsigned(u32, pair[0], 10) catch return;
                 if (balloon and is(pair[1], ".num")) {
+                    const before = self.stage.player.revision;
                     try self.stage.player.setBalloon(scope, std.fmt.parseInt(i32, c.args[3], 10) catch return);
+                    // ValueNotify may run without another playback step.
+                    if (before != self.stage.player.revision) {
+                        self.stage.dirty = true;
+                        self.invalidateStaleHover();
+                    }
                     return;
                 }
                 if (!balloon and is(pair[1], ".surface.num")) {
@@ -5018,7 +5383,7 @@ const Session = struct {
                 stage.dirty = true;
                 try self.displayChanged(a, old);
             },
-            .hide_balloon => try self.interrupt(a),
+            .hide_balloon => try self.dismiss(a, c.scope),
             .communicate, .input, .teach => try self.openPrompt(a, c, now),
             .get_property, .set_property, .property => try self.property(a, c, self.depth),
             .passive => self.passive = c.number != 0,
@@ -5099,16 +5464,39 @@ const Session = struct {
         return result;
     }
 
+    // Clear the old page before dispatch: the response may start a new one.
+    fn dismiss(self: *Session, a: Allocator, scope: u32) !void {
+        const player = &self.stage.player;
+        if (!player.busy and !player.hasBalloon()) return;
+        if (try self.expiredBeforeInput(a, relay.time(self.io))) return;
+        const script = try a.dupe(u8, player.source);
+        const event = biff.protect(.{
+            .id = if (!player.busy) "OnBalloonClose" else if (self.sstp_talk) "OnSSTPBreak" else "OnBalloonBreak",
+            .refs = if (player.busy) &.{ script, try a.print("{d}", .{scope}), try a.print("{d}", .{player.position()}) } else &.{script},
+            .external = player.external,
+            .confidential = self.confidential_talk,
+        }, player.biff);
+        const restored = !player.busy and player.keep_balloon and !player.choices() and self.restore_at == null;
+        try self.interrupt(a);
+        if (restored) self.restore_at = null;
+        _ = try self.send(a, event);
+    }
+
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: ?t.Link) !bool {
+        const confidential = link != null and self.confidential_talk;
         // A public \C continuation can leave a private choice on the page.
         const private = if (link) |l| l.biff else false;
         if (target.script) |script| {
-            try self.play(a, biff.protect(.{ .id = "", .external = link.?.external }, private), try a.dupe(u8, script), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = link.?.external, .confidential = confidential }, private), try a.dupe(u8, script), .replace, 0);
             return true;
         }
-        const fallback = if (target.fallback) |ev| try detached(a, biff.protect(ev, private)) else null;
-        if (target.primary) |ev| if (speaks(try self.send(a, try detached(a, biff.protect(ev, private))))) return true;
-        if (fallback) |ev| return speaks(try self.send(a, ev));
+        const generation = self.stage.generation;
+        for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
+            var event = try detached(a, candidate orelse continue);
+            event.confidential = confidential;
+            // A nested ValueNotify may already have replaced the target.
+            if (speaks(try self.send(a, biff.protect(event, private))) or generation != self.stage.generation) return true;
+        }
         return false;
     }
 
@@ -5143,6 +5531,8 @@ const Session = struct {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
                 self.offscreen = input.offscreen;
+                self.overlapping = input.overlapping;
+                if (input.idle_ms) |ms| self.idle_from = now -| ms;
                 if (input.handles.len != 0) {
                     // A geometry-only tick omits HWNDs. Retain the most recent
                     // complete list beyond the lifetime of this input job.
@@ -5164,14 +5554,14 @@ const Session = struct {
                 });
             },
             .key => {
-                if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
+                if (input.ctrl and input.shift and input.vk == 46) return self.dismiss(a, input.window.scope);
                 if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset, .value = "all" });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
                     if (g.generation == self.stage.generation) self.turnPage(now);
                     return;
                 }
                 const response = try self.send(a, try interaction.key(a, input, input.window.scope));
-                if (!speaks(response) and input.vk == 27 and !player.no_break) try self.interrupt(a);
+                if (!speaks(response) and input.vk == 27 and !player.no_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
             },
             .drop => if (input.text.len != 0 and std.mem.findAny(u8, input.text, "\r\n\x00") == null) {
                 var packages: std.ArrayList(Bytes) = .empty;
@@ -5207,9 +5597,11 @@ const Session = struct {
                 if (player.critical and !(hit.part == .balloon and input.button == 0 and
                     (hit.label != null or player.waiting))) return;
                 if (hit.part == .balloon) {
-                    if (input.kind != .up or g.moved or g.generation != self.stage.generation) return;
+                    if (input.kind != .up or g.moved or g.generation != self.stage.generation or
+                        hit.link_revision != player.linkRevision(hit.scope)) return;
+                    if (try self.expiredBeforeInput(a, now)) return;
                     if (input.button == 1) {
-                        if (!player.no_break) try self.interrupt(a);
+                        if (!player.no_break) try self.dismiss(a, hit.scope);
                     } else if (input.button == 0) {
                         if (hit.label) |index| {
                             if (player.activateLink(hit.scope, index)) |link| {
@@ -5217,7 +5609,7 @@ const Session = struct {
                                 const target = try interaction.select(a, try self.callbackLink(link));
                                 if (!try self.choose(a, target, link) and !link.anchor) try self.interrupt(a);
                             }
-                        } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
+                        } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.dismiss(a, hit.scope);
                     }
                     return;
                 }
@@ -5248,16 +5640,23 @@ const Session = struct {
     fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
         const hit = g.hit;
         const input = g.input;
+        if (hit.part == .balloon and (g.generation != self.stage.generation or
+            hit.link_revision != self.stage.player.linkRevision(hit.scope))) return;
+        _ = try self.expiredBeforeInput(a, now);
         if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label) {
             self.hover = null;
-            _ = try self.send(a, biff.protect(try interaction.hover(a, null, h.anchor, false), h.biff));
+            var leave = try interaction.hover(a, null, h.anchor, false);
+            leave.external = h.external;
+            leave.confidential = self.confidential_talk;
+            _ = try self.send(a, biff.protect(leave, h.biff));
         };
         if (hit.label) |index| if (g.generation == self.stage.generation) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .anchor = link.anchor, .at = now +| 500, .biff = link.biff };
-                    const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
-                    _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff };
+                    var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
+                    enter.confidential = self.confidential_talk;
+                    _ = try self.send(a, try detached(a, biff.protect(enter, link.biff)));
                 } else self.hover.?.at = now +| 500;
             }
         };
@@ -5300,6 +5699,8 @@ const Session = struct {
         self.cancelBiff();
         try self.stage.start(script, true, relay.time(self.io));
         self.confidential_talk = false;
+        self.sstp_talk = false;
+        self.hover = null;
         self.timeout_at = null;
         self.restore_at = null;
         self.depth = 0;
@@ -5654,11 +6055,24 @@ const Session = struct {
         const uptime = @import("platform/system.zig").uptimeMs(self.io) / 1000;
         const ev = try lifecycle.clock(a, id, .{
             .can_talk = free,
-            .idle_seconds = (now -| self.idle_from) / 1000,
+            .idle_seconds = if (@import("builtin").os.tag == .windows)
+                @import("platform/win32.zig").idleSeconds() orelse (now -| self.idle_from) / 1000
+            else
+                (now -| self.idle_from) / 1000,
+            .overlapping = self.overlapping,
             .uptime_hours = @intCast(@divFloor(uptime, 3600)),
             .offscreen = self.offscreen,
         });
         _ = try self.send(a, ev);
+    }
+
+    fn expiredBeforeInput(self: *Session, a: Allocator, now: u64) !bool {
+        if (now < (self.timeout_at orelse return false)) return false;
+        // Match scheduled(): a speaking headline replaces the page and its
+        // timeout. A silent tail still leaves the old deadline to consume.
+        try self.resumeHeadlines(a, now);
+        if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
+        return true;
     }
 
     fn expireBalloon(self: *Session, a: Allocator) !void {
@@ -5667,7 +6081,9 @@ const Session = struct {
         const original = try a.dupe(u8, player.source);
         const external = player.external;
         const private = player.biff;
+        const due = self.timeout_at.?;
         try self.dismissBalloon(a);
+        self.restore_at = due +| 15000;
         _ = try self.send(a, biff.protect(.{
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
@@ -5676,13 +6092,19 @@ const Session = struct {
         }, private));
     }
 
+    fn invalidateStaleHover(self: *Session) void {
+        const h = self.hover orelse return;
+        if (h.revision != self.stage.player.linkRevision(h.scope)) self.hover = null;
+    }
+
     fn fireHover(self: *Session, a: Allocator, now: u64) !void {
         const hover = self.hover orelse return;
         if (now < (hover.at orelse return)) return;
         self.hover.?.at = null;
         if (self.stage.player.critical) return;
         const link = self.stage.player.link(hover.scope, hover.label) orelse return;
-        const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
+        var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
+        event.confidential = self.confidential_talk;
         _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
     }
 
@@ -5710,6 +6132,11 @@ const Session = struct {
         return self.stage.player.web_parent == null and self.web.waiting(self.stage.generation);
     }
 
+    fn restoreDeadline(self: *const Session) ?u64 {
+        // Do not wake or replace a script still rendering (including waits).
+        return if (self.stage.player.busy) null else self.restore_at;
+    }
+
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
             defer delivery.finish();
@@ -5720,18 +6147,24 @@ const Session = struct {
         try self.resumeBiff(a, now);
         try self.resumeCalendar(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
-        try self.fireHover(a, now);
         if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
-        if (self.restore_at) |due| if (now >= due) {
+        if (self.restoreDeadline()) |due| if (now >= due) {
             self.restore_at = null;
+            if (self.stage.player.hasBalloon() and !self.stage.player.keep_balloon) {
+                self.stage.clear();
+                self.hover = null;
+            }
             const ids = self.stage.player.surfaces();
             _ = try self.send(a, .{ .id = "OnSurfaceRestore", .refs = &.{ try std.fmt.allocPrint(a, "{d}", .{ids[0]}), try std.fmt.allocPrint(a, "{d}", .{ids[1]}) } });
         };
+        try self.fireHover(a, now);
         const second = Io.Clock.real.now(self.io).toSeconds();
         if (second != self.clock_second) {
             const previous = self.clock_second;
             self.clock_second = second;
-            if (@divFloor(previous, 3600) != @divFloor(second, 3600)) self.hour_pending = true;
+            const elapsed_minutes = @divFloor(second, 60) - @divFloor(previous, 60);
+            // Local hours need not line up with UTC hours.
+            if (elapsed_minutes > 0 and elapsed_minutes > try @import("runtime_properties.zig").localMinute(second * 1000)) self.hour_pending = true;
             if (self.properties.system) |*monitor| {
                 monitor.poll(self.io);
                 if (!self.stage.info.legacy and self.canTalk()) {
@@ -5739,7 +6172,7 @@ const Session = struct {
                 }
             }
             try self.timeEvent(a, now, "OnSecondChange");
-            if (@divFloor(previous, 60) != @divFloor(second, 60)) try self.timeEvent(a, now, "OnMinuteChange");
+            if (elapsed_minutes != 0) try self.timeEvent(a, now, "OnMinuteChange");
         }
         if (self.hour_pending) try self.timeEvent(a, now, "OnHourTimeSignal");
         // Bound any one pass even if several hundred timers expire together.
@@ -5779,12 +6212,19 @@ const Session = struct {
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
-            const effect = try stage.player.step(now);
+            const effect = stage.player.step(now) catch |err| {
+                self.hover = null;
+                return err;
+            };
+            self.invalidateStaleHover();
             const resumed = callback and stage.player.web_parent == null and stage.player.busy;
             if (resumed) {
                 self.depth = self.web_caller.depth;
                 self.confidential_talk = self.web_caller.confidential;
             }
+            const prior_private = self.confidential_context;
+            self.confidential_context = self.confidential_talk;
+            defer self.confidential_context = prior_private;
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
             switch (effect orelse break) {
@@ -5792,8 +6232,11 @@ const Session = struct {
                     try self.finishTalk(a, false);
                     try self.finishShell(a);
                     if (stage.player.busy) continue;
-                    const duration = if (stage.player.choices()) stage.player.choice_timeout else stage.player.balloon_timeout;
-                    self.timeout_at = if (duration) |ms| now +| ms else null;
+                    const choices = stage.player.choices();
+                    const duration = if (choices) stage.player.choice_timeout else stage.player.balloon_timeout;
+                    const visible = stage.player.hasBalloon();
+                    self.timeout_at = if (duration != null and visible) now +| duration.? else null;
+                    if (visible) self.restore_at = if (choices) null else (now +| (duration orelse 0)) +| 15000;
                     // Leave instant text visible, but resume by the expiry
                     // deadline: scheduled() gives the next page first refusal.
                     if (self.headlines) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);
@@ -5856,7 +6299,7 @@ const Session = struct {
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);

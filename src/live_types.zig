@@ -119,6 +119,7 @@ pub const Directive = struct {
     target: ?Bytes = null,
     plugin: bool = false,
     external: bool = false,
+    confidential: bool = false,
     delay: ?u64 = null,
     repeat: bool = false,
 };
@@ -233,6 +234,7 @@ pub const Actor = struct {
     text: Bytes = "",
     spans: []const Span = &.{},
     links: []const Link = &.{},
+    link_revision: u64 = 0,
     wait: bool = false,
     marker: bool = false,
     balloon_sender: ?Bytes = null,
@@ -284,6 +286,7 @@ pub const Hit = struct {
     editor: enum { none, field, ok, cancel } = .none,
     editor_serial: u64 = 0,
     label: ?u32 = null,
+    link_revision: u64 = 0,
 };
 pub const Area = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
 /// A UI-thread lookup, valid for the lifetime of the native pump.
@@ -353,6 +356,8 @@ pub const Input = struct {
     can_position: bool = true,
     handles: []const WindowHandles = &.{},
     offscreen: bool = false,
+    overlapping: bool = false,
+    idle_ms: ?u64 = null,
 };
 pub const Update = struct {
     // Full list, sorted Shell/Balloon pairs per scope. null means no change.

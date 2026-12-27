@@ -134,6 +134,151 @@ test "editor button release crossing a same-page replacement is not a click" {
         }
     }
 }
+fn overlappingShells(frames: []const t.Frame) bool {
+    for (frames, 0..) |frame, i| {
+        if (frame.id.part != .shell) continue;
+        const image = frame.bitmap orelse continue;
+        for (frames[0..i]) |other| {
+            if (other.id.part != .shell) continue;
+            const peer = other.bitmap orelse continue;
+            const dx = @as(i64, other.position.x) - frame.position.x;
+            const dy = @as(i64, other.position.y) - frame.position.y;
+            if (dx < image.width and -dx < peer.width and dy < image.height and -dy < peer.height) return true;
+        }
+    }
+    return false;
+}
+
+test "clock overlap excludes balloons, touching edges and hidden Shells" {
+    var frames = [_]t.Frame{
+        .{ .id = .{}, .bitmap = .{ .width = 20, .height = 10, .pixels = &.{} }, .position = .{ .x = -10 } },
+        .{ .id = .{ .part = .balloon }, .bitmap = .{ .width = 20, .height = 20, .pixels = &.{} } },
+        .{ .id = .{ .scope = 42 }, .bitmap = .{ .width = 20, .height = 10, .pixels = &.{} }, .position = .{ .x = 10 } },
+    };
+    try std.testing.expect(!overlappingShells(&frames));
+    frames[2].position.x = 9;
+    try std.testing.expect(overlappingShells(&frames));
+    frames[2].bitmap = null;
+    try std.testing.expect(!overlappingShells(&frames));
+}
+
+test "failed first Shell render leaves no geometry before the recovery snapshot" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = "broken" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const shell = t.Pack{ .name = "broken", .path = path };
+    const balloon = t.Pack{ .name = "", .path = "" };
+    var bridge = relay.Bridge{
+        .gpa = gpa,
+        .io = io,
+        .jobs = .empty,
+        .config = .{ .base = path, .headless = false, .trace = false, .identity = .{
+            .id = "test",
+            .name = "Test",
+            .sakura = "A",
+            .shell = shell,
+            .balloon = balloon,
+        } },
+    };
+    defer bridge.deinit();
+    var ui = Desktop{ .bridge = &bridge, .layout = .{ .bridge = &bridge }, .pack = shell, .canvas = .init(gpa) };
+    defer ui.canvas.deinit();
+    defer ui.renderer.deinit(gpa);
+    defer if (ui.current) |*data| data.memory.deinit();
+    var result: t.Update = .{};
+    const input: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    var snapshot = relay.Snapshot{
+        .memory = .init(gpa),
+        .generation = 1,
+        .scene = .{ .actors = &.{.{}}, .shell = path, .balloon = "" },
+        .shell = shell,
+        .balloon = balloon,
+    };
+    bridge.publish(snapshot);
+    try std.testing.expectError(error.InvalidPng, ui.sync(input, &result));
+    // The same sync entry is used recursively after recover_shell.
+    snapshot.memory = .init(gpa);
+    snapshot.scene.actors = &.{.{ .scope = 42, .surface = -1 }};
+    snapshot.scene.shell_revision = 1;
+    bridge.publish(snapshot);
+    try ui.sync(input, &result);
+    try std.testing.expect(!ui.overlapping);
+    try std.testing.expectEqual(42, result.frames.?[0].id.scope);
+}
+
+test "held choice survives partner erasure but not replacement in its own balloon" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    var arena = Arena.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const shell = t.Pack{ .name = "Test", .path = path };
+    var jobs: [8]relay.Job = undefined;
+    var bridge = relay.Bridge{
+        .gpa = gpa,
+        .io = io,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .settings = .{ .text_speed = 0 },
+            .identity = .{ .id = "test", .name = "Test", .sakura = "A", .shell = shell, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    const g = ghost.Ghost{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var stage = try @import("stage.zig").Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var ui = Desktop{ .bridge = &bridge, .layout = .{ .bridge = &bridge }, .pack = shell, .canvas = .init(gpa) };
+    defer ui.canvas.deinit();
+    defer ui.renderer.deinit(gpa);
+    defer ui.press_name.deinit(gpa);
+    defer if (ui.current) |*data| data.memory.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    const window: t.WindowId = .{ .part = .balloon };
+    try stage.start("\\q[Choose,OnA]\\1\\q[Other,OnB]\\w1\\c\\w1\\0\\c\\q[Choose,OnNew]", false, 0);
+    _ = try stage.player.step(0);
+    stage.updateSpeech(0, false);
+    try stage.publish(&.{}, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const point: t.Point = found: {
+        for (0..64) |y| for (0..96) |x| {
+            const p: t.Point = .{ .x = @intCast(x), .y = @intCast(y) };
+            if (ui.view.hit(window, p).label == 0) break :found p;
+        };
+        return error.MissingChoice;
+    };
+    _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = point });
+    for ([_]u64{ 50, 100 }) |now| {
+        _ = try Desktop.update(&ui, .{ .kind = .down, .window = window, .point = point });
+        const effect = try stage.player.step(now);
+        stage.updateSpeech(now, effect != null and effect.? == .finished);
+        try stage.publish(&.{}, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+        try std.testing.expectEqual(now == 50, ui.hover != null);
+        _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = point });
+        while (bridge.next()) |job| {
+            var input = job.input;
+            defer input.memory.deinit();
+            if (input.value.input.kind != .up) continue;
+            try std.testing.expectEqual(@as(?u32, 0), input.value.hit.label);
+            try std.testing.expectEqual(now == 100, input.value.moved);
+            break;
+        } else return error.MissingRelease;
+    }
+}
+
+const empty_view: scene.View = .{ .frames = &.{}, .sizes = &.{}, .hits = &.{} };
 
 const Desktop = struct {
     bridge: *relay.Bridge,
@@ -141,16 +286,17 @@ const Desktop = struct {
     renderer: scene.Renderer = .{},
     canvas: Arena,
     current: ?relay.Snapshot = null,
-    view: scene.View = undefined,
+    view: scene.View = empty_view,
     layout: Layout,
     screen: t.Point = .{},
     handles: [t.max_scopes]t.WindowHandles = undefined,
     handle_count: usize = 0,
     offscreen: bool = false,
+    overlapping: bool = false,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
-    hover: ?struct { scope: u32, index: u32 } = null,
+    hover: ?struct { scope: u32, index: u32, revision: u64 } = null,
     scroll: ?struct { scope: u32, first: u32 } = null,
 
     fn didPresent(context: *anyopaque) void {
@@ -187,6 +333,9 @@ const Desktop = struct {
     }
 
     fn paint(self: *Desktop) !void {
+        // Frame slices belong to canvas. A failed first render may recurse
+        // into sync() to recover the Shell before another draw succeeds.
+        self.view = empty_view;
         _ = self.canvas.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const a = self.canvas.allocator();
         var state = self.current.?.scene;
@@ -195,6 +344,9 @@ const Desktop = struct {
         var adjusted = false;
         for (state.actors, 0..) |*source, i| {
             const side = self.layout.side(source.scope);
+            if (self.hover) |h| {
+                if (h.scope == source.scope and h.revision != source.link_revision) self.hover = null;
+            }
             const hover = if (self.hover) |h| h.scope == source.scope and h.index < source.links.len else false;
             const scroll = if (self.scroll) |s| s.scope == source.scope else false;
             if (!hover and !scroll and side == null) continue;
@@ -243,8 +395,11 @@ const Desktop = struct {
     fn sync(self: *Desktop, input: t.Input, result: *t.Update) !void {
         const changed = self.layout.configure(input);
         const new_handles = self.changedHandles(input.handles);
-        if (new_handles or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen) {
+        const overlapping = self.current != null and input.can_position and overlappingShells(self.view.frames);
+        if (new_handles or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen or overlapping != self.overlapping or input.idle_ms != null) {
             var status = input;
+            status.overlapping = overlapping;
+            self.overlapping = overlapping;
             status.monitors = null; // never send a native callback to the VM
             if (new_handles) {
                 self.handle_count = input.handles.len;
@@ -363,7 +518,8 @@ const Desktop = struct {
                 press.moved = press.moved or @abs(dx) >= 4 or @abs(dy) >= 4;
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
-                        hit.label != press.hit.label or hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
+                        hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or
+                        hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
                         (hit.part == .balloon and press.generation != data.generation);
                     if (hit.part == .empty and press.hit.region.nodrag and std.meta.eql(press.window, input.window)) {
                         hit = press.hit;
@@ -385,7 +541,7 @@ const Desktop = struct {
         try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = data.generation });
         if (input.kind == .move or input.kind == .leave) {
             const old = self.hover;
-            self.hover = if (hit.label) |index| .{ .scope = hit.scope, .index = index } else null;
+            self.hover = if (hit.label) |index| .{ .scope = hit.scope, .index = index, .revision = hit.link_revision } else null;
             if (!std.meta.eql(old, self.hover)) {
                 try self.redraw(&result, false, false);
             }
