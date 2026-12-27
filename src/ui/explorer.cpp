@@ -1183,7 +1183,7 @@ const YasspExplorerApi *yassp::explorerApi() noexcept {
     static const YasspExplorerApi api = {
         create, destroy, invoke<&View::page>, invoke<&View::present>, poll, invoke<&View::save>,
         invoke<&View::confirm>, invoke<&View::text>, invoke<&View::prompt>, openTarget,
-        yassp::calendar, yassp::closeCalendar, yassp::shortcut,
+        yassp::calendar, yassp::closeCalendar, yassp::shortcut, yassp::calendarPost,
     };
     return &api;
 }

@@ -1,4 +1,4 @@
-//! The read-only calendar is a view of installed sensors, not a personal store.
+//! The calendar displays installed sensors; user posts go to an external PIM.
 const std = @import("std");
 const library = @import("../library.zig");
 const charset = @import("../charset.zig");

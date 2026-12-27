@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,83 @@ struct CalendarWindow {
     wxTimer hover;
     wxPoint position;
     uint32_t hovered = 0, pending = 0;
+    // No descriptor, subscription or previously viewed entry populates the
+    // editor. A checked grant belongs to exactly one unchanged user draft.
+    wxPanel *editor;
+    wxTextCtrl *provider, *inbox, *title, *time;
+    wxStaticText *providerLabel, *inboxLabel, *titleLabel, *timeLabel, *status;
+    wxCheckBox *authorized;
+    wxButton *post;
+    wxString posted;
+    uint64_t generation = 0;
+    bool submitting = false;
+    std::string providerText, inboxText, titleText, timeText;
+
+    void resetGrant() {
+        authorized->SetValue(false);
+        post->Disable();
+        status->SetLabelText(wxEmptyString);
+        submitting = false;
+    }
+
+    void createEditor(wxSizer *outer, int gap) {
+        editor = new wxPanel(&dialog);
+        outer->Add(editor, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, gap);
+        auto *form = new wxBoxSizer(wxVERTICAL);
+        editor->SetSizer(form);
+        auto *grid = new wxFlexGridSizer(2, gap / 2, gap);
+        form->Add(grid, 0, wxEXPAND);
+        grid->AddGrowableCol(1);
+        auto field = [&](wxStaticText *&label) {
+            label = new wxStaticText(editor, wxID_ANY, wxEmptyString);
+            grid->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+            auto *input = new wxTextCtrl(editor, wxID_ANY);
+            grid->Add(input, 1, wxEXPAND);
+            input->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { resetGrant(); });
+            return input;
+        };
+        provider = field(providerLabel);
+        inbox = field(inboxLabel);
+        title = field(titleLabel);
+        time = field(timeLabel);
+        authorized = new wxCheckBox(editor, wxID_ANY, wxEmptyString);
+        form->Add(authorized, 0, wxTOP, gap);
+        auto *buttons = new wxBoxSizer(wxHORIZONTAL);
+        form->Add(buttons, 0, wxEXPAND | wxTOP, gap / 2);
+        status = new wxStaticText(editor, wxID_ANY, wxEmptyString);
+        buttons->Add(status, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+        post = new wxButton(editor, wxID_ANY);
+        buttons->Add(post);
+        authorized->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+            post->Enable(authorized->IsChecked() && !provider->IsEmpty() &&
+                         !inbox->IsEmpty() && !title->IsEmpty());
+        });
+        post->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            if (!authorized->IsChecked() || !post->IsEnabled()) return;
+            submitting = true;
+            post->Disable();
+        });
+    }
+
+    int takePost(YasspCalendarPost *out) {
+        if (!out) {
+            title->ChangeValue(wxEmptyString);
+            time->ChangeValue(wxEmptyString);
+            status->SetLabelText(posted);
+            editor->Layout();
+            return 1;
+        }
+        if (!std::exchange(submitting, false) || !authorized->IsChecked()) return 0;
+        authorized->SetValue(false);
+        const auto date = picker->GetDate();
+        providerText = provider->GetValue().ToStdString(wxConvUTF8);
+        inboxText = inbox->GetValue().ToStdString(wxConvUTF8);
+        titleText = title->GetValue().ToStdString(wxConvUTF8);
+        timeText = time->GetValue().ToStdString(wxConvUTF8);
+        *out = {generation, monthKey(date) + date.GetDay(), providerText.c_str(),
+                inboxText.c_str(), titleText.c_str(), timeText.c_str(), 1};
+        return 1;
+    }
 
     void cancelHover() {
         hover.Stop();
@@ -113,6 +191,7 @@ struct CalendarWindow {
     void changed(wxCalendarEvent& event) {
         try {
             cancelHover();
+            resetGrant();
             select(event.GetDate(), event.GetEventType() == wxEVT_CALENDAR_PAGE_CHANGED);
         } catch (...) {
             dialog.Hide();
@@ -123,6 +202,17 @@ struct CalendarWindow {
         cancelHover();
         dialog.SetTitle(wxString::FromUTF8(data.title));
         close->SetLabel(wxString::FromUTF8(data.label("ex_close")));
+        resetGrant();
+        generation = data.generation;
+        editor->Enable(data.can_post != 0);
+        auto label = [&](const char *key) { return wxString::FromUTF8(data.label(key)); };
+        providerLabel->SetLabelText(label("ex_post_provider"));
+        inboxLabel->SetLabelText(label("ex_post_inbox"));
+        titleLabel->SetLabelText(label("ex_post_title"));
+        timeLabel->SetLabelText(label("ex_post_time"));
+        authorized->SetLabelText(label("ex_post_allow"));
+        post->SetLabelText(label("ex_post_submit"));
+        posted = label("ex_post_sent");
         select(picker->GetDate(), true);
         dialog.Layout();
     }
@@ -166,6 +256,7 @@ struct CalendarWindow {
         row->Add(day, 1, wxEXPAND);
         day->Add(heading, 0, wxBOTTOM, gap / 2);
         day->Add(details, 1, wxEXPAND);
+        createEditor(outer, gap);
         outer->Add(close, 0, wxALIGN_RIGHT | wxRIGHT | wxBOTTOM, gap);
         update(data);
         outer->SetSizeHints(&dialog);
@@ -173,6 +264,9 @@ struct CalendarWindow {
 
         picker->Bind(wxEVT_CALENDAR_SEL_CHANGED, &CalendarWindow::changed, this);
         picker->Bind(wxEVT_CALENDAR_PAGE_CHANGED, &CalendarWindow::changed, this);
+        picker->Bind(wxEVT_CALENDAR_DOUBLECLICKED, [this](wxCalendarEvent&) {
+            if (editor->IsEnabled()) title->SetFocus();
+        });
         // The host pumps native messages without running wx's main loop.
         // Hide on dispatch; only the controller releases the window, outside
         // the callback, without relying on idle-time deferred destruction.
@@ -216,6 +310,11 @@ int calendar(const YasspCalendar *data) noexcept {
         return 0;
     }
 }
+
+int calendarPost(YasspCalendarPost *out) noexcept try {
+    if (!current || !current->dialog.IsShown()) return 0;
+    return current->takePost(out);
+} catch (...) { return -1; }
 
 void closeCalendar() noexcept {
 #ifdef __WXMSW__

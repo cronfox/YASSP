@@ -184,7 +184,7 @@ pub const Window = struct {
     }
 };
 
-pub fn showCalendar(a: Allocator, schedule: calendar.View, skin: Bytes) !void {
+pub fn showCalendar(a: Allocator, schedule: calendar.View, skin: Bytes, service: *const calendar.Service) !void {
     const title = if (skin.len == 0) lang.text(.ex_calendar) else try a.printSentinel("{s} - {s}", .{ lang.text(.ex_calendar), skin }, 0);
     const days = try a.alloc(c.YasspCalendarDay, schedule.days.len);
     for (days, schedule.days) |*day, source| day.* = .{ .date = source.date, .text = try z(a, source.text) };
@@ -197,6 +197,8 @@ pub fn showCalendar(a: Allocator, schedule: calendar.View, skin: Bytes) !void {
         .background = schedule.background,
         .highlight = schedule.highlight,
         .first_weekday = schedule.first_weekday,
+        .generation = service.generation,
+        .can_post = @intFromBool(service.owner != null),
     }) == 0) return error.DialogUnavailable;
 }
 
@@ -209,6 +211,28 @@ pub fn calendarVisible(pump: bool, service: *calendar.Service) !bool {
     const status = bridge.calendar.?(null);
     if (status > 1) service.read(@intCast(status));
     return status > 0;
+}
+
+pub fn calendarPost() !?@import("calendar/post.zig") {
+    var entry: c.YasspCalendarPost = undefined;
+    switch ((try api()).calendar_post.?(&entry)) {
+        0 => return null,
+        1 => return .{
+            .generation = entry.generation,
+            .provider = std.mem.span(entry.provider),
+            .inbox = std.mem.span(entry.inbox),
+            .authorized = entry.authorized == 1,
+            .date = entry.date,
+            .title = std.mem.span(entry.title),
+            .time = std.mem.span(entry.time),
+        },
+        else => return error.DialogUnavailable,
+    }
+}
+
+pub fn calendarPosted() void {
+    const bridge = api() catch return;
+    _ = bridge.calendar_post.?(null);
 }
 
 pub fn closeCalendar() void {

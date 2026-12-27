@@ -66,7 +66,16 @@ typedef struct {
     size_t count;
     // 0xRRGGBB, -1 for the platform default. first_weekday: 0 Sunday, 1 Monday, -1 default.
     int foreground, background, highlight, first_weekday;
+    uint64_t generation;
+    int can_post;
 } YasspCalendar;
+
+typedef struct {
+    uint64_t generation;
+    uint32_t date; // YYYYMMDD, as selected in the calendar
+    const char *provider, *inbox, *title, *time;
+    int authorized;
+} YasspCalendarPost;
 
 typedef struct {
     YasspExplorer *(*create)(const char *layout);
@@ -91,6 +100,9 @@ typedef struct {
     void (*close_calendar)(void);
     int (*shortcut)(const char *exe, const char *base, const char *title,
                     const char *const *paths, size_t count, int startup);
+    // Consume a single Post. Text borrowed until next click or window close.
+    // NULL acknowledges a successful handoff. 1 received, 0 idle, -1 failure.
+    int (*calendar_post)(YasspCalendarPost *);
 } YasspExplorerApi;
 
 #ifdef __cplusplus
@@ -98,6 +110,7 @@ namespace yassp {
 const YasspExplorerApi *explorerApi() noexcept;
 int calendar(const YasspCalendar *) noexcept;
 void closeCalendar() noexcept;
+int calendarPost(YasspCalendarPost *) noexcept;
 int shortcut(const char *exe, const char *base, const char *title,
              const char *const *paths, size_t count, int startup) noexcept;
 }

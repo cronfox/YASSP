@@ -2121,6 +2121,12 @@ const App = struct {
                 const inst = self.instances[self.residentIndex(self.manager.job.?.owner) orelse return];
                 try inst.send(a, .{ .kind = .calendar_status, .event = event });
             },
+            .schedule_post => |post| {
+                const schedules = &self.manager.schedules;
+                const inst = self.instances[self.residentIndex(schedules.owner) orelse return error.GhostStopped];
+                try post.submit(self.io, a, schedules.generation, inst, Instance.send);
+                @import("explorer/window.zig").calendarPosted();
+            },
             .control => |command| {
                 const inst = self.instances[index orelse return error.GhostStopped];
                 _ = try inst.manage(a, command);
@@ -2655,6 +2661,39 @@ test "package menu releases only a parked resident and tolerates an empty cache"
     _ = try app.message(&net, gpa, 0, .{ .kind = .reload_info });
     try std.testing.expect(app.manager.rescan);
     try std.testing.expect(app.count == 1 and app.instances[0] == &live and !live.closing and !live.disconnected);
+}
+
+test "calendar post cannot follow the Explorer owner or a replacement resident" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.io = io;
+    var net: Network = undefined;
+    var next: Instance = undefined;
+    next.id = @splat('b');
+    next.closing = false;
+    next.disconnected = false;
+    app.instances[0] = &next;
+    app.count = 1;
+    app.manager.owner = next.id;
+    app.manager.schedules = .{ .owner = @splat('a'), .generation = 1 };
+    const effect: explorer.Effect = .{ .schedule_post = .{
+        .provider = "Local",
+        .inbox = try tmp.dir.realPathFileAlloc(io, ".", a),
+        .authorized = true,
+        .generation = 1,
+        .date = 20250101,
+        .title = "Meeting",
+    } };
+    try std.testing.expectError(error.GhostStopped, app.applyExplorer(&net, a, effect));
+    app.manager.schedules = .{ .owner = next.id, .generation = 2 };
+    try std.testing.expectError(error.StaleSelection, app.applyExplorer(&net, a, effect));
+    var contents = tmp.dir.iterate();
+    try std.testing.expect(try contents.next(io) == null);
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

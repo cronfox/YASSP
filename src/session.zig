@@ -8893,6 +8893,62 @@ test "Explorer lifecycle uses text resources without speaking and only a script 
     try std.testing.expectEqualStrings("custom", fixture.session.stage.player.source);
 }
 
+test "calendar post sends only the inbox provider to resident SHIORI before and after publication" {
+    const Post = @import("explorer/calendar/post.zig");
+    const Receiver = struct {
+        fixture: *ExplorerTest,
+        inbox: Io.Dir,
+        count: usize = 0,
+
+        fn send(self: *@This(), a: Allocator, msg: relay.Notice) !void {
+            const notice = try relay.decode(relay.Notice, a, try relay.encode(a, msg));
+            _ = try self.fixture.session.handle(a, .{ .signal = &notice });
+        }
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnSchedulepost") != null) {
+                const id = if (self.count == 0) "ID: OnSchedulepostBegin\r\n" else "ID: OnSchedulepostComplete\r\n";
+                try std.testing.expect(std.mem.find(u8, frame, id) != null);
+                try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+                try std.testing.expect(std.mem.find(u8, frame, "Reference0: Home PIM\r\n") != null);
+                try std.testing.expect(std.mem.find(u8, frame, "Reference1:") == null);
+                try std.testing.expect(std.mem.find(u8, frame, "Private title") == null);
+                var it = self.inbox.iterate();
+                var files: usize = 0;
+                while (try it.next(std.testing.io)) |entry| {
+                    if (std.mem.endsWith(u8, entry.name, ".ics")) files += 1;
+                }
+                try std.testing.expectEqual(self.count, files);
+                self.count += 1;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var receiver = Receiver{ .fixture = &fixture, .inbox = tmp.dir };
+    fixture.session.client.context = &receiver;
+    fixture.session.client.call = Receiver.exchange;
+    const post = Post{
+        .provider = "Home PIM",
+        .inbox = try tmp.dir.realPathFileAlloc(io, ".", a),
+        .authorized = true,
+        .generation = 1,
+        .date = 20250204,
+        .title = "Private title",
+    };
+    try post.submit(io, a, 1, &receiver, Receiver.send);
+    try std.testing.expectEqual(2, receiver.count);
+}
+
 test "calendar sensor read reaches resident SHIORI as private external data, not a local script" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

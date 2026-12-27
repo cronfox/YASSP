@@ -68,6 +68,11 @@ fn monthDays(date: u32) u32 {
     return epoch.getDaysInMonth(@intCast(date / 10000), @fromBackingInt(@intCast(date / 100 % 100)));
 }
 
+pub fn validDate(date: u32) bool {
+    return date >= 10000 and date <= 99991231 and date / 100 % 100 >= 1 and date / 100 % 100 <= 12 and
+        date % 100 != 0 and date % 100 <= monthDays(date);
+}
+
 fn tomorrow(date: u32) u32 {
     if (date % 100 < monthDays(date)) return date + 1;
     if (date / 100 % 100 < 12) return date / 100 * 100 + 101;
@@ -92,8 +97,7 @@ const Stamp = struct {
         const s = p.value;
         if (s.len != 8 and s.len != 15 and s.len != 16) return error.InvalidCalendar;
         const date = try numeric(s[0..8]);
-        if (date < 10000 or date / 100 % 100 == 0 or date / 100 % 100 > 12 or
-            date % 100 == 0 or date % 100 > monthDays(date)) return error.InvalidCalendar;
+        if (!validDate(date)) return error.InvalidCalendar;
         if (p.kind) |kind| if (!eq(kind, if (s.len == 8) "DATE" else "DATE-TIME")) return error.InvalidCalendar;
         if (s.len == 8) {
             if (p.zone.len != 0) return error.InvalidCalendar;

@@ -41,6 +41,7 @@ pub const Effect = union(enum) {
     switch_ghost: Bytes,
     control: live.Command,
     schedule_begin: t.Event,
+    schedule_post: @import("explorer/calendar/post.zig"),
     unload: Bytes,
 };
 
@@ -324,7 +325,7 @@ pub const Manager = struct {
         try service.finish();
         const load = service.active orelse return;
         if (service.show) {
-            try views.showCalendar(a, load.view, std.fs.path.basename(load.skin));
+            try views.showCalendar(a, load.view, std.fs.path.basename(load.skin), service);
             self.calendar_open = true;
         }
     }
@@ -380,11 +381,15 @@ pub const Manager = struct {
     }
 
     pub fn poll(self: *Manager, a: Allocator, guard: Guard) !?Request {
-        if (self.calendar_open and !try views.calendarVisible(self.view == null, &self.schedules)) {
-            views.closeCalendar();
-            self.calendar_open = false;
-            self.schedules.show = false;
-            self.schedules.reading = &.{};
+        if (self.calendar_open) {
+            if (!try views.calendarVisible(self.view == null, &self.schedules)) {
+                views.closeCalendar();
+                self.calendar_open = false;
+                self.schedules.show = false;
+                self.schedules.reading = &.{};
+            } else if (try views.calendarPost()) |post| {
+                return .{ .effect = .{ .schedule_post = post } };
+            }
         }
         const view = self.view orelse return null;
         if (self.popup_action) |popup| {

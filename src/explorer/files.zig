@@ -62,16 +62,16 @@ fn openDir(io: Io, parent: Dir, name: Bytes, iterate: bool) !Dir {
     return dir;
 }
 
-fn openAbsolute(io: Io, path: Bytes) !Dir {
+pub fn openAbsolute(io: Io, path: Bytes, iterate: bool) !Dir {
     if (!fs.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.UnsafePath;
     var parts = fs.componentIterator(path);
     const root = parts.root() orelse return error.UnsafePath;
     if (path.len > root.len and fs.isSep(path[path.len - 1])) return error.UnsafePath;
-    var dir = try Dir.openDirAbsolute(io, root, .{ .iterate = root.len == path.len, .follow_symlinks = false });
+    var dir = try Dir.openDirAbsolute(io, root, .{ .iterate = iterate and root.len == path.len, .follow_symlinks = false });
     errdefer dir.close(io);
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.UnsafePath;
-        const next = try openDir(io, dir, part.name, part.path.len == path.len);
+        const next = try openDir(io, dir, part.name, iterate and part.path.len == path.len);
         dir.close(io);
         dir = next;
     }
@@ -88,7 +88,7 @@ const Entry = struct {
     name: Bytes,
 
     fn resolve(io: Io, a: Allocator, base: Bytes, relative: Bytes) !Entry {
-        var parent = try openAbsolute(io, base);
+        var parent = try openAbsolute(io, base, true);
         errdefer parent.close(io);
         var it = std.mem.splitScalar(u8, relative, fs.sep);
         while (it.next()) |name| {
@@ -156,7 +156,7 @@ fn destination(io: Io, a: Allocator, base: Bytes, kind: nar.Kind, group: Bytes) 
     var parts = [_]Bytes{ base, "groups", group, @tagName(kind) };
     const start: usize = if (group.len == 0) 2 else 0;
     parts[start] = base;
-    var dir = try openAbsolute(io, base);
+    var dir = try openAbsolute(io, base, true);
     errdefer dir.close(io);
     for (parts[start + 1 ..]) |*name| {
         name.* = library.childName(io, a, dir, name.*) catch |err| switch (err) {
