@@ -391,6 +391,7 @@ pub const List = struct {
         if (i < self.rows.len) return self.rows[i];
         const o = self.o;
         var action = t.Control{ .kind = self.kind, .scope = o.scope };
+        if (self.kind == .switch_ghost) action.menu_scope = menuScope(o);
         if (self.recent.len != 0) {
             const entry = self.recent[i];
             action.value = entry.path;
@@ -462,7 +463,6 @@ pub const List = struct {
                     else => unreachable,
                 };
                 action.value = pack.path;
-                if (self.kind == .switch_ghost) action.menu_scope = menuScope(o);
                 const active = std.mem.eql(u8, pack.path, current.path);
                 return .{
                     .action = action,
@@ -885,7 +885,9 @@ test "recent menu retains MRU paths, distinguishes namesakes and respects indepe
     var o = test_options;
     o.ghost = first;
     o.balloon = bubble;
+    o.scope = 2;
     o.resources = &.{
+        .{ .id = "char2.popupmenu.type", .value = "0" },
         .{ .id = "historyrootbutton.caption", .value = "Recents" },
         .{ .id = "ghosthistorybutton.caption", .value = "Switch" },
         .{ .id = "callghosthistorybutton.caption", .value = "Call" },
@@ -907,6 +909,8 @@ test "recent menu retains MRU paths, distinguishes namesakes and respects indepe
     const switches = byLabel(recent, "Switch").?.submenu.?;
     try std.testing.expectEqual(2, switches.len);
     try std.testing.expectEqualStrings(second.path, switches.at(0).action.value);
+    try std.testing.expectEqual(2, switches.at(0).action.scope);
+    try std.testing.expectEqual(0, switches.at(0).action.menu_scope.?);
     try std.testing.expectEqualStrings(first.path, switches.at(1).action.value);
     try std.testing.expect(!switches.at(0).mnemonic and !std.mem.eql(u8, switches.at(0).label, switches.at(1).label));
     try std.testing.expect(switches.at(1).checked and switches.at(1).enabled);
