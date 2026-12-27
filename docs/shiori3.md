@@ -33,7 +33,7 @@
 | `SecurityOrigin` | 来源不明时用 `null`；否则为 `方案://主机` 或 `方案://主机:端口`。方案通常为 `http`、`https`、`sstp`，主机可为域名或 IP，端口用于接收回复 | 部分。SSTP 传入的值作为字符串转交，缺失时填 `null`；翻译沿用。普通内部事件没有来源时省略，不推算或验证服务器地址 | 否（SSP 扩展） |
 | `Status` | 当前状态，多个以逗号分隔 | 部分。根据播放器和会话生成，空闲时可为空。解析器拆分逗号，不解释括号内的状态细节 | 否（SSP 扩展） |
 | `ID` | 事件名或文本资源标识符 | 支持。既发 `OnBoot` 等事件，也读取 `username` 等资源；不接受空白 ID 或控制字符 | 未标注 |
-| `BaseID` | 本事件兼容的基本事件名，例如 `OnFirstBoot` 对应 `OnBoot` | 支持。首次启动、被切换或被呼出时附 `OnBoot`，`OnCloseAll` 附 `OnClose`，原生 `OnMusicPlayEx` 附 `OnMusicPlay`。这些路径只有收到 `204` 才补发基本事件 | 否（SSP 扩展） |
+| `BaseID` | 本事件兼容的基本事件名，例如 `OnFirstBoot` 对应 `OnBoot` | 首次启动、被切换或被呼出时附 `OnBoot`，原生 `OnMusicPlayEx` 附 `OnMusicPlay`，收到 `204` 才补发基本事件。`OnCloseAll` 附 `OnClose`，`204` 或 `400` 时补发。`OnInstallCompleteEx` 不附 `BaseID`，但对这两种状态回退到 `OnInstallComplete` | 否（SSP 扩展） |
 | `Reference*` | `Reference` 加十进制序号；条数只受可用内存约束 | 部分。生成时按位置编号，跳过缺项、保留空串。解析器保留原序号和重复项；常驻入口还原参数时只接受 `0`–`65535`，同号取首项。进程间单帧上限 16 MiB | 未标注 |
 | `X-SSTP-PassThru-*`（2.5.05 起） | 仅 SSTP 事件转交此前缀加任意后缀的请求头 | 支持。SSTP 转事件时按原名称和值逐项写入，普通内部事件不生成；按目标编码转码 | 否（SSP 扩展） |
 

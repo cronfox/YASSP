@@ -30,7 +30,7 @@
 | [`OnFirstBoot`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnFirstBoot) | 首次启动 Ghost | 是 | Materia、CROW、Ninix | **是** | 支持 | 按目录的启动记录判断；无消灭操作，Reference0 为 `0`。返回 204 时转 `OnBoot` |
 | [`OnBoot`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnBoot) | 正常启动或特殊启动事件返回 204 | 是 | Materia、CROW、Ninix | **是** | 部分 | 带当前 Shell 名；支持首次、切入和被呼叫后的回退，缺异常退出信息 Reference6、7 和消灭后的回退 |
 | [`OnClose`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnClose) | 关闭当前 Ghost 或在切出、全部退出时回退 | 是 | Materia、CROW、Ninix | **是** | 部分 | 原因固定为 `user`，Reference1、2 共用同一角色编号；不区分菜单归属与操作窗口 |
-| [`OnCloseAll`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnCloseAll) | 全部退出、关闭最后一个 Ghost 或系统关机 | 是 | Ninix | 否 | 部分 | 前两种触发，204 时转 `OnClose`；不报 `system`，Reference1、2 使用同一角色编号 |
+| [`OnCloseAll`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnCloseAll) | 全部退出、关闭最后一个 Ghost 或系统关机 | 是 | Ninix | 否 | 部分 | 前两种触发，`204` 或 `400` 时转 `OnClose`；不报 `system`，Reference1、2 使用同一角色编号 |
 | [`OnGhostChanged`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGhostChanged) | 从另一个 Ghost 切入当前 Ghost | 是 | Materia、CROW、Ninix | **是** | 部分 | 首次启动优先；缺前一方脚本 Reference1，Reference2、3 按本体名查安装目录，带新 Shell 名 |
 | [`OnGhostChanging`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGhostChanging) | 当前 Ghost 即将切换到另一方 | 是 | Materia、CROW、Ninix | **是** | 部分 | 只发目标本体名和 `manual`，缺目标 Ghost 名及路径 Reference2、3；204 时转 `OnClose` |
 | [`OnGhostCalled`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGhostCalled) | 被另一个 Ghost 呼叫启动 | 是 | — | 否 | 部分 | 首次启动优先；缺呼叫脚本 Reference1，Reference2、3 依赖安装记录；已运行时仅激活窗口 |
@@ -193,9 +193,9 @@
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
 | [`OnInstallBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallBegin) | 开始安装压缩包 | 是 | Materia、CROW | 否 | 支持 | 常驻会话在写入前发送一次，不传路径；早期失败先补发，单纯预览条款不发 |
-| [`OnInstallComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallComplete) | 安装成功，旧接口最多报告前两项 | 是 | Materia、CROW、Ninix | **是** | 支持 | 仅 Ex 返回 `204` 时回退；传首项类型、名称及可选的第二项名称 |
+| [`OnInstallComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallComplete) | 安装成功，旧接口最多报告前两项 | 是 | Materia、CROW、Ninix | **是** | 支持 | Ex 返回 `204` 或 `400` 时回退；传首项类型、名称及可选的第二项名称 |
 | [`OnInstallCompleteEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallCompleteEx) | 安装成功，报告各项类型、名称及安装位置 | 是 | Ninix | 否 | 支持 | 每包先发 Ex；同捆项目的三列分别用 `0x01` 连接，顺序一致 |
-| [`OnInstallCompleteAll`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallCompleteAll) | 同批多个安装包全部成功后汇总通知 | 2.9.00 | Ninix | 否 | 支持 | 一次拖放多个 `.nar` 或 `.zip` 且全部成功，才向原接收方汇总；单包同捆不触发 |
+| [`OnInstallCompleteAll`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallCompleteAll) | 同批安装包全部成功后汇总通知 | 2.9.00 | Ninix | 否 | 支持 | 向原接收方汇总成功拖放的一批 `.nar` 或 `.zip`，包括单包；有失败时不发。独立的 `--install` 命令不触发批次汇总 |
 | [`OnInstallFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallFailure) | 安装失败时报告原因 | 是 | Materia、CROW、Ninix | **是** | 支持 | Reference0 区分包格式、解压、密码、取消等；其余归为 `unsupported`，目标不匹配另报拒绝 |
 | [`OnInstallRefuse`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallRefuse) | 安装包通过 `accept` 指定了其他 Ghost | Ref1 起 2.4.85 | Materia、CROW、Ninix | **是** | 支持 | 外壳或补充包找不到匹配接收方且未改派时，传指定名、类型及项目名 |
 | [`OnInstallReroute`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnInstallReroute) | 安装包指定另一运行中的 Ghost，后续事件转交给它 | 2.4；Ref1 起 2.4.85 | — | 否 | 部分 | 拖放时须唯一匹配；安装成功才通知原接收方改派，单包完成发给目标，失败及批次汇总仍发给原接收方 |

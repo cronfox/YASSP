@@ -83,17 +83,6 @@ pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &.{ info.shell.name, info.name, info.shell.path } });
 }
 
-/// A special event falls back to its base only on an explicit no-content
-/// response. In particular a successful but empty Value need not mean 204.
-fn dispatch(a: Allocator, d: t.Dispatcher, special: ?t.Event, base: t.Event) !void {
-    if (special) |event| {
-        var request = event;
-        request.base = base.id;
-        if ((try d.send(a, request)).status != 204) return;
-    }
-    _ = try d.send(a, base);
-}
-
 pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     var refs: [8]?Bytes = @splat(null);
     var special: ?t.Event = null;
@@ -111,14 +100,24 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         refs[7] = info.shell.name;
         special = .{ .id = if (info.previous != null) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
     }
-    try dispatch(a, d, special, .{ .id = "OnBoot", .refs = &.{info.shell.name} });
+    if (special) |*event| {
+        event.base = "OnBoot";
+        if ((try d.send(a, event.*)).status != 204) return;
+    }
+    _ = try d.send(a, .{ .id = "OnBoot", .refs = &.{info.shell.name} });
 }
 
 pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, reason: Bytes) !void {
-    const owner = try std.fmt.allocPrint(a, "{d}", .{scope});
+    var buffer: [10]u8 = undefined;
+    const owner = try std.fmt.bufPrint(&buffer, "{d}", .{scope});
     const refs = [_]?Bytes{ reason, owner, owner };
-    const special: ?t.Event = if (all) .{ .id = "OnCloseAll", .refs = &refs } else null;
-    try dispatch(a, d, special, .{ .id = "OnClose", .refs = &refs });
+    if (all) {
+        // SSP 2.9.53 also sends OnClose when an unknown OnCloseAll returns
+        // Bad Request. Do not extend that exception to startup events.
+        const answer = try d.send(a, .{ .id = "OnCloseAll", .base = "OnClose", .refs = &refs });
+        if (answer.status != 204 and answer.status != 400) return;
+    }
+    _ = try d.send(a, .{ .id = "OnClose", .refs = &refs });
 }
 
 pub fn destroy(a: Allocator, d: t.Dispatcher, reload: bool) !void {
@@ -296,26 +295,35 @@ test "change and call retain sparse slots through reference 7 even for a caller 
     try trace.end();
 }
 
-test "close all falls back only on 204, preserving reason and both scopes, without implicit destruction" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
+test "quit-all sends OnClose immediately after 204 or 400, preserving reason and both scopes" {
     const events = [_]t.Event{
         .{ .id = "OnCloseAll", .base = "OnClose", .refs = &.{ "system", "12", "12" } },
         .{ .id = "OnClose", .refs = &.{ "system", "12", "12" } },
     };
-    for ([_]u16{ 200, 204, 400, 500 }) |status| {
-        var trace = Trace{ .expected = if (status == 204) &events else events[0..1], .status = status };
-        try close(arena.allocator(), trace.dispatcher(), true, 12, "system");
+    for ([_]u16{ 204, 400 }) |status| {
+        var trace = Trace{ .expected = &events, .status = status };
+        try close(std.testing.allocator, trace.dispatcher(), true, 12, "system");
         try trace.end();
     }
+    for ([_]u16{ 200, 500 }) |status| {
+        var trace = Trace{ .expected = events[0..1], .status = status };
+        try close(std.testing.allocator, trace.dispatcher(), true, 12, "system");
+        try trace.end();
+    }
+}
+
+test "individual close sends only OnClose and leaves OnDestroy to teardown" {
     var trace = Trace{ .expected = &.{
         .{ .id = "OnClose", .refs = &.{ "user", "0", "0" } },
+    } };
+    try close(std.testing.allocator, trace.dispatcher(), false, 0, "user");
+    try trace.end();
+    trace.expected = &.{
         .{ .id = "OnDestroy", .notify = true },
         .{ .id = "OnDestroy", .notify = true, .refs = &.{"reload"} },
-    } };
-    try close(arena.allocator(), trace.dispatcher(), false, 0, "user");
-    try destroy(arena.allocator(), trace.dispatcher(), false);
-    try destroy(arena.allocator(), trace.dispatcher(), true);
+    };
+    try destroy(std.testing.allocator, trace.dispatcher(), false);
+    try destroy(std.testing.allocator, trace.dispatcher(), true);
     try trace.end();
 }
 

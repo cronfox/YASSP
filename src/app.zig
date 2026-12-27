@@ -481,14 +481,16 @@ const App = struct {
                     alert(try std.fmt.allocPrint(a, "{s}: {s} ({t})", .{ lang.text(.install_failed), file, err }));
                 continue;
             };
-            if (files.len > 1 and success) for (result.items) |item| {
+            if (source == null or !success) continue;
+            if (files.len == 1) return source.?.send(a, .{ .kind = .install_all, .result = result });
+            for (result.items) |item| {
                 var copy = item;
                 copy.name = try a.dupe(u8, item.name);
                 copy.path = try a.dupe(u8, item.path);
                 try all.append(a, copy);
-            };
+            }
         }
-        if (success and files.len > 1 and source != null) try source.?.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } });
+        if (success and all.items.len != 0) try source.?.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } });
     }
 
     fn activated(self: *App, a: Allocator) !void {

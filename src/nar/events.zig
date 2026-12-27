@@ -24,7 +24,7 @@ fn columns(item: n.Installed) [3]Bytes {
 
 // Only Ex and All use three parallel SOH-delimited lists. The dispatcher
 // borrows them synchronously; the common one-item case needs no allocation.
-fn dispatchResult(a: Allocator, d: t.Dispatcher, items: []const n.Installed, id: Bytes, base: ?Bytes) !u16 {
+fn dispatchResult(a: Allocator, d: t.Dispatcher, items: []const n.Installed, id: Bytes) !u16 {
     var refs: [3]?Bytes = @splat(null);
     defer if (items.len > 1) {
         for (refs) |ref| if (ref) |value| a.free(value);
@@ -39,26 +39,28 @@ fn dispatchResult(a: Allocator, d: t.Dispatcher, items: []const n.Installed, id:
             refs[i] = try std.mem.join(a, "\x01", parts);
         }
     }
-    return (try d.send(a, .{ .id = id, .base = base, .refs = &refs })).status;
+    return (try d.send(a, .{ .id = id, .refs = &refs })).status;
 }
 
 pub fn success(a: Allocator, d: t.Dispatcher, result: n.Result) !void {
     const items = result.items;
-    const legacy = "OnInstallComplete";
-    if (try dispatchResult(a, d, items, "OnInstallCompleteEx", legacy) != 204) return;
+    // SSP 2.9.53 omits BaseID on Ex but still asks the legacy handler
+    // after either No Content or Bad Request.
+    const status = try dispatchResult(a, d, items, "OnInstallCompleteEx");
+    if (status != 204 and status != 400) return;
     const first = items[0];
     const refs = [_]?Bytes{
         identifier(first.kind, first.companion),
         first.name,
         if (items.len > 1) items[1].name else null,
     };
-    _ = try d.send(a, .{ .id = legacy, .refs = refs[0..@min(3, items.len + 1)] });
+    _ = try d.send(a, .{ .id = "OnInstallComplete", .refs = refs[0..@min(3, items.len + 1)] });
 }
 
-/// The caller aggregates all successful drops, not the contents of one NAR.
+/// The caller supplies the successful batch, even for a single dropped NAR.
 pub fn completeAll(a: Allocator, d: t.Dispatcher, result: n.Result) !void {
-    if (result.items.len < 2) return;
-    _ = try dispatchResult(a, d, result.items, "OnInstallCompleteAll", null);
+    if (result.items.len == 0) return;
+    _ = try dispatchResult(a, d, result.items, "OnInstallCompleteAll");
 }
 
 fn target(a: Allocator, d: t.Dispatcher, id: Bytes, item: n.Item) !void {
@@ -131,11 +133,10 @@ const single: n.Result = .{ .items = &.{
 } };
 const single_ex: t.Event = .{
     .id = "OnInstallCompleteEx",
-    .base = "OnInstallComplete",
     .refs = &.{ "shell", "夏服", "/ghost/g/shell/summer" },
 };
 
-test "install begin omits the private source path; only 204 falls back to legacy completion" {
+test "install begin omits the private source path; handled completion and server errors do not fall back" {
     const a = std.testing.allocator;
     try std.testing.expectEqualDeep(t.Event{ .id = "OnInstallBegin" }, try begin(a, "/private/home/test.nar"));
     for ([_]u16{ 200, 500 }) |status| {
@@ -143,12 +144,24 @@ test "install begin omits the private source path; only 204 falls back to legacy
         try success(a, trace.dispatcher(), single);
         try trace.end();
     }
-    var trace = Trace{ .expected = &.{
-        single_ex,
-        .{ .id = "OnInstallComplete", .refs = &.{ "shell", "夏服" } },
+}
+
+test "a single drop falls back from Ex on 204 or 400 before the separate final completion" {
+    const drop: n.Result = .{ .items = &.{
+        .{ .kind = .supplement, .name = "Extra data", .path = "/ghost/g/ghost/master", .replaced = false },
     } };
-    try success(a, trace.dispatcher(), single);
-    try trace.end();
+    const refs = &.{ "supplement", "Extra data", "/ghost/g/ghost/master" };
+    for ([_]u16{ 204, 400 }) |status| {
+        var trace = Trace{ .status = status, .expected = &.{
+            .{ .id = "OnInstallCompleteEx", .refs = refs },
+            .{ .id = "OnInstallComplete", .refs = &.{ "supplement", "Extra data" } },
+        } };
+        try success(std.testing.allocator, trace.dispatcher(), drop);
+        try trace.end();
+        trace.expected = &.{.{ .id = "OnInstallCompleteAll", .refs = refs }};
+        try completeAll(std.testing.allocator, trace.dispatcher(), drop);
+        try trace.end();
+    }
 }
 
 test "one bundled archive reports aligned SOH columns and at most two legacy names, never CompleteAll" {
@@ -159,7 +172,7 @@ test "one bundled archive reports aligned SOH columns and at most two legacy nam
         .{ .kind = .calendar_skin, .companion = true, .name = "Sky", .path = "/calendar/skin/s", .replaced = false },
     } };
     var trace = Trace{ .expected = &.{
-        .{ .id = "OnInstallCompleteEx", .base = "OnInstallComplete", .refs = &.{
+        .{ .id = "OnInstallCompleteEx", .refs = &.{
             "ghost\x01balloon\x01calendar.plugin\x01calendar.skin",
             "Moon\x01Cloud\x01Week\x01Sky",
             "/ghost/m\x01/balloon/c\x01/calendar/plugin/w\x01/calendar/skin/s",
