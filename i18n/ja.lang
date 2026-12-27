@@ -345,6 +345,9 @@ ex_choose_group=グループ名を入力してください。空欄にすると�
 
 ex_confirm_trash=次の項目をごみ箱に移動しますか？
 ex_confirm_network=次のアドレスに接続しますか？
+bin_confirm=すべてのドライブのごみ箱を空にするよう Windows に要求しますか？
+bin_warning=続行すると Windows の確認画面が開きます。ごみ箱を空にすると中身がすべて完全に削除され、元に戻せません。
+bin_continue=Windows の確認に進む
 ex_confirm_update=次のアドレスから更新をダウンロードしてインストールしますか？信頼できるパッケージのみ更新してください。
 ex_confirm_launch=選択したゴーストのショートカットをデスクトップに作成しますか？
 ex_confirm_startup=ログイン時に選択したゴーストを自動的に起動しますか？

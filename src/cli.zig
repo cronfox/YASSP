@@ -25,6 +25,7 @@ const help =
     \\        [--sstp-listen PORT|none] [--headless [--limit N]] [--direct]
     \\        Linux: --direct[=ninix-kagari|ninixw] publishes /ninix; headless Direct excludes TCP
     \\        [--media | --no-media]         override saved music and video sharing for this run
+    \\        [--allow-empty-recycle-bin-once] Windows desktop: allow one prompt, then Windows confirmation
     \\  yassp FILE.nar [--ghost TARGET]     install a local package without running it
     \\  yassp --install [--accept-terms SHA256] FILE.nar [--ghost TARGET]
     \\  With no arguments, start the desktop using the last installed Ghost.

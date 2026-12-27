@@ -40,6 +40,7 @@ const settings_help = @import("settings/help.zig");
 const documents = @import("terms/documents.zig");
 const media = @import("media.zig");
 const statusfeed = @import("statusfeed.zig");
+const recycle = @import("recycle_bin.zig");
 const dialogs = @import("system_dialog.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -394,6 +395,17 @@ test "offline voice supervisor drops a pending authorization when its resident d
     try std.testing.expect(app.voice.pending == null and app.voice.job == null);
 }
 
+test "recycle bin empty permission is an explicit desktop-only launch option" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const flag = "--allow-empty-recycle-bin-once";
+    try std.testing.expect(!(try Options.parse(a, &.{})).bin_gate.enabled);
+    try std.testing.expect((try Options.parse(a, &.{flag})).bin_gate.enabled);
+    try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ flag, "--headless" }));
+    try std.testing.expectError(error.DuplicateOption, Options.parse(a, &.{ flag, flag }));
+}
+
 const Options = struct {
     roots: []const Bytes = &.{},
     profile: ?Bytes = null,
@@ -405,6 +417,7 @@ const Options = struct {
     direct: Network.Direct = .off,
     limit: ?usize = null,
     share_media: ?bool = null,
+    bin_gate: recycle.Gate = .{},
 
     fn parse(a: Allocator, args: []const Bytes) !Options {
         var opt: Options = .{};
@@ -427,6 +440,9 @@ const Options = struct {
             } else if (is(key, "--media") or is(key, "--no-media")) {
                 if (opt.share_media != null) return error.DuplicateOption;
                 opt.share_media = is(key, "--media");
+            } else if (is(key, "--allow-empty-recycle-bin-once")) {
+                if (opt.bin_gate.enabled) return error.DuplicateOption;
+                opt.bin_gate.enabled = true;
             } else if (is(key, "--trace")) {
                 opt.trace = true;
             } else if (is(key, "--direct") or is(key, "--direct=ninix-kagari") or is(key, "--direct=ninixw")) {
@@ -460,7 +476,7 @@ const Options = struct {
                 }
             } else return error.UnknownOption;
         }
-        if (opt.headless and opt.explorer) return error.ConflictingTransports;
+        if (opt.headless and (opt.explorer or opt.bin_gate.enabled)) return error.ConflictingTransports;
         if (opt.headless and opt.direct != .off) {
             if (listen) return error.ConflictingTransports;
             opt.port = null;
@@ -621,6 +637,7 @@ const Instance = struct {
     recent: ?RecentRequest = null,
     playback: media.History,
     status_cursor: statusfeed.Cursor = .{},
+    bin_history: recycle.History = .{},
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
@@ -839,6 +856,7 @@ const App = struct {
     download: ?*Download = null,
     monitor: media.Monitor = .{},
     status_source: statusfeed.Source = .{},
+    bin: recycle.Monitor = .{},
     pickers: dialogs.Queue = .{},
     geometry_dirty: bool = false,
     relations: screen.Relations = .{},
@@ -1077,6 +1095,10 @@ const App = struct {
             .reload = reload,
         } };
         config.preferences_unavailable = prefs.unavailable;
+        const bin_now = relay.time(self.io);
+        if (bin_now >= self.bin.next) _ = self.bin.refresh(self.io, bin_now);
+        config.bin_snapshot = self.bin.current;
+        inst.bin_history = .{ .previous = config.bin_snapshot };
         self.inventory.apply(&config.identity);
         self.status_source.opening(self.io, self.gpa, self.exe);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
@@ -1844,6 +1866,7 @@ const App = struct {
     }
 
     fn playback(self: *App, a: Allocator) !void {
+        if (self.bin.poll(self.io, relay.time(self.io)) catch null) |reading| try self.binStatus(a, reading);
         var sample = self.monitor.take(self.io) orelse return;
         defer sample.deinit();
         var messages: [@import("media/types.zig").max_sessions]?Bytes = @splat(null);
@@ -1917,6 +1940,44 @@ const App = struct {
         }
     }
 
+    fn binStatus(self: *App, a: Allocator, reading: recycle.Snapshot) !void {
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const change = inst.bin_history.observe(reading) orelse continue;
+            inst.send(a, .{ .kind = .event, .event = try change.status(a) }) catch |err| std.log.warn("bin status: {t}", .{err});
+        }
+    }
+
+    fn emptyRecycleBin(self: *App, a: Allocator, inst: *Instance, generation: u64) !void {
+        if (inst.closing or inst.disconnected or self.quitting or self.opts.headless) return;
+        const start = relay.time(self.io);
+        var result = self.bin.begin(self.io, start);
+        if (windows and ui != void and !builtin.is_test and self.opts.bin_gate.take(self.opts.headless, result.before)) {
+            const offered = result.before.?;
+            if (self.settings_window) |*window| window.suspendDialog();
+            defer if (self.settings_window) |*window| window.resumeDialog();
+            const allowed = ui.dialogs.confirmRecycleBin(a, inst.g.sakura, offered) catch false;
+            // Re-check the originating talk after the modal, not a name or
+            // a replacement resident. A disconnected owner grants nothing.
+            const current = if (allowed) inst.call(a, .signal, try relay.encode(a, relay.Notice{
+                .kind = .confirm_recycle_bin,
+                .bin_generation = generation,
+            })) catch "" else "";
+            result.after = self.bin.refresh(self.io, relay.time(self.io));
+            if (is(current, "current") and recycle.Gate.valid(offered, result.after, start, relay.time(self.io))) {
+                result.completed = @import("platform/recycle_windows.zig").askShell();
+                result.after = self.bin.refresh(self.io, relay.time(self.io));
+            }
+        }
+        for (result.statusSnapshots()) |snapshot| if (snapshot) |reading| try self.binStatus(a, reading);
+        for (self.instances[0..self.count]) |peer| {
+            if (peer.closing or peer.disconnected) continue;
+            const event = try result.event(a, peer == inst, inst.g.sakura, peer.g.charset);
+            if (result.completed) _ = peer.bin_history.observe(result.after);
+            peer.send(a, .{ .kind = .event, .event = event, .depth = 1 }) catch |err| std.log.warn("bin result: {t}", .{err});
+        }
+    }
+
     fn message(self: *App, net: *Network, a: Allocator, i: usize, msg: relay.Notice) !bool {
         const inst = self.instances[i];
         switch (msg.kind) {
@@ -1954,6 +2015,7 @@ const App = struct {
             },
             .request_install => self.requestInstall(a, inst, msg) catch |err| std.log.warn("install request: {t}", .{err}),
             .ukagaka_link => if (!self.quitting and !inst.closing) self.openEventLink(a, msg.target) catch |err| std.log.warn("event link: {t}", .{err}),
+            .empty_recycle_bin => try self.emptyRecycleBin(a, inst, msg.bin_generation orelse return false),
             .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
                     if (self.settings_window) |*window| window.suspendDialog();
@@ -2320,7 +2382,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .request_install or msg.kind == .ukagaka_link) and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -3781,6 +3843,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     defer app.manager.deinit();
     defer app.status_source.close(io);
     defer app.pickers.deinit();
+    defer app.bin.close();
     defer app.closeGhostOptions();
     defer app.catalog.deinit();
     defer app.purgeCache();

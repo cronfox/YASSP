@@ -345,6 +345,9 @@ ex_choose_group=请输入分组名。留空表示主文件夹。
 
 ex_confirm_trash=将以下项目移至系统回收站吗？
 ex_confirm_network=连接到以下地址吗？
+bin_confirm=请求 Windows 清空所有驱动器的回收站吗？
+bin_warning=继续后将由 Windows 再次确认。清空回收站会永久删除其中的全部内容，无法撤销。
+bin_continue=继续到 Windows 确认
 ex_confirm_update=从以下地址下载并安装更新吗？请仅更新您信任的安装包。
 ex_confirm_launch=为所选 Ghost 创建桌面快捷方式吗？
 ex_confirm_startup=登录时自动启动所选 Ghost 吗？

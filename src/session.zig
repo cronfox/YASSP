@@ -1177,6 +1177,151 @@ test "status feed notifies during boot talk and waits for an idle turn to speak"
     }
 }
 
+test "recycle bin command is confined to one direct local talk and cannot outlive its generation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Peer = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnMarked\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: \\![execute,emptyrecyclebin]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnBadArgs\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![execute,emptyrecyclebin,force]\r\n\r\n";
+            return "SHIORI/3.0 200 OK\r\nValue: \\![execute,emptyrecyclebin]\\![execute,emptyrecyclebin]done\r\n\r\n";
+        }
+    };
+    s.client.call = Peer.exchange;
+    for ([_]t.Event{
+        .{ .id = "OnMarked" },
+        .{ .id = "OnBadArgs" },
+        .{ .id = "OnTest", .external = true },
+        .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
+        .{ .id = "OnTest", .sender_type = "external,raise" },
+    }) |ev| {
+        _ = try s.send(a, ev);
+        try s.advance(relay.time(s.io));
+    }
+    try s.restricted(a, "\\![execute,emptyrecyclebin]", false, 0, false);
+    try s.directive(a, .{ .kind = .raise, .id = "OnTimer" }, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    _ = try s.send(a, .{ .id = "OnMouseDoubleClick" });
+    try s.advance(relay.time(s.io));
+    const notice = try relay.decode(relay.Notice, a, std.mem.trim(u8, try fixture.bridge.poll(a), "\n"));
+    try std.testing.expectEqual(.empty_recycle_bin, notice.kind);
+    try std.testing.expectEqualStrings("done", (try s.stage.player.actors(a))[0].text);
+    const validation: relay.Notice = .{ .kind = .confirm_recycle_bin, .bin_generation = notice.bin_generation };
+    try std.testing.expectEqualStrings("current", try s.handle(a, .{ .signal = &validation }));
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &validation }));
+    _ = try s.send(a, .{ .id = "OnMouseClick" });
+    try s.advance(relay.time(s.io));
+    const later = try relay.decode(relay.Notice, a, std.mem.trim(u8, try fixture.bridge.poll(a), "\n"));
+    try s.stage.start("new", false, 0);
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &.{ .kind = .confirm_recycle_bin, .bin_generation = later.bin_generation } }));
+}
+
+test "recycle bin unspent eligibility follows page turns but not an embedded or restarted producer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnPages\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: first\\x\\![execute,emptyrecyclebin]\\x\\![execute,emptyrecyclebin]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnParent\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![embed,OnChild]\\x\\![execute,emptyrecyclebin]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnRestart\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![embedrestart,OnChild]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnChild\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: child\\x\\![execute,emptyrecyclebin]\r\n\r\n";
+            return error.UnexpectedShioriRequest;
+        }
+    }.exchange;
+
+    for ([_]Bytes{ "OnPages", "OnParent", "OnRestart" }) |id| {
+        _ = try s.send(a, .{ .id = id });
+        try s.advance(relay.time(s.io));
+        try std.testing.expect(s.stage.player.waiting);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+        if (!is(id, "OnPages")) {
+            try std.testing.expectEqualStrings("child", (try s.stage.player.actors(a))[0].text);
+            s.turnPage(relay.time(s.io));
+            try s.advance(relay.time(s.io));
+            try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+            if (is(id, "OnRestart")) {
+                try std.testing.expect(!s.stage.player.busy);
+                continue;
+            }
+            try std.testing.expect(s.stage.player.waiting);
+        }
+        s.turnPage(relay.time(s.io));
+        try s.advance(relay.time(s.io));
+        const request = try relay.decode(relay.Notice, a, std.mem.trim(u8, try fixture.bridge.poll(a), "\n"));
+        try std.testing.expectEqual(.empty_recycle_bin, request.kind);
+        try std.testing.expectEqual(s.stage.generation, request.bin_generation.?);
+        if (is(id, "OnPages")) {
+            try std.testing.expect(s.stage.player.waiting);
+            s.turnPage(relay.time(s.io));
+            try s.advance(relay.time(s.io));
+            try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+            const stale: relay.Notice = .{ .kind = .confirm_recycle_bin, .bin_generation = request.bin_generation };
+            try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &stale }));
+        }
+    }
+}
+
+test "recycle bin startup is a silent six-field notification including on SHIORI 2" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const Peer = struct {
+        legacy: bool,
+        notifications: usize = 0,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "OnRecycleBinStatusUpdate\r\n") != null) {
+                self.notifications += 1;
+                try std.testing.expect(std.mem.startsWith(u8, frame, if (self.legacy) "GET Sentence SHIORI/2.5" else "NOTIFY SHIORI/3.0"));
+                try std.testing.expect(std.mem.find(u8, frame, "Reference0: 2\r\nReference1: 47\r\nReference2: 0\r\nReference3: 0\r\nReference4: 1\r\nReference5: \r\n") != null);
+                if (self.legacy) return "SHIORI/2.5 200 OK\r\nSentence: \\![execute,emptyrecyclebin]\r\n\r\n";
+                return "SHIORI/3.0 200 OK\r\nValue: \\![execute,emptyrecyclebin]\r\n\r\n";
+            }
+            return if (self.legacy) "SHIORI/2.5 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    for ([_]bool{ false, true }) |legacy| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        var peer: Peer = .{ .legacy = legacy };
+        fixture.bridge.config.bin_snapshot = .{ .count = 2, .bytes = 47 };
+        s.stage.info.legacy = legacy;
+        s.client = .{ .charset = "UTF-8", .legacy = if (legacy) "2.5" else null, .context = &peer, .call = Peer.exchange };
+        try s.startup();
+        try std.testing.expectEqual(1, peer.notifications);
+        try std.testing.expect(!s.stage.player.busy);
+    }
+}
+
 test "CP932 link callbacks keep ID fallback and omit unencodable captions and line breaks" {
     const Peer = struct {
         requests: std.ArrayList(Bytes) = .empty,
@@ -10985,6 +11130,8 @@ const Session = struct {
     archives: @import("script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
     web_root: ?u64 = null,
+    bin_allowed: ?u64 = null,
+    bin_pending: ?struct { generation: u64, at: u64 } = null,
     web_caller: struct { depth: u8, confidential: bool } = undefined,
     asset_requests: assets.PendingList = .{},
     peers: Arena,
@@ -11192,6 +11339,9 @@ const Session = struct {
         info.reload = reloaded;
         if (try lifecycle.initialize(a, self.dispatcher(), info)) |engine|
             self.inspector.engine = try engine.retain(self.inspectorAllocator());
+        if (startup_name) {
+            if (self.bridge.config.bin_snapshot) |snapshot| _ = try self.send(a, try snapshot.initial(a));
+        }
         if (!info.legacy) {
             try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
             try self.mailProvider().notify(a, self.dispatcher());
@@ -11677,6 +11827,12 @@ const Session = struct {
         const player = &self.stage.player;
         if (!player.busy or script.len == 0) return;
         try player.embed(script, state.external, mode == .restart);
+        if (mode == .restart) {
+            // Replacing the root without changing the generation must
+            // invalidate both unused eligibility and pending consent.
+            self.bin_allowed = null;
+            self.bin_pending = null;
+        }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
         self.depth = depth;
@@ -11710,6 +11866,10 @@ const Session = struct {
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
+        // A locally trusted peer response is not this Ghost's own request.
+        self.bin_allowed = if (!talk.web_reply and !confidential and !talk.external and talk.depth == 0 and
+            self.nesting == 1 and talk.event != null and is(talk.event.?.sender_type, "internal")) self.stage.generation else null;
+        self.bin_pending = null;
         self.web_root = if (talk.web_reply) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
@@ -12374,6 +12534,16 @@ const Session = struct {
                 }
                 return true;
             },
+            .empty_recycle_bin => {
+                // Session depth tracks event chains, not the currently
+                // executing program after an embed returns to its parent.
+                if (stage.player.external or self.close_by != null or stage.player.depth != 1 or
+                    self.bin_allowed != stage.generation or self.bridge.config.headless) return false;
+                self.bin_allowed = null;
+                try self.bridge.signal(a, .{ .kind = .empty_recycle_bin, .bin_generation = stage.generation });
+                self.bin_pending = .{ .generation = stage.generation, .at = now };
+                return true;
+            },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
                 if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..])) |failure| {
@@ -12687,6 +12857,7 @@ const Session = struct {
         // A page turn invalidates old gestures but continues the same talk.
         const previous = self.stage.generation;
         self.stage.generation +%= 1;
+        if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
         if (self.pending_shell) |*pending| {
             if (pending.generation == previous) pending.generation = self.stage.generation;
         }
@@ -13752,6 +13923,14 @@ const Session = struct {
                 }
                 if (msg.kind == .other_call) return self.otherCall(a, msg.*);
                 if (msg.kind == .vanish_shell) return a.dupe(u8, self.stage.info.shell.name);
+                if (msg.kind == .confirm_recycle_bin) {
+                    const request = self.bin_pending orelse return "";
+                    if (msg.bin_generation != request.generation) return "";
+                    self.bin_pending = null;
+                    if (self.done or self.close_by != null or self.bridge.stop.isSet() or self.stage.generation != request.generation or
+                        self.stage.player.external or relay.time(self.io) -| request.at >= 60_000) return "";
+                    return "current";
+                }
                 try self.notice(a, msg.*);
                 return "";
             },

@@ -51,6 +51,17 @@ pub fn installQuestion(heading: lang.Key, text: []const u8) !bool {
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }
 
+pub fn confirmRecycleBin(a: std.mem.Allocator, name: []const u8, snapshot: @import("../recycle_bin.zig").Snapshot) !bool {
+    if (builtin.is_test or builtin.os.tag != .windows or name.len == 0 or name.len > 4096 or
+        !std.unicode.utf8ValidateSlice(name)) return error.DialogUnavailable;
+    var labels = try termsLabels(lang.bundledText(.decline), lang.bundledText(.bin_continue));
+    labels.title = "YASSP - Windows (×1)";
+    labels.heading = lang.bundledText(.bin_confirm).ptr;
+    const body = try a.print("{s}\n\nGhost: {f}\n× {d}  /  {d} B", .{ lang.bundledText(.bin_warning), std.zig.fmtString(name), snapshot.count, snapshot.bytes });
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, body.ptr, body.len));
+}
+
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     _ = a; // The modal call borrows the complete byte slice, not a C string.
     const labels = try termsLabels(lang.text(.decline), lang.text(.accept));

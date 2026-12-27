@@ -1520,6 +1520,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.value = subject;
     } else if (is(verb, "execute") and is(subject, "headline") and args.len == 3 and value.len != 0) {
         c.kind = .sense_headline;
+    } else if (is(verb, "execute") and is(subject, "emptyrecyclebin") and args.len == 2) {
+        c.kind = .empty_recycle_bin;
     } else if (is(verb, "execute") and @import("web_request.zig").handles(subject)) {
         c.kind = .web_request;
     } else if (is(verb, "execute") and is(subject, "install")) {

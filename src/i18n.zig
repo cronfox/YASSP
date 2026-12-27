@@ -370,6 +370,9 @@ pub const Key = enum {
     ex_cancel,
     ex_group_hint,
     ex_refresh_required,
+    bin_confirm,
+    bin_warning,
+    bin_continue,
 };
 
 pub const Code = struct {
@@ -1005,6 +1008,16 @@ pub fn currentCode() Code {
 pub fn currentDirectory() Bytes {
     const catalog = current.load(.acquire);
     return catalog.translations[catalog.selected.load(.acquire)].directory();
+}
+
+/// A language pack must not be able to exchange the meaning of buttons
+/// on an irreversible system confirmation.
+pub fn bundledText(key: Key) [:0]const u8 {
+    const language = currentCode();
+    for (bundled_list, 0..) |choice, i| {
+        if (std.ascii.eqlIgnoreCase(choice.code.slice(), language.slice())) return bundled[i].labels.get(key);
+    }
+    return bundled[0].labels.get(key);
 }
 
 pub fn text(key: Key) [:0]const u8 {
