@@ -37,6 +37,24 @@ const DialogPath = struct {
     }
 };
 
+pub fn addressBar(a: std.mem.Allocator, address: @import("../relay.zig").AddressBar, pulse: wx.Pulse) !?[]const u8 {
+    const api = try wx.get();
+    const labels = wx.c.YasspWxAddress{
+        .title = lang.text(.archive_title).ptr,
+        .prompt = lang.text(.address_prompt).ptr,
+        .cancel = lang.text(.cancel).ptr,
+        .ok = lang.text(.ok).ptr,
+        .left = if (address.left) |*x| x else null,
+        .top = if (address.top) |*y| y else null,
+    };
+    var result = DialogPath{ .a = a };
+    return switch (api.address_bar.?(&labels, pulse, &result, DialogPath.receive)) {
+        0 => null,
+        1 => result.path,
+        else => error.DialogUnavailable,
+    };
+}
+
 /// The arena and all toolkit input live through the pulse, even if the
 /// requesting resident is retired in the nested native message loop.
 pub fn system(a: std.mem.Allocator, cmd: dialogs.Command, previous: []const u8, pulse: wx.Pulse) !dialogs.Selection {

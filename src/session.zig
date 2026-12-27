@@ -7330,6 +7330,95 @@ test "script install legacy recipient keeps URL and scope when a temporary path 
     try std.testing.expectEqual(2, wire.seen);
 }
 
+test "package menu address bar requests screen coordinates and sends only a scoped external URL query before consent" {
+    const Wire = struct {
+        const url = "https://example.org/a.nar?mode=2";
+        queries: usize = 0,
+        invalid_top: bool = false,
+        fn call(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: addressbar.defaultleft\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: -420\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: addressbar.defaulttop\r\n") != null)
+                return if (self.invalid_top) "SHIORI/3.0 200 OK\r\nValue: 2147483648\r\n\r\n" else "SHIORI/3.0 200 OK\r\nValue: 125\r\n\r\n";
+            try std.testing.expect(std.mem.find(u8, raw, "ID: OnURLQuery\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\nReference2: \r\nReference3: nar\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            self.queries += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var wire: Wire = .{};
+    s.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    s.stage.ghost_menu = true;
+    const cmd = t.Control{ .kind = .address_bar, .scope = 3 };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, cmd));
+    try s.userControl(a, cmd);
+    const open = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_address_bar, open.kind);
+    try std.testing.expectEqual(-420, open.address.?.left.?);
+    try std.testing.expectEqual(125, open.address.?.top.?);
+    try std.testing.expectEqual(3, open.address.?.scope);
+    try s.notice(a, .{ .kind = .address_result, .target = Wire.url, .scope = open.address.?.scope });
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(1, wire.queries);
+    try std.testing.expectEqual(.request_install, request.kind);
+    try std.testing.expectEqual(3, request.scope);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "url", Wire.url, "nar" }), request.others);
+
+    wire.invalid_top = true;
+    try s.userControl(a, cmd);
+    const partial = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expect(partial.address.?.left == -420 and partial.address.?.top == null);
+    s.stage.ghost_menu = false;
+    try s.userControl(a, cmd);
+    const plain = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expect(plain.address.?.left == null and plain.address.?.top == null);
+    s.close_by = 1;
+    try s.notice(a, .{ .kind = .address_result, .target = Wire.url, .scope = 3 });
+    try s.userControl(a, .{ .kind = .reload_info });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expectEqual(1, wire.queries);
+}
+
+test "package menu rescan refreshes installed categories without replacing the running shell" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.userControl(a, .{ .kind = .purge_ghost_cache });
+    try std.testing.expectEqual(.purge_ghost_cache, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try s.userControl(a, .{ .kind = .reload_info });
+    try std.testing.expectEqual(.reload_info, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    const rev = s.stage.shell_revision;
+    for ([_]Bytes{ "ghost/neighbor/ghost/master", "headline/news", "plugin/test", "balloon/cloud", "shell/new" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try a.print("{s}/descript.txt", .{dir}), .data = "name,New\n" });
+    }
+    try s.notice(a, .{ .kind = .refresh, .result = .{ .items = &.{} } });
+    const info = s.stage.info;
+    try std.testing.expectEqualStrings(fixture.ghost.shell, info.shell.path);
+    try std.testing.expectEqual(rev, s.stage.shell_revision);
+    for ([_][]const t.Pack{ info.installed, info.headlines, info.plugins, info.balloons, info.shells }) |packs| {
+        try std.testing.expect(library.match(packs, "New") != null);
+    }
+    try std.testing.expect(!s.done and s.close_by == null);
+}
+
 test "script install never schedules an accepted URL query or follows commands in the external answer" {
     const Wire = struct {
         fn call(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
@@ -9705,6 +9794,23 @@ const Session = struct {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
         }
+        switch (cmd.kind) {
+            .address_bar, .purge_ghost_cache, .reload_info => {
+                if (self.bridge.config.headless or self.close_by != null or self.done) return;
+                if (cmd.kind != .address_bar)
+                    return self.bridge.signal(a, .{ .kind = if (cmd.kind == .reload_info) .reload_info else .purge_ghost_cache });
+                var address = relay.AddressBar{ .scope = cmd.scope };
+                if (self.stage.ghost_menu) {
+                    inline for (.{ "left", "top" }) |axis| {
+                        const answer = try self.send(a, .{ .id = "addressbar.default" ++ axis });
+                        if (answer.value) |value|
+                            @field(address, axis) = std.fmt.parseInt(i32, std.mem.trim(u8, value, " \t"), 10) catch null;
+                    }
+                }
+                return self.bridge.signal(a, .{ .kind = .open_address_bar, .address = address });
+            },
+            else => {},
+        }
         if (cmd.kind == .shell or cmd.kind == .balloon) {
             _ = try self.switchAppearance(a, cmd, true);
             return;
@@ -9800,7 +9906,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -10689,6 +10795,17 @@ const Session = struct {
                     try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
                     try self.mailProvider().notify(a, self.dispatcher());
                 }
+            },
+            .address_result => {
+                if (self.bridge.config.headless or self.close_by != null or self.done) return;
+                // Treat a typed address like a committed browser link, including
+                // the external OnURLQuery handler's right to consume the drop.
+                try drops.dispatch(a, self.bridge, self.dispatcher(), .{
+                    .kind = .drop,
+                    .drop_kind = .text,
+                    .window = .{ .scope = msg.scope },
+                    .text = msg.target,
+                }, self.client.charset, &self.pending_drop);
             },
             .install_url, .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
             .update_results => try self.replaceUpdates(msg),

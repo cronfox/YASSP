@@ -13,7 +13,7 @@
 
 namespace yassp {
 namespace {
-// Neither dialog uses ID_OK. Only the affirmative button (or activation of a
+// No dialog uses ID_OK. Only the affirmative button (or activation of a
 // prefix row) can produce wxID_YES; the window close action maps to Cancel.
 struct Choice {
     wxDialog dialog;
@@ -41,7 +41,7 @@ struct Choice {
         return true;
     }
 
-    bool layout(wxWindow& content, wxCheckBox *scope = nullptr) {
+    bool layout(wxWindow& content, wxCheckBox *scope = nullptr, bool singleLine = false) {
         const auto *owner = dialog.GetParent();
         const auto work = dialog.WindowToClientSize(wxDisplay(owner ? owner : &dialog).GetClientArea().GetSize());
         const int pad = dialog.FromDIP(12);
@@ -60,8 +60,8 @@ struct Choice {
         auto *layout = new wxBoxSizer(wxVERTICAL);
         dialog.SetSizer(layout);
         layout->Add(&heading, 0, wxEXPAND | wxALL, pad);
-        content.SetMinSize(dialog.FromDIP(wxSize(240, 100)));
-        layout->Add(&content, 1, wxEXPAND | wxLEFT | wxRIGHT, pad);
+        content.SetMinSize(dialog.FromDIP(wxSize(240, singleLine ? -1 : 100)));
+        layout->Add(&content, singleLine ? 0 : 1, wxEXPAND | wxLEFT | wxRIGHT, pad);
         if (scope) layout->Add(scope, 0, wxLEFT | wxRIGHT | wxTOP, pad);
         auto *actions = new wxBoxSizer(stack ? wxVERTICAL : wxHORIZONTAL);
         layout->Add(actions, 0, wxALIGN_RIGHT | wxALL, pad);
@@ -73,7 +73,7 @@ struct Choice {
         if (minimum.x > work.x || minimum.y > work.y) return false;
         dialog.SetMinClientSize(minimum);
         dialog.SetClientSize(std::max(width, minimum.x),
-                             std::clamp(dialog.FromDIP(440), minimum.y, work.y));
+                             singleLine ? minimum.y : std::clamp(dialog.FromDIP(440), minimum.y, work.y));
         dialog.Centre();
         return dialog.Layout();
     }
@@ -224,6 +224,45 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
     });
     switch (choice.dialog.ShowModal()) {
         case wxID_YES: return 1;
+        case wxID_CANCEL: return 0;
+        default: return -1;
+    }
+} catch (...) {
+    return -1;
+}
+
+int addressBar(const YasspWxAddress *labels, YasspWxPulse pulse, void *context, YasspWxPath receive) noexcept try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    Choice choice;
+    wxTextCtrl input;
+    auto& dialog = choice.dialog;
+    if (!choice.create(labels->title, labels->prompt, labels->cancel, labels->ok) ||
+        !input.Create(&dialog, wxID_ANY) || !choice.layout(input, nullptr, true)) return -1;
+
+    if (labels->left || labels->top) {
+        auto point = dialog.GetPosition();
+        if (labels->left) point.x = *labels->left;
+        if (labels->top) point.y = *labels->top;
+        const int index = wxDisplay::GetFromPoint(point);
+        if (index != wxNOT_FOUND) {
+            const auto area = wxDisplay(index).GetClientArea();
+            const auto size = dialog.GetSize();
+            point.x = std::clamp(point.x, area.x, area.x + std::max(0, area.width - size.x));
+            point.y = std::clamp(point.y, area.y, area.y + std::max(0, area.height - size.y));
+            dialog.Move(point, wxSIZE_ALLOW_MINUS_ONE);
+        }
+    }
+    choice.accept.SetDefault();
+    input.SetFocus();
+    switch (runModal(dialog, pulse)) {
+        case wxID_YES: {
+            const auto value = input.GetValue();
+            if (value.empty()) return receive(context, "", 0) ? 1 : -1;
+            const auto text = value.utf8_str();
+            return text.length() && receive(context, text.data(), text.length()) ? 1 : -1;
+        }
         case wxID_CANCEL: return 0;
         default: return -1;
     }

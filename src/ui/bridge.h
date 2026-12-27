@@ -48,6 +48,11 @@ typedef struct {
     const char *missing_title, *missing;
 } YasspWxTerms;
 
+typedef struct {
+    const char *title, *prompt, *cancel, *ok;
+    const int32_t *left, *top; // Optional desktop coordinates, independently.
+} YasspWxAddress;
+
 // The receiver copies each selected path and returns nonzero on success.
 typedef int (*YasspWxPath)(void *context, const char *path, size_t length);
 
@@ -103,6 +108,8 @@ typedef struct {
     void (*menu_destroy)(YasspWxMenu *);
     const YasspExplorerApi *explorer;
     const YasspGhostOptionsApi *ghost_options;
+    // Blank URL field: 1 submitted, 0 cancelled, -1 unavailable.
+    int (*address_bar)(const YasspWxAddress *, YasspWxPulse, void *context, YasspWxPath receive);
 } YasspWxApi;
 
 #ifdef _WIN32
@@ -110,9 +117,9 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v5(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v6(void);
 
-// Separate entry point: existing v5 callers retain the same table layout.
+// The system picker retains its own versioned entry point.
 typedef enum { YWX_OPEN, YWX_SAVE, YWX_FOLDER, YWX_COLOR } YasspWxPickerKind;
 typedef struct {
     YasspWxPickerKind kind;

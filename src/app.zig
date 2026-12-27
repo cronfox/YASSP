@@ -461,6 +461,7 @@ const Instance = struct {
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
     geometry_pending: bool = false,
+    address_bar: ?relay.AddressBar = null,
     asset_queue: asset_request.Queue,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
@@ -634,6 +635,7 @@ const App = struct {
     unsaved: bool = false,
     lifetime: Allocator,
     settings_window: ?SettingsWindow = null,
+    prompt_depth: usize = 0,
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
     reserved_packages: []const Bytes = &.{},
@@ -787,6 +789,7 @@ const App = struct {
         inst.dialog_dir = null;
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
+        inst.address_bar = null;
         inst.asset_queue = .{};
         inst.replacement = null;
         inst.caller = caller;
@@ -1309,9 +1312,28 @@ const App = struct {
     fn openSettings(self: *App) !void {
         if (SettingsWindow == void or self.opts.headless or self.quitting) return;
         if (self.settings_window) |*window| return window.raise();
-        self.settings_window = try SettingsWindow.open(self.settings);
-        // A resident may request settings from inside the picker pulse.
-        if (self.pickers.active != null) self.settings_window.?.suspendDialog();
+        self.settingsOpened(try SettingsWindow.open(self.settings));
+    }
+
+    fn settingsOpened(self: *App, window: SettingsWindow) void {
+        self.settings_window = window;
+        if (self.prompt_depth != 0) self.settings_window.?.suspendDialog();
+    }
+
+    // A resident can open Preferences in a modal pulse. Hold one suspension
+    // across the entire stack, including windows created after the first push.
+    fn beginPrompt(self: *App) void {
+        self.prompt_depth += 1;
+        if (self.prompt_depth == 1) {
+            if (self.settings_window) |*window| window.suspendDialog();
+        }
+    }
+
+    fn endPrompt(self: *App) void {
+        self.prompt_depth -= 1;
+        if (self.prompt_depth == 0) {
+            if (self.settings_window) |*window| window.resumeDialog();
+        }
     }
 
     fn openGhostOptions(self: *App, a: Allocator, pack: ?t.Pack) !void {
@@ -1577,6 +1599,17 @@ const App = struct {
                     inst.closing = true;
             },
             .install => if (!self.quitting and !inst.closing and !inst.disconnected) self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .open_address_bar, .purge_ghost_cache, .reload_info => {
+                if (self.opts.headless or self.quitting or inst.closing or inst.disconnected) return false;
+                // A notice can arrive in another dialog's modal pulse. Defer
+                // native entry and the Explorer snapshot to the outer loop.
+                switch (msg.kind) {
+                    .open_address_bar => inst.address_bar = msg.address,
+                    .purge_ghost_cache => self.purgeCache(),
+                    .reload_info => self.manager.rescan = true,
+                    else => unreachable,
+                }
+            },
             .request_install => self.requestInstall(a, inst, msg) catch |err| std.log.warn("install request: {t}", .{err}),
             .ukagaka_link => if (!self.quitting and !inst.closing) self.openEventLink(a, msg.target) catch |err| std.log.warn("event link: {t}", .{err}),
             .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
@@ -1825,6 +1858,7 @@ const App = struct {
                 var keep = msg.kind == .cache_suspended and next != null and inst.ticket == null and !self.quitting and
                     self.reserved_packages.len == 0 and self.manager.job == null;
                 if (keep) {
+                    inst.address_bar = null;
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
                 } else self.remove(i);
@@ -2341,6 +2375,35 @@ const App = struct {
         inst.send(a, reply) catch |err| std.log.warn("system dialog event: {t}", .{err});
     }
 
+    fn addressResult(self: *App, a: Allocator, owner: model.Id, scope: u32, selection: ?Bytes) !void {
+        if (self.quitting or self.opts.headless) return;
+        const inst = self.instances[self.residentIndex(owner) orelse return];
+        const url = std.mem.trim(u8, selection orelse return, " \t");
+        // Never fall back to a file, association or OnTextDrop on bad input.
+        _ = requests.parse(&.{ "url", url }) catch return error.InvalidUrl;
+        try inst.send(a, .{ .kind = .address_result, .scope = scope, .target = url });
+    }
+
+    fn pumpAddressBar(self: *App, net: *Network, a: Allocator, comptime show: anytype) !void {
+        if (ui == void) return;
+        for (self.instances[0..self.count]) |inst| {
+            const address = inst.address_bar orelse continue;
+            inst.address_bar = null;
+            if (inst.closing or inst.disconnected) continue;
+            // The pulse may retire this resident. Keep only value data and
+            // re-resolve the original instance ID, never the slot or name.
+            const owner = inst.id;
+            var modal = Modal{ .app = self, .net = net, .owner = owner };
+            const selection = blk: {
+                self.beginPrompt();
+                defer self.endPrompt();
+                break :blk try show(a, address, .{ .context = &modal, .stop = Modal.stop });
+            };
+            if (modal.failure) |err| return err;
+            return self.addressResult(a, owner, address.scope, selection);
+        }
+    }
+
     fn pumpDialog(self: *App, net: *Network, a: Allocator) !void {
         if (ui == void) return;
         var item = self.pickers.take() orelse return;
@@ -2351,9 +2414,9 @@ const App = struct {
         const selection: dialogs.Selection = blk: {
             self.pickers.active = &item;
             defer self.pickers.active = null;
-            if (self.settings_window) |*window| window.suspendDialog();
+            self.beginPrompt();
             // Sample the held activation key immediately on return, before IPC.
-            defer if (self.settings_window) |*window| window.resumeDialog();
+            defer self.endPrompt();
             break :blk @import("ui/files.zig").system(a, item.command, previous, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
                 std.log.warn("system dialog: {t}", .{err});
                 break :blk .cancel;
@@ -2370,6 +2433,11 @@ const App = struct {
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpAssets(net, a) catch |err| self.explorerError(a, err);
+        if (!self.quitting and self.count != 0 and !self.opts.headless)
+            self.pumpAddressBar(net, a, @import("ui/files.zig").addressBar) catch |err| switch (err) {
+                error.InvalidUrl => alert(lang.text(.address_invalid)),
+                else => self.explorerError(a, err),
+            };
         if (!self.quitting and self.count != 0 and !self.opts.headless) try self.pumpDialog(net, a);
     }
 
@@ -2420,6 +2488,173 @@ fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
 
 fn alert(text: Bytes) void {
     if (ui != void) ui.dialogs.alert(text);
+}
+
+test "package menu balances Preferences opened during address confirmation, cancellation and nested prompts" {
+    if (ui == void) return error.SkipZigTest;
+    const wx = @import("ui/wx.zig");
+    const Preferences = struct {
+        const api = wx.c.YasspWxApi{ .enable = enable };
+        disabled: usize = 0,
+        enabled: usize = 0,
+
+        fn enable(view: ?*wx.c.YasspWxView, on: c_int, _: c_uint) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(view.?));
+            if (on == 0) self.disabled += 1 else self.enabled += 1;
+        }
+
+        fn create(self: *@This(), app: *App) void {
+            app.settingsOpened(.{
+                .native = .{ .api = &api, .view = @ptrCast(self) },
+                .state = .{},
+                .list = .init(lang.choices(), app.settings.language),
+            });
+        }
+
+        fn from(app: *App) *@This() {
+            return @ptrCast(@alignCast(app.settings_window.?.native.view));
+        }
+
+        fn expectSuspended(app: *App) !void {
+            try std.testing.expectEqual(1, from(app).disabled);
+            try std.testing.expectEqual(0, from(app).enabled);
+            try std.testing.expectEqual(1, app.settings_window.?.native.modal_depth);
+        }
+    };
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var net: Network = undefined;
+    inline for (.{ false, true }) |accept| {
+        const Dialog = struct {
+            fn show(arena: Allocator, _: relay.AddressBar, pulse: wx.Pulse) !?Bytes {
+                const modal: *App.Modal = @ptrCast(@alignCast(pulse.context.?));
+                const app = modal.app;
+                if (app.settings_window == null) {
+                    const prefs = try arena.create(Preferences);
+                    prefs.* = .{};
+                    prefs.create(app);
+                }
+                try Preferences.expectSuspended(app);
+                // A second resident requesting the window must not raise it
+                // or acquire a suspension that outlives this prompt.
+                try app.openSettings();
+                app.beginPrompt();
+                app.endPrompt();
+                try Preferences.expectSuspended(app);
+                return if (accept) "https://example.org/test.nar" else null;
+            }
+        };
+        for ([_]bool{ false, true }) |nested| {
+            for ([_]bool{ false, true }) |already_open| {
+                var app: App = undefined;
+                app.settings = .{};
+                app.settings_window = null;
+                app.prompt_depth = 0;
+                app.opts = .{};
+                app.quitting = false;
+                var inst: Instance = undefined;
+                inst.id = @splat('a');
+                inst.closing = false;
+                inst.disconnected = false;
+                inst.address_bar = .{ .scope = 2 };
+                inst.io = std.testing.io;
+                inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true, .closing = true };
+                app.instances[0] = &inst;
+                app.count = 1;
+                var prefs: Preferences = .{};
+                if (already_open) prefs.create(&app);
+                if (nested) app.beginPrompt();
+                const result = app.pumpAddressBar(&net, a, Dialog.show);
+                if (accept) try std.testing.expectError(error.ChildDisconnected, result) else try result;
+                if (nested) {
+                    try Preferences.expectSuspended(&app);
+                    app.endPrompt();
+                }
+                try std.testing.expectEqual(0, app.prompt_depth);
+                try std.testing.expectEqual(0, app.settings_window.?.native.modal_depth);
+                try std.testing.expectEqual(1, Preferences.from(&app).enabled);
+            }
+        }
+    }
+}
+
+test "package menu discards cancelled and invalid addresses and never delivers to a replacement owner" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.opts = .{};
+    app.quitting = false;
+    app.download = null;
+    var net: Network = undefined;
+    var inst: Instance = undefined;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.address_bar = null;
+    inst.io = std.testing.io;
+    inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true, .closing = true };
+    app.instances[0] = &inst;
+    app.count = 1;
+    _ = try app.message(&net, a, 0, .{ .kind = .open_address_bar, .address = .{ .scope = 5 } });
+    const owner = inst.id;
+    const scope = inst.address_bar.?.scope;
+    try app.addressResult(a, owner, scope, null);
+    for ([_]Bytes{ "", "/tmp/test.nar", "file:///tmp/test.nar", "https://x@y.org/secret.nar", "https://host/a.nar\x01/evil.zip", "x-ukagaka-link:type=event&ghost=A&info=B", "https://host/a.nar\r\nID: OnBoot" }) |bad| {
+        try std.testing.expectError(error.InvalidUrl, app.addressResult(a, owner, scope, bad));
+    }
+    const url = "https://example.org/ghost.nar";
+    try std.testing.expectError(error.ChildDisconnected, app.addressResult(a, owner, scope, url));
+    inst.id = @splat('b');
+    try app.addressResult(a, owner, scope, url);
+    inst.closing = true;
+    try app.addressResult(a, inst.id, scope, url);
+    try app.pumpAddressBar(&net, a, @import("ui/files.zig").addressBar);
+    try std.testing.expect(inst.address_bar == null and app.download == null);
+}
+
+test "package menu releases only a parked resident and tolerates an empty cache" {
+    const gpa = std.testing.allocator;
+    var app: App = undefined;
+    app.gpa = gpa;
+    app.opts = .{};
+    app.quitting = false;
+    app.manager.rescan = false;
+    var net: Network = undefined;
+    var live: Instance = undefined;
+    live.closing = false;
+    live.disconnected = false;
+    app.instances[0] = &live;
+    app.count = 1;
+    const parked = try gpa.create(Instance);
+    parked.* = .{
+        .io = std.testing.io,
+        .arena = .init(gpa),
+        .id = @splat('a'),
+        .g = undefined,
+        .ids = .{ 0, -1 },
+        .playback = .{},
+        .wine_prefix = null,
+        .pins = .{},
+        .display_epoch = .{},
+        .dialog_dir = null,
+        .asset_queue = .{},
+        .closing = true,
+        .client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true, .closing = true },
+    };
+    app.cached = parked;
+    defer app.purgeCache();
+    live.closing = true;
+    _ = try app.message(&net, gpa, 0, .{ .kind = .purge_ghost_cache });
+    _ = try app.message(&net, gpa, 0, .{ .kind = .reload_info });
+    try std.testing.expect(app.cached == parked and !app.manager.rescan);
+    live.closing = false;
+    for (0..2) |_| _ = try app.message(&net, gpa, 0, .{ .kind = .purge_ghost_cache });
+    try std.testing.expect(app.cached == null);
+    _ = try app.message(&net, gpa, 0, .{ .kind = .reload_info });
+    try std.testing.expect(app.manager.rescan);
+    try std.testing.expect(app.count == 1 and app.instances[0] == &live and !live.closing and !live.disconnected);
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

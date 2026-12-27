@@ -109,6 +109,7 @@ pub fn x11IdleMs(display: *anyopaque) ?u64 {
 /// X11 can deliver its repeats to the parent as soon as the chooser closes.
 /// Sample only at that handoff; in-process grabs are covered by GTK signals.
 pub fn heldActivation() ?struct { symbol: c_uint, code: u8 } {
+    if (library == null) return null;
     const X11 = struct {
         g_type_name_from_instance: *const fn (*anyopaque) callconv(.c) String,
         gdk_x11_display_get_xdisplay: *const fn (*anyopaque) callconv(.c) *anyopaque,

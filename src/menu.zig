@@ -60,6 +60,9 @@ const items = [_]Item{
         .{ .kind = .explorer, .value = "headline", .id = button("headlinesenserootbutton"), .label = .ex_headline, .opt_in = true },
         .{ .kind = .explorer, .value = "plugin", .id = button("pluginrootbutton"), .label = .ex_plugin, .opt_in = true },
         .{ .kind = .communicate, .id = button("communicatebutton"), .label = .menu_talk },
+        .{ .kind = .address_bar, .id = button("addressbarbutton"), .label = .menu_address_bar },
+        .{ .kind = .purge_ghost_cache, .id = button("purgeghostcachebutton"), .label = .menu_purge_ghost_cache },
+        .{ .kind = .reload_info, .id = button("reloadinfobutton"), .label = .menu_reload_info },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
         .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
@@ -619,6 +622,24 @@ test "Functions opens Explorer and Calendar for the invoking character even with
     try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 4, .value = "calendar" }, calendar.action);
 }
 
+test "package menu honors custom address, purge and reload buttons on the invoking scope" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 4;
+    o.resources = &.{
+        .{ .id = "char4.popupmenu.type", .value = "0" },
+        .{ .id = "addressbarbutton.caption", .value = "From &URL" },
+        .{ .id = "purgeghostcachebutton.caption", .value = "Release" },
+        .{ .id = "reloadinfobutton.caption", .value = "Rescan" },
+    };
+    const functions = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    for ([_]t.Bytes{ "From &URL", "Release", "Rescan" }) |label| {
+        const row = byLabel(functions, label) orelse return error.MissingPackageCommand;
+        try std.testing.expect(row.enabled and row.mnemonic);
+        try std.testing.expectEqual(4, row.action.scope);
+    }
+}
+
 test "hidden parents suppress their commands and hidden children never leave empty cascades" {
     var rows: Rows = undefined;
     var o = test_options;
@@ -639,6 +660,9 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "calendarbutton.visible", .value = "0" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
         .{ .id = "switchmovetodefaultpositionbutton.visible", .value = "0" },
+        .{ .id = "addressbarbutton.visible", .value = "0" },
+        .{ .id = "purgeghostcachebutton.visible", .value = "0" },
+        .{ .id = "reloadinfobutton.visible", .value = "0" },
     };
     const partial = rootList(&rows, &o);
     try std.testing.expect(byLabel(partial, lang.text(.menu_functions)) == null);

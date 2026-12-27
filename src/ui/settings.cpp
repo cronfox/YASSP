@@ -637,7 +637,7 @@ wxWindow *yassp::settingsParent() noexcept {
     return settingsWindow;
 }
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v5() {
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
     // The first UI in a process can be a popup, installation terms or a
     // Wine prefix choice, with no settings window open.
     try {
@@ -661,6 +661,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v5() {
         yassp::menu, yassp::menuResult, yassp::menuDestroy,
         yassp::explorerApi(),
         yassp::ghostOptions(),
+        yassp::addressBar,
     };
     return &api;
 }
