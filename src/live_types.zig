@@ -225,6 +225,7 @@ pub const BalloonPosition = struct {
     alignment: ?enum { left, right, center, bottom, none } = null,
     locked: bool = false,
 };
+pub const EditorPosition = struct { left: ?i32 = null, top: ?i32 = null };
 pub const Actor = struct {
     scope: u32 = 0,
     surface: i32 = 0,
@@ -245,6 +246,16 @@ pub const Actor = struct {
     scaling: @import("scaling.zig").Axes = .{},
     desktop_alignment: ?DesktopAlignment = null,
     default_position: DefaultPosition = .{},
+    // Byte offsets in the masked, display-only fallback text.
+    editor: ?struct {
+        serial: u64,
+        skin: u32,
+        position: EditorPosition,
+        dialogue_end: usize,
+        completion_start: usize,
+        field_start: usize,
+        placeholder: bool,
+    } = null,
     // UI-only automatic side preference, separate from script alignment.
     balloon_right: ?bool = null,
     alpha: u8 = 255,
@@ -270,6 +281,8 @@ pub const Hit = struct {
     scope: u32 = 0,
     point: Point = .{},
     region: Region = .{},
+    editor: enum { none, field, ok, cancel } = .none,
+    editor_serial: u64 = 0,
     label: ?u32 = null,
 };
 pub const Area = struct { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 };
@@ -310,6 +323,7 @@ pub const Frame = struct {
     alternate_size: ?Point = null,
     right: bool = false,
     position: Point = .{},
+    editor_position: EditorPosition = .{},
     desktop_alignment: DesktopAlignment = .auto,
     default_position: DefaultPosition = .{},
     // Where a compositor with exclusive panel zones should anchor the pair.

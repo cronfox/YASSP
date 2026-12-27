@@ -161,7 +161,7 @@ const Parser = struct {
                 if (self.pos > start + name.len) return self.extension(offset, self.source[start..self.pos]);
                 return error.MissingArguments;
             }
-            args = try self.arguments(.required, false, null);
+            args = try self.arguments(name, .required, false, null);
             if (args[0].len == 0) return error.MissingArguments;
         }
         return .{ .kind = .variable, .offset = offset, .raw = self.source[offset..self.pos], .name = name, .args = args };
@@ -211,7 +211,7 @@ const Parser = struct {
             }
             if (syntax == .unknown) return self.extension(offset, prefix);
             if (syntax != .bare and self.at('[') and !is(prefix, "w")) {
-                args = try self.arguments(syntax, name.len != prefix.len, &legacy_choice);
+                args = try self.arguments(name, syntax, name.len != prefix.len, &legacy_choice);
             } else if (syntax != .bare and syntax != .optional) {
                 return error.MissingArguments;
             }
@@ -293,7 +293,7 @@ const Parser = struct {
         }
     }
 
-    fn arguments(self: *Parser, syntax: Form, numbered: bool, legacy_choice: ?*bool) ![]const Bytes {
+    fn arguments(self: *Parser, name: Bytes, syntax: Form, numbered: bool, legacy_choice: ?*bool) ![]const Bytes {
         self.pos += 1; // [
         const first = try self.field(false, null);
         if (self.at(']')) {
@@ -312,6 +312,23 @@ const Parser = struct {
         try args.append(self.arena, first);
         while (self.at(',')) {
             self.pos += 1;
+            // 2025 InputBox examples quote the value, later ones quote the
+            // entire field. Do not relax quote handling for arbitrary refs.
+            if (is(name, "!") and is(first, "open") and args.items.len >= 2 and
+                (is(args.items[1], "communicatebox") or (args.items.len >= 3 and
+                    oneOf(args.items[1], &.{ "inputbox", "passwordinput", "dateinput", "timeinput", "ipinput", "sliderinput" }))) and
+                std.mem.startsWith(u8, self.source[self.pos..], "--"))
+            {
+                const start = self.pos;
+                var end = start + 2;
+                while (end < self.source.len and identifier(self.source[end])) end += 1;
+                if (end > start + 2 and std.mem.startsWith(u8, self.source[end..], "=\"")) {
+                    self.pos = end + 1;
+                    const payload = try self.field(false, null);
+                    try args.append(self.arena, try std.mem.concat(self.arena, u8, &.{ self.source[start .. end + 1], payload }));
+                    continue;
+                }
+            }
             try args.append(self.arena, try self.field(false, null));
         }
         self.pos += 1; // ]

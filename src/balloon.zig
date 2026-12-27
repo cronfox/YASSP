@@ -19,6 +19,11 @@ pub const flow = @import("balloon/flow.zig");
 pub const Options = model.Options;
 pub const max_text = 64 * 1024;
 
+pub const Buttons = struct {
+    ok: ?model.Rect = null,
+    cancel: ?model.Rect = null,
+};
+
 pub const Result = struct {
     canvas: sm.Canvas,
     asset: Bytes,
@@ -27,6 +32,8 @@ pub const Result = struct {
     input: bool,
     geometry: model.Geometry,
     page: model.Page,
+    buttons: Buttons = .{},
+    editor_height: u32 = 0,
     alternate: ?Alternate = null,
 };
 
@@ -88,7 +95,8 @@ const Parts = struct {
         paint.image(dst, image, pos, self.outside);
     }
 
-    fn buttons(self: Parts, dst: sm.Bitmap, box: *model.Rect, id: u32, opt: Options) !void {
+    fn buttons(self: Parts, dst: sm.Bitmap, box: *model.Rect, id: u32, opt: Options) !Buttons {
+        var hits: Buttons = .{};
         var right = box.right;
         var top = box.bottom;
         inline for (.{ "cancel", "ok", "mode" }) |button| {
@@ -98,11 +106,15 @@ const Parts = struct {
                 right -= @intCast(image.width);
                 const y = box.bottom - @as(i32, @intCast(image.height));
                 paint.image(dst, image, .{ .x = right, .y = y }, self.outside);
+                if (comptime @hasField(Buttons, button)) {
+                    @field(hits, button) = .{ .left = right, .right = right + @as(i32, @intCast(image.width)), .top = y, .bottom = box.bottom };
+                }
                 right -= 2;
                 top = @min(top, y - 2);
             }
         }
         if (id == 5) box.bottom = @max(box.top, top) else box.right = @max(box.left, right);
+        return hits;
     }
 };
 
@@ -194,7 +206,7 @@ fn below(spans: []const t.Span, lhs: model.Run, rhs: model.Run) bool {
     return layer(spans, lhs) < layer(spans, rhs);
 }
 
-fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options, theme: *const model.Styles, indent: u32) !model.Page {
+fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options, theme: *const model.Styles, indent: u32, completion: Bytes) !model.Page {
     if (opt.text.len == 0 and opt.labels.len == 0) return .{};
     var spec = if (opt.input) theme.box else if (opt.disabled) theme.disabled else theme.body;
     if (opt.placeholder) spec.color = theme.placeholder;
@@ -243,6 +255,19 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         paint.text(dst, mask, pos, clip, font);
         if (vertical and font.underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
         if (over_ink) paint.decorate(dst, cell, clip, link.?.decoration, vertical);
+    }
+    // A suggestion must never add a line to the editor or scroll the
+    // caret offscreen. Use the actual shaped draft and post-button clip.
+    if (completion.len != 0 and page.runs.len != 0) {
+        const last = page.runs[page.runs.len - 1].bounds;
+        const x = last.right + 3;
+        if (x < clip.right) {
+            const face = try fonts.get(spec);
+            const preview = try flow.fitSpan(face, completion, @intCast(clip.right - x), false);
+            const dy = @divTrunc(@as(i32, spec.height) - @as(i32, @intCast(face.line_height)), 2);
+            spec.color = theme.placeholder;
+            paint.text(dst, try face.paint(scratch.allocator(), preview), .{ .x = x, .y = last.top + dy }, clip, spec);
+        }
     }
     return page;
 }
@@ -410,6 +435,23 @@ pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested:
 }
 
 pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing) !Result {
+    return renderPack(io, arena, dir, requested, opt, facing, null, "");
+}
+
+/// A live single-line editor can request arbitrary balloonc IDs. This is a
+/// skin override, not a change of input mode (not even for balloonc5).
+pub fn renderEditor(io: Io, arena: Allocator, dir: Bytes, actor: *const t.Actor) !Result {
+    const editor = actor.editor.?;
+    const completion = std.mem.trimEnd(u8, actor.text[editor.completion_start..editor.field_start], "\n");
+    return renderPack(io, arena, dir, 3, .{
+        .input = true,
+        .text = actor.text[editor.field_start..],
+        .placeholder = editor.placeholder,
+        .scroll = std.math.maxInt(u32),
+    }, null, editor.skin, completion);
+}
+
+fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing, skin: ?u32, completion: Bytes) !Result {
     try validate(requested, opt);
     var loader = try surface.Loader.open(io, arena, dir);
     defer loader.close();
@@ -417,7 +459,12 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: O
     var fields = try descriptor.parse(arena, base, "");
     loader.alpha = surface.alphaMode(fields.get("use_self_alpha") orelse "0");
     loader.paint_black = descriptor.boolean(fields.get("paint_transparent_region_black"), loader.alpha == .key);
-    const background = try Background.select(&loader, &fields, opt.scope, requested, opt.input, facing);
+    var editor_names: [2]Bytes = undefined;
+    if (skin) |id| editor_names = .{ try arena.print("balloonc{d}.png", .{id}), "balloonc0.png" };
+    const background: Background = if (skin != null)
+        .{ .id = requested, .candidates = &editor_names }
+    else
+        try Background.select(&loader, &fields, opt.scope, requested, opt.input, facing);
     const id = background.id;
     const bg = try loader.firstImage(background.candidates) orelse return error.BalloonNotFound;
     if (!background.sidecar_loaded) try readSidecar(&loader, &fields, bg.name);
@@ -439,18 +486,19 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: O
         .scope = opt.scope,
         .outside = descriptor.boolean(fields.get("overlay_outside_balloon"), false),
     };
+    var buttons: Buttons = .{};
     if (opt.input) {
         if (fallback) {
             geo.box = geo.valid;
             theme.box = theme.body;
         }
         if (id == 5) theme.box.height = theme.body.height;
-        try parts.buttons(dst, &geo.box, id, opt);
+        buttons = try parts.buttons(dst, &geo.box, id, opt);
         paint.fill(dst, geo.box, theme.box_background);
     }
     const marker = if (opt.marker) try parts.get(.marker, 0, true) else null;
     const indent = if (marker) |icon| (if (geo.vertical) icon.height else icon.width) + 2 else 0;
-    const page = try drawBody(arena, dst, geo, opt, &theme, indent);
+    const page = try drawBody(arena, dst, geo, opt, &theme, indent, completion);
     if (marker) |icon| {
         var pos = geo.origin;
         if (geo.vertical) pos.x -= @intCast(icon.width);
@@ -473,6 +521,8 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: O
         .input = opt.input,
         .geometry = geo,
         .page = page,
+        .buttons = buttons,
+        .editor_height = if (skin != null) dst.height else 0,
         .alternate = background.alternate,
     };
 }
@@ -526,7 +576,7 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
         .selected = selected,
         .hovered = selected,
     };
-    const page = try drawBody(arena, dst, geo, opt, &theme, if (opt.marker) 12 else 0);
+    const page = try drawBody(arena, dst, geo, opt, &theme, if (opt.marker) 12 else 0, "");
     if (opt.marker and page.first == 0) {
         const x = geo.origin.x;
         const y = geo.origin.y + 5;
@@ -584,7 +634,7 @@ test "script typography renders raised and lowered links, descriptor disable, re
     }, &.{
         .body = .{ .height = 24 },
         .disabled = .{ .height = 18, .bold = true, .color = .{ .b = 191 } },
-    }, 0) catch |err| switch (@as(anyerror, err)) {
+    }, 0, "") catch |err| switch (@as(anyerror, err)) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
@@ -633,7 +683,7 @@ test "inline styled text uses the same native metrics and ink as an equivalent b
             .underline = true,
             .strike = true,
         } }},
-    }, &.{}, 0) catch |err| switch (@as(anyerror, err)) {
+    }, &.{}, 0, "") catch |err| switch (@as(anyerror, err)) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
@@ -645,7 +695,7 @@ test "inline styled text uses the same native metrics and ink as an equivalent b
         .italic = true,
         .underline = true,
         .strike = true,
-    } }, 0);
+    } }, 0, "");
     try std.testing.expectEqual(1, page.runs.len);
     try std.testing.expectEqual(1, ref.runs.len);
     try std.testing.expectEqual(ref.runs[0].bounds, page.runs[0].bounds);
@@ -698,11 +748,11 @@ test "script font effects reach clipped native glyphs and reset independently" {
         try player.start(try std.fmt.allocPrint(a, "\\_q{s}W", .{case.script}), false, 0);
         try std.testing.expect((try player.step(0)).? == .finished);
         const actor = (try player.actors(a))[0];
-        const page = drawBody(a, dst, geo, .{ .text = actor.text, .spans = actor.spans }, &theme, 0) catch |err| switch (@as(anyerror, err)) {
+        const page = drawBody(a, dst, geo, .{ .text = actor.text, .spans = actor.spans }, &theme, 0, "") catch |err| switch (@as(anyerror, err)) {
             error.FileNotFound => return error.SkipZigTest,
             else => return err,
         };
-        const expected = try drawBody(a, ref, geo, .{ .text = "W" }, &.{ .body = case.want }, 0);
+        const expected = try drawBody(a, ref, geo, .{ .text = "W" }, &.{ .body = case.want }, 0, "");
         try std.testing.expectEqual(expected.runs[0].bounds, page.runs[0].bounds);
         try std.testing.expectEqualSlices(sm.Pixel, ref.pixels, dst.pixels);
         var ink = false;

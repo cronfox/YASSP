@@ -38,6 +38,7 @@ test {
     _ = @import("inspect.zig");
     _ = @import("preview/gtk.zig");
     _ = @import("preview/placement.zig");
+    _ = @import("desktop.zig");
     _ = @import("window_move.zig");
     _ = @import("preview/win32.zig");
     _ = @import("relay.zig");

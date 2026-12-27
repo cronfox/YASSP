@@ -93,6 +93,48 @@ test "first frame shell recovery delivers the script minimize exactly once" {
     try testing.expect(!(try Desktop.update(&ui, tick)).minimize);
 }
 
+test "editor button release crossing a same-page replacement is not a click" {
+    const testing = std.testing;
+    var jobs: [4]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .jobs = .initBuffer(&jobs),
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+    };
+    defer bridge.deinit();
+    const window: t.WindowId = .{ .part = .balloon };
+    var pixel = [_]@import("surface/model.zig").Pixel{.{ .r = 1, .g = 2, .b = 3, .a = 255 }};
+    var frames = [_]t.Frame{ .{ .id = .{} }, .{ .id = window, .bitmap = .{ .width = 1, .height = 1, .pixels = &pixel } } };
+    const pack = t.Pack{ .name = "", .path = "" };
+    var ui: Desktop = .{
+        .bridge = &bridge,
+        .layout = .{ .bridge = &bridge },
+        .pack = pack,
+        .canvas = .init(bridge.gpa),
+        .current = .{ .memory = .init(bridge.gpa), .scene = .{ .actors = &.{}, .shell = "", .balloon = "" }, .shell = pack, .balloon = pack, .generation = 7, .input = true },
+    };
+    defer ui.canvas.deinit();
+    defer ui.current.?.memory.deinit();
+    defer ui.press_name.deinit(bridge.gpa);
+    for ([_]u64{ 3, 4, 4, 4 }, 0..) |serial, i| {
+        ui.view = .{ .frames = &frames, .sizes = &.{}, .hits = &.{.{
+            .balloon_width = 1,
+            .balloon_height = 1,
+            .editor_height = 1,
+            .editor_serial = serial,
+            .buttons = .{ .ok = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } },
+        }} };
+        _ = try Desktop.update(&ui, .{ .kind = if (i % 2 == 0) .down else .up, .window = window });
+        var job = bridge.next().?.input;
+        defer job.memory.deinit();
+        if (i % 2 == 1) {
+            try testing.expectEqual(.ok, job.value.hit.editor);
+            try testing.expectEqual(i == 1, job.value.moved);
+        }
+    }
+}
+
 const Desktop = struct {
     bridge: *relay.Bridge,
     pack: t.Pack,
@@ -288,7 +330,8 @@ const Desktop = struct {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
-        var moved = false;
+        // An unpaired release (e.g. after focus loss) cannot accept a draft.
+        var moved = input.kind == .up and hit.editor != .none;
         if (input.kind == .down) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
@@ -320,7 +363,8 @@ const Desktop = struct {
                 press.moved = press.moved or @abs(dx) >= 4 or @abs(dy) >= 4;
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
-                        hit.label != press.hit.label or (hit.part == .balloon and press.generation != data.generation);
+                        hit.label != press.hit.label or hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
+                        (hit.part == .balloon and press.generation != data.generation);
                     if (hit.part == .empty and press.hit.region.nodrag and std.meta.eql(press.window, input.window)) {
                         hit = press.hit;
                         hit.point = self.view.local(input.window, input.point) orelse hit.point;
@@ -337,7 +381,7 @@ const Desktop = struct {
                 break;
             };
         }
-        result.pointer = hit.label != null or hit.region.name.len != 0;
+        result.pointer = hit.label != null or hit.region.name.len != 0 or hit.editor == .ok or hit.editor == .cancel;
         try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = data.generation });
         if (input.kind == .move or input.kind == .leave) {
             const old = self.hover;

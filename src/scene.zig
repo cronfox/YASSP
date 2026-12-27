@@ -53,6 +53,9 @@ const HitMap = struct {
     balloon_width: u32 = 0,
     balloon_height: u32 = 0,
     targets: []const Target = &.{},
+    buttons: balloon.Buttons = .{},
+    editor_height: u32 = 0,
+    editor_serial: u64 = 0,
 
     fn axis(value: i32, logical: u32, displayed: u32, origin: i32, flip: bool) i32 {
         const pixel: i64 = if (flip) @as(i64, displayed) - 1 - value else value;
@@ -83,6 +86,17 @@ const HitMap = struct {
         if (frame.id.part == .shell)
             return .{ .part = .shell, .scope = frame.id.scope, .point = point, .region = self.metadata.hit(point.x, point.y) };
         var result: t.Hit = .{ .part = .balloon, .scope = frame.id.scope, .point = point };
+        if (point.y < self.editor_height) {
+            result.editor = .field;
+            result.editor_serial = self.editor_serial;
+            inline for (.{ "ok", "cancel" }) |name| {
+                if (@field(self.buttons, name)) |b| {
+                    if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
+                        result.editor = @field(@TypeOf(result.editor), name);
+                }
+            }
+            return result;
+        }
         for (self.targets) |target| {
             const b = target.bounds;
             if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
@@ -376,6 +390,46 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
 }
 
 fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
+    const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing);
+    if (scene.balloon.len == 0) return renderDialogue(io, a, scene, actor, facing);
+    const box = balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
+        error.BalloonNotFound => return renderDialogue(io, a, scene, actor, facing),
+        else => return err,
+    };
+    if (editor.dialogue_end == 0) return box;
+
+    // Keep the question and its live links in the same window. Position the
+    // editor first so defaultleft/defaulttop are physical editor coordinates.
+    var question = actor.*;
+    question.text = actor.text[0..editor.dialogue_end];
+    var dialogue = try renderDialogue(io, a, scene, &question, facing);
+    const top = box.canvas.bitmap;
+    const bottom = dialogue.canvas.bitmap;
+    const canvas = try sm.Bitmap.init(a, @max(top.width, bottom.width), top.height + bottom.height);
+    var offset: usize = 0;
+    for ([_]sm.Bitmap{ top, bottom }) |src| {
+        for (0..src.height) |row| {
+            const dest = canvas.pixels[offset..][0..canvas.width];
+            @memcpy(dest[0..src.width], src.pixels[row * src.width ..][0..src.width]);
+            @memset(dest[src.width..], .{ .r = 0, .g = 0, .b = 0, .a = 0 });
+            offset += canvas.width;
+        }
+    }
+    const shift: i32 = @intCast(top.height);
+    for (dialogue.page.runs) |*run| {
+        run.bounds.top += shift;
+        run.bounds.bottom += shift;
+    }
+    dialogue.geometry.valid.top += shift;
+    dialogue.geometry.valid.bottom += shift;
+    dialogue.canvas.bitmap = canvas;
+    dialogue.editor_height = top.height;
+    dialogue.buttons = box.buttons;
+    dialogue.alternate = null;
+    return dialogue;
+}
+
+fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
     const path = scene.balloon;
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
@@ -405,7 +459,12 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
         return balloon.renderFacing(io, a, path, id, options, facing) catch |err| switch (err) {
             error.BalloonNotFound => {
                 if (id != actor.balloon) return err;
-                id = try alternateBalloon(io, a, path, actor.scope, id);
+                id = alternateBalloon(io, a, path, actor.scope, id) catch |fallback_err| {
+                    // An invisible editor would still capture keystrokes.
+                    if (fallback_err == error.BalloonNotFound and actor.editor != null)
+                        return balloon.plain(a, id, options);
+                    return fallback_err;
+                };
                 continue;
             },
             error.BalloonPartNotFound => {
@@ -610,6 +669,12 @@ pub const Renderer = struct {
                     break :blk try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, bitmap, geo);
                 };
                 speech.bitmap = bitmap;
+                if (actor.editor) |editor| {
+                    speech.editor_position = editor.position;
+                    map.editor_serial = editor.serial;
+                }
+                map.buttons = b.buttons;
+                map.editor_height = b.editor_height;
                 speech.origin = try balloonOrigin(anchor, placement.point);
                 try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, anchor, balloon_scale);
                 speech.locked = placement.locked;
@@ -1253,6 +1318,80 @@ test "script typography moves painted choice and hit target together during a wa
     const old = views[0].targets[0].bounds;
     try testing.expectEqual(null, views[1].hit(&frames[1], .{ .x = old.left, .y = old.top }).label);
     try testing.expectEqualStrings("Click", p.link(0, 0).?.label);
+}
+
+test "prompt completion fits beside the caret without scrolling the typed draft away" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\ncommunicatebox.width,96\ncommunicatebox.height,18\n" });
+    try swatch(a, tmp.dir, "balloonc3.png", 140, 52, blue);
+    var prompt: @import("prompt.zig").Prompt = .{};
+    defer prompt.deinit(testing.allocator);
+    try prompt.open(testing.allocator, .{ .kind = .input, .value = "alias", .args = &.{ "open", "inputbox", "alias", "--text=a" } }, 0, .{});
+    var actor: t.Actor = .{};
+    try prompt.appendEditor(a, &actor);
+    const scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = "", .balloon = path };
+    const original = try renderSpeech(io, a, &scene, &actor, null);
+    const sky: [120][3]u8 = @splat("空".*);
+    const long = "a" ++ std.mem.asBytes(&sky);
+    try prompt.setCompletions(testing.allocator, long);
+    actor = .{};
+    try prompt.appendEditor(a, &actor);
+    const preview = try renderSpeech(io, a, &scene, &actor, null);
+    try testing.expectEqualStrings("a|", preview.page.runs[0].text);
+    try testing.expectEqual(0, preview.page.first);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(original.canvas.bitmap.pixels), std.mem.sliceAsBytes(preview.canvas.bitmap.pixels)));
+    _ = try prompt.handle(testing.allocator, a, .{ .kind = .key, .vk = 9 }, 1);
+    const submitted = (try prompt.handle(testing.allocator, a, .{ .kind = .key, .vk = 13 }, 2)).?;
+    try testing.expectEqualStrings(long, submitted.refs[1].?);
+}
+
+test "prompt skin uses balloonc artwork, button hits, c0 fallback and keeps dialogue links" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,5\norigin.y,5\ncommunicatebox.width,96\n" });
+    try swatch(a, tmp.dir, "surface0.png", 5, 4, blue);
+    try swatch(a, tmp.dir, "balloons0.png", 132, 90, blue);
+    try swatch(a, tmp.dir, "balloonc0.png", 130, 50, blue);
+    try swatch(a, tmp.dir, "balloonc7.png", 144, 60, red);
+    try swatch(a, tmp.dir, "cancel_up.png", 12, 12, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var prompt: @import("prompt.zig").Prompt = .{};
+    defer prompt.deinit(testing.allocator);
+    try prompt.open(testing.allocator, .{ .kind = .input, .value = "entry", .args = &.{ "open", "inputbox", "entry", "--balloon=7" } }, 0, .{});
+    var actor = t.Actor{ .text = "Skip", .spans = &.{.{ .start = 0, .end = 4, .label = 0 }}, .links = &.{.{ .id = "OnSkip", .label = "Skip" }} };
+    try prompt.appendEditor(a, &actor);
+    const scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = path, .balloon = path };
+    const view = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(red, view.frames[1].bitmap.?.at(0, 0).*);
+    const cancel = view.hit(.{ .part = .balloon }, .{ .x = 108, .y = 34 });
+    try testing.expectEqual(.cancel, cancel.editor);
+    try testing.expectEqual(prompt.serial, cancel.editor_serial);
+    const hit = view.hits[0].targets[0].bounds;
+    try testing.expect(hit.top >= 60);
+    try testing.expectEqual(0, view.hit(.{ .part = .balloon }, .{ .x = hit.left, .y = hit.top }).label);
+    actor.editor.?.skin = 3;
+    const fallback = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(blue, fallback.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(140, fallback.frames[1].bitmap.?.height);
+    // A pack consisting only of input art still needs a usable question.
+    try tmp.dir.deleteFile(io, "balloons0.png");
+    const standalone = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(standalone.hits[0].targets[0].bounds.top >= 50);
+    try tmp.dir.deleteFile(io, "balloonc0.png");
+    const plain = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expect(plain.frames[1].bitmap != null and plain.hits[0].targets[0].label == 0);
 }
 
 test "scene routes local hits to the requested scaled window and only visible inline text" {

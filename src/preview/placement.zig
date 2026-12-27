@@ -156,6 +156,13 @@ const Pair = struct {
         } else self.right = null;
         self.natural = selected.natural;
         balloon.position = selected.position;
+        const editor = balloon.editor_position;
+        if (layout.can_position and (editor.left != null or editor.top != null)) {
+            const desired = Point{ .x = editor.left orelse balloon.position.x, .y = editor.top orelse balloon.position.y };
+            const area = if (layout.monitors) |lookup| lookup.at(lookup.context, rectangle(desired, size)) orelse self.area else self.area;
+            balloon.position = fit(area, size, desired);
+            balloon.reference = .output;
+        }
     }
 
     fn restore(self: *Pair, layout: *const Layout, shell: *const t.Frame) void {
@@ -525,6 +532,24 @@ fn testWindows(a: std.mem.Allocator) ![4]t.Frame {
 }
 
 const test_area = t.Area{ .x = -800, .y = -100, .w = 800, .h = 600 };
+
+test "prompt screen coordinates affect only the editor and respect signed work areas" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .bridge = &bridge, .area = test_area, .primary = test_area };
+    layout.sync(&frames, &.{}, false, false, 0);
+    const original = frames[1].position;
+    const anchor = frames[0].position;
+    frames[1].editor_position = .{ .left = -713, .top = 700 };
+    layout.sync(&frames, &.{}, false, false, 1);
+    try testing.expectEqual(Point{ .x = -713, .y = 468 }, frames[1].position);
+    try testing.expectEqual(anchor, frames[0].position);
+    frames[1].editor_position = .{};
+    layout.sync(&frames, &.{}, false, false, 2);
+    try testing.expectEqual(original, frames[1].position);
+}
 
 test "a late Shell docks its bitmap, not the Balloon or signed origin, through scaling and work area changes" {
     var frames = try testWindows(testing.allocator);

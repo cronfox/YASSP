@@ -3,6 +3,7 @@ const t = @import("live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const Options = @import("sakura.zig").Options;
+const values = @import("prompt_value.zig");
 const charset = @import("charset.zig");
 const lang = @import("i18n.zig");
 const max_text = @import("balloon.zig").max_text;
@@ -17,6 +18,8 @@ fn millis(value: Bytes) u64 {
 /// arena and survive closing or replacing the editor.
 pub const Prompt = struct {
     mode: enum { closed, input, communicate, teach, awaiting_teach } = .closed,
+    // A script can replace an editor without turning the page or changing ID.
+    serial: u64 = 0,
     id: Bytes = "",
     placeholder: Bytes = "",
     text: std.ArrayList(u8) = .empty,
@@ -24,7 +27,14 @@ pub const Prompt = struct {
     limit: usize = std.math.maxInt(usize),
     // Additional references for an input box, accepted words for Teach.
     refs: std.ArrayList(Bytes) = .empty,
-    masked: bool = false,
+    kind: values.Kind = .inputbox,
+    slider: values.Slider = .{},
+    skin: u32 = 3,
+    position: t.EditorPosition = .{},
+    completions: Bytes = "",
+    match: ?Bytes = null,
+    replace: bool = false,
+    invalid: bool = false,
     // Borrowed from the engine configuration, which outlives the editor.
     encoding: Bytes = "UTF-8",
     noclose: bool = false,
@@ -35,10 +45,12 @@ pub const Prompt = struct {
     pub fn deinit(self: *Prompt, gpa: Allocator) void {
         gpa.free(self.id);
         gpa.free(self.placeholder);
+        gpa.free(self.completions);
+        if (self.kind == .passwordinput) std.crypto.secureZero(u8, self.text.allocatedSlice());
         self.text.deinit(gpa);
         for (self.refs.items) |ref| gpa.free(ref);
         self.refs.deinit(gpa);
-        self.* = .{};
+        self.* = .{ .serial = self.serial };
     }
 
     pub fn active(self: *const Prompt) bool {
@@ -53,9 +65,16 @@ pub const Prompt = struct {
         self.expires = if (self.timeout == 0) null else now +| self.timeout;
     }
 
-    pub fn open(self: *Prompt, gpa: Allocator, c: t.Control, now: u64) !void {
+    pub fn open(self: *Prompt, gpa: Allocator, c: t.Control, now: u64, clock: t.Variables) !void {
         self.deinit(gpa);
         errdefer self.deinit(gpa);
+        self.serial +%= 1;
+        self.kind = .of(c);
+        self.skin = switch (self.kind) {
+            .communicatebox => 1,
+            .teachbox => 2,
+            else => 3,
+        };
         self.mode = switch (c.kind) {
             .input => .input,
             .communicate => .communicate,
@@ -66,11 +85,11 @@ pub const Prompt = struct {
         const first: usize = if (c.kind == .input) 3 else 2;
         const args = c.args[@min(first, c.args.len)..];
         var initial: Bytes = "";
+        var named: ?Bytes = null;
         var hint: Bytes = "";
         if (c.kind == .input) {
             for (c.value) |byte| if (std.ascii.isControl(byte)) return self.deinit(gpa);
             self.id = try gpa.dupe(u8, c.value);
-            self.masked = c.args.len >= 2 and is(u8, c.args[1], "passwordinput");
             if (args.len > 0) self.timeout = millis(args[0]);
             if (args.len > 1 and !std.mem.startsWith(u8, args[1], "--")) initial = args[1];
         } else if (c.kind == .communicate and args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) {
@@ -83,15 +102,19 @@ pub const Prompt = struct {
             if (is(u8, opt.name, "timeout")) {
                 self.timeout = millis(value);
             } else if (is(u8, opt.name, "text")) {
-                initial = value;
+                named = value;
+            } else if (is(u8, opt.name, "balloon")) {
+                self.skin = std.fmt.parseUnsigned(u32, value, 10) catch continue;
             } else if (is(u8, opt.name, "placeholder")) {
                 hint = value;
             } else if (is(u8, opt.name, "limit")) {
                 const limit = std.fmt.parseInt(isize, value, 10) catch continue;
                 self.limit = if (limit > 0) @intCast(limit) else std.math.maxInt(usize);
             } else if (is(u8, opt.name, "option")) {
-                if (is(u8, value, "noclose")) self.noclose = true;
-                if (is(u8, value, "noclear")) self.noclear = true;
+                // SSP's passwordinput examples also spell this --option==noclose.
+                const option = std.mem.cutPrefix(u8, value, "=") orelse value;
+                if (is(u8, option, "noclose")) self.noclose = true;
+                if (is(u8, option, "noclear") and !self.kind.structured()) self.noclear = true;
             } else if (is(u8, opt.name, "reference") and c.kind == .input) {
                 if (std.mem.findAny(u8, value, "\r\n\x00") != null) return self.deinit(gpa);
                 try self.refs.ensureUnusedCapacity(gpa, 1);
@@ -99,24 +122,82 @@ pub const Prompt = struct {
             }
         }
         self.placeholder = try gpa.dupe(u8, hint);
-        try self.insert(gpa, initial);
+        if (self.kind.structured()) {
+            const positional = if (args.len > 1 and !std.mem.startsWith(u8, args[0], "--")) args[1..] else &.{};
+            var buf: [64]u8 = undefined;
+            const draft = values.initial(self.kind, &self.slider, positional, named, clock, &buf) orelse return self.deinit(gpa);
+            self.limit = buf.len;
+            try self.insert(gpa, draft);
+            self.replace = true;
+        } else try self.insert(gpa, named orelse initial);
         self.arm(now);
+    }
+
+    pub fn setCompletions(self: *Prompt, gpa: Allocator, list: Bytes) !void {
+        if (!self.kind.completes() or list.len > max_text) return;
+        const owned = try gpa.dupe(u8, list);
+        gpa.free(self.completions);
+        self.completions = owned;
+        self.suggest(.first);
+    }
+
+    fn suggest(self: *Prompt, direction: enum { first, next, previous }) void {
+        const old = self.match;
+        self.match = null;
+        if (self.completions.len == 0 or self.count == self.limit) return;
+        var candidates = std.mem.tokenizeScalar(u8, self.completions, 1);
+        var prior: ?Bytes = null;
+        while (candidates.next()) |word| {
+            if (word.len <= self.text.items.len or !std.ascii.startsWithIgnoreCase(word, self.text.items)) continue;
+            for (word) |byte| {
+                if (std.ascii.isControl(byte)) break;
+            } else {
+                if ((std.unicode.utf8CountCodepoints(word) catch continue) > self.limit) continue;
+                if (self.match == null) self.match = word;
+                if (direction == .first) return;
+                if (old) |current| {
+                    if (direction == .next and prior != null and prior.?.ptr == current.ptr) {
+                        self.match = word;
+                        return;
+                    }
+                    if (direction == .previous and current.ptr == word.ptr and prior != null) {
+                        self.match = prior;
+                        return;
+                    }
+                }
+                prior = word;
+            }
+        }
+        if (direction == .previous) self.match = prior;
+    }
+
+    pub fn closeBox(self: *Prompt, gpa: Allocator, c: t.Control) void {
+        const subject = if (c.args.len > 1) c.args[1] else "inputbox";
+        if (is(u8, subject, "inputbox")) {
+            self.closeInput(gpa, c.value);
+        } else if (is(u8, subject, @tagName(self.kind))) self.deinit(gpa);
     }
 
     fn insert(self: *Prompt, gpa: Allocator, text: Bytes) !void {
         const view = std.unicode.Utf8View.init(text) catch return;
         var it = view.iterator();
-        while (self.count < self.limit) {
+        while (self.replace or self.count < self.limit) {
             const scalar = it.nextCodepointSlice() orelse break;
             // Native text input can include Return/Backspace as well as the
             // corresponding key. Never put those or wire delimiters in a field.
             if (std.ascii.isControl(scalar[0])) continue;
+            if (self.replace) self.clear();
+            if (self.text.items.len + scalar.len > max_text) break;
+            self.invalid = false;
             try self.text.appendSlice(gpa, scalar);
             self.count += 1;
         }
     }
 
     fn clear(self: *Prompt) void {
+        if (self.kind == .passwordinput) std.crypto.secureZero(u8, self.text.items);
+        self.replace = false;
+        self.invalid = false;
         self.text.clearRetainingCapacity();
         self.count = 0;
     }
@@ -125,16 +206,38 @@ pub const Prompt = struct {
         if (!self.active()) return null;
         if (self.expires) |at| if (now >= at) return try self.finish(gpa, a, "timeout");
         switch (input.kind) {
-            .text => try self.insert(gpa, input.text),
+            .text => {
+                try self.insert(gpa, input.text);
+                self.suggest(.first);
+            },
             .key => {
-                if (input.vk == 27 or is(u8, input.key, "escape")) return try self.finish(gpa, a, "close");
-                if (input.vk == 13 or is(u8, input.key, "return")) return try self.finish(gpa, a, null);
-                if (input.vk == 8 or is(u8, input.key, "back")) {
+                const vk = input.vk;
+                if (vk == 27 or is(u8, input.key, "escape")) return try self.finish(gpa, a, "close");
+                if (vk == 13 or is(u8, input.key, "return")) return try self.finish(gpa, a, null);
+                if (vk == 'A' and input.ctrl) {
+                    self.replace = true;
+                } else if (vk == 8 or is(u8, input.key, "back")) {
+                    self.replace = false;
+                    self.invalid = false;
                     if (self.text.pop()) |last| {
                         var byte = last;
                         while (byte & 0xc0 == 0x80) byte = self.text.pop().?;
                         self.count -= 1;
                     }
+                    self.suggest(.first);
+                } else if (self.kind == .sliderinput) {
+                    const n = self.slider.adjust(self.text.items, vk) orelse return null;
+                    var buf: [12]u8 = undefined;
+                    self.clear();
+                    try self.insert(gpa, std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+                    self.replace = true;
+                } else if (vk == 38 or vk == 40) {
+                    self.suggest(if (vk == 38) .previous else .next);
+                } else if (vk == 9 or vk == 39 or is(u8, input.key, "tab")) {
+                    const word = self.match orelse return null;
+                    self.clear();
+                    try self.insert(gpa, word);
+                    self.suggest(.first);
                 }
             },
             else => {},
@@ -142,29 +245,42 @@ pub const Prompt = struct {
         return null;
     }
 
-    fn finish(self: *Prompt, gpa: Allocator, a: Allocator, reason: ?Bytes) !t.Event {
-        if (reason == null) try charset.check(self.text.items, self.encoding);
-        const event = try self.makeEvent(a, reason);
+    fn finish(self: *Prompt, gpa: Allocator, a: Allocator, reason: ?Bytes) !?t.Event {
+        var buf: [64]u8 = undefined;
+        const text = reason orelse values.submitted(self.kind, self.slider, self.text.items, &buf) orelse {
+            self.invalid = true;
+            self.replace = true;
+            return null;
+        };
+        if (reason == null) try charset.check(text, self.encoding);
+        const event = try self.makeEvent(a, reason, text);
         if (reason == null and self.mode == .teach) {
             self.mode = .awaiting_teach;
             self.expires = null;
         } else if (reason == null and self.noclose) {
-            if (!self.noclear) self.clear();
+            if (self.kind.structured()) {
+                self.clear();
+                try self.insert(gpa, text);
+                self.replace = true;
+            } else if (!self.noclear) {
+                self.clear();
+                self.suggest(.first);
+            }
         } else self.deinit(gpa);
         return event;
     }
 
-    fn makeEvent(self: *const Prompt, a: Allocator, reason: ?Bytes) !t.Event {
+    fn makeEvent(self: *const Prompt, a: Allocator, reason: ?Bytes, submitted: Bytes) !t.Event {
         if (self.mode == .input) {
             const direct = reason == null and std.mem.startsWith(u8, self.id, "On");
             const start: usize = if (direct) 0 else 1;
             const refs = try a.alloc(?Bytes, start + 2 + self.refs.items.len);
             const id = try a.dupe(u8, self.id);
             if (!direct) refs[0] = id;
-            refs[start] = reason orelse try a.dupe(u8, self.text.items);
-            refs[start + 1] = ""; // Supplemental slot (used by sliders).
+            refs[start] = reason orelse try a.dupe(u8, submitted);
+            refs[start + 1] = if (self.kind == .sliderinput) try a.print("{d},{d}", .{ self.slider.min, self.slider.max }) else "";
             for (refs[start + 2 ..], self.refs.items) |*dest, ref| dest.* = try a.dupe(u8, ref);
-            return .{ .id = if (direct) id else if (reason != null) "OnUserInputCancel" else "OnUserInput", .refs = refs, .confidential = self.masked };
+            return .{ .id = if (direct) id else if (reason != null) "OnUserInputCancel" else "OnUserInput", .refs = refs, .confidential = self.kind == .passwordinput };
         }
         if (reason != null) return .{
             .id = if (self.mode == .teach) "OnTeachInputCancel" else "OnCommunicateInputCancel",
@@ -193,6 +309,7 @@ pub const Prompt = struct {
             else => return self.deinit(gpa),
         }
         self.clear();
+        self.suggest(.first);
         self.mode = .teach;
         self.arm(now);
     }
@@ -235,7 +352,7 @@ pub const Prompt = struct {
     pub fn appendEditor(self: *const Prompt, a: Allocator, target: *t.Actor) !void {
         const balloon = self.editorBalloon(target.balloon) orelse return;
         const heading: Bytes = switch (self.mode) {
-            .input => lang.text(if (self.masked) .password else .input),
+            .input => lang.text(if (self.kind == .passwordinput) .password else .input),
             .communicate => lang.text(.communicate),
             .teach => lang.text(.teach),
             else => unreachable,
@@ -250,13 +367,21 @@ pub const Prompt = struct {
         const hint = lang.text(.input_help);
         const id = tail(self.id, 256);
         const divider: Bytes = if (id.len == 0) "" else ": ";
-        const available = max_text - heading.len - divider.len - id.len - hint.len - 4;
+        var buf: [64]u8 = undefined;
+        const track = if (self.kind == .sliderinput) self.slider.track(&buf, self.text.items) else "";
+        const suffix: Bytes = if (self.invalid) " !" else "";
+        const word = self.match orelse "";
+        var end = @min(word.len, 256);
+        while (end < word.len and word[end] & 0xc0 == 0x80) end -= 1;
+        const suggestion = word[0..end];
+        const completion_len = if (suggestion.len == 0) 0 else "[Tab] ".len + suggestion.len + 1;
+        const available = max_text - heading.len - divider.len - id.len - hint.len - track.len - suffix.len - completion_len - 4;
         const visible = tail(if (self.count == 0) self.placeholder else self.text.items, available);
-        const mask = self.masked and self.count != 0;
+        const mask = self.kind == .passwordinput and self.count != 0;
         const len = if (mask) @min(self.count, available) else visible.len;
         try trimDialogue(a, target, available - len);
         const separator: Bytes = if (target.text.len != 0 and !std.mem.endsWith(u8, target.text, "\n")) "\n" else "";
-        var line = try std.ArrayList(u8).initCapacity(a, target.text.len + separator.len + heading.len + divider.len + id.len + hint.len + len + 3);
+        var line = try std.ArrayList(u8).initCapacity(a, target.text.len + separator.len + heading.len + divider.len + id.len + hint.len + track.len + len + suffix.len + completion_len + 3);
         line.appendSliceAssumeCapacity(target.text);
         line.appendSliceAssumeCapacity(separator);
         line.appendSliceAssumeCapacity(heading);
@@ -265,8 +390,27 @@ pub const Prompt = struct {
         line.appendAssumeCapacity('\n');
         line.appendSliceAssumeCapacity(hint);
         line.appendAssumeCapacity('\n');
+        // Keep the draft last in a scrolling dialogue. A dedicated input
+        // skin instead paints the preview beside the caret without reflow.
+        const completion_start = line.items.len;
+        if (suggestion.len != 0) {
+            line.appendSliceAssumeCapacity("[Tab] ");
+            line.appendSliceAssumeCapacity(suggestion);
+            line.appendAssumeCapacity('\n');
+        }
+        target.editor = .{
+            .serial = self.serial,
+            .skin = self.skin,
+            .position = self.position,
+            .dialogue_end = target.text.len,
+            .completion_start = completion_start,
+            .field_start = line.items.len,
+            .placeholder = self.count == 0 and self.match == null,
+        };
+        line.appendSliceAssumeCapacity(track);
         if (mask) line.appendNTimesAssumeCapacity('*', len) else line.appendSliceAssumeCapacity(visible);
         line.appendAssumeCapacity('|');
+        line.appendSliceAssumeCapacity(suffix);
         target.text = line.items;
     }
 };
@@ -291,7 +435,7 @@ test "prompt edits UTF-8 scalars, owns script fields and submits one line with o
     defer p.deinit(g);
     var id = "name".*;
     var extra = "--reference=city".*;
-    try p.open(g, .{ .kind = .input, .value = &id, .args = &.{ "open", "inputbox", &id, "0", "東", "--limit=3", "--reference=", &extra } }, 100);
+    try p.open(g, .{ .kind = .input, .value = &id, .args = &.{ "open", "inputbox", &id, "0", "東", "--limit=3", "--reference=", &extra } }, 100, .{});
     @memset(&id, 'z');
     @memset(&extra, 'z');
     _ = try p.handle(g, a, .{ .kind = .text, .text = "京𠮟余" }, 101);
@@ -303,7 +447,7 @@ test "prompt edits UTF-8 scalars, owns script fields and submits one line with o
     const submitted = try p.handle(g, a, enter, 104);
     try testing.expect(!p.active());
     try testing.expect(try p.handle(g, a, enter, 105) == null);
-    try p.open(g, .{ .kind = .communicate }, 106);
+    try p.open(g, .{ .kind = .communicate }, 106, .{});
     try expectEvent(submitted, "OnUserInput", &.{ "name", "東京都", "", "", "city" });
 }
 
@@ -313,7 +457,7 @@ test "a password prompt keeps selectable text and closes only for its own ID or 
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "OnTest", .args = &.{ "open", "passwordinput", "OnTest", "-1", "private" } }, 0);
+    try p.open(g, .{ .kind = .input, .value = "OnTest", .args = &.{ "open", "passwordinput", "OnTest", "-1", "private" } }, 0, .{});
     var actor_view: t.Actor = .{
         .text = "skip",
         .spans = &.{.{ .start = 0, .end = 4, .label = 0 }},
@@ -327,7 +471,7 @@ test "a password prompt keeps selectable text and closes only for its own ID or 
     try testing.expect(p.active());
     p.closeInput(g, "OnTest");
     try testing.expect(!p.active());
-    try p.open(g, .{ .kind = .input, .value = "Second" }, 10);
+    try p.open(g, .{ .kind = .input, .value = "Second" }, 10, .{});
     p.closeInput(g, "__SYSTEM_ALL_INPUT__");
     try testing.expect(!p.active());
 }
@@ -338,7 +482,7 @@ test "input stays editable after failed legacy encoding and a private submission
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "OnTest", .args = &.{ "open", "passwordinput", "OnTest", "-1", "test𠀀" } }, 0);
+    try p.open(g, .{ .kind = .input, .value = "OnTest", .args = &.{ "open", "passwordinput", "OnTest", "-1", "test𠀀" } }, 0, .{});
     p.encoding = "CP932";
     try testing.expectError(error.UnrepresentableCharacter, p.handle(g, a, enter, 1));
     try testing.expect(p.active());
@@ -354,7 +498,7 @@ test "a full balloon retains the clickable suffix beside its editor without spli
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "Test" }, 0);
+    try p.open(g, .{ .kind = .input, .value = "Test" }, 0, .{});
     const snow: [max_text / 3 - 1][3]u8 = @splat("雪".*);
     const full = std.mem.asBytes(&snow) ++ "skip";
     var view: t.Actor = .{ .text = full, .links = &.{.{ .label = "skip", .id = "go" }}, .spans = &.{
@@ -373,7 +517,7 @@ test "prompt direct password events hide typed text and keep the supplemental re
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "OnPass", .args = &.{ "open", "passwordinput", "OnPass", "--text=木星", "--timeout=-1", "--reference=login" } }, 50);
+    try p.open(g, .{ .kind = .input, .value = "OnPass", .args = &.{ "open", "passwordinput", "OnPass", "--text=木星", "--timeout=-1", "--reference=login" } }, 50, .{});
     try testing.expect(p.deadline() == null);
     var actor: t.Actor = .{};
     try p.appendEditor(a, &actor);
@@ -387,14 +531,14 @@ test "prompt timeout wins at the deadline; escape closes, neither submits the dr
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "OnName", .args = &.{ "open", "inputbox", "OnName", "--timeout=25", "--text=draft", "--reference=x" } }, 100);
+    try p.open(g, .{ .kind = .input, .value = "OnName", .args = &.{ "open", "inputbox", "OnName", "--timeout=25", "--text=draft", "--reference=x" } }, 100, .{});
     try testing.expectEqual(@as(?u64, 125), p.deadline());
     try testing.expect(try p.handle(g, a, .{ .kind = .tick }, 124) == null);
     try expectEvent(try p.handle(g, a, .{ .kind = .tick }, 125), "OnUserInputCancel", &.{ "OnName", "timeout", "", "x" });
     try testing.expect(!p.active() and p.deadline() == null);
-    try p.open(g, .{ .kind = .input, .value = "name", .args = &.{ "open", "inputbox", "name", "10" } }, 200);
+    try p.open(g, .{ .kind = .input, .value = "name", .args = &.{ "open", "inputbox", "name", "10" } }, 200, .{});
     try expectEvent(try p.handle(g, a, enter, 210), "OnUserInputCancel", &.{ "name", "timeout", "" });
-    try p.open(g, .{ .kind = .input, .value = "OnName" }, 211);
+    try p.open(g, .{ .kind = .input, .value = "OnName" }, 211, .{});
     try expectEvent(try p.handle(g, a, esc, 212), "OnUserInputCancel", &.{ "OnName", "close", "" });
 }
 
@@ -404,12 +548,12 @@ test "prompt communicate preserves user origin, keeps or clears text only as req
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .communicate, .args = &.{ "open", "communicatebox", "猫", "--option=noclose", "--option=noclear" } }, 0);
+    try p.open(g, .{ .kind = .communicate, .args = &.{ "open", "communicatebox", "猫", "--option=noclose", "--option=noclear" } }, 0, .{});
     try expectEvent(try p.handle(g, a, enter, 1), "OnCommunicate", &.{ "user", "猫" });
     _ = try p.handle(g, a, .{ .kind = .text, .text = "舌" }, 2);
     try expectEvent(try p.handle(g, a, enter, 3), "OnCommunicate", &.{ "user", "猫舌" });
     try expectEvent(try p.handle(g, a, esc, 4), "OnCommunicateInputCancel", &.{ "", "cancel" });
-    try p.open(g, .{ .kind = .input, .value = "x", .args = &.{ "open", "inputbox", "x", "--option=noclose", "--text=a", "--placeholder=hint" } }, 5);
+    try p.open(g, .{ .kind = .input, .value = "x", .args = &.{ "open", "inputbox", "x", "--option=noclose", "--text=a", "--placeholder=hint" } }, 5, .{});
     try expectEvent(try p.handle(g, a, enter, 6), "OnUserInput", &.{ "x", "a", "" });
     var actor: t.Actor = .{};
     try p.appendEditor(a, &actor);
@@ -423,7 +567,7 @@ test "prompt Teach 311 appends, 312 retries only the last word, successful repli
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .teach }, 0);
+    try p.open(g, .{ .kind = .teach }, 0, .{});
     _ = try p.handle(g, a, .{ .kind = .text, .text = "春" }, 1);
     const first = try p.handle(g, a, enter, 2) orelse return error.MissingEvent;
     try expectEvent(first, "OnTeach", &.{"春"});
@@ -440,7 +584,7 @@ test "prompt Teach 311 appends, 312 retries only the last word, successful repli
     try expectEvent(third, "OnTeach", &.{ "春", "夏" });
     try p.answered(g, third, .{ .status = 200 }, 9);
     try testing.expect(!p.active());
-    try p.open(g, .{ .kind = .teach }, 10);
+    try p.open(g, .{ .kind = .teach }, 10, .{});
     try expectEvent(try p.handle(g, a, enter, 11), "OnTeach", &.{""});
 }
 
@@ -450,21 +594,94 @@ test "prompt Teach cancellation and replacement cannot revive previous input" {
     const a = arena.allocator();
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .teach }, 0);
+    try p.open(g, .{ .kind = .teach }, 0, .{});
     _ = try p.handle(g, a, .{ .kind = .text, .text = "old" }, 1);
     const old = try p.handle(g, a, enter, 2) orelse return error.MissingEvent;
     try p.answered(g, old, .{ .status = 311 }, 3);
     try expectEvent(try p.handle(g, a, esc, 4), "OnTeachInputCancel", &.{ "", "cancel" });
-    try p.open(g, .{ .kind = .communicate }, 5);
+    try p.open(g, .{ .kind = .communicate }, 5, .{});
     try p.answered(g, old, .{ .status = 311 }, 6);
     try expectEvent(try p.handle(g, a, enter, 7), "OnCommunicate", &.{ "user", "" });
+}
+
+test "structured prompts validate leap years and normalized 24-hour and IPv4 submissions" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    const today: t.Variables = .{ .year = 2024, .month = 2, .day = 29, .hour = 20, .minute = 5, .second = 7 };
+    try p.open(g, .{ .kind = .input, .value = "day", .args = &.{ "open", "dateinput", "day", "0", "1900", "2", "29" } }, 0, today);
+    try testing.expect(try p.handle(g, a, enter, 1) == null);
+    _ = try p.handle(g, a, .{ .kind = .key, .ctrl = true, .vk = 'A' }, 2);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "2000-02-29" }, 3);
+    try expectEvent(try p.handle(g, a, enter, 4), "OnUserInput", &.{ "day", "2000,2,29", "" });
+    try p.open(g, .{ .kind = .input, .value = "day", .args = &.{ "open", "dateinput", "day" } }, 5, today);
+    try expectEvent(try p.handle(g, a, enter, 6), "OnUserInput", &.{ "day", "2024,2,29", "" });
+    try p.open(g, .{ .kind = .input, .value = "OnTime", .args = &.{ "open", "timeinput", "OnTime", "--text=24,0,0" } }, 7, today);
+    try testing.expect(try p.handle(g, a, enter, 8) == null);
+    try p.open(g, .{ .kind = .input, .value = "OnTime", .args = &.{ "open", "timeinput", "OnTime", "", "23", "--reference=s" } }, 9, today);
+    try expectEvent(try p.handle(g, a, enter, 10), "OnTime", &.{ "23,5,7", "", "s" });
+    try p.open(g, .{ .kind = .input, .value = "ip", .args = &.{ "open", "ipinput", "ip", "-1", "192", "168", "0", "256" } }, 11, today);
+    try testing.expect(try p.handle(g, a, enter, 12) == null);
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 8 }, 13);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "5" }, 14);
+    try expectEvent(try p.handle(g, a, enter, 15), "OnUserInput", &.{ "ip", "192.168.0.255", "" });
+}
+
+test "structured prompts saturate signed slider arrows and preserve bounds on direct, cancel and timeout" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.open(g, .{ .kind = .input, .value = "OnLevel", .args = &.{ "open", "sliderinput", "OnLevel", "0", "1", "-2147483648", "2147483647", "--reference=a", "--reference=b" } }, 0, .{});
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 36 }, 1);
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 37 }, 2);
+    try expectEvent(try p.handle(g, a, enter, 3), "OnLevel", &.{ "-2147483648", "-2147483648,2147483647", "a", "b" });
+    const control: t.Control = .{ .kind = .input, .value = "level", .args = &.{ "open", "sliderinput", "level", "--timeout=10", "--text=99,-5,10", "--reference=x" } };
+    try p.open(g, control, 4, .{});
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 39 }, 5);
+    try expectEvent(try p.handle(g, a, enter, 6), "OnUserInput", &.{ "level", "10", "-5,10", "x" });
+    try p.open(g, control, 7, .{});
+    try expectEvent(try p.handle(g, a, esc, 8), "OnUserInputCancel", &.{ "level", "close", "-5,10", "x" });
+    try p.open(g, control, 9, .{});
+    try expectEvent(try p.handle(g, a, enter, 19), "OnUserInputCancel", &.{ "level", "timeout", "-5,10", "x" });
+}
+
+test "prompt autocomplete retains safe SOH entries across requests and refuses password completions" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.open(g, .{ .kind = .input, .value = "name", .args = &.{ "open", "inputbox", "name", "--limit=3", "--text=青" } }, 0, .{});
+    var words = "青空と月\x01青\n\x01\x01青空\x01青海".*;
+    try p.setCompletions(g, &words);
+    @memset(&words, 0);
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(std.mem.find(u8, actor.text, "青空") != null);
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 40 }, 1);
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 9 }, 2);
+    try expectEvent(try p.handle(g, a, enter, 3), "OnUserInput", &.{ "name", "青海", "" });
+    try p.open(g, .{ .kind = .input, .value = "OnSecret", .args = &.{ "open", "passwordinput", "OnSecret", "-1", "draft", "--option==noclose" } }, 4, .{});
+    try p.setCompletions(g, "draft-secret");
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 9 }, 5);
+    actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(std.mem.find(u8, actor.text, "draft") == null);
+    const submitted = (try p.handle(g, a, enter, 6)).?;
+    try testing.expect(submitted.confidential and is(u8, "draft", submitted.refs[0].?));
+    try testing.expect(p.active());
+    try expectEvent(try p.handle(g, a, esc, 7), "OnUserInputCancel", &.{ "OnSecret", "close", "" });
 }
 
 test "prompt rejects injected identifiers and reference headers" {
     var p: Prompt = .{};
     defer p.deinit(g);
-    try p.open(g, .{ .kind = .input, .value = "OnHello\r\nSender: X" }, 0);
+    try p.open(g, .{ .kind = .input, .value = "OnHello\r\nSender: X" }, 0, .{});
     try testing.expect(!p.active());
-    try p.open(g, .{ .kind = .input, .value = "x", .args = &.{ "open", "inputbox", "x", "--reference=bad\x00stuff" } }, 1);
+    try p.open(g, .{ .kind = .input, .value = "x", .args = &.{ "open", "inputbox", "x", "--reference=bad\x00stuff" } }, 1, .{});
     try testing.expect(!p.active());
 }

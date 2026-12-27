@@ -1244,12 +1244,14 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .call_ghost;
     } else if (is(subject, "dialog") and (is(verb, "open") or is(verb, "close"))) {
         c.kind = .system_dialog;
-    } else if (is(verb, "close") and is(subject, "inputbox")) {
+    } else if (is(verb, "close") and (is(subject, "inputbox") or is(subject, "teachbox") or is(subject, "communicatebox"))) {
         c.kind = .close_input;
     } else if (is(verb, "open")) {
-        if (is(subject, "communicatebox")) c.kind = .communicate;
-        if (is(subject, "teachbox")) c.kind = .teach;
-        if (is(subject, "inputbox") or is(subject, "passwordinput")) c.kind = .input;
+        if (std.meta.stringToEnum(@import("prompt_value.zig").Kind, subject)) |kind| c.kind = switch (kind) {
+            .communicatebox => .communicate,
+            .teachbox => .teach,
+            else => .input,
+        };
         if (is(subject, "configurationdialog")) c.kind = .settings;
         if (explorer_targets.get(subject)) |target| {
             c.kind = .explorer;
@@ -1748,6 +1750,26 @@ test "player feed commands distinguish all accounts from invalid extra arguments
     const random = try expectStep(&p, 0, .control);
     try testing.expectEqual(.sense_headline, random.kind);
     try testing.expectEqualStrings("random", random.value);
+    try expectStep(&p, 0, .finished);
+}
+
+test "structured prompts accept both option quote forms and cannot be opened or closed externally" {
+    const script =
+        \\\![open,dateinput,day,--text="2024,2,29"]\![open,timeinput,time,"--text=23,59,59"]\![open,ipinput,ip,0,192,168,0,1]\![open,sliderinput,level,0,1,0,9]\![close,inputbox,__SYSTEM_ALL_INPUT__]\__c\![close,communicatebox]\__t\![close,teachbox]
+    ;
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prompt: @import("prompt.zig").Prompt = .{};
+    defer prompt.deinit(testing.allocator);
+    try p.start(script, false, 0);
+    for ([_]Bytes{ "2024,2,29", "23,59,59", "192.168.0.1", "1" }) |expected| {
+        try prompt.open(testing.allocator, try expectStep(&p, 0, .control), 0, .{});
+        const ev = (try prompt.handle(testing.allocator, arena.allocator(), .{ .kind = .key, .vk = 13 }, 1)).?;
+        try testing.expectEqualStrings(expected, ev.refs[1].?);
+    }
+    try p.start(script, true, 0);
     try expectStep(&p, 0, .finished);
 }
 

@@ -43,8 +43,13 @@ fn speaks(reply: t.Answer) bool {
     return if (reply.script) |script| script.len != 0 else false;
 }
 
+fn privateScript(script: Bytes) bool {
+    // Prompt defaults can be sensitive before the opening command runs.
+    return std.mem.find(u8, script, "passwordinput") != null or std.mem.find(u8, script, "--password") != null;
+}
+
 fn privateReferences(values: []const ?Bytes) bool {
-    for (values) |value| if (std.mem.find(u8, value orelse continue, "--password") != null) return true;
+    for (values) |value| if (privateScript(value orelse continue)) return true;
     return false;
 }
 
@@ -386,20 +391,33 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
             .{ .id = "OnChoiceEnter", .fields = "Reference0: First\r\nReference1: OnWrong\r\n" },
             .{ .id = "OnNextPage", .script = "Ready" },
             .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Name?\\q[Skip,skip]\\![set,choicetimeout,0]\\![open,inputbox,OnAlias,-1]" },
+            .{ .id = "inputbox.autocomplete", .opening = "opening(input)", .fields = "Reference0: inputbox\r\nReference1: OnAlias\r\n", .script = "青空\x01青海" },
             .{ .id = "OnSecondChange", .notify = true, .opening = "opening(input)", .fields = "Reference3: 0\r\n", .script = "Ignored" },
-            .{ .id = "OnAlias", .fields = "Reference0: 青\r\nReference1: \r\n", .script = "Saved" },
+            .{ .id = "OnAlias", .fields = "Reference0: 青空\r\nReference1: \r\n", .script = "Saved" },
             .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Code?\\q[Skip,skip,step2,\"\\![close,inputbox,OnCode]\"]\\![set,balloontimeout,0]\\![open,passwordinput,OnCode,-1]" },
             .{ .id = "OnChoiceSelectEx", .opening = "opening(input)", .fields = "Reference0: Skip\r\nReference1: skip\r\nReference2: step2\r\nReference3: \\![close,inputbox,OnCode]\r\n", .script = "\\![close,inputbox,OnCode]\\![raise,OnReady]" },
             .{ .id = "OnReady", .script = "\\q[More,OnMore]\\![set,choicetimeout,125]" },
             .{ .id = "OnMore", .script = "\\![open,inputbox,task,-1]\\![close,inputbox,other]" },
+            .{ .id = "inputbox.autocomplete", .opening = "opening(input)", .fields = "Reference0: inputbox\r\nReference1: task\r\n" },
             .{ .id = "OnUserInputCancel", .fields = "Reference0: task\r\nReference1: close\r\nReference2: \r\n" },
             .{ .id = "OnKeyPress", .fields = "Reference0: f2\r\nReference1: 113\r\n" },
             .{ .id = "OnKeyPress", .fields = "Reference0: f2\r\nReference1: 113\r\n", .script = "\\![open,communicatebox,--limit=0]" },
+            .{ .id = "inputbox.autocomplete", .opening = "opening(communicate)", .fields = "Reference0: communicatebox\r\n" },
             .{ .id = "OnSecondChange", .notify = true, .opening = "opening(communicate)", .fields = "Reference3: 0\r\n" },
             .{ .id = "OnCommunicate", .fields = "Reference0: user\r\nReference1: 你好\r\n", .script = "\\q[Continue,OnContinue]" },
             .{ .id = "OnContinue", .script = "\\![open,passwordinput,OnCode,-1]" },
             .{ .id = "OnCode", .fields = "Reference0: 星\r\nReference1: \r\n", .script = "星\\![set,balloontimeout,25]" },
             .{ .id = "OnBalloonTimeout", .fields = "Reference0: 星\\![set,balloontimeout,25]\r\n", .script = "Finished" },
+            .{ .id = "OnTeachStart", .opening = "opening(teach)" },
+            .{ .id = "inputbox.autocomplete", .opening = "opening(teach)", .fields = "Reference0: teachbox\r\n" },
+            .{ .id = "inputbox.autocomplete", .opening = "opening(communicate)", .fields = "Reference0: communicatebox\r\n" },
+            .{ .id = "OnUserInputCancel", .fields = "Reference0: OnSlider\r\nReference1: timeout\r\nReference2: -1,3\r\nReference3: note\r\n" },
+            .{ .id = "OnUserInput", .fields = "Reference0: OnSlider\r\nReference1: timeout\r\nReference2: -1,3\r\nReference3: note\r\n" },
+            .{ .id = "OnDay", .fields = "Reference0: 2024,2,29\r\nReference1: \r\nReference2: date\r\n" },
+            .{ .id = "OnUserInputCancel", .fields = "Reference0: OnTimer\r\nReference1: close\r\nReference2: \r\n" },
+            .{ .id = "OnUserInputCancel", .fields = "Reference0: silence\r\nReference1: timeout\r\nReference2: \r\n", .script = "Expired" },
+            .{ .id = "OnPromptRestart", .script = "\\![open,passwordinput,OnPass,--text=\"private\"]\\![set,balloontimeout,100]" },
+            .{ .id = "OnBalloonTimeout", .opening = "opening(input)", .fields = "Reference0: \\![open,passwordinput,OnPass,--text=\"private\"]", .script = "Done" },
         };
         next: usize = 0,
 
@@ -409,6 +427,11 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
             const id = msg.get("ID") orelse return error.MissingEvent;
             const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
             if (is(id, "OnTranslate")) return empty;
+            if (is(id, "sliderinput.defaultleft")) return "SHIORI/3.0 200 OK\r\nValue: -115\r\n\r\n";
+            if (is(id, "sliderinput.defaulttop")) return "SHIORI/3.0 200 OK\r\nValue: 143\r\n\r\n";
+            if (std.mem.endsWith(u8, id, ".defaultleft") or std.mem.endsWith(u8, id, ".defaulttop")) return empty;
+            if (is(id, "inputbox.autocomplete") and !is(msg.get("Reference0") orelse "", "inputbox"))
+                try std.testing.expect(msg.get("Reference1") == null);
             if (self.next == turns.len) return error.UnexpectedEvent;
             const turn = turns[self.next];
             // Do not retain or print requests, even on a failed assertion.
@@ -496,6 +519,7 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     try std.testing.expect(stage.prompt.active() and stage.player.choices() and s.timeout_at == null);
     try s.timeEvent(a, stage.player.due, "OnSecondChange");
     try s.gesture(a, .{ .input = .{ .kind = .text, .text = "青" } });
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 9 } });
     try s.gesture(a, enter);
     try s.advance(stage.player.due);
     try std.testing.expect(!stage.prompt.active() and !stage.player.choices());
@@ -542,6 +566,58 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     try std.testing.expectEqual(stage.player.due + 25, s.timeout_at);
     try s.expireBalloon(a);
     try s.advance(stage.player.due);
+    try std.testing.expect((try bridge.poll(a)).len == 0);
+    try s.play(a, .{ .id = "OnAsk" }, "\\![open,passwordinput,OnPrivate,--text=private]", .replace, 0);
+    try s.advance(stage.player.due);
+    try std.testing.expect(stage.prompt.active() and (try bridge.poll(a)).len == 0);
+    stage.info.others = &.{};
+    try s.play(a, .{ .id = "OnAsk" }, "\\![close,inputbox,__SYSTEM_ALL_INPUT__]\\__t\\![close,communicatebox]", .replace, 0);
+    try s.advance(stage.player.due);
+    try std.testing.expect(stage.prompt.mode == .teach);
+    try s.play(a, .{ .id = "OnAsk" }, "\\![close,teachbox]", .replace, 0);
+    try s.advance(stage.player.due);
+    try std.testing.expect(!stage.prompt.active());
+    try s.play(a, .{ .id = "OnAsk" }, "\\__c\\![close,communicatebox]", .replace, 0);
+    try s.advance(stage.player.due);
+    try std.testing.expect(!stage.prompt.active());
+    try s.play(a, .{ .id = "OnAsk" }, "\\![open,sliderinput,OnSlider,--timeout=30000,--text=\"2,-1,3\",--reference=note]", .replace, 0);
+    try s.advance(stage.player.due);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var slider_view = bridge.take().?;
+    defer slider_view.memory.deinit();
+    const editor = slider_view.scene.actors[0].editor.?;
+    try std.testing.expectEqual(-115, editor.position.left);
+    try std.testing.expectEqual(143, editor.position.top);
+    stage.prompt.expires = 0;
+    try s.edit(a, .{ .kind = .tick });
+    try std.testing.expect(!stage.prompt.active());
+    // Two openings in one script share the page but not pending button clicks.
+    try s.play(a, .{ .id = "OnAsk" }, "\\![open,dateinput,OnDay,,2020,1,2]\\_w[1000]\\![open,dateinput,OnDay,,2024,2,29,--reference=date]", .replace, 0);
+    try s.advance(stage.player.due);
+    try stage.publish(&s.properties, null, 0, &.{});
+    var old_box = bridge.take().?;
+    defer old_box.memory.deinit();
+    const pending = relay.Gesture{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .editor = .ok, .editor_serial = old_box.scene.actors[0].editor.?.serial }, .generation = old_box.generation };
+    try s.advance(stage.player.due);
+    try s.gesture(a, pending);
+    try std.testing.expect(stage.prompt.active());
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .editor = .ok, .editor_serial = stage.prompt.serial }, .generation = stage.generation });
+    try s.play(a, .{ .id = "OnAsk" }, "\\![open,timeinput,OnTimer]", .replace, 0);
+    try s.advance(stage.player.due);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .editor = .cancel, .editor_serial = stage.prompt.serial }, .generation = stage.generation });
+    try s.play(a, .{ .id = "OnAsk" }, "\\![open,ipinput,silence,1,127,0,0,1]", .replace, 0);
+    try s.advance(stage.player.due);
+    stage.prompt.expires = 0;
+    try s.edit(a, .{ .kind = .tick });
+    try s.advance(stage.player.due);
+    try std.testing.expectEqualStrings("Expired", (try stage.player.actors(a))[0].text);
+    try s.play(a, .{ .id = "OnAsk" }, "\\![embedrestart,OnPromptRestart]", .replace, 0);
+    stage.info.others = &.{"Listener"};
+    try s.advance(stage.player.due);
+    try std.testing.expectEqual(stage.player.due + 100, s.timeout_at);
+    try s.expireBalloon(a);
+    try s.advance(stage.player.due);
+    try std.testing.expectEqualStrings("Done", (try stage.player.actors(a))[0].text);
     try std.testing.expectEqual(Peer.turns.len, peer.next);
     try std.testing.expect((try bridge.poll(a)).len == 0);
 }
@@ -4374,8 +4450,8 @@ const Session = struct {
         if (!private_mail) for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
         if (speaks(answer) and !self.done) {
             const script = answer.script.?;
-            if (answer.target) |target| if (!private_mail and target.len != 0 and std.mem.find(u8, script, "--password") == null and
-                std.mem.find(u8, target, "--password") == null and !privateReferences(answer.extras))
+            if (answer.target) |target| if (!private_mail and target.len != 0 and !ev.confidential and !privateScript(script) and
+                !privateScript(target) and !privateReferences(answer.extras))
             {
                 const args = try a.alloc(?Bytes, 2 + answer.extras.len);
                 args[0] = self.stage.info.sakura;
@@ -4432,7 +4508,7 @@ const Session = struct {
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         const now = relay.time(self.io);
-        const private = state.confidential or std.mem.find(u8, script, "--password") != null or privateReferences(ev.refs);
+        const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
@@ -4449,10 +4525,11 @@ const Session = struct {
             self.web_caller = .{ .depth = self.depth, .confidential = self.confidential_talk };
             self.confidential_talk = true;
         } else {
+            const restarting = mode == .restart and self.stage.player.busy and script.len != 0;
             try self.stage.player.embed(script, state.external, mode == .restart);
-            // Only embedrestart changes the script repeated in timeout events.
-            if (mode == .restart and self.stage.player.busy and script.len != 0)
-                self.confidential_talk = self.confidential_talk or private;
+            // A restart replaces the source later supplied to timeout events,
+            // but remains part of the current talk and inherits its privacy.
+            if (restarting) self.confidential_talk = self.confidential_talk or private;
         }
         self.depth = depth;
     }
@@ -4877,7 +4954,7 @@ const Session = struct {
                 try self.bridge.signal(a, .{ .kind = .system_dialog, .dialog = cmd });
                 return true;
             },
-            .close_input => stage.prompt.closeInput(self.gpa, c.value),
+            .close_input => stage.prompt.closeBox(self.gpa, c),
             .close, .quit, .reload, .switch_ghost, .call_ghost => {
                 if (self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = switch (c.kind) {
@@ -4942,11 +5019,7 @@ const Session = struct {
                 try self.displayChanged(a, old);
             },
             .hide_balloon => try self.interrupt(a),
-            .communicate, .input, .teach => {
-                try stage.prompt.open(self.gpa, c, now);
-                stage.prompt.encoding = self.client.charset;
-                if (c.kind == .teach) _ = try self.send(a, .{ .id = "OnTeachStart" });
-            },
+            .communicate, .input, .teach => try self.openPrompt(a, c, now),
             .get_property, .set_property, .property => try self.property(a, c, self.depth),
             .passive => self.passive = c.number != 0,
             .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
@@ -4955,6 +5028,34 @@ const Session = struct {
         }
         stage.dirty = true;
         return true;
+    }
+
+    fn openPrompt(self: *Session, a: Allocator, c: t.Control, now: u64) !void {
+        const prompt = &self.stage.prompt;
+        const kind = @import("prompt_value.zig").Kind.of(c);
+        const clock = switch (kind) {
+            .dateinput, .timeinput => try self.variables(a, self.stage.player.external, null),
+            else => t.Variables{},
+        };
+        try prompt.open(self.gpa, c, now, clock);
+        if (!prompt.active()) return;
+        prompt.encoding = self.client.charset;
+        // No borrowed program arguments survive a possibly replacing SHIORI call.
+        if (kind == .teachbox) _ = try self.send(a, .{ .id = "OnTeachStart" });
+        const name = @tagName(kind);
+        inline for (.{ "left", "top" }) |axis| {
+            var buf: [40]u8 = undefined;
+            const id = std.fmt.bufPrint(&buf, "{s}.default" ++ axis, .{name}) catch unreachable;
+            const answer = try self.send(a, .{ .id = id });
+            if (answer.value) |v| @field(prompt.position, axis) = std.fmt.parseInt(i32, v, 10) catch null;
+        }
+        if (kind.completes()) {
+            const answer = try self.send(a, .{
+                .id = "inputbox.autocomplete",
+                .refs = if (kind == .inputbox) &.{ name, prompt.id } else &.{name},
+            });
+            if (answer.value) |list| try prompt.setCompletions(self.gpa, list);
+        }
     }
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
@@ -5091,6 +5192,16 @@ const Session = struct {
             .move, .leave, .focus_lost => if (!player.critical) try self.move(a, g, now),
             .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
                 if (hit.part == .empty) return;
+                if (hit.editor != .none) {
+                    if (!self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
+                        input.kind != .up or input.button != 0 or g.moved or g.generation != self.stage.generation) return;
+                    switch (hit.editor) {
+                        .ok => try self.edit(a, .{ .kind = .key, .vk = 13 }),
+                        .cancel => try self.edit(a, .{ .kind = .key, .vk = 27 }),
+                        else => {},
+                    }
+                    return;
+                }
                 // A critical section suppresses mouse events but may itself
                 // require an explicit choice or page advance to finish.
                 if (player.critical and !(hit.part == .balloon and input.button == 0 and
