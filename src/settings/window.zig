@@ -21,6 +21,7 @@ pub const Window = struct {
     wine_requested: bool = false,
     help_requested: bool = false,
     topic: ?help.Topic = null,
+    inspector_requested: bool = false,
 
     pub fn open(initial: Settings, selected: help.Selection) !Window {
         var self = Window{
@@ -202,6 +203,9 @@ pub const Window = struct {
             },
             .version, .copy_info, .project_home, .latest_release, .third_party => {
                 if (self.state.page == .about) return self.aboutAction(action);
+            },
+            .inspector_open => if (self.state.page == .developer and self.state.developer) {
+                self.inspector_requested = true;
             },
             .disable_developer => if (self.state.page == .developer) {
                 self.state.disable();

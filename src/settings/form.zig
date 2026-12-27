@@ -84,6 +84,7 @@ pub fn sections(comptime page: Page) []const Section {
                 .{ .kind = .note, .id = "trace_help" },
             } },
             .{ .title = .developer_group, .rows = &.{
+                .{ .kind = .button, .id = "inspector_open" },
                 .{ .kind = .button, .id = "disable_developer" },
             } },
         },

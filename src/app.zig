@@ -23,6 +23,7 @@ const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
 const GhostOptions = @import("settings/ghost.zig");
 const GraphWindow = @import("ui/statistics.zig");
+const InspectorWindow = @import("settings/inspector_window.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
@@ -475,6 +476,18 @@ const Instance = struct {
     disconnected: bool = false,
     ai_graph: GraphWindow = .{},
     terms_pending: bool = false,
+    inspector: ?InspectorWindow = null,
+
+    fn closeInspector(self: *Instance) void {
+        if (self.inspector) |*window| window.deinit();
+        self.inspector = null;
+    }
+
+    pub fn inspect(self: *Instance, a: Allocator, cmd: @import("settings/inspector.zig").Command) !Bytes {
+        if (self.closing or self.disconnected) return error.GhostStopped;
+        const msg = relay.Notice{ .kind = .inspect_engine, .inspector = cmd };
+        return self.call(a, .signal, try relay.encode(a, msg));
+    }
 
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
@@ -487,6 +500,7 @@ const Instance = struct {
         self.clearReplacement(gpa);
         self.asset_queue.deinit(gpa);
         self.ai_graph.close();
+        self.closeInspector();
         if (self.dialog_dir) |path| gpa.free(path);
         if (self.names) |*names| names.deinit();
         self.cancelVanish();
@@ -820,6 +834,7 @@ const App = struct {
         inst.disconnected = false;
         inst.ai_graph = .{};
         inst.terms_pending = false;
+        inst.inspector = null;
         const shells = try library.list(self.io, a, g.root, .shell);
         const choices = personal.load(self.io, a, self.base, g.root, self.settings.display_revision) catch |err| blk: {
             std.log.warn("cannot read Ghost preferences: {t}", .{err});
@@ -1386,6 +1401,25 @@ const App = struct {
         }
     }
 
+    fn openInspector(self: *App, a: Allocator, inst: *Instance, page: Bytes, scope: u32) !void {
+        if (!self.settings.developer or self.opts.headless or self.quitting or inst.closing or inst.disconnected) return;
+        if (inst.inspector == null) inst.inspector = try InspectorWindow.create(a, inst.g.name);
+        errdefer inst.closeInspector();
+        try inst.inspector.?.show(a, inst, page, scope);
+    }
+
+    fn pumpInspectors(self: *App, a: Allocator) void {
+        for (self.instances[0..self.count]) |inst| {
+            const window = if (inst.inspector) |*w| w else continue;
+            if (inst.closing or inst.disconnected) {
+                inst.closeInspector();
+            } else if (!window.poll(a, inst)) {
+                inst.closeInspector();
+                _ = inst.inspect(a, .{ .kind = .reset }) catch |err| std.log.warn("SHIORI: {t}", .{err});
+            }
+        }
+    }
+
     fn openGhostOptions(self: *App, a: Allocator, pack: ?t.Pack) !void {
         if (self.opts.headless or self.quitting) return;
         if (self.ghost_window) |*window| {
@@ -1514,6 +1548,14 @@ const App = struct {
             self.handleImport(window, a, &modal) catch |err| std.log.warn("language import: {t}", .{err});
             if (modal.failure) |err| return err;
             if (builtin.os.tag == .linux and window.takeWine()) self.openGhostOptions(a, null) catch |err| self.explorerError(a, err);
+            if (window.inspector_requested) {
+                window.inspector_requested = false;
+                for (self.instances[0..self.count]) |inst| {
+                    if (inst.closing or inst.disconnected) continue;
+                    self.openInspector(a, inst, "developer", 0) catch |err| self.explorerError(a, err);
+                    break;
+                }
+            }
         }
         if (next) |value| self.applySettings(a, value);
     }
@@ -1552,6 +1594,7 @@ const App = struct {
         if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
         const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
+            if (!next.developer) inst.closeInspector();
             // Closing Ghosts can still raise events during their farewell.
             if (inst.disconnected or (inst.closing and !tracing_changed)) continue;
             if (before.music != next.music) inst.playback.forget(.music);
@@ -1734,6 +1777,10 @@ const App = struct {
                     std.log.warn("cannot save Ghost preferences: {t}", .{err});
                     if (!self.opts.headless) alert(lang.text(.settings_failed));
                 };
+            },
+            .open_inspector => self.openInspector(a, inst, msg.target, msg.scope) catch |err| self.explorerError(a, err),
+            .inspector_changed => if (inst.inspector) |*window| {
+                _ = window.refresh(a, inst, -1) catch |err| std.log.warn("SHIORI: {t}", .{err});
             },
             .open_ghost_options => if (!inst.closing) {
                 self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);
@@ -1962,6 +2009,7 @@ const App = struct {
                 if (keep) {
                     inst.address_bar = null;
                     inst.ai_graph.close();
+                    inst.closeInspector();
                     inst.terms_pending = false;
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
@@ -2547,7 +2595,7 @@ const App = struct {
     fn windowsVisible(self: *App) bool {
         if (self.settings_window != null or self.ghost_window != null or self.manager.visible() or
             self.readers.count != 0 or self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
-        for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible()) return true;
+        for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible() or inst.inspector != null) return true;
         return false;
     }
 
@@ -2596,7 +2644,7 @@ const App = struct {
 
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         // Settings, Ghost options and Explorer already pump wx. Standalone
-        // readers and charts share one bounded pump, never one per window.
+        // readers, charts and inspectors share one bounded pump.
         if (ui != void and self.settings_window == null and self.ghost_window == null and !self.manager.visible()) ui.wx.idle();
         self.readers.reap();
         try self.pumpTerms(net, a);
@@ -2604,6 +2652,7 @@ const App = struct {
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless) {
+            if (self.settings.developer) self.pumpInspectors(a);
             self.pumpStatistics(a);
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
         }
@@ -3028,6 +3077,53 @@ test "context help follows the same resident through reordering but not owner re
     try std.testing.expect(app.helpRecipient(requested) == null);
     app.count = 1;
     try std.testing.expect(app.helpRecipient(requested) == null);
+}
+
+test "inspector drops a stale open after revocation and forgets the old resident on shutdown" {
+    const c = @import("ui/wx.zig").c;
+    const Closed = struct {
+        fn destroy(view: ?*c.YasspInspector) callconv(.c) void {
+            const closed: *bool = @ptrCast(view.?);
+            closed.* = true;
+        }
+    };
+    var closed = false;
+    var inst: Instance = undefined;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.inspector = .{ .api = &.{ .destroy = Closed.destroy }, .view = @ptrCast(&closed) };
+    var app: App = undefined;
+    app.opts = .{};
+    app.quitting = false;
+    app.settings = .{};
+    app.settings_window = null;
+    app.ghost_window = null;
+    app.manager.view = null;
+    app.manager.calendar_open = false;
+    app.ghost_usage = .{};
+    app.balloon_usage = .{};
+    app.readers = .{};
+    inst.ai_graph = .{};
+    app.settings.developer = true;
+    app.instances[0] = &inst;
+    app.count = 1;
+    try std.testing.expect(app.windowsVisible());
+    inst.closing = true;
+    app.pumpInspectors(std.testing.allocator);
+    try std.testing.expect(closed);
+    try std.testing.expect(!app.windowsVisible());
+    app.settings.developer = false;
+    inst.closing = false;
+    try app.openInspector(std.testing.allocator, &inst, "shiorirequest", 0);
+    try std.testing.expect(inst.inspector == null);
+    app.settings.developer = true;
+    inst.closing = true;
+    try app.openInspector(std.testing.allocator, &inst, "developer", 0);
+    try std.testing.expect(inst.inspector == null);
+    inst.closing = false;
+    app.opts.headless = true;
+    try app.openInspector(std.testing.allocator, &inst, "surfacetest", 0);
+    try std.testing.expect(inst.inspector == null);
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {

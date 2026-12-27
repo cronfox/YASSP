@@ -702,6 +702,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
         yassp::statistics(),
         invoke<&View::helpItem>, yassp::reader, yassp::readerVisible, yassp::readerDestroy,
         yassp::ghostTerms, yassp::bell,
+        yassp::inspector(),
     };
     return &api;
 }

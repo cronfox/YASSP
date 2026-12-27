@@ -17,6 +17,7 @@ struct DialogDpi {
 #endif
 
 wxWindow *settingsParent() noexcept;
+const YasspInspectorApi *inspector() noexcept;
 void alert(const char *title, const char *message) noexcept;
 int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept;
 int ghostTerms(const YasspWxTerms *labels, const char *text, size_t length, YasspWxPulse pulse) noexcept;

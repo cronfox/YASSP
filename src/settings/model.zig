@@ -42,6 +42,7 @@ pub const Action = enum(usize) {
     wine_settings,
     invalid_drop,
     version,
+    inspector_open,
     disable_developer,
     project_home,
     latest_release,

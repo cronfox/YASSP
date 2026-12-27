@@ -1448,6 +1448,10 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (is(subject, "aigraph")) return .{ .kind = .statistics, .graph = .ai };
         if (is(subject, "rateofusegraph")) return .{ .kind = .statistics, .graph = .ghost };
         if (is(subject, "rateofusegraphballoon")) return .{ .kind = .statistics, .graph = .balloon };
+        if (args.len == 2 and (is(subject, "developer") or is(subject, "surfacetest") or is(subject, "shiorirequest"))) {
+            c.kind = .open_inspector;
+            c.value = subject;
+        }
         if (explorer_targets.get(subject)) |target| {
             c.kind = .explorer;
             c.value = target;
@@ -1458,6 +1462,10 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "set")) {
         if (is(subject, "windowstate") and (is(value, "stayontop") or is(value, "!stayontop") or is(value, "minimize")))
             c.kind = .window_state;
+        if (is(subject, "shioridebugmode") and args.len == 3 and (is(value, "true") or is(value, "false"))) {
+            c.kind = .shiori_debug;
+            c.number = @intFromBool(is(value, "true"));
+        }
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
         if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;
@@ -2019,6 +2027,22 @@ test "structured prompts accept both option quote forms and cannot be opened or 
         const ev = (try prompt.handle(testing.allocator, arena.allocator(), .{ .kind = .key, .vk = 13 }, 1)).?;
         try testing.expectEqualStrings(expected, ev.refs[1].?);
     }
+    try p.start(script, true, 0);
+    try expectStep(&p, 0, .finished);
+}
+
+test "inspector accepts only local exact tool commands and boolean debug state" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const script = "\\_q\\p[42]\\![open,surfacetest]\\![set,shioridebugmode,false]\\![set,shioridebugmode,yes]\\![open,shiorirequest,OnSecret]";
+    try p.start(script, false, 0);
+    const open = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.open_inspector, open.kind);
+    try testing.expectEqual(42, open.scope);
+    const debug = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.shiori_debug, debug.kind);
+    try testing.expectEqual(0, debug.number);
+    try expectStep(&p, 0, .finished);
     try p.start(script, true, 0);
     try expectStep(&p, 0, .finished);
 }

@@ -10,6 +10,7 @@ const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
 const assets = @import("assets.zig");
 const Change = @import("settings/personal.zig").Change;
+const inspector = @import("settings/inspector.zig");
 const ipc = @import("ipc.zig");
 const Channel = @import("worker.zig").Channel;
 const reloads = @import("reload.zig");
@@ -8542,6 +8543,154 @@ test "script documents preserve page and package names only for local interactiv
     try session.advance(2);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
+
+test "inspector requires unlock, isolates manual answers and revokes SHIORI modes on disable and reload" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surfaces.txt", .data = "surface21\n{\ncollision0,0,0,4,4,Head\n}\nsurface7\n{\ncollision0,0,0,2,2,Eye\n}\n" });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Recording = struct {
+        storage: Allocator,
+        frames: std.ArrayList(u8) = .empty,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.frames.appendSlice(self.storage, raw);
+            if (std.mem.find(u8, raw, "ID: OnSample\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![open,developer]\r\nValueNotify: \\![notify,OnLeaked]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var recording: Recording = .{ .storage = a };
+    s.client = .{ .charset = "UTF-8", .context = &recording, .call = Recording.exchange };
+    const enable = relay.Notice{ .kind = .inspect_engine, .inspector = .{ .kind = .enable_log, .enabled = true } };
+    try std.testing.expectError(error.DeveloperDisabled, s.handle(a, .{ .signal = &enable }));
+    const script = "\\_q\\![open,developer]\\![open,surfacetest]\\![open,shiorirequest]\\![set,shioridebugmode,true]";
+    try s.stage.player.start(script, false, 0);
+    try s.advance(1);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    try s.stage.player.start(script, true, 0);
+    try s.advance(1);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    for ([_]Bytes{ "enable_log", "enable_debug", "log_path" }) |id| {
+        const payload = try a.print("GET SHIORI/3.0\r\nID: {s}\r\n\r\n", .{id});
+        try std.testing.expectError(error.DeveloperOnly, s.handle(a, .{ .frame = .{ .kind = .request, .payload = payload } }));
+    }
+    try std.testing.expectEqual(0, recording.frames.items.len);
+    try s.stage.player.start(script, false, 0);
+    try s.advance(1);
+    var messages = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]Bytes{ "developer", "surfacetest", "shiorirequest" }) |page| {
+        const msg = try relay.decode(relay.Notice, a, messages.next().?);
+        try std.testing.expectEqual(.open_inspector, msg.kind);
+        try std.testing.expectEqualStrings(page, msg.target);
+    }
+    try std.testing.expect(s.inspector.modes.debug);
+    _ = try s.handle(a, .{ .signal = &enable });
+    _ = try s.handle(a, .{ .signal = &enable });
+    const output = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .get, .id = "OnSample", .refs = "test" } } });
+    try std.testing.expect(std.mem.find(u8, output, "\\![open,developer]") != null);
+    try std.testing.expect(!s.stage.player.busy);
+    const view = try relay.decode(inspector.View, a, try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .snapshot } } }));
+    try std.testing.expectEqualStrings("7,21", view.surfaces);
+    try std.testing.expectEqualStrings("Day", view.shell.name);
+    try s.applySettings(a, .{ .settings = .{} });
+    try std.testing.expect(!s.inspector.modes.debug and !s.inspector.modes.log);
+    try std.testing.expectEqual(1, std.mem.count(u8, recording.frames.items, "ID: enable_debug\r\nReference0: 1"));
+    try std.testing.expectEqual(1, std.mem.count(u8, recording.frames.items, "ID: enable_log\r\nReference0: 1"));
+    try std.testing.expectEqual(1, std.mem.count(u8, recording.frames.items, "ID: enable_debug\r\nReference0: 0"));
+    try std.testing.expectEqual(1, std.mem.count(u8, recording.frames.items, "ID: enable_log\r\nReference0: 0"));
+    try std.testing.expectEqual(4, std.mem.count(u8, recording.frames.items, "NOTIFY SHIORI/3.0"));
+    try std.testing.expect(std.mem.find(u8, recording.frames.items, "OnLeaked") == null);
+    try std.testing.expect(std.mem.find(u8, recording.frames.items, "log_path") == null);
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    _ = try s.handle(a, .{ .signal = &enable });
+    try s.close(a, .{ .kind = .reload });
+    try std.testing.expectEqual(2, std.mem.count(u8, recording.frames.items, "ID: enable_log\r\nReference0: 0"));
+    try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .signal = &enable }));
+}
+
+test "inspector rejection keeps the rest of the talk and retries a failed log reset on shutdown" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Engine = struct {
+        resets: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: enable_debug\r\nReference0: 1") != null)
+                return "SHIORI/3.0 400 Bad Request\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: enable_log\r\nReference0: 0") != null) {
+                self.resets += 1;
+                if (self.resets == 1) return "SHIORI/3.0 500 Internal Server Error\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var peer: Engine = .{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Engine.exchange };
+    s.inspector.unlocked = true;
+    try s.stage.player.start("\\_q\\![set,shioridebugmode,true]Hello", false, 0);
+    try s.advance(1);
+    try std.testing.expectEqualStrings("Hello", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expect(!s.inspector.modes.debug);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .enable_log, .enabled = true } } });
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .reset } } });
+    const data = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .snapshot } } });
+    try std.testing.expect((try relay.decode(inspector.View, a, data)).modes.log);
+    try s.close(a, .{ .kind = .reload });
+    try std.testing.expectEqual(2, peer.resets);
+    try std.testing.expect(!s.inspector.modes.log);
+}
+
+test "inspector legacy engine information uses GET String and never requests a log until Open" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Legacy = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (!std.mem.startsWith(u8, raw, "GET String SHIORI/2.5\r\n")) return error.UnexpectedRequest;
+            if (std.mem.find(u8, raw, "ID: name\r\n") != null) return "SHIORI/2.5 200 OK\r\nString: TestEngine\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: version\r\n") != null) return "SHIORI/2.5 200 OK\r\nString: 5.12\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: log_path\r\n") != null) return "SHIORI/2.5 200 OK\r\nString: C:\\w0\\engine.log\r\n\r\n";
+            return "SHIORI/2.5 204 No Content\r\n\r\n";
+        }
+    };
+    var peer: Legacy = .{};
+    s.client = .{ .charset = "UTF-8", .legacy = "2.5", .context = &peer, .call = Legacy.exchange };
+    s.inspector.unlocked = true;
+    for (0..2) |_| {
+        const data = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .snapshot } } });
+        const view = try relay.decode(inspector.View, a, data);
+        try std.testing.expectEqualStrings("TestEngine", view.engine.name);
+        try std.testing.expectEqualStrings("5.12", view.engine.version);
+        try std.testing.expectEqual(4, peer.calls);
+    }
+    const path = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .log_path } } });
+    try std.testing.expectEqualStrings("C:\\w0\\engine.log", path);
+    try std.testing.expectEqual(5, peer.calls);
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9817,6 +9966,8 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     try session.advance(0);
     try std.testing.expectEqualStrings("after", (try session.stage.player.actors(a))[0].text);
     try std.testing.expectError(error.ShioriUnloaded, session.handle(a, .{ .frame = .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTest\r\n\r\n" } }));
+    session.inspector.unlocked = true;
+    try std.testing.expectError(error.ShioriUnloaded, session.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .snapshot } } }));
     try tmp.dir.writeFile(io, .{ .sub_path = "refuse", .data = "" });
     try session.stage.start("\\![load,shiori]retry", false, 1);
     try session.advance(1);
@@ -9905,6 +10056,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         .channel = &channel,
         .lifetime = lifetime,
         .plugins = .{ .wine_prefix = bridge.config.wine_prefix, .developer = bridge.config.settings.developer },
+        .inspector = .{ .unlocked = bridge.config.settings.developer and !bridge.config.headless },
         .client = .{
             .context = &channel,
             .call = Channel.exchange,
@@ -9954,6 +10106,8 @@ const Session = struct {
     properties: Properties = .{},
     update_memory: ?Arena = null,
     plugins: Plugins = .{},
+    inspector: inspector.State = .{},
+    inspector_memory: ?Arena = null,
     timers: directives.Timers = .{},
     archives: @import("script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
@@ -10036,6 +10190,7 @@ const Session = struct {
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
+        if (self.inspector_memory) |*memory| memory.deinit();
         self.power.deinit(self.io);
         self.cancelShell();
         self.bridge.sound.stop(self.io, self.gpa);
@@ -10071,6 +10226,7 @@ const Session = struct {
     /// is not permission to recycle; only successful teardown emits readiness.
     fn teardown(self: *Session, a: Allocator) !void {
         const channel = self.channel.?;
+        if (channel.disconnection == null and channel.loaded) self.inspector.reset(a, self.inspectorDispatcher());
         const destroyed: anyerror!void = if (channel.disconnection) |err|
             err
         else if (channel.loaded and self.client.legacy == null)
@@ -10141,7 +10297,8 @@ const Session = struct {
         const monitor = self.properties.monitor(self.io);
         var info = self.stage.info;
         info.reload = reloaded;
-        try lifecycle.initialize(a, self.dispatcher(), info);
+        if (try lifecycle.initialize(a, self.dispatcher(), info)) |engine|
+            self.inspector.engine = try engine.retain(self.inspectorAllocator());
         if (!info.legacy) {
             try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
             try self.mailProvider().notify(a, self.dispatcher());
@@ -10164,6 +10321,11 @@ const Session = struct {
         };
     }
 
+    fn inspectorAllocator(self: *Session) Allocator {
+        if (self.inspector_memory == null) self.inspector_memory = Arena.init(self.gpa);
+        return self.inspector_memory.?.allocator();
+    }
+
     fn online(self: *const Session) bool {
         return if (self.channel) |channel| channel.loaded else true;
     }
@@ -10172,8 +10334,11 @@ const Session = struct {
         const channel = self.channel orelse return false;
         if (channel.loaded) {
             if (op == .load) return false;
+            self.inspector.reset(a, self.inspectorDispatcher());
             try lifecycle.destroy(a, self.dispatcher(), true);
             try channel.unload(a, self.stage.g);
+            self.inspector = .{ .unlocked = self.inspector.unlocked };
+            if (self.inspector_memory) |*memory| _ = memory.reset(.free_all);
             self.gpa.free(self.username);
             self.username = "";
             if (op == .unload) return true;
@@ -10366,9 +10531,21 @@ const Session = struct {
         return self.fire(a, event, .replace, self.cause);
     }
 
-    fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
-        if (!self.online()) return .{};
-        if (depth > max_depth or self.nesting >= 8) return error.EventChainLimit;
+    fn inspectorDispatcher(self: *Session) t.Dispatcher {
+        return .{ .context = self, .call = inspectRequest };
+    }
+
+    // Inspector replies are data, never a source of scripts, ValueNotify,
+    // peer events or input callbacks. Share the normal exchange budget.
+    fn inspectRequest(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.cause > max_depth or self.nesting >= 8) return error.EventChainLimit;
+        var ev = event;
+        ev.status = try self.status(a);
+        return self.exchange(a, ev, .replace);
+    }
+
+    fn exchange(self: *Session, a: Allocator, ev: t.Event, mode: Mode) !t.Answer {
         // A native popup walks a fixed set of keys, not a script-selected
         // event chain. Only those top-level reads are outside the causal
         // count. Response bytes and nested ValueNotify still share limits.
@@ -10376,6 +10553,18 @@ const Session = struct {
             if (self.exchanges_left == 0) return error.EventChainLimit;
             self.exchanges_left -= 1;
         }
+        self.bridge.requesting_since.store(relay.time(self.io), .release);
+        defer self.bridge.requesting_since.store(0, .release);
+        const answer = try self.client.request(a, ev);
+        if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
+        self.bytes_left -= answer.raw.len;
+        return answer;
+    }
+
+    fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
+        if (inspector.reserved(event.id)) return error.DeveloperOnly;
+        if (!self.online()) return .{};
+        if (depth > max_depth or self.nesting >= 8) return error.EventChainLimit;
         self.nesting += 1;
         defer self.nesting -= 1;
         const old_cause = self.cause;
@@ -10389,13 +10578,7 @@ const Session = struct {
         self.confidential_context = ev.confidential;
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
-        const answer = blk: {
-            self.bridge.requesting_since.store(relay.time(self.io), .release);
-            defer self.bridge.requesting_since.store(0, .release);
-            break :blk try self.client.request(a, ev);
-        };
-        if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
-        self.bytes_left -= answer.raw.len;
+        const answer = try self.exchange(a, ev, mode);
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
         ev.external = ev.external or answer.external or private_input;
         // A BIFF grant names one Ghost. Keep its response local even when
@@ -11137,6 +11320,19 @@ const Session = struct {
                 });
                 return true;
             },
+            .open_inspector, .shiori_debug => {
+                if (!self.inspector.unlocked or !self.online() or self.close_by != null or self.done) return false;
+                if (c.kind == .open_inspector) {
+                    try self.bridge.signal(a, .{ .kind = .open_inspector, .target = c.value, .scope = c.scope });
+                } else {
+                    const changed = self.inspector.toggle(a, self.inspectorDispatcher(), .enable_debug, c.number != 0) catch |err| switch (err) {
+                        error.InspectorModeRejected => return false,
+                        else => return err,
+                    };
+                    if (changed) try self.bridge.signal(a, .{ .kind = .inspector_changed });
+                }
+                return true;
+            },
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
                 try self.bridge.signal(a, .{ .kind = .open_ghost_options });
@@ -11674,6 +11870,8 @@ const Session = struct {
                 });
             },
             .key => {
+                if (self.inspector.unlocked and input.ctrl and input.shift and !input.alt and input.vk == 'I')
+                    return self.userControl(a, .{ .kind = .open_inspector, .scope = input.window.scope, .value = "developer" });
                 if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset, .value = "all" });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
                     if (g.generation == self.stage.generation) self.turnPage(now);
@@ -11912,6 +12110,8 @@ const Session = struct {
         const settings = update.settings;
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
         self.plugins.developer = settings.developer;
+        self.inspector.unlocked = settings.developer and !self.bridge.config.headless;
+        if (!self.inspector.unlocked or update.reset_inspector) self.inspector.reset(a, self.inspectorDispatcher());
         if (self.close_by != null) return;
         const before = self.stage.display;
         self.stage.applySettings(&update);
@@ -12103,6 +12303,7 @@ const Session = struct {
         if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.archives.cancel();
         self.web.deinit();
+        self.inspector.reset(a, self.inspectorDispatcher());
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
         self.stage.moves.discard(self.gpa);
@@ -12375,6 +12576,12 @@ const Session = struct {
         if (self.cached and (command != .signal or command.signal.kind != .cache_restore)) return error.GhostStopped;
         const frame = switch (command) {
             .signal => |msg| {
+                if (msg.kind == .inspect_engine) {
+                    if (self.close_by != null or self.done) return error.GhostStopped;
+                    if (!self.online()) return error.ShioriUnloaded;
+                    const cmd = msg.inspector orelse return error.InvalidWorkerCommand;
+                    return self.inspector.execute(a, self.inspectorAllocator(), self.inspectorDispatcher(), cmd, self.stage.info.shell, &self.stage.outfit.definitions, self.stage.player.surface(cmd.scope));
+                }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
                 if (msg.kind == .call_ghost) {
                     if (self.close_by != null or self.done) return error.GhostStopped;

@@ -6,6 +6,7 @@
 #include "explorer.h"
 #include "ghost.h"
 #include "statistics.h"
+#include "inspector.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -126,6 +127,7 @@ typedef struct {
     // 1 accept, 0 decline, 2 dismissed without a choice, negative on failure.
     int (*ghost_terms)(const YasspWxTerms *, const char *text, size_t length, YasspWxPulse pulse);
     void (*bell)(void);
+    const YasspInspectorApi *inspector;
 } YasspWxApi;
 
 #ifdef _WIN32

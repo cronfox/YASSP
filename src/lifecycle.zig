@@ -3,6 +3,7 @@ const release = @import("release");
 const t = @import("live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
+const Engine = @import("settings/inspector.zig").Engine;
 
 fn notify(a: Allocator, d: t.Dispatcher, id: Bytes, refs: []const ?Bytes) !void {
     _ = try d.send(a, .{ .id = id, .refs = refs, .notify = true });
@@ -33,11 +34,8 @@ pub fn notifyWindows(a: Allocator, d: t.Dispatcher, handles: []const t.WindowHan
 
 /// The dispatcher consumes each event synchronously. Reuse one reference list
 /// for every catalogue, retaining empty names so indices still identify peers.
-pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    if (!info.legacy) {
-        for ([_]Bytes{ "version", "craftman", "craftmanw", "name" }) |id|
-            _ = try d.send(a, .{ .id = id });
-    }
+pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !?Engine {
+    const engine = if (info.legacy) null else try Engine.load(a, d);
     try notify(a, d, "OnInitialize", if (info.reload) &.{"reload"} else &.{});
     if (!info.legacy) {
         try notify(a, d, "capability", &.{
@@ -54,10 +52,11 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     // Each entry is an already packed sakura-name/SOH/surface0/SOH/surface1.
     for (info.others, 0..) |other, i| refs[i] = other;
     try notify(a, d, "otherghostname", refs[0..info.others.len]);
-    if (info.legacy) return;
+    if (info.legacy) return null;
     try catalog(a, d, info);
     try shellInfo(a, d, info);
     try balloonInfo(a, d, info);
+    return engine;
 }
 
 // SHIORI has no catalogue continuation. Keep the index-aligned prefix that
@@ -318,7 +317,7 @@ test "startup sends resources before notifications and keeps installed identitie
         shell_info,
         .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "/balloon/cloud", "" } },
     } };
-    try initialize(arena.allocator(), trace.dispatcher(), info);
+    _ = try initialize(arena.allocator(), trace.dispatcher(), info);
     try trace.end();
 }
 
@@ -332,7 +331,7 @@ test "legacy initialization notifies startup and can clear a stale peer list" {
         .{ .id = "otherghostname", .notify = true },
         .{ .id = "OnShellChanged", .refs = &.{ "summer", "Sun and Moon", "/ghost/shell/1" } },
     } };
-    try initialize(std.testing.allocator, trace.dispatcher(), info);
+    _ = try initialize(std.testing.allocator, trace.dispatcher(), info);
     try changed(std.testing.allocator, trace.dispatcher(), info);
     try trace.end();
 }

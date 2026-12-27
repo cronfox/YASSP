@@ -40,7 +40,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed },
     address: ?AddressBar = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
@@ -67,6 +67,7 @@ pub const Notice = struct {
     graph_value: ?Bytes = null, // null = failed, empty = successful end
     graph: ?t.GraphAction = null,
     graph_index: ?u8 = null,
+    inspector: ?@import("settings/inspector.zig").Command = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -213,6 +214,7 @@ pub const Display = struct {
 /// Settings and the language code are inline values, never views of IPC data.
 pub const SettingsUpdate = struct {
     settings: Settings,
+    reset_inspector: bool = false,
     reload_language: bool = false,
     // Preserve a change followed by a reset even when a busy Ghost receives
     // both as one update. Only the changed fields cancel local overrides.
@@ -252,6 +254,20 @@ const Exit = struct {
 
 pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
 pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery };
+
+test "inspector reset survives developer mode being re-enabled before the interpreter wakes" {
+    var bridge: Bridge = .{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .jobs = .initBuffer(&.{}),
+        .config = .{ .base = "", .identity = undefined, .settings = .{ .developer = true }, .headless = false, .trace = false },
+    };
+    defer bridge.deinit();
+    bridge.queueSettings(.{ .settings = .{} });
+    bridge.queueSettings(.{ .settings = .{ .developer = true } });
+    const update = bridge.next().?.settings;
+    try std.testing.expect(update.settings.developer and update.reset_inspector);
+}
 
 /// Once published the entire allocation belongs to the display. Immutable
 /// catalog names are borrowed from Config, which outlives both threads.
@@ -750,6 +766,7 @@ pub const Bridge = struct {
         if (!update.settings.ghost_menu) self.site.invalidate(self.gpa);
         var merged = update;
         if (self.pending_settings) |old| {
+            merged.reset_inspector = old.reset_inspector or !old.settings.developer;
             if (old.reload_language and std.meta.eql(old.settings.language, update.settings.language))
                 merged.reload_language = true;
             merged.changed = old.changed;
