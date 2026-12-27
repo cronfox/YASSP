@@ -3,11 +3,29 @@ const builtin = @import("builtin");
 const lang = @import("../i18n.zig");
 const testing = std.testing;
 
-pub const version: [:0]const u8 = "YASSP " ++ @import("release").version;
-pub const build: [:0]const u8 = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi) ++
-    " · " ++ @tagName(builtin.mode) ++ " · Zig " ++ builtin.zig_version_string;
+const release = @import("release");
 
+test "About distinguishes a prerelease from a release without changing the SemVer core" {
+    const hash = "ae253fbb84313cfb35cdeaa8d1dfd907d41da1a8";
+    try testing.expectEqualStrings("YASSP v0.2.1+ae253fbb", versionLabel("0.2.1", false, hash));
+    try testing.expectEqualStrings("YASSP v0.2.1-dev+ae253fbb", versionLabel("0.2.1", true, hash));
+    try testing.expectEqualStrings("YASSP v1.2.3-dev+unknown", versionLabel("1.2.3", true, ""));
+}
+
+fn versionLabel(comptime base: []const u8, comptime dev: bool, comptime hash: []const u8) [:0]const u8 {
+    const channel = if (dev) "-dev" else "";
+    const revision = if (hash.len == 0) "unknown" else hash[0..8];
+    return "YASSP v" ++ base ++ channel ++ "+" ++ revision ++ "";
+}
+
+pub const version = versionLabel(release.version, builtin.mode == .debug, release.commit);
+pub const build: [:0]const u8 = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.abi) ++
+    "-" ++ @tagName(builtin.mode) ++ "-Zig " ++ builtin.zig_version_string;
 pub const backend: [:0]const u8 = if (builtin.os.tag == .windows) "wxWidgets · Win32" else "wxWidgets · GTK 3";
+
+// Keep profile paths, usernames, Ghost names and playback data out of reports.
+pub const diagnostics: [:0]const u8 = version ++ "\n" ++ build ++ "\n" ++ backend ++
+    if (release.commit.len == 0) "" else "\nGit: " ++ release.commit ++ "";
 
 pub const Action = enum(usize) {
     idle,

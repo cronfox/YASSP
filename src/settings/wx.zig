@@ -21,7 +21,6 @@ fn kind(comptime k: form.Kind) c.YasspWxKind {
         .pair => c.YWX_PAIR,
         .version => c.YWX_VERSION,
         .build => c.YWX_BUILD,
-        .backend => c.YWX_BACKEND,
         .status => c.YWX_STATUS,
     };
 }
@@ -92,7 +91,6 @@ pub const Adapter = struct {
                         .status => continue,
                         .version => model.version,
                         .build => model.build,
-                        .backend => model.backend,
                         else => labels.text(@field(lang.Key, r.id)),
                     };
                     try self.label(r.id.ptr, text);

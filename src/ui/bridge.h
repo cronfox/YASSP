@@ -37,7 +37,7 @@ typedef int (*YasspWxPath)(void *context, const char *path, size_t length);
 
 typedef enum {
     YWX_LANGUAGE, YWX_CHECK, YWX_NOTE, YWX_SLIDER, YWX_BUTTON,
-    YWX_PAIR, YWX_VERSION, YWX_BUILD, YWX_BACKEND, YWX_STATUS
+    YWX_PAIR, YWX_VERSION, YWX_BUILD, YWX_STATUS = 9  // Keep the v4 status row ID.
 } YasspWxKind;
 
 typedef struct {

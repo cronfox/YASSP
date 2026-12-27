@@ -337,8 +337,10 @@ fn embedded(comptime data: Bytes) Translation {
     return .{ .labels = labels };
 }
 
+pub const max_label_bytes = 4096;
+
 fn validLabel(value: Bytes) bool {
-    if (value.len == 0 or value.len > 4096) return false;
+    if (value.len == 0 or value.len > max_label_bytes) return false;
     const view = std.unicode.Utf8View.init(value) catch return false;
     var iter = view.iterator();
     while (iter.nextCodepoint()) |c| switch (c) {

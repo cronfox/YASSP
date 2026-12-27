@@ -59,6 +59,22 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
 }
 
+// Resolve the source checkout, never a parent repository containing an
+// unpacked source archive. A .git file also works for linked worktrees.
+fn buildCommit(b: *Build) []const u8 {
+    const dir = b.root.joinString(b.allocator, ".git") catch @panic("OOM");
+    const output = switch (b.runFallible(&.{
+        "git", b.fmt("--git-dir={s}", .{dir}), "rev-parse", "--verify", "HEAD",
+    }, .{ .stderr_behavior = .ignore })) {
+        .success => |stdout| stdout,
+        else => return "",
+    };
+    const hash = std.mem.trimEnd(u8, output, "\r\n");
+    if (hash.len != 40 and hash.len != 64) return "";
+    for (hash) |c| if (!std.ascii.isHex(c)) return "";
+    return hash;
+}
+
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -99,6 +115,7 @@ pub fn build(b: *Build) void {
     const version = @import("build.zig.zon").version;
     const semver = std.SemanticVersion.parse(version) catch @panic("invalid YASSP version");
     release.addOption([]const u8, "version", version);
+    release.addOption([]const u8, "commit", buildCommit(b));
     release.addOption([]const u8, "number", b.fmt("{d}", .{semver.major * 10000 + semver.minor * 100 + semver.patch}));
     core.addOptions("release", release);
     inline for (.{ "en.lang", "zh-CN.lang", "ja.lang" }) |name| {

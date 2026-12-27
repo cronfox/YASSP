@@ -143,8 +143,13 @@ struct YasspWxView {
         return label;
     }
 
-    wxButton *button(wxWindow *parent, const char *id) {
-        auto *control = new wxButton(parent, wxID_ANY);
+    wxButton *button(wxWindow *parent, const char *id, long style = 0) {
+        auto *control = new wxButton(parent, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, style);
+#ifdef __WXMSW__
+        // BS_FLAT still draws a rim. Matching the parent background lets
+        // wxMSW render the borderless button itself, including on classic themes.
+        if (style & wxBORDER_NONE) control->SetBackgroundColour(parent->GetBackgroundColour());
+#endif
         control->SetMinSize({1, -1});
         control->Bind(wxEVT_BUTTON, [this, id](wxCommandEvent&) { emit(id); });
         fields.emplace(id, Field{control, control});
@@ -220,11 +225,10 @@ struct YasspWxView {
             break;
         case YWX_VERSION:
         case YWX_BUTTON:
-            line->Add(button(parent, id), 1);
+            line->Add(button(parent, id, item->kind == YWX_VERSION ? wxBORDER_NONE : 0), 1);
             break;
         case YWX_NOTE:
         case YWX_BUILD:
-        case YWX_BACKEND:
         case YWX_STATUS:
             line->Add(text(parent, id, item->kind == YWX_NOTE), 1);
             break;

@@ -64,7 +64,17 @@ pub const Window = struct {
     fn navigation(self: *Window, labels: model.Labels) !void {
         try self.native.categories(self.state.pages(), self.state.page, labels);
         self.native.showPage(self.state.page);
-        try self.native.message(if (self.state.message) |key| labels.text(key) else "");
+        try self.showMessage(labels);
+    }
+
+    fn showMessage(self: *Window, labels: model.Labels) !void {
+        const key = self.state.message orelse return self.native.message("");
+        const text = labels.text(key);
+        if (key != .copied_info) return self.native.message(text);
+        const prefix = model.backend ++ " — ";
+        var buf: [prefix.len + lang.max_label_bytes + 1]u8 = undefined;
+        const notice = std.fmt.bufPrintSentinel(&buf, prefix ++ "{s}", .{text}, 0) catch unreachable;
+        try self.native.message(notice);
     }
 
     pub fn takeWine(self: *Window) bool {
@@ -122,9 +132,7 @@ pub const Window = struct {
                 return .{ .developer = true };
             },
             .copy_info => {
-                // No profile paths, usernames, Ghost names, or playback data.
-                const text = model.version ++ "\n" ++ model.build ++ "\n" ++ model.backend;
-                self.state.message = if (self.native.copy(text)) |_| .copied_info else |_| .copy_failed;
+                self.state.message = if (self.native.copy(model.diagnostics)) |_| .copied_info else |_| .copy_failed;
             },
             .project_home, .latest_release, .third_party => {
                 // Translations control captions, never a URL or a command.
@@ -138,7 +146,7 @@ pub const Window = struct {
             },
             else => unreachable,
         }
-        try self.native.message(if (self.state.message) |key| lang.text(key) else "");
+        try self.showMessage(.{});
         return null;
     }
 
