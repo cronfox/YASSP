@@ -232,6 +232,7 @@ pub const Stage = struct {
     mail_menu: biff.Menu = .{},
     language: lang.Code,
     encoding: ?charset.Fallback,
+    quiet: bool,
     show_taskbar: bool,
     talk_options: t.TalkOptions,
     display: relay.Display,
@@ -296,6 +297,7 @@ pub const Stage = struct {
             .ghost_menu = settings.ghost_menu,
             .language = settings.language,
             .encoding = g.encoding,
+            .quiet = personal.quiet,
             .show_taskbar = settings.show_taskbar,
             .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
@@ -765,6 +767,10 @@ pub const Stage = struct {
         return .{ .io = self.bridge.io, .base = self.bridge.config.base, .ghost = self.g.root, .encoding = encoding };
     }
 
+    pub fn canMinimize(self: *const Stage) bool {
+        return self.show_taskbar and !self.bridge.config.headless;
+    }
+
     pub fn publish(self: *Stage, properties: *const @import("runtime_properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
         if (self.bridge.config.headless or (!self.dirty and popup == null)) return;
         var data = relay.Snapshot{
@@ -841,6 +847,8 @@ pub const Stage = struct {
                 .scope = scope,
                 .ghost_menu = self.ghost_menu,
                 .dialogue_mode = self.player.dialogue_mode,
+                .quiet = self.quiet,
+                .can_minimize = self.canMinimize(),
                 .talk = self.talk_options,
                 .language = self.language,
                 .languages = if (scope == 0 and self.player.dialogue_mode == .normal) try lang.menuChoices(self.bridge.io, a, self.bridge.config.base) else &.{},

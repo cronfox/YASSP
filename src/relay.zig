@@ -300,6 +300,8 @@ pub const Snapshot = struct {
         ghost_menu: bool,
         dialogue_mode: @import("dialogue_mode.zig").Mode,
         serial: u64 = 0,
+        quiet: bool,
+        can_minimize: bool,
         talk: t.TalkOptions = .{},
         language: lang.Code = .{},
         languages: []const lang.Choice = &.{},

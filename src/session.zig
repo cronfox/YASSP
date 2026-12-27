@@ -2348,6 +2348,128 @@ test "appearance shell change honors options, cancellation and installed-only se
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+const MenuDesktop = @import("desktop.zig").Desktop;
+const menu_tick = t.Input{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+
+fn menuRow(stage: *Stage, ui: *MenuDesktop, caption: Bytes) !menu.Row {
+    try stage.publish(&.{}, .{}, 0, &.{
+        .{ .id = "hidebutton.caption", .value = "Fold" },
+        .{ .id = "switchquietbutton.caption", .value = "Silent" },
+    });
+    const popup = (try MenuDesktop.update(ui, menu_tick)).popup orelse return error.MissingPopup;
+    var rows: menu.Rows = undefined;
+    for (popup.root(&rows).rows) |row| {
+        if (is(row.label, caption)) return row;
+        if (row.submenu) |sub| for (sub.rows) |child| {
+            if (is(child.label, caption)) return child;
+        };
+    }
+    return error.MissingMenuAction;
+}
+
+test "menu minimize requires a restore route and reports user through native restore" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var ui = MenuDesktop.init(&fixture.bridge, session.stage.info.shell);
+    defer ui.deinit();
+    var events_seen: SoundRequests = .{};
+    defer events_seen.deinit();
+    session.client = .{ .context = &events_seen, .call = SoundRequests.exchange, .charset = "UTF-8" };
+    try std.testing.expect(!(try menuRow(&session.stage, &ui, "Fold")).enabled);
+    session.stage.applySettings(&.{ .settings = .{ .show_taskbar = true } });
+    const row = try menuRow(&session.stage, &ui, "Fold");
+    try std.testing.expect(row.enabled);
+    const gesture = relay.Gesture{ .input = .{ .kind = .tick }, .control = row.action };
+    // The user can revoke taskbar access while a native menu is open.
+    session.stage.applySettings(&.{ .settings = .{} });
+    try session.gesture(a, gesture);
+    try std.testing.expect(!session.stage.minimize);
+    session.stage.applySettings(&.{ .settings = .{ .show_taskbar = true } });
+    try session.gesture(a, gesture);
+    try session.stage.publish(&session.properties, null, 0, &.{});
+    try std.testing.expect((try MenuDesktop.update(&ui, menu_tick)).minimize);
+    try std.testing.expect(!session.minimized);
+    _ = try MenuDesktop.update(&ui, .{ .kind = .minimize });
+    try drainGestures(a, session);
+    try std.testing.expect(session.minimized);
+    session.stage.applySettings(&.{ .settings = .{} });
+    try session.stage.publish(&session.properties, null, 0, &.{});
+    const revoked = try MenuDesktop.update(&ui, menu_tick);
+    try std.testing.expect(revoked.activate and !revoked.show_taskbar.?);
+    _ = try MenuDesktop.update(&ui, .{ .kind = .restore });
+    try drainGestures(a, session);
+    try std.testing.expect(!session.minimized);
+    try std.testing.expectEqual(2, events_seen.frames.items.len);
+    for (events_seen.frames.items, [_]Bytes{ "OnWindowStateMinimize", "OnWindowStateRestore" }) |frame, id| {
+        const event = try @import("protocol.zig").parse(a, frame);
+        try std.testing.expectEqualStrings(id, event.get("ID").?);
+        try std.testing.expectEqualStrings("user", event.get("Reference0").?);
+    }
+}
+
+test "partner menu minimize accepts programmatic activation and the restore script can swap visible Shells" {
+    const Restore = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: kero.popupmenu.type\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: 0\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: hidebutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Fold partner\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnWindowStateRestore\r\n") != null) {
+                try std.testing.expect(std.mem.find(u8, frame, "Reference0: user\r\n") != null);
+                return "SHIORI/3.0 200 OK\r\nValue: \\0\\s[0]\\1\\s[-1]\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    session.client.call = Restore.exchange;
+    var ui = MenuDesktop.init(&fixture.bridge, session.stage.info.shell);
+    defer ui.deinit();
+    const stage = &session.stage;
+    stage.applySettings(&.{ .settings = .{ .show_taskbar = true } });
+    try stage.start("\\0\\s[-1]\\1\\s[0]", false, 0);
+    try session.advance(0);
+    try session.openMenu(a, .{}, 1);
+    const popup = (try MenuDesktop.update(&ui, menu_tick)).popup.?;
+    var rows: menu.Rows = undefined;
+    const minimize = for (popup.root(&rows).rows) |row| {
+        if (row.enabled and row.action.kind == .window_state) {
+            try std.testing.expectEqualStrings("Fold partner", row.label);
+            break row.action;
+        }
+    } else return error.MissingMinimize;
+    try std.testing.expectEqual(1, minimize.scope);
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = minimize });
+    try stage.publish(&session.properties, null, 0, &.{});
+    try std.testing.expect((try MenuDesktop.update(&ui, menu_tick)).minimize);
+    _ = try MenuDesktop.update(&ui, .{ .kind = .minimize });
+    try drainGestures(a, session);
+    _ = try session.handle(a, .{ .signal = &.{ .kind = .activate } });
+    const activation = try MenuDesktop.update(&ui, menu_tick);
+    try std.testing.expect(activation.activate and session.minimized);
+    try std.testing.expect(stage.player.surface(0) == -1 and stage.player.surface(1) == 0);
+    _ = try MenuDesktop.update(&ui, .{ .kind = .restore });
+    try drainGestures(a, session);
+    try session.advance(relay.time(session.io));
+    try std.testing.expect(!session.minimized);
+    try std.testing.expect(stage.player.surface(0) == 0 and stage.player.surface(1) == -1);
+}
+
 test "desktop lifecycle keeps script native and forced minimize acknowledgements independent" {
     const Recorder = struct {
         trace: std.ArrayList(u8) = .empty,
@@ -11040,6 +11162,66 @@ const SoundRequests = struct {
     }
 };
 
+test "quiet menu releases paused sound waits in place and persists only for the invoking Ghost" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const root = fixture.ghost.root;
+    fixture.ghost.master = root;
+    const session = &fixture.session;
+    const stage = &session.stage;
+    var ui = MenuDesktop.init(&fixture.bridge, stage.info.shell);
+    defer ui.deinit();
+    var requests: SoundRequests = .{};
+    defer requests.deinit();
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    try tmp.dir.writeFile(io, .{ .sub_path = "effect.wav", .data = @import("sound/clip.zig").silence });
+    try stage.start("A\\![sound,play,effect.wav,--rate=1,--window=true]\\![sound,pause]\\_VB\\8[effect.wav]\\![sound,wait]C\\x\\_v[effect.wav]\\_Vnext", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+    const row = try menuRow(stage, &ui, "Silent");
+    try std.testing.expect(row.checkable() and !row.checked);
+    const gesture = relay.Gesture{ .input = .{ .kind = .tick }, .control = row.action };
+    try session.gesture(a, gesture);
+    try session.restricted(a, "\\![sound,loop,effect.wav,--window=true]", false, 0, false);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("ABC", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(stage.player.waiting and !fixture.bridge.sound.visible.load(.acquire));
+    try std.testing.expect((try menuRow(stage, &ui, "Silent")).checked);
+    const personal = @import("settings/personal.zig");
+    const saved = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try personal.remember(io, a, root, root, saved.personal.?, .{});
+    fixture.bridge.config.personal = try personal.load(io, a, root, root, .{ .topmost = 3 });
+    var reopened = try Stage.init(&fixture.bridge, &fixture.ghost);
+    defer reopened.deinit();
+    try std.testing.expect((try menuRow(&reopened, &ui, "Silent")).checked);
+    try std.testing.expect(!(try personal.load(io, a, root, "another", .{})).quiet);
+    session.turnPage(1);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("next", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(0, requests.frames.items.len);
+
+    try session.gesture(a, gesture);
+    const restored = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try personal.remember(io, a, root, root, restored.personal.?, .{});
+    try std.testing.expect(!(try personal.load(io, a, root, root, .{})).quiet);
+    try stage.start("\\_v[effect.wav]\\_Vheard", false, 2);
+    try session.advance(2);
+    try requests.until(session, 1);
+    try std.testing.expectEqualStrings("heard", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(1, requests.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, requests.frames.items[0], "Reference0: effect.wav\r\nReference1: end\r\n") != null);
+}
+
 test "package sound gates dialogue through preload, pause and resume and reports a real audio completion" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
@@ -11638,7 +11820,7 @@ const Session = struct {
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
     minimized: bool = false,
-    script_minimize: bool = false,
+    minimize_reason: MinimizeReason = .system,
     placed_scopes: usize = 0,
     os_window: @import("platform/os_events.zig").WindowState = .{},
     connectivity: @import("platform/connectivity.zig").History = .{},
@@ -12391,6 +12573,9 @@ const Session = struct {
     }
 
     fn sound(self: *Session, a: Allocator, token: *const sakura.Token, depth: u8, confidential: bool) anyerror!?u64 {
+        // Includes ValueNotify and both forms of wait. No decoder, output
+        // device or playback window should be opened for a muted Ghost.
+        if (self.stage.quiet) return null;
         return self.bridge.sound.command(.{
             .io = self.io,
             .gpa = self.gpa,
@@ -12819,6 +13004,18 @@ const Session = struct {
         });
     }
 
+    const MinimizeReason = enum { system, script, user };
+
+    fn requestMinimize(self: *Session, reason: MinimizeReason) bool {
+        if (self.minimized or self.minimize_reason != .system or self.bridge.config.headless) return false;
+        // Native menus can outlive the settings snapshot used to build them.
+        if (reason == .user and !self.stage.canMinimize()) return false;
+        self.minimize_reason = reason;
+        self.stage.minimize = true;
+        self.stage.dirty = true;
+        return true;
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
@@ -12849,6 +13046,17 @@ const Session = struct {
         if (cmd.kind == .reload) {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
+        }
+        if (cmd.kind == .window_state and is(cmd.value, "minimize")) {
+            _ = self.requestMinimize(.user);
+            return;
+        }
+        if (cmd.kind == .quiet) {
+            self.stage.quiet = !self.stage.quiet;
+            // Like sound,stop: release current waits and loops, but retain
+            // any terminal events already delivered by the output thread.
+            if (self.stage.quiet) self.bridge.sound.stop(self.io, self.gpa);
+            return self.persist(a, .{ .quiet = self.stage.quiet });
         }
         if (cmd.kind == .language or cmd.kind == .charset) {
             if (cmd.scope != 0 or self.close_by != null or self.bridge.config.headless) return;
@@ -13006,7 +13214,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -13172,15 +13380,10 @@ const Session = struct {
             },
             .topmost => stage.display.topmost = !stage.display.topmost,
             .window_state => {
-                if (is(c.value, "minimize")) {
-                    if (self.minimized or self.script_minimize or self.bridge.config.headless) return false;
-                    self.script_minimize = true;
-                    stage.minimize = true;
-                } else {
-                    const top = is(c.value, "stayontop");
-                    if (stage.display.topmost == top) return false;
-                    stage.display.topmost = top;
-                }
+                if (is(c.value, "minimize")) return self.requestMinimize(.script);
+                const top = is(c.value, "stayontop");
+                if (stage.display.topmost == top) return false;
+                stage.display.topmost = top;
             },
             .shell_scale, .balloon_scale => {
                 const old = stage.display;
@@ -13628,12 +13831,12 @@ const Session = struct {
                 if (observation_error) |err| return err;
             },
             .minimize, .restore => {
-                if (input.kind == .minimize and !self.script_minimize and !self.os_window.forced and player.dialogue_mode == .passive) {
+                if (input.kind == .minimize and self.minimize_reason == .system and !self.os_window.forced and player.dialogue_mode == .passive) {
                     self.bridge.restore_minimized.store(true, .release);
                     return;
                 }
-                const reason: Bytes = if (self.script_minimize) "script" else "system";
-                if (input.kind == .restore) self.script_minimize = false;
+                const reason = @tagName(self.minimize_reason);
+                if (input.kind == .restore) self.minimize_reason = .system;
                 if (!self.os_window.manualChanged(input.kind == .minimize, &self.minimized)) return;
                 if (self.minimized) self.cancelPointer();
                 _ = try self.send(a, .{

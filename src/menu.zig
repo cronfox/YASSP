@@ -86,6 +86,8 @@ pub const Options = struct {
     dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
     talk: t.TalkOptions = .{},
     drag: t.DragPolicy = .{},
+    quiet: bool = false,
+    can_minimize: bool = false,
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -150,6 +152,7 @@ const items = [_]Item{
             .{ .kind = .shell_movement, .movement = .limited, .id = button("switchforcealignlimitbutton"), .label = .menu_movement_limited },
         } },
         .{ .kind = .balloon_correction, .id = button("enableballoonmovebutton"), .label = .menu_balloon_correction },
+        .{ .kind = .quiet, .id = button("switchquietbutton"), .label = .menu_quiet },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -174,6 +177,7 @@ const items = [_]Item{
     } },
     .{ .kind = .language, .id = null, .label = .language, .group = .exit },
     .{ .kind = .vanish_ghost, .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit },
+    .{ .kind = .window_state, .value = "minimize", .id = button("hidebutton"), .label = .menu_minimize, .group = .exit },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
     .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
 };
@@ -282,7 +286,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
+            .topmost, .quiet, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -530,12 +534,17 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .compatible_mode => o.talk.compatible_mode,
             .shell_movement => item.movement == o.drag.movement,
             .balloon_correction => o.drag.balloon_correction,
+            .quiet => o.quiet,
             else => false,
         };
         buffer[len] = .{
             .label = label,
             .action = action,
-            .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
+            .enabled = if (submenu) |sub| sub.available() else switch (item.kind) {
+                .none => false,
+                .window_state => o.can_minimize,
+                else => true,
+            },
             .checked = checked,
             .submenu = submenu,
             .mnemonic = true,
@@ -1093,8 +1102,11 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "alwaysstayontopbutton.visible", .value = "0" },
         .{ .id = "alignrootbutton.visible", .value = "0" },
         .{ .id = "enableballoonmovebutton.visible", .value = "0" },
+        .{ .id = "switchquietbutton.visible", .value = "0" },
+        .{ .id = "hidebutton.visible", .value = "0" },
     };
     const partner = rootList(&rows, &o);
+    try std.testing.expect(find(partner, .window_state) == null);
     try std.testing.expect(byLabel(partner, lang.text(.menu_settings)) == null);
     try std.testing.expect(byLabel(partner, lang.text(.menu_functions)) != null);
 }

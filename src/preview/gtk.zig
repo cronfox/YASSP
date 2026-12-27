@@ -566,6 +566,17 @@ const Pump = struct {
         return null;
     }
 
+    fn restoreForActivation(self: *Pump) ?*Window {
+        for (self.order[0..self.count]) |w| {
+            // A hidden primary can still own an iconified transparent
+            // anchor. Restore that native window without changing which
+            // artwork is visible or making the anchor the focus target.
+            if (!w.subsurface() and (w.visible or (w.mapped and w.iconOwner())))
+                self.api.gtk_window_deiconify(w.widget);
+        }
+        return if (self.task) |*task| task else self.front();
+    }
+
     fn find(self: *Pump, id: t.WindowId) ?*Window {
         for (&self.slots) |*slot| {
             if (slot.*) |*w| if (std.meta.eql(w.id, id)) return w;
@@ -766,22 +777,20 @@ const Pump = struct {
             if (self.task) |*task| {
                 self.api.gtk_window_iconify(task.widget);
             } else if (self.find(.{})) |w| {
-                if (w.iconOwner() and w.mapped) self.api.gtk_window_iconify(w.widget);
+                if (w.iconOwner()) {
+                    if (self.show_taskbar and !w.mapped) try w.showAnchor();
+                    if (w.mapped) self.api.gtk_window_iconify(w.widget);
+                }
             }
             try self.setMinimized(true);
         }
         if (update.activate or update.restore_minimized) {
             try self.setMinimized(false);
-            for (self.order[0..self.count]) |w| {
-                if (w.visible and !w.subsurface()) self.api.gtk_window_deiconify(w.widget);
-            }
             if (self.task) |*task| self.api.gtk_window_deiconify(task.widget);
-        }
-        // Rejecting a minimize is not permission to steal focus.
-        if (update.activate) {
-            if (self.task) |*task| {
-                gtk.api.gtk_window_present(task.widget);
-            } else if (self.front()) |w| gtk.api.gtk_window_present(w.widget);
+            // Rejecting a minimize is not permission to steal focus.
+            if (self.restoreForActivation()) |w| {
+                if (update.activate) gtk.api.gtk_window_present(w.widget);
+            }
         }
         if (plan) |*changes| self.restack(changes);
         self.mode.desktop.didPresent();
@@ -1247,7 +1256,9 @@ const Window = struct {
     fn hide(self: *Window, keep_mapped: bool) !void {
         self.clearButtons();
         if (self.has_pointer) self.setPointer(.{ .window = self.id });
-        if (keep_mapped or self.pump.popup_owner == self) {
+        // A script can hide the primary Shell while its partners are
+        // minimized. Keep its taskbar entry available until restore.
+        if (keep_mapped or self.pump.popup_owner == self or (self.pump.minimized and self.pump.show_taskbar and self.iconOwner())) {
             try self.showAnchor();
         } else if (self.mapped) {
             self.api.gtk_widget_hide(self.widget);
@@ -1733,6 +1744,49 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
 
 test {
     _ = common;
+}
+
+test "GTK programmatic activation restores a transparent icon owner but only presents visible artwork" {
+    const Native = struct {
+        iconic: bool = true,
+
+        fn deiconify(widget: *W) callconv(.c) void {
+            const window: *@This() = @ptrCast(@alignCast(widget));
+            window.iconic = false;
+        }
+    };
+    var api: Api = undefined;
+    api.gtk_window_deiconify = Native.deiconify;
+    var pump: Pump = .{
+        .gpa = std.testing.allocator,
+        .mode = .{ .desktop = undefined },
+        .api = &api,
+        .display = undefined,
+        .screen = undefined,
+        .x11 = true,
+        .layer = null,
+    };
+    var native: [3]Native = @splat(.{});
+    var primary = Window{ .pump = &pump, .api = &api, .id = .{}, .widget = @ptrCast(&native[0]), .mapped = true };
+    var partner = Window{ .pump = &pump, .api = &api, .id = .{ .scope = 1 }, .widget = @ptrCast(&native[1]), .mapped = true, .visible = true };
+    var hidden = Window{ .pump = &pump, .api = &api, .id = .{ .scope = 2 }, .widget = @ptrCast(&native[2]), .mapped = true };
+    pump.count = 3;
+    pump.order[0..3].* = .{ &primary, &partner, &hidden };
+
+    // After group restoration the primary still holds the transparent
+    // anchor. The partner, not the anchor, should receive activation.
+    try std.testing.expect(pump.restoreForActivation() == &partner);
+    try std.testing.expect(!native[0].iconic and !native[1].iconic and native[2].iconic);
+    try std.testing.expect(primary.mapped and !primary.visible and !hidden.visible);
+    // Ordinary activation must not revive an unmapped primary, nor try
+    // to deiconify a Wayland Balloon subsurface as a toplevel.
+    primary.mapped = false;
+    native[0].iconic = true;
+    pump.x11 = false;
+    hidden.id.part = .balloon;
+    hidden.visible = true;
+    try std.testing.expect(pump.restoreForActivation() == &partner);
+    try std.testing.expect(native[0].iconic and native[2].iconic);
 }
 
 test "Wayland task activation restores the minimized group without an iconified-state event" {

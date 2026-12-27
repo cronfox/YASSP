@@ -40,6 +40,8 @@ pub const Key = enum {
     menu_movement_free,
     menu_movement_limited,
     menu_balloon_correction,
+    menu_quiet,
+    menu_minimize,
     menu_reset,
     menu_settings,
     menu_functions,

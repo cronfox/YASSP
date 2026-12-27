@@ -667,6 +667,8 @@ pub const Desktop = struct {
             .topmost = data.topmost,
             .talk = opening.talk,
             .drag = data.scene.drag,
+            .quiet = opening.quiet,
+            .can_minimize = opening.can_minimize,
         };
     }
 
@@ -772,7 +774,12 @@ pub const Desktop = struct {
             // clamped row per page. Never carry a wheel request across \c.
             if (old.generation != data.generation or !old.scene.autoscroll or !data.scene.autoscroll) self.scroll = null;
             if (old.topmost != data.topmost) result.topmost = data.topmost;
-            if (old.show_taskbar != data.show_taskbar) result.show_taskbar = data.show_taskbar;
+            if (old.show_taskbar != data.show_taskbar) {
+                result.show_taskbar = data.show_taskbar;
+                // Don't remove the only restore target from an iconified
+                // Ghost, including a minimize coalesced into this frame.
+                if (!data.show_taskbar and (self.os_history.manual or data.minimize)) result.activate = true;
+            }
             old.memory.deinit();
         } else {
             if (data.topmost) result.topmost = true;
