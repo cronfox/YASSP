@@ -853,7 +853,11 @@ pub const Renderer = struct {
                 slot.picture.?.shell_alignment
             else
                 desktopAlignment(descriptor orelse "", actor.scope, .shell);
-            body.desktop_alignment = actor.desktop_alignment orelse shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
+            body.desktop_alignment = switch (scene.drag.movement) {
+                .ghost => actor.desktop_alignment orelse shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto,
+                .free => .free,
+                .limited => .bottom,
+            };
             body.default_position = actor.default_position;
             const scale = slot.scale;
             const collapsed = scale.x == 0 or scale.y == 0;
@@ -950,6 +954,9 @@ pub const Renderer = struct {
             }
             if (slot.speech) |held| {
                 speech.* = held.frame;
+                // Suppress only the user's offset, even during a rendering
+                // lock. Never bake this switch into the cached script state.
+                if (!scene.drag.balloon_correction) speech.locked = true;
                 map.balloon_width = held.width;
                 map.balloon_height = held.height;
                 map.targets = held.targets;
@@ -1203,6 +1210,67 @@ test "scene resolves desktop alignment by scope, with Shell globals above Ghost 
     scene.ghost_descriptor = "";
     const cleared = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(.auto, cleared.frames[0].desktop_alignment);
+}
+
+test "movement menu overrides all four drag edges without losing script targets or Balloon follow" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try swatch(a, tmp.dir, "surface0.png", 20, 32, blue);
+    try swatch(a, tmp.dir, "balloons0.png", 80, 60, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var bridge: @import("relay.zig").Bridge = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = path, .identity = undefined, .headless = false, .trace = false },
+        .jobs = .empty,
+    };
+    defer bridge.deinit();
+    const area = t.Area{ .x = -800, .y = -100, .w = 800, .h = 600 };
+    var layout = @import("preview/placement.zig").Layout{ .bridge = &bridge, .area = area, .primary = area };
+    var actors = [_]t.Actor{.{ .wait = true, .balloon_position = .{ .alignment = .right } }};
+    var scene = t.Scene{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full" };
+    const target = t.Point{ .x = -430, .y = -57 };
+    const edges = [_]t.DesktopAlignment{ .left, .top, .right, .bottom };
+    const expected = [_]t.Point{ .{ .x = -800, .y = -57 }, .{ .x = -430, .y = -100 }, .{ .x = -20, .y = -57 }, .{ .x = -430, .y = 468 } };
+    for (edges, expected) |edge, dock| {
+        actors[0].desktop_alignment = edge;
+        scene.drag.movement = .ghost;
+        const normal = try renderer.draw(testing.io, testing.allocator, a, scene);
+        layout.sync(normal.frames, &.{}, false, false, 0);
+        try testing.expect(layout.reposition(normal.frames, .{}, target, area, 1));
+        try testing.expectEqual(dock, normal.frames[0].position);
+        scene.drag.movement = .free;
+        const free = try renderer.draw(testing.io, testing.allocator, a, scene);
+        layout.sync(free.frames, &.{}, false, false, 2);
+        try testing.expect(layout.reposition(free.frames, .{}, target, area, 3));
+        try testing.expectEqual(target, free.frames[0].position);
+    }
+    actors[0].desktop_alignment = .free;
+    scene.drag.movement = .limited;
+    const limited = try renderer.draw(testing.io, testing.allocator, a, scene);
+    layout.sync(limited.frames, &.{}, false, false, 4);
+    try testing.expect(layout.reposition(limited.frames, .{}, target, area, 5));
+    try testing.expectEqual(t.Point{ .x = -430, .y = 468 }, limited.frames[0].position);
+    const bubble = limited.frames[1].id;
+    try testing.expect(layout.reposition(limited.frames, bubble, .{ .x = -340, .y = 380 }, area, 6));
+    scene.drag.balloon_correction = false;
+    scene.balloon_locked = true;
+    const held = try renderer.draw(testing.io, testing.allocator, a, scene);
+    layout.sync(held.frames, &.{.{ .scope = 0, .serial = 1, .base = .global, .x = -400, .y = 80 }}, false, false, 7);
+    try testing.expectEqual(t.Point{ .x = -400, .y = 80 }, held.frames[0].position);
+    try testing.expect(!layout.reposition(held.frames, bubble, target, area, 8));
+    try testing.expectEqual(-400 + held.frames[1].origin.x, held.frames[1].position.x);
+    try testing.expectEqual(80 + held.frames[1].origin.y, held.frames[1].position.y);
+    scene.drag.balloon_correction = true;
+    const resumed = try renderer.draw(testing.io, testing.allocator, a, scene);
+    layout.sync(resumed.frames, &.{}, false, false, 9);
+    try testing.expectEqual(t.Point{ .x = -310, .y = -8 }, resumed.frames[1].position);
 }
 
 test "scripted surface opacity changes hits and alignment independently across talks" {

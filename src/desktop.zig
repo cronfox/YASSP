@@ -666,6 +666,7 @@ pub const Desktop = struct {
             .balloon_scale = data.scene.balloon_scale,
             .topmost = data.topmost,
             .talk = opening.talk,
+            .drag = data.scene.drag,
         };
     }
 

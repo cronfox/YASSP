@@ -2466,6 +2466,92 @@ test "script window states are absolute, session-only and minimize survives fram
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "movement menu preserves Shell choices across switches and restart independently of Balloon correction" {
+    const personal = @import("settings/personal.zig");
+    const Desktop = @import("desktop.zig").Desktop;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    const day = stage.info.shell;
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    const night: t.Pack = .{ .name = "Night", .path = try tmp.dir.realPathFileAlloc(io, "shell/night", a) };
+    var ui = Desktop.init(&f.bridge, day);
+    defer ui.deinit();
+    const Menu = struct {
+        fn row(list: menu.List, label: Bytes) ?menu.Row {
+            for (list.rows) |item| {
+                if (std.mem.eql(u8, item.label, label)) return item;
+                if (item.submenu) |sub| if (row(sub, label)) |found| return found;
+            }
+            return null;
+        }
+
+        popup: menu.Popup = undefined,
+        rows: menu.Rows = undefined,
+
+        fn show(self: *@This(), session: *Session, desktop: *Desktop) !menu.List {
+            try session.stage.publish(&session.properties, .{}, 0, &.{
+                .{ .id = "switchdontforcealignbutton.caption", .value = "Default" },
+                .{ .id = "switchforcealignfreebutton.caption", .value = "Free" },
+                .{ .id = "switchforcealignlimitbutton.caption", .value = "Limit" },
+                .{ .id = "enableballoonmovebutton.caption", .value = "Offset" },
+            });
+            const result = try Desktop.update(desktop, .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } });
+            self.popup = result.popup.?;
+            return self.popup.root(&self.rows);
+        }
+    };
+    var popup: Menu = .{};
+    const initial = try popup.show(s, &ui);
+    const free = Menu.row(initial, "Free") orelse return error.MissingMovementMenu;
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .control = free.action });
+    try s.userControl(a, Menu.row(initial, "Offset").?.action);
+    try stage.changeShell(a, night, 1);
+    // Discard an action retained by wx after the Shell changed.
+    try s.userControl(a, Menu.row(initial, "Limit").?.action);
+    const other = try popup.show(s, &ui);
+    try testing.expect(Menu.row(other, "Default").?.checked);
+    try testing.expect(!Menu.row(other, "Offset").?.checked);
+    try s.userControl(a, Menu.row(other, "Limit").?.action);
+    try stage.changeShell(a, day, 2);
+    try testing.expect(Menu.row(try popup.show(s, &ui), "Free").?.checked);
+    var notices = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    while (notices.next()) |line| {
+        const msg = try relay.decode(relay.Notice, a, line);
+        try personal.remember(io, a, day.path, day.path, msg.personal.?, msg.display_revision.?);
+    }
+    f.bridge.config.personal = try personal.load(io, a, day.path, day.path, .{});
+    const reopened = try Stage.init(&f.bridge, &f.ghost);
+    stage.deinit();
+    stage.* = reopened;
+    const restarted = try popup.show(s, &ui);
+    try testing.expect(Menu.row(restarted, "Free").?.checked);
+    try testing.expect(!Menu.row(restarted, "Offset").?.checked);
+    try stage.changeShell(a, night, 3);
+    const limited = try popup.show(s, &ui);
+    try testing.expect(Menu.row(limited, "Limit").?.checked);
+    try s.userControl(a, Menu.row(limited, "Default").?.action);
+    try stage.changeShell(a, day, 4);
+    try stage.changeShell(a, night, 5);
+    try testing.expect(Menu.row(try popup.show(s, &ui), "Default").?.checked);
+    const reset = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try personal.remember(io, a, day.path, day.path, reset.personal.?, reset.display_revision.?);
+    const saved = try personal.load(io, a, day.path, day.path, .{});
+    try testing.expectEqual(.ghost, saved.movementFor(night.path));
+    try testing.expectEqual(.free, saved.movementFor(day.path));
+    try testing.expect(!saved.balloon_correction);
+}
+
 test "SHIORI placement uses image bases, window corners and sparse scopes only in the absence of saved positions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12808,6 +12894,19 @@ const Session = struct {
             _ = try self.switchAppearance(a, cmd, true);
             return;
         }
+        if (cmd.kind == .shell_movement) {
+            const shell = self.stage.info.shell.path;
+            if (!library.samePath(cmd.value, shell)) return;
+            const mode = std.enums.fromInt(t.Movement, cmd.number) orelse return;
+            if (mode == self.stage.drag.movement) return;
+            try self.stage.setMovement(mode);
+            return self.persist(a, .{ .shell_movement = .{ .shell = shell, .mode = mode } });
+        }
+        if (cmd.kind == .balloon_correction) {
+            self.stage.drag.balloon_correction = !self.stage.drag.balloon_correction;
+            self.stage.dirty = true;
+            return self.persist(a, .{ .balloon_correction = self.stage.drag.balloon_correction });
+        }
         if (cmd.kind == .reset and cmd.value.len == 0) {
             if (speaks(try self.send(a, .{ .id = "OnResetWindowPos" }))) return;
             _ = try self.control(a, .{ .kind = .reset, .value = "shell" });
@@ -12907,7 +13006,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {

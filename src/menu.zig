@@ -85,6 +85,7 @@ pub const Options = struct {
     topmost: bool,
     dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
     talk: t.TalkOptions = .{},
+    drag: t.DragPolicy = .{},
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -96,6 +97,7 @@ fn button(comptime id: t.Bytes) Button {
 const Item = struct {
     kind: Kind = .none,
     value: t.Bytes = "",
+    movement: t.Movement = .ghost,
     graph: ?t.GraphAction = null,
     id: ?Button,
     label: lang.Key,
@@ -142,6 +144,12 @@ const items = [_]Item{
         .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
         .{ .kind = .talk_ghost, .id = button("switchtalkghostbutton"), .label = .menu_talk_ghost },
         .{ .kind = .compatible_mode, .id = button("switchcompatiblemodebutton"), .label = .menu_compatible_mode },
+        .{ .id = button("alignrootbutton"), .label = .menu_movement, .children = &.{
+            .{ .kind = .shell_movement, .movement = .free, .id = button("switchforcealignfreebutton"), .label = .menu_movement_free },
+            .{ .kind = .shell_movement, .movement = .ghost, .id = button("switchdontforcealignbutton"), .label = .menu_movement_ghost },
+            .{ .kind = .shell_movement, .movement = .limited, .id = button("switchforcealignlimitbutton"), .label = .menu_movement_limited },
+        } },
+        .{ .kind = .balloon_correction, .id = button("enableballoonmovebutton"), .label = .menu_balloon_correction },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -274,7 +282,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .voice_synthesis, .talk_ghost, .compatible_mode => true,
+            .topmost, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -508,17 +516,27 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             break :blk sub;
         } else if (item.recent) |category| List.historyList(o, item.kind, category) else List.choices(o, item.kind, storage);
         if (submenu) |sub| if (sub.len == 0) continue;
+        var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
+        if (item.kind == .check_biff) action.number = o.mail.serial;
+        if (item.kind == .close or item.kind == .quit) action.menu_scope = menuScope(o);
+        if (item.kind == .shell_movement) {
+            action.value = o.shell.path;
+            action.number = @backingInt(item.movement);
+        }
+        const checked = switch (item.kind) {
+            .topmost => o.topmost,
+            .voice_synthesis => synthesis,
+            .talk_ghost => o.talk.talk_ghost,
+            .compatible_mode => o.talk.compatible_mode,
+            .shell_movement => item.movement == o.drag.movement,
+            .balloon_correction => o.drag.balloon_correction,
+            else => false,
+        };
         buffer[len] = .{
             .label = label,
-            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph, .number = if (item.kind == .check_biff) o.mail.serial else 0, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
+            .action = action,
             .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
-            .checked = switch (item.kind) {
-                .topmost => o.topmost,
-                .voice_synthesis => synthesis,
-                .talk_ghost => o.talk.talk_ghost,
-                .compatible_mode => o.talk.compatible_mode,
-                else => false,
-            },
+            .checked = checked,
             .submenu = submenu,
             .mnemonic = true,
             .divider = last != null and last != item.group,
@@ -856,6 +874,30 @@ test "native menu keeps Ghost mnemonics on command submenus but not on package n
     try std.testing.expectEqualStrings("A_B (&P)", ghost.label);
 }
 
+test "movement menu follows Ghost captions, visibility and the invoking Shell" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 12;
+    o.resources = &.{
+        .{ .id = "char12.popupmenu.type", .value = "0" },
+        .{ .id = "alignrootbutton.caption", .value = "Move" },
+        .{ .id = "switchdontforcealignbutton.caption", .value = "Default" },
+        .{ .id = "switchforcealignfreebutton.caption", .value = "Free" },
+        .{ .id = "switchforcealignlimitbutton.visible", .value = "0" },
+        .{ .id = "enableballoonmovebutton.caption", .value = "Offset" },
+    };
+    const options = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    const movement = byLabel(options, "Move") orelse return error.MissingMovementMenu;
+    const modes = movement.submenu.?;
+    try std.testing.expectEqual(2, modes.len);
+    try std.testing.expect(byLabel(modes, "Default").?.checked);
+    const free = byLabel(modes, "Free").?;
+    try std.testing.expect(!free.checked and free.checkable());
+    try std.testing.expectEqualStrings(o.shell.path, free.action.value);
+    try std.testing.expectEqual(12, free.action.scope);
+    try std.testing.expect(byLabel(options, "Offset").?.checked);
+}
+
 test "partner menu keeps non-settings commands only when full and respects popup visibility" {
     var rows: Rows = undefined;
     var model = Popup{ .point = .{}, .options = test_options };
@@ -1049,6 +1091,8 @@ test "hidden parents suppress their commands and hidden children never leave emp
     o.resources = &.{
         .{ .id = "char3.popupmenu.type", .value = "0" },
         .{ .id = "alwaysstayontopbutton.visible", .value = "0" },
+        .{ .id = "alignrootbutton.visible", .value = "0" },
+        .{ .id = "enableballoonmovebutton.visible", .value = "0" },
     };
     const partner = rootList(&rows, &o);
     try std.testing.expect(byLabel(partner, lang.text(.menu_settings)) == null);

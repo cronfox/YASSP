@@ -11,6 +11,7 @@ const Fallback = @import("../charset.zig").Fallback;
 const testing = std.testing;
 
 pub const Position = struct { scope: u32, anchor: ?t.Point = null, drag: ?t.Point = null };
+pub const ShellMovement = struct { shell: Bytes, mode: t.Movement };
 pub const Dress = struct { shell: Bytes, scope: u32, id: u32, category: Bytes, name: Bytes, selected: bool, clear_category: bool = false };
 pub const Pins = struct {
     topmost: bool = false,
@@ -79,12 +80,19 @@ pub const Personal = struct {
     shell_scale: ?u16 = null,
     balloon_scale: ?u16 = null,
     positions: []const Position = &.{},
+    movements: []const ShellMovement = &.{},
+    balloon_correction: bool = true,
     dress: []const Dress = &.{},
     pinned: Pins = .{},
     wine_prefix: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
     encoding: Bytes = "",
+
+    pub fn movementFor(self: *const Personal, shell: Bytes) t.Movement {
+        for (self.movements) |entry| if (same(entry.shell, shell)) return entry.mode;
+        return .ghost;
+    }
 
     pub fn overrides(self: Personal) Overrides {
         var result: Overrides = .{};
@@ -142,6 +150,8 @@ pub const Change = union(enum) {
     shell_scale: u16,
     balloon_scale: u16,
     position: Position, // null fields are unchanged
+    shell_movement: ShellMovement,
+    balloon_correction: bool,
     reset_positions,
     reset_shell_positions,
     dress: Dress, // explicit user choice, not dependencies
@@ -553,7 +563,15 @@ pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) 
 fn update(a: Allocator, choices: *Personal, change: Change) !void {
     switch (change) {
         .encoding => |value| choices.encoding = value.label(),
-        inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale, .talk => |value, tag| @field(choices, @tagName(tag)) = value,
+        inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale, .talk, .balloon_correction => |value, tag| @field(choices, @tagName(tag)) = value,
+        .shell_movement => |value| {
+            var list: std.ArrayList(ShellMovement) = .empty;
+            for (choices.movements) |old| {
+                if (!same(old.shell, value.shell)) try list.append(a, old);
+            }
+            if (value.mode != .ghost) try list.append(a, value);
+            choices.movements = list.items;
+        },
         .reset_positions => choices.positions = &.{},
         .reset_shell_positions => {
             var kept: std.ArrayList(Position) = .empty;
@@ -682,6 +700,9 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
                 const choices = try a.dupe(Dress, record.choices.dress);
                 for (choices) |*item| item.shell = try movedShell(a, source, destination, item.shell);
                 next.choices.dress = choices;
+                const movements = try a.dupe(ShellMovement, record.choices.movements);
+                for (movements) |*item| item.shell = try movedShell(a, source, destination, item.shell);
+                next.choices.movements = movements;
             }
         } else if (same(record.choices.balloon, source)) {
             next.choices.balloon = destination;
@@ -718,6 +739,7 @@ test "moving a Ghost carries its per-Shell selections and forgets a previous occ
     try configure(io, a, base, to, null, "/wine/previous");
     try configure(io, a, base, from, .{ .values = .{ .balloon_scale = 150 } }, "/wine/source");
     try remember(io, a, base, from, .{ .shell = red }, .{});
+    try remember(io, a, base, from, .{ .shell_movement = .{ .shell = red, .mode = .free } }, .{});
     try remember(io, a, base, from, .{ .dress = .{ .shell = red, .scope = 0, .id = 1, .category = "cap", .name = "red", .selected = true } }, .{});
     try moved(io, a, base, from, to, true);
     const saved = try load(io, a, base, to, .{});
@@ -727,6 +749,8 @@ test "moving a Ghost carries its per-Shell selections and forgets a previous occ
     try testing.expectEqualStrings("/wine/global", (try prefixFor(io, a, base, from)).effective());
     try testing.expectEqualStrings(try std.fs.path.join(a, &.{ to, "shell", "red" }), saved.shell);
     try testing.expectEqualStrings(saved.shell, saved.dress[0].shell);
+    try testing.expectEqual(.free, saved.movementFor(saved.shell));
+    try testing.expectEqual(.ghost, saved.movementFor(red));
     try testing.expectEqualStrings("", (try load(io, a, base, from, .{})).shell);
 }
 

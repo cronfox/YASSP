@@ -219,6 +219,8 @@ pub const Stage = struct {
     appearance_pool: ?Arena = null,
     dress_pool: Arena,
     dress: std.ArrayList(Dress) = .empty,
+    movement_edits: std.ArrayList(preferences.ShellMovement) = .empty,
+    drag: t.DragPolicy = .{},
     outfit: Outfit,
     ghost_cursors: pointer.Defaults = @splat(null),
     balloon_cursors: pointer.Defaults = @splat(null),
@@ -297,6 +299,7 @@ pub const Stage = struct {
             .show_taskbar = settings.show_taskbar,
             .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
+            .drag = .{ .movement = personal.movementFor(info.shell.path), .balloon_correction = personal.balloon_correction },
             .pinned = personal.pinned,
             .display_revision = settings.display_revision,
             .info = info,
@@ -590,6 +593,22 @@ pub const Stage = struct {
         self.dirty = true;
     }
 
+    pub fn setMovement(self: *Stage, mode: t.Movement) !void {
+        const path = self.info.shell.path;
+        // Catalog strings expire on refresh. Keep just the edited Shells
+        // alongside dress choices for the lifetime of this resident.
+        for (self.movement_edits.items) |*entry| {
+            if (!library.samePath(entry.shell, path)) continue;
+            entry.mode = mode;
+            break;
+        } else {
+            const a = self.dress_pool.allocator();
+            try self.movement_edits.append(a, .{ .shell = try a.dupe(u8, path), .mode = mode });
+        }
+        self.drag.movement = mode;
+        self.dirty = true;
+    }
+
     pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
         var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack, self.g.balloon_descriptor);
         fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
@@ -599,6 +618,9 @@ pub const Stage = struct {
         self.outfit.pointer_state.balloon(self.balloon_cursors);
         self.info.shell = pack;
         self.info.surfaces = fresh.ids;
+        self.drag.movement = for (self.movement_edits.items) |entry| {
+            if (library.samePath(entry.shell, pack.path)) break entry.mode;
+        } else self.bridge.config.personal.movementFor(pack.path);
         self.shell_revision +%= 1;
         self.artwork_revision = self.shell_revision;
         self.moves.discard(self.bridge.gpa);
@@ -779,6 +801,7 @@ pub const Stage = struct {
         data.balloon = try library.copyPack(a, self.info.balloon);
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
+        data.scene.drag = self.drag;
         data.scene.shell_locked = self.player.shell_lock != .unlocked;
         data.scene.balloon_locked = self.player.balloon_lock != .unlocked;
         data.scene.autoscroll = self.player.autoscroll;
