@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本页对应当前源码。已发布版本请看 [v0.2.1 使用指南](https://github.com/cronfox/YASSP/blob/v0.2.1/docs/usage.md)。版本差异见[更新日志](../CHANGELOGS.MD)。
+本页对应 [YASSP v0.3.0](https://github.com/cronfox/YASSP/releases/tag/v0.3.0)。版本差异见[更新日志](../CHANGELOGS.MD)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 

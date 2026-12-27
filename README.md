@@ -1,6 +1,6 @@
 # YASSP
 
-**源码 v0.3.0** · [下载已发布的 v0.2.1](https://github.com/cronfox/YASSP/releases/tag/v0.2.1) · [更新日志](CHANGELOGS.MD) · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
+**[下载 YASSP v0.3.0](https://github.com/cronfox/YASSP/releases/tag/v0.3.0)** · [更新日志](CHANGELOGS.MD) · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
 
 本版用于验证立绘、气球、协议和引擎互操作，不要求覆盖 SSP 全部功能。
 后续 Baseware 的核心功能范围待试用反馈后确定。[下一版 Taromati2 互操作性规格](docs/taromati2.md)单独列出私有环境的验收条件。
