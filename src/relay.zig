@@ -113,6 +113,10 @@ pub const Notice = struct {
     scope: u32 = 0,
     depth: u8 = 0,
 
+    pub fn beginsCalendarPost(self: *const Notice) bool {
+        return self.kind == .calendar_status and self.event != null and std.mem.eql(u8, self.event.?.id, "OnSchedulepostBegin");
+    }
+
     pub fn waitsForPeer(self: *const Notice) bool {
         return (self.kind == .switch_ghost and self.trigger != .manual) or
             (self.kind == .call_ghost and self.trigger == .automatic);
@@ -582,6 +586,9 @@ pub const Bridge = struct {
         if (self.pending_message == null and !self.message_active and !self.deferred.busy()) return false;
         if (self.closed or self.stop.isSet()) return error.GhostStopped;
         const msg = notice orelse return error.PackageBusy;
+        // Acknowledging Begin lets the supervisor publish the staged .ics.
+        // Other calendar status notifications can still use the FIFO.
+        if (msg.beginsCalendarPost()) return error.PackageBusy;
         switch (msg.kind) {
             .close, .quit, .baseware_updating, .switch_ghost, .reload => {
                 // A farewell always fits and supersedes unplayed work. The

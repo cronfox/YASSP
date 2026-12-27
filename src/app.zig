@@ -1739,18 +1739,33 @@ const App = struct {
             return transferFailure(a, inst, msg.depth, msg.scope, req, err);
     }
 
+    fn reportDownload(a: Allocator, inst: *Instance, job: *Download) !bool {
+        // Future.await retains the result, including failures, across polls.
+        job.task.await(job.io) catch |err| {
+            try transferFailure(a, inst, job.depth, job.scope, job.request, err);
+            return false;
+        };
+        if (try job.request.event(a, job.scope, .{ .received = job.path })) |event|
+            try inst.send(a, .{ .kind = .install_url, .depth = job.depth, .event = event });
+        return true;
+    }
+
     fn finishDownload(self: *App, a: Allocator) !void {
         const job = self.download orelse return;
         const owner = self.residentIndex(job.owner);
         if (owner != null and !self.quitting and !job.done.isSet()) return;
         self.download = null;
-        defer job.destroy();
+        defer if (self.download != job) job.destroy();
         if (self.quitting) return;
         const inst = self.instances[owner orelse return];
-        job.task.await(self.io) catch |err| return transferFailure(a, inst, job.depth, job.scope, job.request, err);
-        if (try job.request.event(a, job.scope, .{ .received = job.path })) |event|
-            try inst.send(a, .{ .kind = .install_url, .depth = job.depth, .event = event });
-        try self.publishRequested(a, inst, job.depth, job.path, job.request.kind);
+        const received = reportDownload(a, inst, job) catch |err| {
+            // Messenger refused admission before dispatch. Keep the one
+            // download slot and its private file, never retry publication.
+            if (err != error.PackageBusy) return err;
+            self.download = job;
+            return;
+        };
+        if (received) try self.publishRequested(a, inst, job.depth, job.path, job.request.kind);
     }
 
     fn activated(self: *App, a: Allocator) !void {
@@ -5129,6 +5144,90 @@ test "vanish supervisor revokes a cancelled ticket and ignores delayed or forged
     _ = try app.message(&net, a, 0, .{ .kind = .vanish_ready, .vanish_id = 2 });
     try std.testing.expect(child.ticket == null and !child.closing);
     try tmp.dir.access(io, "ghost/demo/ghost/master/descript.txt", .{});
+}
+
+test "script install retains a finished download until Messenger admits the callback or the owner leaves" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "download.nar" });
+    const url = "https://example.org/download.nar";
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    const receiver: Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    var inst: Instance = undefined;
+    inst.id = @splat('a');
+    inst.io = io;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true };
+    inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+    inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    var app: App = undefined;
+    app.io = io;
+    app.count = 1;
+    app.instances[0] = &inst;
+    app.quitting = false;
+    app.manager.job = null;
+    // A reservation acquired during the transfer prevents real installation.
+    app.reserved_packages = &.{"reserved"};
+
+    for ([_]enum { received, failed, rejected, replaced }{ .received, .failed, .rejected, .replaced }) |outcome| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "download.nar", .data = "archive" });
+        const job = try gpa.create(Download);
+        job.* = .{
+            .io = io,
+            .gpa = gpa,
+            .owner = inst.id,
+            .scope = 3,
+            .depth = 4,
+            .path = try gpa.dupe(u8, path),
+            .request = .{ .kind = .nar, .value = try gpa.dupe(u8, url), .status = 503 },
+            .task = .{ .any_future = null, .result = if (outcome == .failed) error.HttpFailure else {} },
+        };
+        job.done.set(io);
+        app.download = job;
+        defer if (app.download) |pending| pending.destroy();
+        try ipc.send(io, sender, .failure, "PackageBusy");
+        try app.finishDownload(a);
+        const first = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+        try std.testing.expectEqual(.install_url, first.kind);
+        try std.testing.expectEqual(4, first.depth);
+        try std.testing.expectEqualStrings(if (outcome == .failed) "OnURLDropFailure" else "OnURLDropped", first.event.?.id);
+        try std.testing.expect(app.download == job);
+        try std.testing.expectEqualStrings("archive", try tmp.dir.readFileAlloc(io, "download.nar", a, .limited(64)));
+
+        if (outcome == .replaced) {
+            inst.id = @splat('b');
+            try app.finishDownload(a);
+        } else {
+            if (outcome == .rejected) {
+                try ipc.send(io, sender, .failure, "InvalidShioriResponse");
+                try std.testing.expectError(error.InvalidShioriResponse, app.finishDownload(a));
+            } else {
+                try ipc.send(io, sender, .response, "");
+                if (outcome == .received) try ipc.send(io, sender, .response, "");
+                try app.finishDownload(a);
+            }
+            const retry = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+            try std.testing.expectEqualDeep(first, retry);
+            if (outcome == .received) {
+                const result = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+                try std.testing.expectEqual(.install_error, result.kind);
+                try std.testing.expectEqualStrings("PackageBusy", result.target);
+            }
+        }
+        try std.testing.expect(app.download == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "download.nar", .{}));
+    }
 }
 
 test "script install cancels an orphaned download without publishing or retaining a temporary archive" {

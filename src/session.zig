@@ -12680,7 +12680,9 @@ test "calendar post sends only the inbox provider to resident SHIORI before and 
         count: usize = 0,
 
         fn send(self: *@This(), a: Allocator, msg: relay.Notice) !void {
-            const notice = try relay.decode(relay.Notice, a, try relay.encode(a, msg));
+            const raw = try relay.encode(a, msg);
+            const notice = try relay.decode(relay.Notice, a, raw);
+            if (try self.fixture.bridge.deferForMessenger(&notice, raw)) return;
             _ = try self.fixture.session.handle(a, .{ .signal = &notice });
         }
 
@@ -12724,6 +12726,17 @@ test "calendar post sends only the inbox provider to resident SHIORI before and 
         .date = 20250204,
         .title = "Private title",
     };
+    try fixture.bridge.queueMessenger(.{ .serial = 1, .body = "held" });
+    {
+        const held = fixture.bridge.next().?.messenger;
+        defer fixture.bridge.releaseMessenger(held);
+        try std.testing.expectError(error.PackageBusy, post.submit(io, a, 1, &receiver, Receiver.send));
+    }
+    try std.testing.expect(fixture.bridge.next() == null);
+    fixture.session.close_by = 1;
+    try std.testing.expectError(error.GhostStopped, post.submit(io, a, 1, &receiver, Receiver.send));
+    fixture.session.close_by = null;
+    try std.testing.expectEqual(0, receiver.count);
     try post.submit(io, a, 1, &receiver, Receiver.send);
     try std.testing.expectEqual(2, receiver.count);
 }
@@ -16533,7 +16546,10 @@ const Session = struct {
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
             },
             .calendar_status => {
-                if (self.close_by != null) return;
+                if (msg.beginsCalendarPost()) {
+                    if (self.close_by != null or self.done) return error.GhostStopped;
+                    if (!self.online()) return error.ShioriUnloaded;
+                } else if (self.close_by != null) return;
                 _ = try self.send(a, try calendar.forRecipient(a, msg.event orelse return, self.client.charset));
             },
             .voice_enable => {
