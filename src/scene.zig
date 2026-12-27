@@ -257,9 +257,8 @@ const Picture = struct {
     pool: std.heap.ArenaAllocator,
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
-    movement: sm.Offset,
     shell_alignment: ?t.DesktopAlignment,
-    base: SurfaceBase,
+    shell_base: ?struct { revision: ?u64, value: SurfaceBase } = null,
     variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
     annotation: ?struct { options: overlay.Options, bitmap: sm.Bitmap, id: u64 } = null,
 
@@ -277,33 +276,60 @@ const Picture = struct {
         });
         // A move changes the origin without growing the bitmap. The cached
         // picture must still leave room for a balloon at any later zoom.
-        const farthest: u64 = @max(@abs(canvas.x), @abs(canvas.y));
+        const ignored = selection.render_policy.ignore_seriko_move;
+        const pending: sm.Offset = if (ignored) metadata.layout.movement else .{};
+        const farthest = @max(@abs(@as(i64, canvas.x) + pending.x), @abs(@as(i64, canvas.y) + pending.y));
         const max_origin = positioning.coordinate_limit - sm.Bitmap.max_dimension;
-        if (farthest * displayScale(canvas.bitmap, max_display_scale) / 100 > max_origin)
-            return error.InvalidMoveOrigin;
-        var base = SurfaceBase.resolve(scene.ghost_descriptor, metadata.descriptor, selection.scope);
-        if (metadata.surface) |surface| {
-            if (surface.base_x) |x| base.x = x;
-            if (surface.base_y) |y| base.y = y;
+        if (farthest * displayScale(canvas.bitmap, max_display_scale) / 100 > max_origin) {
+            if (!ignored) return error.InvalidMoveOrigin;
+            // Keep the unshifted pixels, but never restore an unsafe origin.
+            metadata.layout.movement = .{};
         }
         return .{
             .pool = pool,
             .metadata = metadata,
             .canvas = canvas,
-            .movement = .{ .x = metadata.layout.x, .y = metadata.layout.y },
             .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
-            .base = base,
         };
+    }
+
+    fn referenceBase(self: *Picture, descriptor: t.Bytes, revision: ?u64, ghost: t.Bytes) SurfaceBase {
+        if (self.shell_base == null or self.shell_base.?.revision != revision) {
+            var base = SurfaceBase.resolve("", descriptor, self.metadata.scope);
+            if (self.metadata.surface) |surface| {
+                if (surface.base_x) |x| base.x = x;
+                if (surface.base_y) |y| base.y = y;
+            }
+            self.shell_base = .{ .revision = revision, .value = base };
+        }
+        // A Ghost-only reload does not advance the Shell revision.
+        var base = self.shell_base.?.value;
+        if (ghost.len != 0 and (base.x == null or base.y == null)) {
+            const fallback = SurfaceBase.resolve(ghost, "", self.metadata.scope);
+            base.x = base.x orelse fallback.x;
+            base.y = base.y orelse fallback.y;
+        }
+        return base;
     }
 
     // SERIKO move is the compositor's final translation. A retained frame
     // needs only its geometry recomposed, never new pixels or file access.
-    fn position(self: *const Picture, meta: *shell.Metadata, ignore: bool) void {
-        const move: sm.Offset = if (ignore) .{} else self.movement;
+    fn position(meta: *shell.Metadata, ignore: bool) bool {
+        const move: sm.Offset = if (ignore) .{} else meta.layout.movement;
+        if (meta.layout.x == move.x and meta.layout.y == move.y) return false;
         meta.left = meta.left - meta.layout.x + move.x;
         meta.top = meta.top - meta.layout.y + move.y;
         meta.layout.x = move.x;
         meta.layout.y = move.y;
+        return true;
+    }
+
+    fn applyMovement(self: *Picture, gpa: Allocator, ignore: bool) void {
+        const meta = self.metadata;
+        if (!position(meta, ignore)) return;
+        self.canvas.x = meta.left;
+        self.canvas.y = meta.top;
+        self.clearAnnotation(gpa);
     }
 
     fn clearAnnotation(self: *Picture, gpa: Allocator) void {
@@ -400,7 +426,7 @@ const Request = struct {
 
     fn matches(self: *const Request, scene: t.Scene, actor: *const t.Actor) bool {
         const s = self.selection;
-        if (self.shell_revision != scene.shell_revision or !std.meta.eql(s.render_policy, scene.render_policy) or
+        if (self.shell_revision != scene.shell_revision or s.render_policy.defined_only != scene.render_policy.defined_only or
             self.id != actor.surface or self.alpha != shell.alphaMode(scene.alpha orelse "0") or
             self.paint_black != scene.paint_black or self.no_move != scene.no_move or
             !std.mem.eql(u32, s.binds, actor.binds) or !std.mem.eql(u32, s.unbinds, actor.unbinds) or
@@ -512,7 +538,10 @@ const Slot = struct {
                 self.deinit(gpa);
                 self.request = null;
                 self.picture = null;
-            } else if (key.matches(scene, actor)) return;
+            } else {
+                if (self.picture) |*retained| retained.applyMovement(gpa, scene.render_policy.ignore_seriko_move);
+                if (key.matches(scene, actor)) return;
+            }
         }
         if (actor.surface < 0) return;
         var next = try Request.init(gpa, scene, actor);
@@ -523,13 +552,6 @@ const Slot = struct {
         if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null)) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
-        } else if (self.picture) |*retained| {
-            retained.position(retained.metadata, scene.render_policy.ignore_seriko_move);
-            if (retained.canvas.x != retained.metadata.left or retained.canvas.y != retained.metadata.top) {
-                retained.canvas.x = retained.metadata.left;
-                retained.canvas.y = retained.metadata.top;
-                retained.clearAnnotation(gpa);
-            }
         }
         if (self.request) |*key| key.pool.deinit();
         self.request = next;
@@ -584,7 +606,7 @@ pub const SelectionSource = struct {
         // Do not mutate the display when a script asks for selection
         // geometry before the next UI tick (or under a repaint lock).
         var meta = picture.metadata.*;
-        picture.position(&meta, scene.render_policy.ignore_seriko_move);
+        _ = Picture.position(&meta, scene.render_policy.ignore_seriko_move);
         return .{
             .exact = key.matches(scene, &.{
                 .surface = @intCast(id),
@@ -922,7 +944,7 @@ pub const Renderer = struct {
             if (visible) {
                 body.bitmap = character.bitmap;
                 body.bitmap_id = slot.picture.?.variant.?.id;
-                const base = slot.picture.?.base;
+                const base = slot.picture.?.referenceBase(descriptor.?, if (actor.selection == null) scene.shell_descriptor_revision else null, scene.ghost_descriptor);
                 if (base.x != null or base.y != null) {
                     const axes = slot.picture.?.variant.?.scale;
                     // Negative canvas origins add padding before surface (0,0).
@@ -1112,8 +1134,17 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
     var props: rt.Properties = .{};
     defer props.deinit(testing.allocator);
     const identity = t.Identity{ .name = "Test", .sakura = "A", .id = "A", .shell = .{ .name = "Shell", .path = scene.shell }, .balloon = .{ .name = "", .path = "" } };
-    for ([_]u32{ 100, 200 }, [_]t.Bytes{ "40,60/80,47/30,40,130,240", "50,80/130,54/30,40,230,440" }) |scale, expected| {
-        scene.shell_scale = scale;
+    const Case = struct { scale: u32, reload: bool = false, expected: t.Bytes };
+    for ([_]Case{
+        .{ .scale = 100, .expected = "40,60/80,47/30,40,130,240" },
+        .{ .scale = 200, .expected = "50,80/130,54/30,40,230,440" },
+        .{ .scale = 200, .reload = true, .expected = "110,80/130,440/30,40,230,440" },
+    }) |case| {
+        scene.shell_scale = case.scale;
+        if (case.reload) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "sakura.defaultx,40\n" });
+            scene.shell_descriptor_revision = 1;
+        }
         const view = try renderer.draw(io, testing.allocator, a, scene);
         var sample: @import("screen.zig").Storage = .{};
         for ([_]usize{ 0, 2 }) |idx| {
@@ -1126,7 +1157,7 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         defer player.deinit();
         const vars = try props.variables(io, a, identity, .{}, "", .{ .player = &player });
         const script = "%property[currentghost.scope(0).x],%property[currentghost.scope(0).y]/%property[currentghost.scope(12).x],%property[currentghost.scope(12).y]/%property[currentghost.scope(0).rect]";
-        try testing.expectEqualStrings(expected, try @import("translate.zig").expand(a, script, vars));
+        try testing.expectEqualStrings(case.expected, try @import("translate.zig").expand(a, script, vars));
     }
 }
 
@@ -1141,9 +1172,23 @@ test "surface base position overrides only the supplied descriptor axis at actua
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "sakura.defaultx,7\nsakura.defaulty,8\n" });
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
-    const scene = t.Scene{ .actors = &.{.{}}, .shell = try tmp.dir.realPathFileAlloc(testing.io, ".", a), .balloon = "", .alpha = "full", .shell_scale = 200 };
+    var scene = t.Scene{ .actors = &.{.{}}, .shell = try tmp.dir.realPathFileAlloc(testing.io, ".", a), .balloon = "", .alpha = "full", .shell_scale = 200 };
     const result = try renderer.draw(testing.io, testing.allocator, a, scene);
     try testing.expectEqual(t.Point{ .x = 6, .y = 16 }, result.frames[0].surface_base.?);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "sakura.defaultx,12\nsakura.defaulty,10\n" });
+    scene.shell_descriptor_revision = 1;
+    const updated = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 6, .y = 20 }, updated.frames[0].surface_base.?);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "" });
+    scene.shell_descriptor_revision = 2;
+    scene.ghost_descriptor = "sakura.defaulty,5\n";
+    const inherited = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 6, .y = 10 }, inherited.frames[0].surface_base.?);
+    scene.ghost_descriptor = "sakura.defaulty,9\n";
+    const ghost = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 6, .y = 18 }, ghost.frames[0].surface_base.?);
+    try testing.expectEqual(result.frames[0].bitmap_id, ghost.frames[0].bitmap_id);
 }
 
 test "overflowing optional base coordinates do not hide scaled surfaces or discard the valid axis" {
@@ -2489,6 +2534,7 @@ test "Shell render switches filter only root poses and preserve locked pixels, b
     scene.render_policy.ignore_seriko_move = true;
     const still = try renderer.draw(io, gpa, a, scene);
     try testing.expectEqual(t.Point{}, still.frames[0].origin);
+    try testing.expectEqual(moving.frames[0].bitmap_id, still.frames[0].bitmap_id);
     try testing.expectEqualStrings("Body", still.hit(.{}, .{}).region.name);
     const bitmap = still.frames[0].bitmap.?;
     try testing.expectEqual(blue, bitmap.at(1, 0).*);
@@ -2563,6 +2609,65 @@ test "Shell render switches reposition retained SERIKO pixels and selection geom
     try testing.expectEqual(t.Point{ .x = 8, .y = -6 }, restored.frames[0].origin);
 }
 
+test "retained picture restores an initially ignored SERIKO move for placement, selection and hits" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\collision0,1,1,4,4,Head
+        \\animation1.interval,never
+        \\animation1.pattern0,move,0,0,10,-5
+        \\}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try swatch(a, tmp.dir, "surface0.png", 8, 8, red);
+    try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
+    var actors = [_]t.Actor{.{
+        .frames = &.{.{ .animation = 1, .pattern = 0, .offset = .{ .x = 2, .y = -1 } }},
+        .text = "Hi",
+        .balloon_position = .{ .alignment = .right },
+    }};
+    var scene: t.Scene = .{
+        .actors = &actors,
+        .shell = path,
+        .balloon = path,
+        .alpha = "full",
+        .shell_scale = 200,
+        .render_policy = .{ .ignore_seriko_move = true },
+    };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var source: SelectionSource = .{};
+    defer source.detach(io);
+    const still = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(t.Point{}, still.frames[0].origin);
+    try testing.expectEqual(16, still.frames[1].origin.x);
+    actors[0].surface = 99;
+    actors[0].frames = &.{};
+    _ = try source.draw(&renderer, io, gpa, a, scene);
+    scene.render_policy.ignore_seriko_move = false;
+    const area = try source.initial(io, gpa, scene, 99, .{}, .{ .name = "Head" });
+    try testing.expectEqual(sm.Clip{ .left = 13, .top = -5, .right = 16, .bottom = -2 }, area.?);
+    const moved = try source.draw(&renderer, io, gpa, a, scene);
+    try testing.expectEqual(still.frames[0].bitmap_id, moved.frames[0].bitmap_id);
+    try testing.expectEqual(t.Point{ .x = 24, .y = -12 }, moved.frames[0].origin);
+    try testing.expectEqual(40, moved.frames[1].origin.x);
+    const hit = moved.hit(.{}, .{ .x = 2, .y = 2 });
+    try testing.expectEqual(t.Point{ .x = 13, .y = -5 }, hit.point);
+    try testing.expectEqualStrings("Head", hit.region.name);
+}
+
 test "scene rejects extreme SERIKO move origins before caching even when dialogue and zoom change later" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -2622,6 +2727,19 @@ test "scene rejects extreme SERIKO move origins before caching even when dialogu
     try testing.expectEqualStrings("Body", distant.hit(.{}, .{}).region.name);
     try testing.expectEqual(-65256, distant.frames[1].origin.x);
     try testing.expectEqual(256, distant.frames[1].bitmap.?.width);
+
+    // The ignored move may never have passed placement validation. Enabling
+    // movement later must not install that unsafe origin on the retained pose.
+    scene.render_policy.ignore_seriko_move = true;
+    frames[0].offset.x = std.math.maxInt(i32);
+    const ignored = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{}, ignored.frames[0].origin);
+    actors[0].surface = 99;
+    scene.render_policy.ignore_seriko_move = false;
+    const retained = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(ignored.frames[0].bitmap_id, retained.frames[0].bitmap_id);
+    try testing.expectEqual(t.Point{}, retained.frames[0].origin);
+    try testing.expectEqualStrings("Body", retained.hit(.{}, .{}).region.name);
 }
 
 test "scene bounds oversized display zoom independently for shell and balloon without moving hit targets" {

@@ -299,8 +299,7 @@ const Plan = struct {
     background: std.ArrayList(Step) = .empty,
     foreground: std.ArrayList(Step) = .empty,
     base: ?Step = null,
-    move_x: i32 = 0,
-    move_y: i32 = 0,
+    movement: model.Offset = .{},
     ignore_move: bool,
 
     fn build(budget: *Budget, s: model.Surface, selection: model.Selection, nested: bool, bind_offsets: *BindOffsets) !Plan {
@@ -403,10 +402,8 @@ const Plan = struct {
             if (isBase(p, dress)) {
                 self.base = step;
             } else if (move) {
-                if (self.ignore_move) continue;
-                const delta = try offset.plus(p.x, p.y);
-                self.move_x = delta.x;
-                self.move_y = delta.y;
+                // An ignored, unrepresentable move must not discard the other layers.
+                self.movement = offset.plus(p.x, p.y) catch |err| if (self.ignore_move) .{} else return err;
             } else {
                 const list = if (background) &self.background else &self.foreground;
                 try list.append(arena, step);
@@ -470,9 +467,11 @@ const Composer = struct {
         try self.budget.spend(s.animations.len + s.elements.len);
         const plan = try Plan.build(self.budget, s, self.selection, depth != 0, &self.bind_offsets);
         const layout = if (depth == 0) self.budget.left.layout else null;
+        const move: model.Offset = if (plan.ignore_move) .{} else plan.movement;
         if (layout) |out| {
-            out.x = plan.move_x;
-            out.y = plan.move_y;
+            out.movement = plan.movement;
+            out.x = move.x;
+            out.y = move.y;
             out.base = s.collisions;
         }
         const origin: Origin = if (depth == 0) self.origin else .{};
@@ -518,7 +517,7 @@ const Composer = struct {
             // Keep an uncomposed part straight: a raw overlay fuses both
             // contributions before rounding, unlike a premultiplied layer.
             if (depth != 0 and replacement == null and layer.straight) return layer;
-            return .{ .canvas = try moved(try flatten(self.arena, &.{layer}, origin), plan) };
+            return .{ .canvas = try moved(try flatten(self.arena, &.{layer}, origin), move) };
         }
 
         var layers: std.ArrayList(Layer) = .empty;
@@ -532,14 +531,15 @@ const Composer = struct {
         }
         if (depth != 0 and replacement == null and base != null and base.?.straight and layers.items.len == 1)
             return base.?;
-        return .{ .canvas = try moved(try flatten(self.arena, layers.items, origin), plan) };
+        return .{ .canvas = try moved(try flatten(self.arena, layers.items, origin), move) };
     }
 
-    fn moved(canvas: Canvas, plan: Plan) !Canvas {
+    fn moved(canvas: Canvas, move: model.Offset) !Canvas {
+        const origin = try move.plus(canvas.x, canvas.y);
         return .{
             .bitmap = canvas.bitmap,
-            .x = std.math.add(i32, canvas.x, plan.move_x) catch return error.InvalidImageSize,
-            .y = std.math.add(i32, canvas.y, plan.move_y) catch return error.InvalidImageSize,
+            .x = origin.x,
+            .y = origin.y,
         };
     }
 

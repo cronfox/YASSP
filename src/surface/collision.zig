@@ -168,6 +168,8 @@ pub const Layout = struct {
     // Logical far edges before animation layers enlarge or move the canvas.
     base_width: u32 = 0,
     base_height: u32 = 0,
+    // Original SERIKO translation; x/y are the currently applied offset.
+    movement: model.Offset = .{},
     x: i32 = 0,
     y: i32 = 0,
 
