@@ -11,6 +11,7 @@ const collision = @import("surface/collision.zig");
 const Engine = @import("gpu.zig").Engine;
 const Axes = @import("scaling.zig").Axes;
 const balloon = @import("balloon.zig");
+const artwork = @import("balloon/inline.zig");
 const positioning = @import("balloon/positioning.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -570,15 +571,21 @@ pub const SelectionSource = struct {
     }
 };
 
-fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
-    const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing, scroll);
+const SpeechOptions = struct {
+    facing: ?balloon.Facing = null,
+    scroll: u32 = std.math.maxInt(u32),
+    pictures: []const ?sm.Bitmap = &.{},
+};
+
+fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, opt: SpeechOptions) !balloon.Result {
+    const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, opt);
     const box: ?balloon.Result = if (scene.balloon.len == 0) null else balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
         error.BalloonNotFound => null,
         else => return err,
     };
     const has_dialogue = box == null or editor.dialogue_end != 0;
     if (editor.slider == null) {
-        if (box == null) return renderDialogue(io, a, scene, actor, facing, scroll);
+        if (box == null) return renderDialogue(io, a, scene, actor, opt);
         if (!has_dialogue) return box.?;
     }
 
@@ -586,7 +593,7 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     // stays fixed even when the question or fallback text scrolls.
     var question = actor.*;
     if (box != null) question.text = actor.text[0..editor.dialogue_end];
-    var result = if (has_dialogue) try renderDialogue(io, a, scene, &question, facing, scroll) else box.?;
+    var result = if (has_dialogue) try renderDialogue(io, a, scene, &question, opt) else box.?;
     const top = if (box) |b| b.canvas.bitmap.height else 0;
     const bottom = if (has_dialogue) result.canvas.bitmap.height else 0;
     const height = top + @as(u32, if (editor.slider != null) balloon.slider.height else 0);
@@ -621,7 +628,7 @@ fn copyRows(canvas: sm.Bitmap, start: u32, src: sm.Bitmap) void {
     }
 }
 
-fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
+fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, opt: SpeechOptions) !balloon.Result {
     const path = scene.balloon;
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
@@ -635,10 +642,10 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
         .scope = actor.scope,
         .text = actor.text,
         .spans = actor.spans,
-        .pictures = try @import("balloon/inline.zig").load(io, a, scene.master, actor.spans),
+        .pictures = opt.pictures,
         .labels = labels,
         .selected = actor.selected,
-        .scroll = scroll,
+        .scroll = opt.scroll,
         .marker = actor.marker,
         .sender = actor.balloon_sender,
         .number = actor.balloon_number,
@@ -650,7 +657,7 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
     const id: u32 = @intCast(actor.balloon);
     if (path.len == 0) return try balloon.plain(a, id, options);
     while (true) {
-        return balloon.renderFacing(io, a, path, id, actor.balloon_fallbacks, options, facing) catch |err| switch (err) {
+        return balloon.renderFacing(io, a, path, id, actor.balloon_fallbacks, options, opt.facing) catch |err| switch (err) {
             error.BalloonNotFound => {
                 // An invisible editor would still capture keystrokes.
                 if (actor.editor != null) return balloon.plain(a, id, options);
@@ -789,6 +796,7 @@ pub const Renderer = struct {
         }
         if (!scene.balloon_locked) _ = pool.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const speech_arena = pool.allocator();
+        var embedded: artwork.Budget = .{};
         for (actors, hits, 0..) |actor, *map, index| {
             const entry = try self.slots.getOrPut(gpa, actor.scope);
             const slot = entry.value_ptr;
@@ -827,7 +835,15 @@ pub const Renderer = struct {
                 const scroll = if (scene.autoscroll or actor.scroll != std.math.maxInt(u32))
                     actor.scroll
                 else if (slot.scroll_page == actor.scroll_page) slot.first else 0;
-                bubble = renderSpeech(io, speech_arena, &scene, actor, facing, scroll) catch |err| switch (err) {
+                // Only composited pixels and hit targets survive a repaint lock.
+                // Release source images and transformed crops after each scope.
+                var scratch = std.heap.ArenaAllocator.init(gpa);
+                defer scratch.deinit();
+                bubble = renderSpeech(io, speech_arena, &scene, actor, .{
+                    .facing = facing,
+                    .scroll = scroll,
+                    .pictures = try artwork.load(io, scratch.allocator(), scene.master, actor.spans, &embedded),
+                }) catch |err| switch (err) {
                     error.BalloonNotFound => null,
                     else => return err,
                 };
@@ -1011,16 +1027,16 @@ test "resident Balloon captions survive a talk and a frozen frame without becomi
     const cleared = try player.actors(a);
     try testing.expect(!actors[1].marker);
     const expected = try balloon.render(io, a, path, 0, .{ .scope = 1, .text = "same", .sender = "Mail", .number = "file 1/5" });
-    const plain = try renderSpeech(io, a, &data.scene, &actors[0], null, std.math.maxInt(u32));
-    const shown = try renderSpeech(io, a, &data.scene, &actors[1], null, std.math.maxInt(u32));
-    const removed = try renderSpeech(io, a, &data.scene, &cleared[1], null, std.math.maxInt(u32));
+    const plain = try renderSpeech(io, a, &data.scene, &actors[0], .{});
+    const shown = try renderSpeech(io, a, &data.scene, &actors[1], .{});
+    const removed = try renderSpeech(io, a, &data.scene, &cleared[1], .{});
     try testing.expectEqual(red, shown.canvas.bitmap.at(0, 40).*);
     try testing.expectEqualSlices(sm.Pixel, expected.canvas.bitmap.pixels, shown.canvas.bitmap.pixels);
     try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, removed.canvas.bitmap.pixels);
     try testing.expectEqual(plain.page.runs[0].bounds, shown.page.runs[0].bounds);
     data.scene.balloon = "";
-    const builtin = try renderSpeech(io, a, &data.scene, &actors[1], null, std.math.maxInt(u32));
-    const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], null, std.math.maxInt(u32));
+    const builtin = try renderSpeech(io, a, &data.scene, &actors[1], .{});
+    const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], .{});
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(builtin.canvas.bitmap.pixels), std.mem.sliceAsBytes(builtin_plain.canvas.bitmap.pixels)));
 }
 
@@ -1667,6 +1683,67 @@ test "script link palette draws the marker around an image without erasing the b
     try testing.expectEqual(red, hover.frames[1].bitmap.?.at(4, 4).*);
 }
 
+test "inline PNG data in a frozen script wraps, layers and remains clickable until balloon repaint unlocks" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,4\norigin.y,4\nwordwrappoint.x,24\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 100, 80, blue);
+    const png = "\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGPg5GBn+M/AUA8ABS4BlzMl2n4AAAAASUVORK5CYII=\"";
+    // UKADOC's 16x14 RGB example; opaque must preserve its white top-left pixel.
+    const example =
+        \\\_b["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAOCAIAAACpTQvdAAAAl0lEQVR42oVSCQ7AIAiDl6MvZyCMQ122JQSh5agiM0P/JmL4dGQxCIEjruSd6QRBE7D86nRCibMTTvScQPTazsEBfgaECUoQHAyfzXytLbMtTutQOdZhQ2uHc4dNlssOTrBWr40q2tNsXTq186myikUCsJYuU1bV81g2TJUs7bm8WC8fmKtKXC4O/1XaCVeVYmL6eIsRfwDNfLdu1l4zPAAAAABJRU5ErkJggg==",inline,opaque]
+    ;
+    const script = "\\b[6]\\_b[\"data:image/png;base64,!!!!\",inline]" ++
+        "\\__q[top]\\_b[" ++ png ++ ",6,6,--clipping=1 0 2 1,--scaling=8 8,--option=foreground,--option=fixed]\\__q" ++
+        "\\__q[first]" ++ example ++ "\\__q" ++
+        "\\__q[second]\\_b[" ++ png ++ ",inline,--clipping=1 0 2 1,--scaling=16 16]\\__q";
+    var player = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer player.deinit();
+    try player.start(script, false, 0);
+    _ = try player.step(0);
+    const actors = try player.actors(a);
+    var data: @import("relay.zig").Snapshot = .{
+        .memory = .init(testing.allocator),
+        .generation = 1,
+        .shell = .{ .name = "", .path = path },
+        .balloon = .{ .name = "", .path = path },
+        .scene = .{ .actors = actors, .shell = path, .balloon = path },
+    };
+    defer data.memory.deinit();
+    try data.freeze(actors);
+    try player.start("\\![lock,balloonrepaint,manual]", false, 1);
+    _ = try player.step(1);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const shown = try renderer.draw(io, testing.allocator, a, data.scene);
+    const id = t.WindowId{ .part = .balloon };
+    try testing.expectEqual(2, shown.sizes[0].lines);
+    try testing.expectEqual(sm.Pixel{ .r = 255, .g = 255, .b = 255, .a = 255 }, shown.frames[1].bitmap.?.at(4, 4).*);
+    try testing.expectEqual(red, shown.frames[1].bitmap.?.at(6, 6).*);
+    try testing.expectEqual(0, shown.hit(id, .{ .x = 6, .y = 6 }).label);
+    try testing.expectEqual(1, shown.hit(id, .{ .x = 17, .y = 6 }).label);
+    try testing.expectEqual(2, shown.hit(id, .{ .x = 6, .y = 21 }).label);
+
+    data.scene.actors = try player.actors(a);
+    data.scene.balloon_locked = player.balloon_lock != .unlocked;
+    const held = try renderer.draw(io, testing.allocator, a, data.scene);
+    try testing.expectEqual(red, held.frames[1].bitmap.?.at(6, 21).*);
+    try testing.expectEqual(2, held.hit(id, .{ .x = 6, .y = 21 }).label);
+    try player.start("\\![unlock,balloonrepaint]", false, 2);
+    _ = try player.step(2);
+    try player.start(script, true, 3);
+    _ = try player.step(3);
+    data.scene.actors = try player.actors(a);
+    data.scene.balloon_locked = player.balloon_lock != .unlocked;
+    const released = try renderer.draw(io, testing.allocator, a, data.scene);
+    try testing.expect(released.frames[1].bitmap == null);
+}
+
 test "scene paints image-only choices from the Ghost master and hits the top layer at display scale" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1752,19 +1829,19 @@ test "script typography skips unsafe font files and preserves family priority an
     var p = @import("player.zig").Player.init(testing.allocator, 0, null);
     defer p.deinit();
     const scene: t.Scene = .{ .actors = &.{}, .shell = "", .balloon = path, .master = path };
-    const plain = try renderSpeech(io, a, &scene, &.{ .text = "iiiWWW" }, null, std.math.maxInt(u32));
+    const plain = try renderSpeech(io, a, &scene, &.{ .text = "iiiWWW" }, .{});
     try p.start(
         \\\_q\f[name,../bad.otf,broken.ttf,YASSPAbsentFamily]iiiWWW
     , false, 0);
     try testing.expect((try p.step(0)).? == .finished);
     const actor = (try p.actors(a))[0];
-    const fallback = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
+    const fallback = try renderSpeech(io, a, &scene, &actor, .{});
     try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, fallback.canvas.bitmap.pixels);
     try p.start(
         \\\_q\f[name,YASSPAbsentFamily,monospace,serif]iiiWWW
     , false, 0);
     try testing.expect((try p.step(0)).? == .finished);
-    const ordered = try renderSpeech(io, a, &scene, &(try p.actors(a))[0], null, std.math.maxInt(u32));
+    const ordered = try renderSpeech(io, a, &scene, &(try p.actors(a))[0], .{});
     const mono = try balloon.render(io, a, path, 0, .{ .text = "iiiWWW", .font = "monospace" });
     try testing.expectEqualSlices(sm.Pixel, mono.canvas.bitmap.pixels, ordered.canvas.bitmap.pixels);
 }
@@ -1786,7 +1863,7 @@ test "script typography moves painted choice and hit target together during a wa
         try testing.expect(before != p.revision);
         const actors = try p.actors(a);
         const scene: t.Scene = .{ .actors = actors, .shell = "", .balloon = "" };
-        const result = renderSpeech(testing.io, a, &scene, &actors[0], null, std.math.maxInt(u32)) catch |err| switch (@as(anyerror, err)) {
+        const result = renderSpeech(testing.io, a, &scene, &actors[0], .{}) catch |err| switch (@as(anyerror, err)) {
             error.FileNotFound => return error.SkipZigTest,
             else => return err,
         };
@@ -1820,13 +1897,13 @@ test "prompt completion fits beside the caret without scrolling the typed draft 
     var actor: t.Actor = .{};
     try prompt.appendEditor(a, &actor);
     const scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = "", .balloon = path };
-    const original = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
+    const original = try renderSpeech(io, a, &scene, &actor, .{});
     const sky: [120][3]u8 = @splat("空".*);
     const long = "a" ++ std.mem.asBytes(&sky);
     try prompt.setCompletions(testing.allocator, long);
     actor = .{};
     try prompt.appendEditor(a, &actor);
-    const preview = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
+    const preview = try renderSpeech(io, a, &scene, &actor, .{});
     try testing.expectEqualStrings("a|", preview.page.runs[0].text);
     try testing.expectEqual(0, preview.page.first);
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(original.canvas.bitmap.pixels), std.mem.sliceAsBytes(preview.canvas.bitmap.pixels)));
@@ -2416,26 +2493,26 @@ test "scene Balloon fallback keeps a lone opposite image ahead of later pairs an
     _ = try player.step(0);
     const actors = try player.actors(a);
     var scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = path };
-    const shown = try renderSpeech(io, a, &scene, &actors[1], .{ .right = false }, 0);
+    const shown = try renderSpeech(io, a, &scene, &actors[1], .{ .facing = .{ .right = false }, .scroll = 0 });
     try testing.expectEqual(7, shown.id);
     try testing.expectEqual(blue, shown.canvas.bitmap.at(0, 0).*);
     scene.balloon = "";
-    const builtin = try renderSpeech(io, a, &scene, &actors[1], null, 0);
+    const builtin = try renderSpeech(io, a, &scene, &actors[1], .{ .scroll = 0 });
     try testing.expectEqual(14, builtin.id);
     try testing.expectEqual(320, builtin.canvas.bitmap.width);
     scene.balloon = path;
     try player.start("\\C\\1\\b[6,--fallback=2]", false, 1);
     _ = try player.step(1);
-    const primary = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    const primary = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], .{ .scroll = 0 });
     try testing.expectEqual(7, primary.id);
     try player.start("\\C\\1\\b[14,--fallback=18]", false, 2);
     _ = try player.step(2);
-    const exhausted = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    const exhausted = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], .{ .scroll = 0 });
     try testing.expectEqual(0, exhausted.id);
     try tmp.dir.deleteFile(io, "balloons0.png");
     try player.start("\\C\\1\\b[14,--fallback=0]", false, 3);
     _ = try player.step(3);
-    const nearest = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    const nearest = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], .{ .scroll = 0 });
     try testing.expectEqual(7, nearest.id);
 }
 
