@@ -198,6 +198,68 @@ pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes, change: Change, 
     try save(io, a, base, data);
 }
 
+/// A group move changes the installed identity but not the user's choices.
+/// Never reattach settings that once belonged to a reused destination.
+pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Bytes, ghost: bool) !void {
+    const data = try records(io, a, base);
+    var changed = false;
+    var count: usize = 0;
+    for (data) |record| {
+        var next = record;
+        if (ghost) {
+            if (same(record.root, destination)) {
+                changed = true;
+                continue;
+            }
+            if (same(record.root, source)) {
+                changed = true;
+                next.root = destination;
+                next.choices.shell = try movedShell(a, source, destination, record.choices.shell);
+                const choices = try a.dupe(Dress, record.choices.dress);
+                for (choices) |*item| item.shell = try movedShell(a, source, destination, item.shell);
+                next.choices.dress = choices;
+            }
+        } else if (same(record.choices.balloon, source)) {
+            next.choices.balloon = destination;
+            changed = true;
+        } else if (same(record.choices.balloon, destination)) {
+            next.choices.balloon = "";
+            changed = true;
+        }
+        data[count] = next;
+        count += 1;
+    }
+    if (changed) try save(io, a, base, data[0..count]);
+}
+
+fn movedShell(a: Allocator, source: Bytes, destination: Bytes, shell: Bytes) !Bytes {
+    const parent = std.fs.path.dirname(shell) orelse return shell;
+    if (!same(std.fs.path.dirname(parent) orelse return shell, source)) return shell;
+    return std.fs.path.join(a, &.{ destination, std.fs.path.basename(parent), std.fs.path.basename(shell) });
+}
+
+test "moving a Ghost carries its per-Shell selections and forgets a previous occupant" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const from = try std.fs.path.join(a, &.{ base, "ghost", "one" });
+    const to = try std.fs.path.join(a, &.{ base, "groups", "A", "ghost", "one" });
+    const red = try std.fs.path.join(a, &.{ from, "shell", "red" });
+    try remember(io, a, base, to, .{ .topmost = true }, .{});
+    try remember(io, a, base, from, .{ .shell = red }, .{});
+    try remember(io, a, base, from, .{ .dress = .{ .shell = red, .scope = 0, .id = 1, .category = "cap", .name = "red", .selected = true } }, .{});
+    try moved(io, a, base, from, to, true);
+    const saved = try load(io, a, base, to, .{});
+    try testing.expectEqual(null, saved.topmost);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ to, "shell", "red" }), saved.shell);
+    try testing.expectEqualStrings(saved.shell, saved.dress[0].shell);
+    try testing.expectEqualStrings("", (try load(io, a, base, from, .{})).shell);
+}
+
 pub fn current(change: Change, sent: Revision, now: Revision) bool {
     return switch (change) {
         inline .topmost, .shell_scale, .balloon_scale => |_, tag| @field(sent, @tagName(tag)) == @field(now, @tagName(tag)),

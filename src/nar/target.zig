@@ -9,6 +9,9 @@ const Bytes = n.Bytes;
 const testing = std.testing;
 
 const Name = [Io.Dir.max_name_bytes]u8;
+// groups/<group>/ghost/<owner>/shell/<shell>
+const max_parts = 6;
+const FoldedPath = [max_parts * 255 + max_parts - 1]u16;
 
 // Resolve components individually. Even an exact match is ambiguous if there
 // is another spelling that would address the same directory on Windows.
@@ -36,8 +39,8 @@ fn child(io: Io, dir: Io.Dir, name: Bytes, kind: Io.File.Kind, buffer: *Name) !?
 const open_options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 
 fn destination(io: Io, a: Allocator, profile: Io.Dir, item: n.Item, parts: []const Bytes) !n.Target {
-    var names: [4]Name = undefined;
-    var actual: [4]Bytes = undefined;
+    var names: [max_parts]Name = undefined;
+    var actual: [max_parts]Bytes = undefined;
     var nested: ?Io.Dir = null;
     defer if (nested) |d| d.close(io);
     var exists = true;
@@ -123,6 +126,7 @@ fn descriptor(io: Io, scratch: Allocator, root: Io.Dir) !Identity {
 
 const Owner = struct {
     folder: Bytes,
+    group: Bytes = "",
     installed: bool,
     staged: ?n.Item = null,
 
@@ -137,7 +141,13 @@ const Owner = struct {
             }
         }
         if (!self.installed) return null;
-        const ghosts = try subdir(io, profile, "ghost");
+        const scope = if (self.group.len == 0) profile else blk: {
+            const groups = try subdir(io, profile, "groups");
+            defer groups.close(io);
+            break :blk try groups.openDir(io, self.group, open_options);
+        };
+        defer if (self.group.len != 0) scope.close(io);
+        const ghosts = try subdir(io, scope, "ghost");
         defer ghosts.close(io);
         const root = try ghosts.openDir(io, self.folder, open_options);
         defer root.close(io);
@@ -152,8 +162,9 @@ fn pair(io: Io, gpa: Allocator, a: Allocator, profile: Io.Dir, base: Bytes, targ
     var owners: std.ArrayList(Owner) = .empty;
     for (try library.list(io, temp, base, .ghost)) |pack| {
         if (preferred) |path| if (!library.samePath(path, pack.path)) continue;
-        if (!n.component(pack.folder)) continue;
-        try owners.append(temp, .{ .folder = pack.folder, .installed = true });
+        const scope = std.fs.path.dirname(std.fs.path.dirname(pack.path).?).?;
+        const group = if (library.samePath(scope, base)) "" else std.fs.path.basename(scope);
+        try owners.append(temp, .{ .folder = pack.folder, .group = group, .installed = true });
     }
     // A preferred path is an installed-only selector, never a path to open.
     // A different running Ghost must be rerouted explicitly by the caller.
@@ -162,7 +173,8 @@ fn pair(io: Io, gpa: Allocator, a: Allocator, profile: Io.Dir, base: Bytes, targ
         if (target.item.kind != .ghost) continue;
         const folder = std.fs.path.basename(target.dest);
         for (owners.items) |*owner| {
-            if (!std.mem.eql(u8, owner.folder, folder)) continue;
+            // Staged Ghosts are always installed in the base profile.
+            if (owner.group.len != 0 or !std.mem.eql(u8, owner.folder, folder)) continue;
             owner.staged = target.item;
             break;
         } else if (preferred == null) {
@@ -170,12 +182,12 @@ fn pair(io: Io, gpa: Allocator, a: Allocator, profile: Io.Dir, base: Bytes, targ
         }
     }
 
-    const choices = try temp.alloc(?Bytes, targets.len);
+    const choices = try temp.alloc(?*const Owner, targets.len);
     @memset(choices, null);
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var available = false;
-    for (owners.items) |owner| {
+    for (owners.items) |*owner| {
         defer _ = scratch.reset(.retain_capacity);
         const identity = try owner.identity(io, scratch.allocator(), profile) orelse continue;
         available = true;
@@ -186,29 +198,29 @@ fn pair(io: Io, gpa: Allocator, a: Allocator, profile: Io.Dir, base: Bytes, targ
                 if (!identity.accepts(wanted)) continue;
             } else if (item.kind == .supplement and preferred == null) return error.AmbiguousTarget;
             if (choice.* != null) return error.AmbiguousTarget;
-            choice.* = owner.folder;
+            choice.* = owner;
         }
     }
     if (!available) return error.GhostNotFound;
     for (targets, choices) |*target, choice| {
         const item = target.item;
         if (item.kind != .shell and item.kind != .supplement) continue;
-        const folder = choice orelse return error.InstallRefused;
-        target.* = try destination(io, a, profile, item, if (item.kind == .shell)
-            &.{ "ghost", folder, "shell", item.directory }
-        else
-            &.{ "ghost", folder });
+        const owner = choice orelse return error.InstallRefused;
+        const parts = [_]Bytes{ "groups", owner.group, "ghost", owner.folder, "shell", item.directory };
+        const start: usize = if (owner.group.len == 0) 2 else 0;
+        const end: usize = if (item.kind == .shell) parts.len else parts.len - 2;
+        target.* = try destination(io, a, profile, item, parts[start..end]);
     }
 }
 
 // The only possible cross-kind overlaps by construction are an additive
 // supplement at a Ghost root and distinct shells beneath that root.
 fn rejectDuplicate(previous: []const n.Target, target: n.Target) !void {
-    var key_buf: [4 * 255 + 3]u16 = undefined;
+    var key_buf: FoldedPath = undefined;
     const key = try fold(target.dest, &key_buf);
     for (previous) |other| {
         if (other.item.kind != target.item.kind) continue;
-        var buf: [4 * 255 + 3]u16 = undefined;
+        var buf: FoldedPath = undefined;
         if (std.mem.eql(u16, key, try fold(other.dest, &buf))) return error.AmbiguousTarget;
     }
 }
@@ -334,6 +346,26 @@ test "NAR targets preserve mixed-case installed Ghost and shell paths when match
     try testing.expectEqualStrings("GHOST/Fox/ShEll/Red", targets[0].dest);
     try testing.expectEqualStrings("GHOST/Fox", targets[1].dest);
     try testing.expect(targets[0].exists and targets[1].exists);
+}
+
+test "NAR targets keep a grouped owner distinct from a same-folder staged Ghost" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "groups/Shelf/ghost/Book", "name,Stored\nsakura.name,Original\ninstall.accept,Both");
+    try fixture(tmp.dir, "incoming", "name,Updated\nsakura.name,New\ninstall.accept,Both");
+    const source = try std.fs.path.join(a, &.{ base, "incoming" });
+    const ghost = n.Item{ .kind = .ghost, .source = source, .name = "Updated", .directory = "Book" };
+    const shell = n.Item{ .kind = .shell, .source = base, .name = "Cover", .directory = "cover", .accept = "Original" };
+    const patch = n.Item{ .kind = .supplement, .source = base, .name = "Patch", .accept = "Both" };
+    const targets = try resolve(io, testing.allocator, a, base, .{ .items = &.{ shell, ghost } }, null);
+    try testing.expectEqualStrings("groups/Shelf/ghost/Book/shell/cover", targets[0].dest);
+    try testing.expectEqualStrings("ghost/Book", targets[1].dest);
+    try testing.expectError(error.AmbiguousTarget, resolve(io, testing.allocator, a, base, .{ .items = &.{ ghost, patch } }, null));
 }
 
 test "NAR targets require an installed explicit owner for unnamed supplements" {
