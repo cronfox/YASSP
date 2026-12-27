@@ -277,8 +277,10 @@ pub const Bridge = struct {
     outbox: std.ArrayList(u8) = .empty,
     open_settings: std.atomic.Value(bool) = .init(false),
     explorer_changed: std.atomic.Value(bool) = .init(false),
+    sound: @import("sound/engine.zig").Engine = .{},
 
     pub fn deinit(self: *Bridge) void {
+        self.sound.deinit(self.io, self.gpa);
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
         if (self.pending_display) |*entry| entry.memory.deinit();

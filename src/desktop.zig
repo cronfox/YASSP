@@ -25,6 +25,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     defer ui.canvas.deinit();
     defer ui.renderer.deinit(bridge.gpa);
     defer ui.press_name.deinit(bridge.gpa);
+    defer ui.sound_windows.deinit();
     defer if (ui.current) |*data| data.memory.deinit();
     try Native.preview.live(bridge.io, bridge.gpa, .{
         .context = &ui,
@@ -106,6 +107,7 @@ const Desktop = struct {
     offscreen: bool = false,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
+    sound_windows: @import("sound/windows_ui.zig") = .{},
     hover: ?struct { scope: u32, index: u32 } = null,
     scroll: ?struct { scope: u32, first: u32 } = null,
 
@@ -262,6 +264,7 @@ const Desktop = struct {
                 bridge.activate.reset();
                 result.activate = true;
             }
+            self.sound_windows.tick(&bridge.sound, bridge.io, &bridge.wake, self.pack.name);
             try self.sync(input, &result);
         }
         const data = if (self.current) |*s| s else return if (bridge.ended.isSet()) .{ .done = true } else error.MissingDesktopFrame;

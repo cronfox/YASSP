@@ -218,7 +218,7 @@ pub const Stage = struct {
     revision: u64 = 0,
     shell_revision: u64 = 0,
     lengths: [t.max_scopes]usize = @splat(0),
-    waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64 } = null,
+    waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: u64 } = null,
 
     /// An implicit master Shell without a named descriptor can be used by
     /// its Ghost even though it isn't a selectable catalog item.
@@ -433,6 +433,7 @@ pub const Stage = struct {
                     if (self.outfit.motion.running(anim.scope, id)) return false;
                 },
                 .movement => |serial| if (self.moves.running(serial)) return false,
+                .sound => |serial| if (self.bridge.sound.waiting(self.bridge.io, serial)) return false,
             }
             self.waiting = null;
             self.player.due = @max(self.player.due, now);

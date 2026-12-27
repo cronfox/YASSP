@@ -16,6 +16,14 @@ const SystemDialog = *const c.YasspWxSystemDialog;
 var system_dialog: ?SystemDialog = null;
 var attempted = false;
 
+pub const SoundWindow = *const fn (*?*anyopaque, ?[*]const u8, usize, c_int) callconv(.c) c_int;
+var sound_window: ?SoundWindow = null;
+
+pub fn soundWindow() ?SoundWindow {
+    _ = get() catch return null;
+    return sound_window;
+}
+
 /// `exe` is the process-lifetime executable path, never a Ghost or profile path.
 pub fn configure(exe: []const u8) void {
     std.debug.assert(std.fs.path.isAbsolute(exe));
@@ -57,7 +65,9 @@ fn load(dir: []const u8) !Api {
     };
     // Native classes and callbacks live until process exit, even if the first
     // window failed to open. Never unload a partially initialized wxApp.
-    return bind() orelse error.ToolkitInitializationFailed;
+    const api = bind() orelse return error.ToolkitInitializationFailed;
+    sound_window = library.lookup(SoundWindow, "yassp_wx_sound_v1");
+    return api;
 }
 
 /// Clipboard owners and OLE helpers outlive the last visible window.

@@ -2161,6 +2161,242 @@ test "resident Explorer queues the last speaking page beyond the IPC arena and c
     try std.testing.expectEqual(1, fixture.pages);
 }
 
+const SoundRequests = struct {
+    frames: std.ArrayList(Bytes) = .empty,
+    during_raise: ?*relay.Bridge = null,
+
+    fn exchange(context: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        _ = a;
+        try self.frames.append(std.testing.allocator, try std.testing.allocator.dupe(u8, frame));
+        if (std.mem.find(u8, frame, "ID: OnClose\r\n") != null)
+            return "SHIORI/3.0 200 OK\r\nValue: fare\\_v[fresh.wav]\\![raise,OnSlow]\\_w[25]well\r\n\r\n";
+        if (std.mem.find(u8, frame, "ID: OnSoundError\r\n") != null and std.mem.find(u8, frame, "Reference2: stale.wav\r\n") != null)
+            return "SHIORI/3.0 200 OK\r\nValue: stale\r\n\r\n";
+        if (self.during_raise) |bridge| {
+            if (std.mem.find(u8, frame, "ID: OnSlow\r\n") != null) {
+                // Delay only this SHIORI reply until the decoder or output
+                // has signalled completion. No timing-dependent sleep.
+                try bridge.wake.waitTimeout(bridge.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } });
+            }
+        }
+        return "SHIORI/3.0 204 No Content\r\n\r\n";
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.frames.items) |frame| std.testing.allocator.free(frame);
+        self.frames.deinit(std.testing.allocator);
+    }
+
+    fn until(self: *@This(), session: *Session, count: usize) !void {
+        const deadline = relay.time(session.io) + 2000;
+        while (self.frames.items.len < count or session.stage.player.busy) {
+            if (relay.time(session.io) >= deadline) return error.SoundTimeout;
+            session.bridge.wake.reset();
+            try session.advance(relay.time(session.io));
+            if (self.frames.items.len >= count and !session.stage.player.busy) break;
+            try session.bridge.wake.waitTimeout(session.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } });
+        }
+    }
+};
+
+test "package sound gates dialogue through preload, pause and resume and reports a real audio completion" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var requests: SoundRequests = .{};
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    try tmp.dir.createDirPath(io, "ghost/master/se");
+    fixture.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/se/A.wav", .data = @import("sound/clip.zig").silence });
+    const stage = &session.stage;
+    try stage.start("A\\![sound,load,se/A.wav,--volume=0]\\_V\\_v[se/A.wav]\\![sound,pause]\\![sound,load,se/A.wav]\\![sound,wait]B", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+    try session.restricted(a, "\\![sound,resume]", true, 0, false);
+    try session.restricted(a, "\\![sound,load,se/A.wav,--window=true]", false, 0, false);
+    try session.advance(5000);
+    try std.testing.expect(stage.player.busy);
+    try session.restricted(a, "\\![sound,option,se/A.wav,--rate=200,--balance=-100]\\![sound,resume,se/A.wav]", false, 0, false);
+    try requests.until(session, 1);
+    try std.testing.expectEqualStrings("AB", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(1, requests.frames.items.len);
+    const frame = requests.frames.items[0];
+    try std.testing.expect(std.mem.find(u8, frame, "ID: OnSoundStop\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "Reference0: se/A.wav\r\nReference1: end\r\n") != null);
+    // The second preload applies to the next play, without a second read.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/se/A.wav", .data = "" });
+    try stage.start("\\_v[se/A.wav]\\_Vagain", false, 0);
+    try session.advance(0);
+    try requests.until(session, 2);
+    try std.testing.expect(std.mem.find(u8, requests.frames.items[1], "ID: OnSoundStop\r\n") != null);
+    try std.testing.expectEqualStrings("again", (try stage.player.actors(a))[0].text);
+}
+
+test "package sound loop survives balloon expiry until explicitly stopped" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.master = fixture.ghost.root;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quiet.wav", .data = @import("sound/clip.zig").silence });
+    const session = &fixture.session;
+    try session.stage.start("\\![sound,loop,quiet.wav]\\![sound,option,quiet.wav,--window=true]visible\\e", false, 0);
+    try session.advance(0);
+    const engine = &fixture.bridge.sound;
+    const before = engine.windows(io)[0] orelse return error.MissingLoop;
+    try session.expireBalloon(pool.allocator());
+    const after = engine.windows(io)[0] orelse return error.MissingLoop;
+    try std.testing.expectEqual(before.id, after.id);
+    try session.stage.start("\\![sound,stop,quiet.wav]", false, 1);
+    try session.advance(1);
+    try std.testing.expect(engine.windows(io)[0] == null);
+}
+
+test "package sound delivers terminal events even when stop follows a slow SHIORI reply" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.master = fixture.ghost.root;
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.wav", .data = "broken" });
+    var requests: SoundRequests = .{ .during_raise = &fixture.bridge };
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    fixture.bridge.wake.reset();
+    try session.stage.start("\\_v[bad.wav]\\![raise,OnSlow]\\![sound,stop]", false, 0);
+    try session.advance(0);
+    try session.advance(1);
+    try std.testing.expectEqual(2, requests.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, requests.frames.items[1], "ID: OnSoundError\r\n") != null);
+    if (@import("builtin").os.tag != .linux) return;
+    var alsa = std.DynLib.open("libasound.so.2") catch return;
+    defer alsa.close();
+    try tmp.dir.writeFile(io, .{ .sub_path = "quiet.wav", .data = @import("sound/clip.zig").silence });
+    fixture.bridge.wake.reset();
+    try session.stage.start("\\_v[quiet.wav]\\![raise,OnSlow]\\![sound,stop,quiet.wav]", false, 2);
+    try session.advance(2);
+    try session.advance(3);
+    try session.advance(4);
+    try std.testing.expectEqual(4, requests.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, requests.frames.items[3], "Reference0: quiet.wav\r\nReference1: end\r\n") != null);
+}
+
+test "package sound discards pre-close backlog without suppressing events from the shutdown dialogue" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.master = fixture.ghost.root;
+    for ([_]Bytes{ "stale.wav", "fresh.wav" }) |file|
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "broken" });
+    var requests: SoundRequests = .{ .during_raise = &fixture.bridge };
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+
+    fixture.bridge.wake.reset();
+    try session.stage.start("\\_v[stale.wav]\\![raise,OnSlow]", false, 0);
+    try session.advance(0);
+    // The pending close is handled before the next playback pass.
+    try session.close(a, .{ .kind = .close });
+    fixture.bridge.wake.reset();
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("fare", (try session.stage.player.actors(a))[0].text);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("farewell", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expect(session.done);
+    var errors: usize = 0;
+    for (requests.frames.items) |frame| {
+        if (std.mem.find(u8, frame, "ID: OnSoundError\r\n") == null) continue;
+        try std.testing.expect(std.mem.find(u8, frame, "Reference2: fresh.wav\r\n") != null);
+        errors += 1;
+    }
+    try std.testing.expectEqual(1, errors);
+}
+
+test "package sound rejects external commands, releases failed waits, skips missing media and leaves loops interruptible" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.master = fixture.ghost.root;
+    var requests: SoundRequests = .{};
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.wav", .data = "broken" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "quiet.wav", .data = @import("sound/clip.zig").silence });
+    const stage = &session.stage;
+    try stage.start("\\8[bad.wav]\\_v[bad.wav]\\![sound,play,bad.wav]\\_Voutside", true, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("outside", (try stage.player.actors(a))[0].text);
+    try stage.start("\\![sound,cdplay,1]\\_v[missing.wav]\\_V\\8[bad.wav]\\_Vdone", false, 0);
+    try session.advance(0);
+    try requests.until(session, 1);
+    try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(1, requests.frames.items.len);
+    const frame = requests.frames.items[0];
+    try std.testing.expect(std.mem.find(u8, frame, "ID: OnSoundError\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, frame, "Reference0: play\r\nReference1: 2\r\nReference2: bad.wav\r\nReference3: InvalidWave\r\n") != null);
+    try stage.start("\\![sound,loop,quiet.wav]\\![sound,pause,quiet.wav]\\_Vloop\\![sound,stop,quiet.wav]", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("loop", (try stage.player.actors(a))[0].text);
+    try stage.start("\\![sound,play,quiet.wav]\\![sound,pause]\\_Vnever", false, 0);
+    try session.advance(0);
+    try std.testing.expect(stage.player.busy);
+    try session.interrupt(a);
+    try stage.start("\\_Vnew", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("new", (try stage.player.actors(a))[0].text);
+    try stage.start("\\![sound,load,quiet.wav]", false, 0);
+    try session.advance(0);
+    // A script that fills the cache may still explicitly free it and speak.
+    for (0..8) |i| {
+        const name = try std.fmt.allocPrint(a, "file{d}.wav", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = @import("sound/clip.zig").silence });
+        try session.restricted(a, try std.fmt.allocPrint(a, "\\![sound,load,{s}]", .{name}), false, 0, false);
+    }
+    try std.testing.expectEqual(2, requests.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, requests.frames.items[1], "Reference2: file7.wav\r\nReference3: SoundLimit\r\n") != null);
+    try stage.start("\\![sound,stop]ready", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("ready", (try stage.player.actors(a))[0].text);
+}
+
 const Channel = struct {
     io: Io,
     backend: Backend,
@@ -2279,6 +2515,7 @@ const Session = struct {
 
     fn deinit(self: *Session) void {
         self.cancelShell();
+        self.bridge.sound.stop(self.io, self.gpa);
         self.cancelHeadlines();
         self.releasePackages();
         self.timers.deinit(self.gpa);
@@ -2401,7 +2638,7 @@ const Session = struct {
         self.bytes_left -= answer.raw.len;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
         ev.external = ev.external or answer.external;
-        for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth);
+        for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
         if (speaks(answer) and !self.done) {
             const script = answer.script.?;
             if (answer.target) |target| if (target.len != 0) {
@@ -2419,6 +2656,7 @@ const Session = struct {
     const Translation = struct {
         owner: *Session,
         external: bool,
+        confidential: bool,
         depth: u8,
 
         // A word consumes the same per-turn limits as an event, but cannot
@@ -2441,7 +2679,7 @@ const Session = struct {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             const response = try self.owner.client.request(a, event);
             self.external = self.external or response.external;
-            for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth);
+            for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, self.confidential);
             return response;
         }
     };
@@ -2449,7 +2687,7 @@ const Session = struct {
     fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len == 0) return;
         if (text.len > 256 * 1024) return error.ScriptLimit;
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth };
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = ev.confidential };
         const vars = try self.variables(a);
         const script = if (self.stage.info.legacy)
             try translate.expandWithWords(a, text, vars, if (!ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
@@ -2505,12 +2743,31 @@ const Session = struct {
         try self.bridge.signal(a, .{ .kind = .talk_after, .event = event, .depth = self.depth + 1 });
     }
 
-    fn restricted(self: *Session, a: Allocator, script: Bytes, external: bool, depth: u8) anyerror!void {
+    fn sound(self: *Session, a: Allocator, token: *const sakura.Token, depth: u8, confidential: bool) anyerror!?u64 {
+        return self.bridge.sound.command(.{
+            .io = self.io,
+            .gpa = self.gpa,
+            .paths = .{ .root = self.stage.g.root, .master = self.stage.g.master },
+            .wake = &self.bridge.wake,
+            .depth = depth + 1,
+            .confidential = confidential,
+        }, token) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const name = token.args[if (is(token.name, "!")) @as(usize, 2) else 0];
+            const event = try @import("sound/engine.zig").failureEvent(a, name, err, confidential);
+            _ = try self.fire(a, event, .replace, depth + 1);
+            return null;
+        };
+    }
+
+    fn restricted(self: *Session, a: Allocator, script: Bytes, external: bool, depth: u8, confidential: bool) anyerror!void {
         if (script.len > 256 * 1024) return error.ScriptLimit;
         for (try sakura.parse(a, script)) |token| {
             if (token.kind != .command or !is(token.name, "!") or !directives.allowedNotify(token.args)) continue;
             if (try directives.parse(token.args, external)) |d| {
                 try self.directive(a, d, depth);
+            } else if (!external and is(token.args[0], "sound")) {
+                _ = try self.sound(a, &token, depth, confidential);
             } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
                 try self.property(a, .{ .kind = if (is(token.args[0], "get")) .get_property else .set_property, .args = token.args, .value = token.args[2] }, depth);
             }
@@ -2942,6 +3199,11 @@ const Session = struct {
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
+        self.bridge.sound.stop(self.io, self.gpa);
+        try self.dismissBalloon(a);
+    }
+
+    fn dismissBalloon(self: *Session, a: Allocator) !void {
         try self.finishTalk(a, true);
         self.stage.clear();
         self.hover = null;
@@ -3245,6 +3507,7 @@ const Session = struct {
     fn close(self: *Session, a: Allocator, msg: relay.Notice) !void {
         if (self.close_by != null or self.done) return;
         self.close_by = relay.time(self.io) +| 10000;
+        self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
         self.stage.moves.discard(self.gpa);
@@ -3421,7 +3684,7 @@ const Session = struct {
                 return (try self.send(a, ev)).raw;
             },
             .script, .script_untranslated => try self.play(a, .{ .id = "", .external = true, .sender_type = "external,sstp", .notranslate = frame.kind == .script_untranslated and !self.stage.g.always_translate }, frame.payload, .replace, 0),
-            .value_notify => try self.restricted(a, frame.payload, true, 0),
+            .value_notify => try self.restricted(a, frame.payload, true, 0, false),
             else => return error.InvalidWorkerCommand,
         }
         return "";
@@ -3453,7 +3716,7 @@ const Session = struct {
         const choices = player.choices();
         const original = try a.dupe(u8, player.source);
         const external = player.external;
-        try self.interrupt(a);
+        try self.dismissBalloon(a);
         _ = try self.send(a, .{
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
@@ -3510,6 +3773,10 @@ const Session = struct {
         if (self.scaling_due) |due| if (now >= due) self.tickScaling(now);
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
+        for (0..@import("sound/engine.zig").max_events) |_| {
+            const completion = try self.bridge.sound.take(self.io, self.gpa, scratch.allocator()) orelse break;
+            _ = try self.fire(scratch.allocator(), completion.event, .replace, completion.depth);
+        }
         for (0..64) |_| {
             if (!stage.player.busy or self.done or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -3531,6 +3798,9 @@ const Session = struct {
                 .close => {
                     try self.finishTalk(a, false);
                     self.done = true;
+                },
+                .sound => |token| {
+                    if (try self.sound(a, token, self.depth, self.confidential_talk)) |serial| stage.waiting = .{ .sound = serial };
                 },
                 .directive => |d| try self.directive(a, d, self.depth),
                 .sync_wait => |request| {

@@ -834,6 +834,7 @@ pub const Player = struct {
             p.stop();
             return .finished;
         } else if (is(name, "!")) {
+            if (!p.external and is(first, "sound")) return .{ .sound = token };
             return p.bang(args);
         } else if (is(name, "a")) {
             return .{ .directive = .{ .kind = .raise, .id = "OnAITalk", .external = p.external } };
@@ -842,6 +843,7 @@ pub const Player = struct {
                 p.stop();
                 return .close;
             }
+            if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
             if (is(name, "i")) return animation(s.id, args, first);
             if (is(name, "v")) return .{ .control = .{ .kind = .window_state, .value = "stayontop" } };
             if (is(name, "__c") or is(name, "__t")) return .{ .control = .{

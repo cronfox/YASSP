@@ -1,4 +1,4 @@
-//! Local PNG files only. Script paths are never resolved against the process cwd.
+//! Local package assets. Script paths are never resolved against the process cwd.
 const std = @import("std");
 const fold = @import("../../filename.zig").fold;
 const component = @import("../../nar/types.zig").component;
@@ -45,7 +45,11 @@ pub fn close(self: *Assets) void {
 fn validate(path: Bytes, comptime allow_pnr: bool) !void {
     if (!std.ascii.endsWithIgnoreCase(path, ".png") and !(allow_pnr and std.ascii.endsWithIgnoreCase(path, ".pnr")))
         return error.UnsafePath;
-    if (path.len > 4096 or path[0] == '/' or path[0] == '\\')
+    try validateRelative(path);
+}
+
+fn validateRelative(path: Bytes) !void {
+    if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[0] == '\\')
         return error.UnsafePath;
     var parts = std.mem.tokenizeAny(u8, path, "/\\");
     var depth: usize = 0;
@@ -93,6 +97,15 @@ pub fn read(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
 pub fn readThumbnail(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     try validate(path, true);
     return self.readValidated(a, path);
+}
+
+/// The decoder receives bytes, not a filename or URI.
+pub fn readSound(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+    try validateRelative(path);
+    for ([_]Bytes{ ".wav", ".wave", ".mp3", ".wma", ".mp4", ".m4a" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return self.readValidated(a, path);
+    }
+    return error.UnsafePath;
 }
 
 fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
