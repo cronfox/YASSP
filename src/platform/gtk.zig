@@ -35,7 +35,7 @@ fn resolve(lib: *std.DynLib, comptime T: type) !T {
     return result;
 }
 
-pub fn init() !void {
+pub fn init(owner: enum { wx, preview }) !void {
     if (library != null) return;
     // A failed gtk_init_check still performs global GDK initialization.
     if (attempted) return error.DialogUnavailable;
@@ -43,9 +43,12 @@ pub fn init() !void {
     var lib = std.DynLib.open("libgtk-3.so.0") catch return error.DialogUnavailable;
     api = try resolve(&lib, Common);
     if (api.gtk_check_version(3, 24, 0) != null) return error.DialogUnavailable;
-    // GTK must not change the supervisor's locale or consume YASSP arguments.
-    api.gtk_disable_setlocale();
-    if (api.gtk_init_check(null, null) == 0) return error.DialogUnavailable;
+    // wxEntryStart owns GTK startup on the desktop. Only the standalone
+    // bitmap preview needs to initialize GTK without loading wxWidgets.
+    if (owner == .preview) {
+        api.gtk_disable_setlocale();
+        if (api.gtk_init_check(null, null) == 0) return error.DialogUnavailable;
+    }
     library = lib;
 }
 
@@ -54,7 +57,6 @@ pub fn load(comptime T: type) !*const T {
         var table: ?T = null;
     };
     if (Cache.table == null) {
-        try init();
         Cache.table = try resolve(&library.?, T);
     }
     return &Cache.table.?;

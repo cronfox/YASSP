@@ -35,7 +35,7 @@ pub fn get() error{DialogUnavailable}!Api {
 }
 
 fn load(dir: []const u8) !Api {
-    if (builtin.os.tag == .linux) try gtk.init();
+    if (builtin.os.tag == .linux) try gtk.init(.wx);
     const a = std.heap.c_allocator;
     const path = try std.fs.path.joinZ(a, &.{ dir, filename });
     defer a.free(path);

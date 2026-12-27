@@ -275,6 +275,10 @@ const Window = struct {
     failure: ?anyerror = null,
 
     fn init(gpa: std.mem.Allocator, mode: Mode, title: [*:0]const u8) !Window {
+        switch (mode) {
+            .preview => try gtk.init(.preview),
+            .desktop => _ = try wx.get(),
+        }
         const api = try gtk.load(Api);
         const widget = api.gtk_window_new(0);
         errdefer gtk.api.gtk_widget_destroy(widget);
