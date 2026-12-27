@@ -372,6 +372,30 @@ test "Ghost lifecycle lastinstalled survives a real catalog refresh but not remo
 }
 
 test "resident reload reopens the requested Ghost when the cached backend disconnected" {
+    try exerciseCache(.disconnected);
+}
+
+test "resident cache preserves an unchanged installation across rescan and an unrelated failed launch" {
+    try exerciseCache(.unchanged);
+}
+
+test "resident cache launches the replacement after a descriptor change at the same path" {
+    try exerciseCache(.changed);
+}
+
+test "resident cache rejects a stale directory generation even with an identical descriptor" {
+    try exerciseCache(.replaced);
+}
+
+test "resident cache never resumes a removed interpreter without a rescan" {
+    try exerciseCache(.missing);
+}
+
+test "resident cache never resumes a replaced interpreter without a rescan" {
+    try exerciseCache(.backend);
+}
+
+fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, missing, backend }) !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -384,19 +408,23 @@ test "resident reload reopens the requested Ghost when the cached backend discon
     try tmp.dir.createDirPath(io, "ghost/a/ghost/master");
     try tmp.dir.createDirPath(io, "ghost/a/shell/master");
     const root = try tmp.dir.realPathFileAlloc(io, "ghost/a", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/a/ghost/master/descript.txt", .data = "name,A\nshiori.transport,shiori-exe\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/a/ghost/master/shiori.exe", .data = "" });
+    const descriptor = "ghost/a/ghost/master/descript.txt";
+    const backend = "ghost/a/ghost/master/shiori.exe";
+    const config = "\nshiori.transport,shiori-exe\nshiori.cache,1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,A" ++ config });
+    try tmp.dir.writeFile(io, .{ .sub_path = backend, .data = "" });
     try tmp.dir.writeFile(io, .{
         .sub_path = "resident",
         .flags = .{ .permissions = .executable_file },
-        .data =
-        \\#!/bin/sh
-        \\[ "$1" = "__live" ] || exit 2
-        \\printf 'YSP1\001\005\000\000\000fresh'
-        \\printf 'YSP1\003\000\000\000\000'
-        \\IFS= read -r stop
-        \\
-        ,
+        .data = try a.print(
+            \\#!/bin/sh
+            \\[ "$1" = "__live" ] || exit 2
+            \\printf 'YSP1\001\005\000\000\000fresh'
+            \\printf 'YSP1\003\000\000\000\000'
+            \\printf 'YSP1{s}'
+            \\IFS= read -r stop || exit 0
+            \\
+        , .{if (scenario == .disconnected) "\\004\\021\\000\\000\\000ChildDisconnected" else "\\003\\000\\000\\000\\000"}),
     });
     const exe = try tmp.dir.realPathFileAlloc(io, "resident", a);
     var env = std.process.Environ.Map.init(a);
@@ -419,38 +447,55 @@ test "resident reload reopens the requested Ghost when the cached backend discon
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();
+    defer app.catalog.deinit();
     defer app.purgeCache();
     defer app.activity.deinit(gpa);
     defer while (app.count != 0) app.remove(app.count - 1);
-    const cached = try gpa.create(Instance);
-    cached.* = .{
-        .io = io,
-        .arena = .init(gpa),
-        .id = @splat('0'),
-        .g = try ghost.load(io, a, root),
-        .ids = .{ 0, -1 },
-        .playback = .{},
-        .wine_prefix = null,
-        .pins = .{},
-        .display_epoch = .{},
-        .dialog_dir = null,
-        .asset_queue = .{},
-        .desktop_after = 0,
-        .tray = null,
-        .closing = true,
-        .client = try ipc.Client.spawnGhost(io, gpa, &.{
-            "/bin/sh", "-c",
-            \\printf 'YSP1\001\000\000\000\000'
-            \\printf 'YSP1\004\021\000\000\000ChildDisconnected'
-            \\IFS= read -r stop
-        }),
-    };
+    try app.readCatalog(.{ .ghost = true });
+    try app.open(app.inventory.ghosts[0], null, null, false);
+    const cached = app.instances[0];
+    const original = cached.id;
+    cached.closing = true;
+    app.detach(0);
     app.cached = cached;
-    try app.open(.{ .name = "A", .path = root }, null, .{ .kind = .change, .name = "Previous", .sakura = "B", .path = "/previous" }, false);
+
+    switch (scenario) {
+        .disconnected => {},
+        .unchanged => {
+            try app.refresh(a, .{ .items = &.{} });
+            const other = try std.fs.path.join(a, &.{ base, "absent" });
+            try std.testing.expectError(error.FileNotFound, app.open(.{ .name = "Absent", .path = other }, null, null, false));
+        },
+        .changed => {
+            try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,C" ++ config });
+            try app.refresh(a, .{ .items = &.{} });
+        },
+        .replaced => {
+            try tmp.dir.rename("ghost/a", tmp.dir, "old", io);
+            try tmp.dir.createDirPath(io, "ghost/a");
+            try tmp.dir.rename("old/ghost", tmp.dir, "ghost/a/ghost", io);
+            try tmp.dir.rename("old/shell", tmp.dir, "ghost/a/shell", io);
+        },
+        .missing => {
+            try tmp.dir.deleteFile(io, backend);
+            try std.testing.expectError(error.FileNotFound, app.open(app.inventory.ghosts[0], null, null, false));
+            try std.testing.expect(app.cached == null and app.count == 0);
+            try std.testing.expectEqual(1, app.activity.view().ghost[0].boots);
+            return;
+        },
+        .backend => {
+            try tmp.dir.rename(backend, tmp.dir, "old.exe", io);
+            try tmp.dir.writeFile(io, .{ .sub_path = backend, .data = "" });
+        },
+    }
+    try app.open(app.inventory.ghosts[0], null, .{ .kind = .change, .name = "Previous", .sakura = "B", .path = "/previous" }, false);
     try std.testing.expectEqual(1, app.count);
     try std.testing.expect(app.cached == null);
     try std.testing.expectEqualStrings("fresh", app.instances[0].client.ready);
     try std.testing.expectEqualStrings(root, app.instances[0].g.root);
+    try std.testing.expectEqualStrings(if (scenario == .changed) "C" else "A", app.instances[0].g.name);
+    try std.testing.expectEqual(scenario == .unchanged, is(&original, &app.instances[0].id));
+    try std.testing.expectEqual(@as(u64, if (scenario == .unchanged) 1 else 2), app.activity.view().ghost[0].boots);
 }
 
 test "recent menu authorization stops on cancellation, owner loss and disabled or replaced plugins" {
@@ -757,6 +802,19 @@ test "user profile launch distinguishes missing preferences from unreadable auth
     try std.testing.expect(failed.unavailable and failed.choices.user_info == null);
 }
 
+// A descriptor can select the same filename after a binary replacement.
+const BackendGeneration = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: i96,
+
+    fn capture(io: Io, path: Bytes) ?BackendGeneration {
+        const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+        if (stat.kind != .file) return null;
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.nanoseconds };
+    }
+};
+
 const Instance = struct {
     arena: Arena,
     io: Io,
@@ -774,6 +832,7 @@ const Instance = struct {
     ticket: ?vanish.Ticket = null,
     names: ?Arena = null,
     cache_enabled: bool = false,
+    backend_generation: ?BackendGeneration = null,
     replacement_key: ?t.RecentKey = null,
     recent: ?RecentRequest = null,
     encoding_changed: bool = false,
@@ -807,6 +866,17 @@ const Instance = struct {
         if (self.closing or self.disconnected) return error.GhostStopped;
         const msg = relay.Notice{ .kind = .inspect_engine, .inspector = cmd };
         return self.call(a, .signal, try relay.encode(a, msg));
+    }
+
+    fn matchesLaunch(self: *const Instance, g: *const ghost.Ghost, owner: ?user.Owner, backend: ?BackendGeneration) bool {
+        // The launch owner pins both the installation directory and the
+        // original descriptor, independently of mutable display names.
+        if (owner == null or !std.meta.eql(self.profile_owner, owner)) return false;
+        if (backend == null or !std.meta.eql(self.backend_generation, backend)) return false;
+        if (self.g.transport != g.transport or !library.samePath(self.g.dll, g.dll)) return false;
+        if (!is(self.g.load_charset, g.load_charset) or self.g.argv.len != g.argv.len) return false;
+        for (self.g.argv, g.argv) |old, current| if (!is(old, current)) return false;
+        return true;
     }
 
     fn matchesRecent(self: *const Instance, key: t.RecentKey) bool {
@@ -1096,9 +1166,7 @@ const App = struct {
         return if (ui == void or self.opts.headless) null else Tray.open(self.io, self.gpa, &inst.g);
     }
 
-    fn restore(self: *App, a: Allocator, path: Bytes, caller: ?model.Id, origin: ?t.GhostOrigin) !bool {
-        const cached = self.cached orelse return false;
-        if (!library.samePath(path, cached.g.root)) return false;
+    fn restore(self: *App, a: Allocator, cached: *Instance, caller: ?model.Id, origin: ?t.GhostOrigin) !bool {
         self.cached = null;
         const started = relay.time(self.io);
         cached.send(a, .{ .kind = .cache_restore, .origin = origin, .activity = self.activity.view(), .manager_proxy = self.manager.proxyState() }) catch |err| {
@@ -1125,7 +1193,7 @@ const App = struct {
         // Resume elapsed time and MRU order without another launch or Balloon selection.
         const g = &cached.g;
         self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, .{ .name = "", .path = "" }, true, started) catch |err| std.log.warn("usage: {t}", .{err});
-        library.recordLaunch(self.io, a, self.base, path, cached.temporary) catch |err| std.log.warn("launch history: {t}", .{err});
+        library.recordLaunch(self.io, a, self.base, g.root, cached.temporary) catch |err| std.log.warn("launch history: {t}", .{err});
         return true;
     }
 
@@ -1205,16 +1273,32 @@ const App = struct {
         if (self.residentAt(pack.path)) |live| return live.send(a, .{ .kind = .activate });
         if (self.manager.reserved(pack.path)) return error.PackageBusy;
         if (self.count == max_ghosts) return error.TooManyGhosts;
-        if (vanished == null and try self.restore(a, pack.path, caller, origin)) return;
+        // The catalog (or a path retained through a switch) can predate a
+        // replacement. Resolve once, using the same checks for hits and misses.
+        const parked = if (self.cached) |old| (if (library.samePath(pack.path, old.g.root)) old else null) else null;
+        const prefs = launchPreferences(self.io, a, self.base, pack.path, self.settings.display_revision);
+        var choices = prefs.choices;
+        var memory = Arena.init(self.gpa);
+        defer memory.deinit();
+        const g = ghost.loadConfigured(self.io, memory.allocator(), pack.path, choices.encoding) catch |err| {
+            if (parked != null) self.purgeCache();
+            return err;
+        };
+        const owner = user.Owner.current(self.io, &g) catch null;
+        const cache_enabled = ghost.cacheEnabled(&g);
+        const backend = if (cache_enabled) BackendGeneration.capture(self.io, g.dll) else null;
+        if (parked) |cached| {
+            if (vanished == null and cached.matchesLaunch(&g, owner, backend)) {
+                if (try self.restore(a, cached, caller, origin)) return;
+            } else self.purgeCache();
+        }
         const inst = try self.gpa.create(Instance);
         errdefer self.gpa.destroy(inst);
         inst.arena = .init(self.gpa);
+        std.mem.swap(Arena, &memory, &inst.arena);
         errdefer inst.arena.deinit();
         inst.io = self.io;
-        const prefs = launchPreferences(self.io, a, self.base, pack.path, self.settings.display_revision);
-        var choices = prefs.choices;
-        inst.g = try ghost.loadConfigured(self.io, inst.arena.allocator(), pack.path, choices.encoding);
-        const g = inst.g;
+        inst.g = g;
         inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
@@ -1233,7 +1317,8 @@ const App = struct {
         inst.ticket = null;
         inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
         inst.names = null;
-        inst.cache_enabled = ghost.cacheEnabled(&inst.g);
+        inst.cache_enabled = cache_enabled;
+        inst.backend_generation = backend;
         inst.replacement_key = null;
         inst.recent = null;
         inst.encoding_changed = false;
@@ -1243,10 +1328,10 @@ const App = struct {
         inst.terms_pending = false;
         inst.inspector = null;
         const shells = try library.list(self.io, a, g.root, .shell);
-        inst.profile_owner = user.Owner.current(self.io, &g) catch null;
+        inst.profile_owner = owner;
         if (choices.user_info) |*grant| {
             // Never put a previous occupant's profile in a resident's pipe.
-            grant.info = if (inst.profile_owner) |owner| grant.authorized(owner) else null;
+            grant.info = if (owner) |current| grant.authorized(current) else null;
         }
         // Saved paths never go through resolve(): missing or moved choices
         // must not select a different item by name or open an external path.
@@ -4234,7 +4319,7 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     app.instances[0] = &residents[1];
     app.count = 1;
     _ = try app.message(&net, a, 0, .{ .kind = .manager_proxy, .manager_proxy = false });
-    try testing.expect(try app.restore(a, base, null, null));
+    try testing.expect(try app.restore(a, switching, null, null));
     defer switching.closeTray();
     const restored = try ipc.receive(io, a, inbox) orelse return error.MissingCacheRestore;
     const restore = try relay.decode(relay.Notice, a, restored.payload);
