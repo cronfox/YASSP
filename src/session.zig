@@ -6400,6 +6400,99 @@ test "resident web sync plays each progress reply before the next one and before
     try std.testing.expect(!s.stage.player.external and !s.stage.player.confidential and s.depth == 0);
 }
 
+test "resident web progress pages finish before completion and never adopt an interrupted request" {
+    const Replies = struct {
+        terminal: ?enum { success, cancelled } = null,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnReadProgress\r\n") != null) {
+                try std.testing.expect(std.mem.find(u8, raw, "Reference3: partial\r\n") != null);
+                return "SHIORI/3.0 200 OK\r\nValue: A\\xB\\xC\\e\r\n\r\n";
+            }
+            if (std.mem.find(u8, raw, "ID: OnRead\r\n") != null) {
+                try std.testing.expect(self.terminal == null);
+                self.terminal = .success;
+                return "SHIORI/3.0 200 OK\r\nValue: \\CD\\e\r\n\r\n";
+            }
+            if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null) {
+                try std.testing.expect(self.terminal == null and std.mem.startsWith(u8, raw, "NOTIFY "));
+                try std.testing.expect(std.mem.find(u8, raw, "Reference4: artificial\r\n") != null);
+                self.terminal = .cancelled;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const Case = enum { sync, detached, interrupted };
+    for ([_]Case{ .sync, .detached, .interrupted }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pool = Arena.init(std.testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var gate: Io.Event = .unset;
+        var replies: Replies = .{};
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        const player = &s.stage.player;
+        s.client.context = &replies;
+        s.client.call = Replies.exchange;
+        const script = if (case == .detached)
+            "\\![execute,http-get,https://page.invalid/,--async=OnRead,--progress-notify,--nofile]\\e"
+        else
+            "\\![execute,http-get,https://page.invalid/,--sync=OnRead,--progress-notify,--nofile]next\\e";
+        try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+        try s.advance(player.due);
+        const job = s.web.jobs[0].?;
+        // Supply the download in-process; no permission or network operation.
+        const Download = struct {
+            fn run(active: @TypeOf(job), stall: ?*Io.Event) anyerror!t.Event {
+                const io = active.bridge.io;
+                defer active.done.set(io);
+                try active.head(.{ .status = 200 });
+                try active.data("partial");
+                if (stall) |blocked| try blocked.wait(io);
+                return .{ .id = active.request.id, .external = true, .confidential = true, .sender_type = "external,http" };
+            }
+        };
+        job.future = try s.io.concurrent(Download.run, .{ job, if (case == .interrupted) &gate else null });
+        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+        try job.pending.waitTimeout(s.io, timeout);
+        try s.scheduled(a, relay.time(s.io));
+        try s.advance(player.due);
+        try std.testing.expect(player.waiting);
+        try std.testing.expectEqualStrings("A", (try player.actors(a))[0].text);
+        if (case != .interrupted) try job.done.waitTimeout(s.io, timeout);
+        const enter = relay.Gesture{ .input = .{ .kind = .key, .vk = 13 }, .hit = .{}, .generation = s.stage.generation };
+        try s.gesture(a, enter);
+        try s.scheduled(a, relay.time(s.io));
+        try std.testing.expect(replies.terminal == null);
+        try s.advance(player.due);
+        try std.testing.expectEqualStrings("B", (try player.actors(a))[0].text);
+        try s.gesture(a, enter);
+        try std.testing.expect(player.waiting);
+        if (case == .interrupted) {
+            try s.interrupt(a);
+            try s.play(a, .{ .id = "OnOther" }, "new\\xother\\e", .replace, 0);
+            try s.advance(player.due);
+        }
+        try s.gesture(a, .{ .input = enter.input, .hit = .{}, .generation = s.stage.generation });
+        try s.advance(player.due);
+        try std.testing.expectEqualStrings(if (case == .interrupted) "other" else "C", (try player.actors(a))[0].text);
+        try s.scheduled(a, relay.time(s.io));
+        try s.advance(player.due);
+        try std.testing.expect(if (case == .interrupted) replies.terminal == .cancelled else replies.terminal == .success);
+        try std.testing.expectEqualStrings(switch (case) {
+            .sync => "CDnext",
+            .detached => "CD",
+            .interrupted => "other",
+        }, (try player.actors(a))[0].text);
+        try std.testing.expect(!player.busy);
+    }
+}
+
 test "dialogue dismissal preserves source progress and callback playback across SSTP and pages" {
     const Peer = struct {
         const turns = [_]struct { id: Bytes, refs: []const Bytes, external: bool = false, script: Bytes = "" }{
@@ -16922,6 +17015,8 @@ const Session = struct {
         self.stage.generation +%= 1;
         if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
         if (self.upgrade_generation == previous) self.upgrade_generation = self.stage.generation;
+        if (self.web_root == previous) self.web_root = self.stage.generation;
+        self.web.turnPage(previous, self.stage.generation);
         self.sntp.turnPage(previous, self.stage.generation);
         if (self.pending_shell) |*pending| {
             if (pending.generation == previous) pending.generation = self.stage.generation;

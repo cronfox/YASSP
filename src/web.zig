@@ -251,6 +251,12 @@ pub const Manager = struct {
         };
     }
 
+    pub fn turnPage(self: *Manager, previous: u64, current: u64) void {
+        for (self.jobs) |slot| if (slot) |job| {
+            if (job.request.sync and job.generation == previous) job.generation = current;
+        };
+    }
+
     pub fn waiting(self: *const Manager, generation: u64) bool {
         for (self.jobs) |slot| if (slot) |job| {
             if (job.request.sync and job.generation == generation) return true;
