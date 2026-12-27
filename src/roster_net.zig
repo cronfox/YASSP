@@ -22,6 +22,7 @@ const Roster = struct {
             dst.name = try arena.dupe(u8, src.name);
             dst.sakura = try arena.dupe(u8, src.sakura);
             if (src.kero) |kero| dst.kero = try arena.dupe(u8, kero);
+            if (src.root) |root| dst.root = try arena.dupe(u8, root);
             dst.charset = try arena.dupe(u8, src.charset);
         }
         self.count = targets.len;
@@ -31,12 +32,15 @@ const Roster = struct {
 /// The supervisor serializes publish and shutdown and keeps Network pinned
 /// after first publication. Only the callbacks run concurrently with it.
 pub const Network = struct {
+    pub const Direct = enum { off, win32, kagari, ninixw };
+
     io: Io,
     gpa: Allocator,
     port: ?u16,
     headless: bool,
-    only_direct: bool,
+    mode: Direct,
     limit: ?usize,
+    profile: ?Bytes = null,
 
     mutex: Io.Mutex = .init,
     drained: Io.Condition = .init,
@@ -54,13 +58,13 @@ pub const Network = struct {
     local_remaining: ?usize,
     pump_id: std.Thread.Id = undefined,
 
-    pub fn init(io: Io, gpa: Allocator, port: ?u16, headless: bool, only_direct: bool, limit: ?usize) Network {
+    pub fn init(io: Io, gpa: Allocator, port: ?u16, headless: bool, mode: Direct, limit: ?usize) Network {
         return .{
             .io = io,
             .gpa = gpa,
             .port = port,
             .headless = headless,
-            .only_direct = only_direct,
+            .mode = mode,
             .limit = limit,
             .local_remaining = limit,
             .metadata = .init(gpa),
@@ -77,8 +81,8 @@ pub const Network = struct {
         const previous = &self.rosters[self.current];
         try self.rosters[self.current ^ 1].copy(metadata.allocator(), targets);
 
-        // An HWND indexes one specific roster. Withdraw the old registration
-        // before switching TCP, and don't expose new HWNDs to old TCP readers.
+        // Each local address indexes one specific roster. Drain its clients
+        // before switching TCP or releasing the corresponding Ghost contexts.
         self.stopDirect();
         self.mutex.lockUncancelable(self.io);
         self.current ^= 1;
@@ -89,7 +93,7 @@ pub const Network = struct {
         if (self.port) |port| {
             if (self.tcp == null) self.tcp = try std.Thread.spawn(.{}, serve, .{ self, port });
         }
-        if (builtin.os.tag == .windows and (!self.headless or self.only_direct) and targets.len != 0 and !self.done.isSet()) {
+        if (self.mode != .off and targets.len != 0 and !self.done.isSet()) {
             self.local_stop.store(false, .release);
             self.local_error = null;
             self.local = try std.Thread.spawn(.{}, serveDirect, .{self});
@@ -121,26 +125,48 @@ pub const Network = struct {
 
     fn addressed(ctx: *anyopaque, a: Allocator, index: usize, raw: Bytes) !Bytes {
         const self: *Network = @ptrCast(@alignCast(ctx));
+        const roster = &self.rosters[self.current];
+        if (builtin.os.tag == .linux) return router.routeDirectStream(a, roster.targets[0..roster.count], index, raw);
         // Direct serializes outer dispatches on workers; nested SAORI probes
         // run on the pump itself and do not consume another request slot.
         if (std.Thread.getCurrentId() != self.pump_id) {
             if (self.local_remaining) |*n| n.* -= 1;
         }
-        const roster = &self.rosters[self.current];
         return router.route(a, roster.targets[0..roster.count], index, raw);
     }
 
-    fn serveDirect(self: *Network) void {
-        self.pump_id = std.Thread.getCurrentId();
+    fn listenDirect(self: *Network) !void {
         const roster = &self.rosters[self.current];
+        if (builtin.os.tag == .linux) {
+            const ninix = @import("transport/ninix.zig");
+            const fmo = @import("transport/ninix_fmo.zig");
+            var ghosts: [32]ninix.Ghost = undefined;
+            for (roster.targets[0..roster.count], 0..) |*target, i| {
+                ghosts[i] = .{
+                    .id = fmo.uuid(target.id orelse direct.instanceId(self.io)),
+                    .name = target.sakura,
+                    .fullname = target.name,
+                    .keroname = target.kero,
+                    .path = self.profile,
+                    .ghostpath = target.root,
+                };
+            }
+            const layout: ninix.Layout = if (self.mode == .ninixw) .ninixw else .kagari;
+            return ninix.serveUntil(self.io, self.gpa, layout, ghosts[0..roster.count], &self.local_remaining, self, addressed, &self.local_stop);
+        }
+        self.pump_id = std.Thread.getCurrentId();
         var names: [32]Bytes = undefined;
         for (roster.targets[0..roster.count], 0..) |target, i| names[i] = target.sakura;
-        direct.serveUntil(self.io, self.gpa, names[0..roster.count], self.local_remaining, self, addressed, &self.local_stop) catch |err| {
+        return direct.serveUntil(self.io, self.gpa, names[0..roster.count], self.local_remaining, self, addressed, &self.local_stop);
+    }
+
+    fn serveDirect(self: *Network) void {
+        self.listenDirect() catch |err| {
             self.local_error = err;
             std.log.warn("DirectSSTP: {t}", .{err});
         };
         const replacing = self.local_stop.load(.acquire) and !self.stop.load(.acquire);
-        if (self.only_direct and (!replacing or self.local_remaining == 0 or self.local_error != null))
+        if (self.headless and (!replacing or self.local_remaining == 0 or self.local_error != null))
             self.done.set(self.io);
     }
 
@@ -186,7 +212,7 @@ const TestGhost = struct {
 
 test "roster replacement serves new clients while draining the old callback" {
     const io = testing.io;
-    var net = Network.init(io, testing.allocator, null, true, false, null);
+    var net = Network.init(io, testing.allocator, null, true, .off, null);
     defer net.shutdown();
     var old: TestGhost = .{};
     var next: TestGhost = .{};
@@ -236,7 +262,7 @@ test "roster changes retain the TCP endpoint and cumulative connection limit" {
     var reserved = try address.listen(io, .{});
     const port = reserved.socket.address.getPort();
     reserved.deinit(io);
-    var net = Network.init(io, testing.allocator, port, true, false, 3);
+    var net = Network.init(io, testing.allocator, port, true, .off, 3);
     defer net.shutdown();
     var ghost: TestGhost = .{};
     try net.publish(&.{ghost.target("First")});
@@ -269,7 +295,7 @@ test "headless TCP bind failure terminates and survives shutdown" {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var reserved = try address.listen(io, .{});
     defer reserved.deinit(io);
-    var net = Network.init(io, testing.allocator, reserved.socket.address.getPort(), true, false, null);
+    var net = Network.init(io, testing.allocator, reserved.socket.address.getPort(), true, .off, null);
     defer net.shutdown();
     try net.publish(&.{});
     try net.done.waitTimeout(io, test_timeout);

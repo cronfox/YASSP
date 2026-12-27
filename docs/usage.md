@@ -380,6 +380,31 @@ packet | curl --noproxy '*' -H 'Content-Type: text/plain' --data-binary @- http:
 
 上例的 `curl` 只是发送请求的外部客户端。YASSP 自身的 HTTP 服务和网络下载无需安装 `curl`。
 
+### Linux：Ninix DirectSSTP
+
+Linux 不默认占用 `/ninix`。要让本地应用直接找到 Ghost，桌面启动时加 `--direct`（等同 `--direct=ninix-kagari`）或 `--direct=ninixw`。桌面端可同时使用 TCP，也可用 `--sstp-listen none` 只开 Direct。无界面模式加 `--direct` 后只开 Direct，不能再传 `--sstp-listen`。
+
+例如，沿用上面的临时 Ghost，在终端 A 运行：
+
+```sh
+YASSP_HOME="$G/profile" "$Y" --headless --direct --limit 1 --ghost "$G"
+```
+
+在终端 B 发送。`Alice` 可以换成主角名、Ghost 全名或发现结果里的 UUID；名字有歧义时用 UUID。客户端自动识别两种布局，不需要指定接收端实现。
+
+```sh
+printf 'EXECUTE SSTP/1.4\r\nCharset: UTF-8\r\nSender: demo\r\nCommand: GetGhostName\r\n\r\n' | ./zig-out/bin/yassp direct Alice -
+```
+
+| 接收端选项 | `/ninix` 中的本机 ABI | 控制套接字的 `GetFMO` 回复 |
+| --- | --- | --- |
+| `--direct=ninix-kagari` | [公开约定](https://gist.github.com/Tatakinov/4961d66f9d0ff2031a425246c4a8abe1)：长度、信号量、目录路径 | 长度和记录后附 NUL，关闭连接 |
+| `--direct=ninixw` | [ninixw](https://github.com/Tatakinov/ninixw/blob/fac818a4b3764132d5eedc0ab94773151c7ef0f8/shm/shm_others.cc)：信号量、长度、控制套接字完整路径 | [长度和记录](https://github.com/Tatakinov/ninixw/blob/fac818a4b3764132d5eedc0ab94773151c7ef0f8/core/baseware/baseware.go#L277-L294)，可以再次查询 |
+
+同一共享内存命名空间只能有一个发布者；两种布局不能同时发布。已有 `/ninix`（包括异常退出留下的对象）不会被覆盖或强制删除。发布失败时桌面继续运行并警告，无界面 Direct 模式报错退出。共享内存要求同一用户、权限 `0600` 和兼容的本机信号量 ABI；不承诺跨位数互通。正常退出撤销本实例的登记和套接字。
+
+`/ninix` 只用来找到套接字。在目录下的 `ninix` 上发送 `GetFMO\r\n`，读取四字节小端记录长度（不含长度字段和末尾 NUL），再读取 UTF-8 的 `UUID.key`、字节 `01`、值、CRLF 记录。使用同目录的 UUID 套接字发送普通 SSTP，响应沿原连接返回。指定的套接字决定收件人，报文里的 `ReceiverGhostName` 不能改投。`--limit` 按已交给路由器的请求计数，不计发现或空连接。外来事件仍按 `external` 处理。这里的 `GetFMO` 是发现指令，不是 `EXECUTE` 的扩展命令，也不实现 Ninix 的 `CallGhost`。本项目自己的 Unix DirectSSTP 提案尚未同行评审，不作为本版的互操作约定。
+
 ### Windows：DirectSSTP 和 FMO
 
 Windows 桌面同时启用 DirectSSTP 和 FMO；无界面模式用 `--direct` 只测 DirectSSTP。准备好示例 Shell 后，在 PowerShell 中构建并组装同类测试包：
@@ -404,7 +429,7 @@ $p = New-TemporaryFile
 Remove-Item $p.FullName
 ```
 
-此时 `--limit` 按 Direct 请求计数。Linux 未实现 DirectSSTP。两端均可用 `parse-fmo snapshot.bin` 离线解析已保存的完整 64 KiB `Sakura` 或 `SakuraUnicode` 映射；它不查询当前桌面。
+此时 `--limit` 按 Direct 请求计数。两端均可用 `parse-fmo snapshot.bin` 离线解析已保存的完整 64 KiB `Sakura` 或 `SakuraUnicode` 映射；它不查询当前桌面，也不读取 Ninix 的共享内存。
 
 ## 直接连接 SHIOLINK / SHIORI-EXE
 

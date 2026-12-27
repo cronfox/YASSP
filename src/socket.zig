@@ -7,7 +7,7 @@ const wire = @import("protocol.zig");
 const ghost_request_s = @import("timeouts.zig").ghost_request_s;
 const mem = std.mem;
 const eql = std.ascii.eqlIgnoreCase;
-const Tcp = if (@import("builtin").os.tag == .windows) WinTcp else IoTcp;
+const Stream = if (@import("builtin").os.tag == .windows) WinTcp else PosixStream;
 const max_header = 1024 * 1024;
 const max_frame = 16 * 1024 * 1024;
 const timeout: Io.Clock.Duration = .{ .raw = .fromSeconds(5), .clock = .awake };
@@ -36,12 +36,12 @@ pub fn serveUntil(io: Io, gpa: Allocator, port: u16, limit: ?usize, handler: Han
 
 fn listenAndServe(io: Io, allocator: Allocator, port: u16, limit: ?usize, handler: Handler, stop: ?*const Stop) !void {
     if (limit == 0) return;
-    var listener = try Tcp.listen(io, port);
+    var listener = try Stream.listen(io, port);
     defer listener.close(io);
     try serveOn(io, allocator, &listener, limit, handler, stop);
 }
 
-fn serveOn(io: Io, allocator: Allocator, listener: *Tcp, limit: ?usize, handler: Handler, stop: ?*const Stop) !void {
+fn serveOn(io: Io, allocator: Allocator, listener: *Stream, limit: ?usize, handler: Handler, stop: ?*const Stop) !void {
     var state: Server = .{ .io = io, .allocator = allocator, .handler = handler, .stop = stop };
     const flag = stop orelse return state.run(listener, limit);
 
@@ -74,7 +74,7 @@ const Server = struct {
         return if (s.stop) |flag| flag.load(.acquire) else false;
     }
 
-    fn run(s: *Server, listener: *Tcp, limit: ?usize) !void {
+    fn run(s: *Server, listener: *Stream, limit: ?usize) !void {
         const io = s.io;
         defer s.done.set(io);
         var clients: Io.Group = .init;
@@ -97,13 +97,17 @@ const Server = struct {
         try clients.await(io);
     }
 
-    fn client(s: *Server, stream: Tcp) Io.Cancelable!void {
+    fn client(s: *Server, stream: Stream) Io.Cancelable!void {
         defer s.slots.post(s.io);
         defer stream.close(s.io);
+        return s.process(stream, .request, null);
+    }
+
+    fn process(s: *Server, stream: Stream, kind: Kind, quota: ?*RequestLimit) Io.Cancelable!void {
         var reader: Reader = .{};
         defer reader.deinit(s.allocator);
         while (!s.stopping()) {
-            const frame = reader.next(s.io, stream, s.allocator, .request) catch |err| {
+            const frame = reader.next(s.io, stream, s.allocator, kind) catch |err| {
                 // A failed connection must not stop the listener.
                 const status: Bytes = switch (err) {
                     error.Canceled => return error.Canceled,
@@ -117,12 +121,14 @@ const Server = struct {
                     else => return,
                 };
                 var buf: [128]u8 = undefined;
-                const proto: Bytes = if (isHttp(reader.buf.items)) "HTTP/1.1" else "SSTP/1.4";
+                const proto: Bytes = if (kind == .request and isHttp(reader.buf.items)) "HTTP/1.1" else "SSTP/1.4";
                 const response = std.fmt.bufPrint(&buf, "{s} {s}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", .{ proto, status }) catch unreachable;
                 writeAll(s.io, stream, response) catch return;
                 return;
             };
             if (s.stopping()) return;
+            if (quota) |q| if (!q.admit()) return;
+            defer if (quota) |q| q.finish();
             var arena = std.heap.ArenaAllocator.init(s.allocator);
             defer arena.deinit();
             const reply = s.respond(arena.allocator(), frame) catch |err| switch (err) {
@@ -134,6 +140,13 @@ const Server = struct {
                 respondHttp(s.io, stream, request, frame.origin(), reply) catch return;
                 if (!frame.head.keep) return;
             } else {
+                // A roster change can cancel idle Direct readers, but an
+                // admitted Ghost event has already run. Finish its bounded
+                // write before this client releases its roster reference.
+                const old = if (kind == .direct_request) s.io.swapCancelProtection(.blocked) else null;
+                defer if (old) |state| {
+                    _ = s.io.swapCancelProtection(state);
+                };
                 writeAll(s.io, stream, reply) catch return;
                 if (!frame.head.keep) return;
                 const end = mem.find(u8, reply, "\r\n\r\n") orelse return;
@@ -153,13 +166,13 @@ const Server = struct {
     }
 };
 
-// Both transports share one deadline-aware TCP stream, including on Windows.
+// Native SSTP and HTTP share one deadline-aware stream, including on Windows.
 // The frame reader has already consumed the body; std.http owns the response.
-fn respondHttp(io: Io, stream: Tcp, head: std.http.Server.Request.Head, origin: Bytes, reply: Bytes) !void {
+fn respondHttp(io: Io, stream: Stream, head: std.http.Server.Request.Head, origin: Bytes, reply: Bytes) !void {
     const Output = struct {
         writer: Io.Writer,
         io: Io,
-        stream: Tcp,
+        stream: Stream,
         deadline: Deadline,
 
         fn drain(w: *Io.Writer, data: []const Bytes, splat: usize) Io.Writer.Error!usize {
@@ -257,12 +270,16 @@ pub fn exchange(io: Io, arena: Allocator, port: u16, request: Bytes) !Bytes {
     if (request.len > max_frame) return error.TooLarge;
     const http = isHttp(request);
     if (!http) try validateRequest(request);
-    const stream = try Tcp.connect(io, port);
+    const stream = try Stream.connect(io, port);
     defer stream.close(io);
+    return exchangeOn(io, arena, stream, request, if (http) .http_response else .native_response);
+}
+
+fn exchangeOn(io: Io, arena: Allocator, stream: Stream, request: Bytes, response: Kind) !Bytes {
     try writeAll(io, stream, request);
     var reader: Reader = .{};
     errdefer reader.deinit(arena);
-    const frame = try reader.next(io, stream, arena, if (http) .http_response else .native_response);
+    const frame = try reader.next(io, stream, arena, response);
     reader.buf.items.len = frame.bytes.len;
     return reader.buf.toOwnedSlice(arena);
 }
@@ -277,11 +294,18 @@ fn isHttp(bytes: Bytes) bool {
 
 const Kind = enum {
     request,
+    direct_request,
     http_response,
     native_response,
+    direct_execute,
+    header_response,
+
+    fn isRequest(kind: Kind) bool {
+        return kind == .request or kind == .direct_request;
+    }
 
     fn readDeadline(kind: Kind, start: Deadline) Deadline {
-        if (kind == .request) return start.addDuration(timeout);
+        if (kind.isRequest()) return start.addDuration(timeout);
         // The server admits 16 concurrent clients, but the client deliberately
         // budgets for just one same-ghost call ahead of its own, plus delivery.
         return start.addDuration(.{ .clock = .awake, .raw = .fromSeconds(2 * ghost_request_s + 5) });
@@ -300,7 +324,7 @@ const Head = struct {
         var lines = mem.splitSequence(u8, bytes, "\r\n");
         const first = lines.first();
         var head: Head = .{};
-        if (kind == .request) {
+        if (kind.isRequest()) {
             try validateRequest(bytes);
         } else if (!mem.startsWith(u8, first, "SSTP/") and !mem.startsWith(u8, first, "SAORI/1.0 ")) return error.BadRequest;
 
@@ -319,7 +343,11 @@ const Head = struct {
                 head.connection(value, &close);
             }
         }
-        if (kind == .native_response and mem.startsWith(u8, first, "SAORI/1.0 ")) {
+        if (kind == .direct_execute and head.length == null) {
+            const status = (mem.cutScalar(u8, first, ' ') orelse return error.BadRequest)[1];
+            if (!mem.startsWith(u8, status, "200 ")) head.length = 0;
+        }
+        if (!kind.isRequest() and mem.startsWith(u8, first, "SAORI/1.0 ")) {
             if ((head.length orelse 0) != 0) return error.BadRequest;
             head.length = 0;
             close = true;
@@ -430,7 +458,7 @@ const Frame = struct {
     }
 };
 
-/// Keep surplus TCP bytes for the next frame. Only re-scan the overlap of a
+/// Keep surplus stream bytes for the next frame. Only re-scan the overlap of a
 /// possible CRLFCRLF split between reads. A deadline covers the entire frame.
 const Reader = struct {
     buf: std.ArrayList(u8) = .empty,
@@ -440,7 +468,7 @@ const Reader = struct {
         r.buf.deinit(alloc);
     }
 
-    fn more(r: *Reader, io: Io, stream: Tcp, alloc: Allocator, deadline: Deadline, limit: usize) !bool {
+    fn more(r: *Reader, io: Io, stream: Stream, alloc: Allocator, deadline: Deadline, limit: usize) !bool {
         const used = r.buf.items.len;
         if (used >= limit) return error.TooLarge;
         if (used == r.buf.capacity) try r.buf.ensureTotalCapacityPrecise(alloc, @min(limit, @max(4096, used * 2)));
@@ -456,13 +484,13 @@ const Reader = struct {
         r.buf.items.len = tail.len;
     }
 
-    fn next(r: *Reader, io: Io, stream: Tcp, alloc: Allocator, kind: Kind) !Frame {
+    fn next(r: *Reader, io: Io, stream: Stream, alloc: Allocator, kind: Kind) !Frame {
         if (r.consumed != 0) r.discard(r.consumed);
         r.consumed = 0;
         const deadline = kind.readDeadline(.now(io, .awake));
         // Native SSTP can return the entire script inside a header, including
         // a full-sized request's script plus additional response fields.
-        const header_limit = if (kind == .native_response) @as(usize, max_frame) else max_header;
+        const header_limit = if (kind.isRequest() or kind == .http_response) max_header else @as(usize, max_frame);
         var scan: usize = 0;
         var allow_continue = kind == .http_response;
         const size = while (true) {
@@ -488,7 +516,7 @@ const Reader = struct {
                 if (!try r.more(io, stream, alloc, deadline, total)) return error.TruncatedBody;
             }
             r.consumed = total;
-        } else if (kind == .request or head.keep) {
+        } else if (kind.isRequest() or head.keep or kind == .header_response) {
             r.consumed = size;
         } else {
             // Legacy SSTP extra data may follow the header in a separate read.
@@ -496,7 +524,7 @@ const Reader = struct {
             const limit = max_frame + if (kind == .http_response) size else 0;
             scan = size;
             while (true) {
-                if (kind == .native_response) {
+                if (kind != .http_response) {
                     if (mem.findScalarPos(u8, r.buf.items, scan, 0)) |i| {
                         r.consumed = i + 1;
                         break;
@@ -515,7 +543,7 @@ const Reader = struct {
     }
 };
 
-fn writeAll(io: Io, stream: Tcp, data: Bytes) !void {
+fn writeAll(io: Io, stream: Stream, data: Bytes) !void {
     const deadline = Deadline.fromNow(io, timeout);
     var sent: usize = 0;
     while (sent < data.len) {
@@ -525,38 +553,111 @@ fn writeAll(io: Io, stream: Tcp, data: Bytes) !void {
     }
 }
 
-const IoTcp = struct {
+/// A Direct request, not a connection, consumes a slot. Keep the server alive
+/// until all admitted replies have finished writing, including out of order.
+pub const RequestLimit = struct {
+    remaining: std.atomic.Value(usize),
+    outstanding: std.atomic.Value(usize),
+
+    pub fn init(count: usize) RequestLimit {
+        return .{ .remaining = .init(count), .outstanding = .init(count) };
+    }
+
+    fn admit(q: *RequestLimit) bool {
+        var n = q.remaining.load(.monotonic);
+        while (n != 0) {
+            n = q.remaining.cmpxchgWeak(n, n - 1, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    fn finish(q: *RequestLimit) void {
+        _ = q.outstanding.fetchSub(1, .release);
+    }
+
+    pub fn left(q: *const RequestLimit) usize {
+        return q.outstanding.load(.acquire);
+    }
+};
+
+/// Connected AF_UNIX streams share the native SSTP framing, deadlines and
+/// request loop. The local transport owns discovery, addressing and close.
+pub const Unix = struct {
+    pub fn serve(io: Io, gpa: Allocator, peer: Io.net.Stream, handler: Handler, stop: *const Stop, quota: ?*RequestLimit) Io.Cancelable!void {
+        var server: Server = .{ .io = io, .allocator = gpa, .handler = handler, .stop = stop };
+        return server.process(.{ .socket = peer.socket }, .direct_request, quota);
+    }
+
+    pub fn connect(io: Io, path: Bytes) !Io.net.Stream {
+        const addr = try Io.net.UnixAddress.init(path);
+        return .{ .socket = (try PosixStream.connectTo(io, .{ .local = addr })).socket };
+    }
+
+    pub fn send(io: Io, peer: Io.net.Stream, data: Bytes) !void {
+        return writeAll(io, .{ .socket = peer.socket }, data);
+    }
+
+    pub fn readExact(io: Io, peer: Io.net.Stream, dst: []u8) !void {
+        const stream: PosixStream = .{ .socket = peer.socket };
+        const deadline = Deadline.fromNow(io, timeout);
+        var pos: usize = 0;
+        while (pos < dst.len) {
+            const n = try stream.read(io, dst[pos..], deadline);
+            if (n == 0) return error.EndOfStream;
+            pos += n;
+        }
+    }
+
+    pub fn exchange(io: Io, arena: Allocator, peer: Io.net.Stream, request: Bytes) !Bytes {
+        try validateRequest(request);
+        // Ninixw waits for another request even after emitting Connection:
+        // close. Only EXECUTE can carry uncounted data after the blank line.
+        const extra = std.ascii.startsWithIgnoreCase(request, "EXECUTE SSTP/");
+        return exchangeOn(io, arena, .{ .socket = peer.socket }, request, if (extra) .direct_execute else .header_response);
+    }
+};
+
+const PosixStream = struct {
     socket: Io.net.Socket,
 
-    fn listen(io: Io, number: u16) !IoTcp {
+    fn listen(io: Io, number: u16) !PosixStream {
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(number) };
         return .{ .socket = (try addr.listen(io, .{})).socket };
     }
 
-    fn accept(s: IoTcp, io: Io) !IoTcp {
+    fn accept(s: PosixStream, io: Io) !PosixStream {
         var listener: Io.net.Server = .{ .socket = s.socket, .options = {} };
         return .{ .socket = (try listener.accept(io)).socket };
     }
 
-    fn port(s: IoTcp) !u16 {
+    fn port(s: PosixStream) !u16 {
         return s.socket.address.getPort();
     }
 
-    fn close(s: IoTcp, io: Io) void {
+    fn close(s: PosixStream, io: Io) void {
         s.socket.close(io);
     }
 
     // Threaded.connect does not implement ConnectOptions.timeout. Cancel the
     // connect operation on expiry and close a socket that raced cancellation.
-    fn dial(io: Io, number: u16, done: *Io.Event) !IoTcp {
+    const Destination = union(enum) { tcp: Io.net.IpAddress, local: Io.net.UnixAddress };
+
+    fn dial(io: Io, destination: Destination, done: *Io.Event) !PosixStream {
         defer done.set(io);
-        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(number) };
-        return .{ .socket = (try addr.connect(io, .{ .mode = .stream, .protocol = .tcp })).socket };
+        const peer = switch (destination) {
+            .tcp => |addr| try addr.connect(io, .{ .mode = .stream, .protocol = .tcp }),
+            .local => |addr| try addr.connect(io),
+        };
+        return .{ .socket = peer.socket };
     }
 
-    fn connect(io: Io, number: u16) !IoTcp {
+    fn connect(io: Io, number: u16) !PosixStream {
+        return connectTo(io, .{ .tcp = .{ .ip4 = .loopback(number) } });
+    }
+
+    fn connectTo(io: Io, destination: Destination) !PosixStream {
         var done: Io.Event = .unset;
-        var future = try io.concurrent(dial, .{ io, number, &done });
+        var future = try io.concurrent(dial, .{ io, destination, &done });
         done.waitTimeout(io, .{ .duration = timeout }) catch |err| {
             if (future.cancel(io)) |stream| stream.close(io) else |_| {}
             return err;
@@ -564,7 +665,7 @@ const IoTcp = struct {
         return future.await(io);
     }
 
-    fn read(s: IoTcp, io: Io, dst: []u8, deadline: Deadline) !usize {
+    fn read(s: PosixStream, io: Io, dst: []u8, deadline: Deadline) !usize {
         var data = [_][]u8{dst};
         const result = try io.operateTimeout(.{ .net_read = .{
             .socket_handle = s.socket.handle,
@@ -573,7 +674,7 @@ const IoTcp = struct {
         return (try result.net_read).data_len;
     }
 
-    fn write(s: IoTcp, io: Io, src: Bytes, deadline: Deadline) !usize {
+    fn write(s: PosixStream, io: Io, src: Bytes, deadline: Deadline) !usize {
         // Recheck writability between chunks rather than blocking on a large send.
         const result = try io.operateTimeout(.{ .net_write = .{
             .socket_handle = s.socket.handle,
@@ -748,7 +849,7 @@ test "loopback: stop wakes idle accept and joins keep-alive clients even at the 
         done: Io.Event = .unset,
         fixture: Fixture = .{},
 
-        fn run(self: *@This(), listener: ?*Tcp, limit: ?usize) !void {
+        fn run(self: *@This(), listener: ?*Stream, limit: ?usize) !void {
             defer self.done.set(io);
             const handler = self.fixture.handler();
             if (listener) |tcp| return serveOn(io, testing.allocator, tcp, limit, handler, &self.stop);
@@ -757,12 +858,12 @@ test "loopback: stop wakes idle accept and joins keep-alive clients even at the 
     };
     for ([_]?usize{ null, 2, 1 }) |limit| {
         // Only pre-bind when the client needs to know the ephemeral port.
-        var listener = if (limit != null) try Tcp.listen(io, 0) else null;
+        var listener = if (limit != null) try Stream.listen(io, 0) else null;
         defer if (listener) |tcp| tcp.close(io);
         var session: Session = .{};
         var server = try io.concurrent(Session.run, .{ &session, if (listener) |*tcp| tcp else null, limit });
         defer server.cancel(io) catch {};
-        const client = if (listener) |tcp| try Tcp.connect(io, try tcp.port()) else null;
+        const client = if (listener) |tcp| try Stream.connect(io, try tcp.port()) else null;
         defer if (client) |stream| stream.close(io);
         if (client) |stream| {
             try writeAll(io, stream, Fixture.persistent);
@@ -782,9 +883,49 @@ test "loopback: stop wakes idle accept and joins keep-alive clients even at the 
     }
 }
 
+test "Direct stream: cancellation during a committed callback still delivers its reply" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const Gate = struct {
+        entered: Io.Event = .unset,
+
+        fn handle(raw: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            const gate: *@This() = @ptrCast(@alignCast(raw));
+            var stop: Io.Event = .unset;
+            gate.entered.set(io);
+            stop.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } }) catch |err| switch (err) {
+                // Simulate the deferred cancel observed after a Ghost's
+                // protected IPC call has already performed the event.
+                error.Canceled => io.recancel(),
+                error.Timeout => return error.Timeout,
+            };
+            return Fixture.counted;
+        }
+    };
+    var listener = try Stream.listen(io, 0);
+    defer listener.close(io);
+    const client = try Stream.connect(io, try listener.port());
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var gate: Gate = .{};
+    var stop: Stop = .init(false);
+    var serving = try io.concurrent(Unix.serve, .{ io, testing.allocator, .{ .socket = peer.socket }, .{ .context = &gate, .handle = Gate.handle }, &stop, null });
+    defer serving.cancel(io) catch {};
+    try writeAll(io, client, Fixture.persistent);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    stop.store(true, .release);
+    serving.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+    var buf: [Fixture.counted.len]u8 = undefined;
+    try Unix.readExact(io, .{ .socket = client.socket }, &buf);
+    try testing.expectEqualStrings(Fixture.counted, &buf);
+}
+
 test "loopback: a stop flag does not delay normal completion at the connection limit" {
     const io = testing.io;
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const stop: std.atomic.Value(bool) = .init(false);
     var fixture: Fixture = .{};
@@ -798,7 +939,7 @@ test "loopback: a stop flag does not delay normal completion at the connection l
 
 test "loopback: idle peer does not block other exchanges and native framing preserves legacy and counted UTF-8 bytes" {
     const io = testing.io;
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
@@ -806,7 +947,7 @@ test "loopback: idle peer does not block other exchanges and native framing pres
     defer server.cancel(io) catch {};
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const client = try Tcp.connect(io, port);
+    const client = try Stream.connect(io, port);
     {
         defer client.close(io);
         try writeAll(io, client, "EXEC");
@@ -826,7 +967,7 @@ test "loopback: idle peer does not block other exchanges and native framing pres
 
 test "HTTP: framing, security override, SSTP errors as HTTP 200, and HTTP-only persistence" {
     const io = testing.io;
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
@@ -840,7 +981,7 @@ test "HTTP: framing, security override, SSTP errors as HTTP 200, and HTTP-only p
     const raw = try exchange(io, arena.allocator(), port, post);
     try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
     try testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n" ++ refused));
-    const client = try Tcp.connect(io, port);
+    const client = try Stream.connect(io, port);
     defer client.close(io);
     var reader: Reader = .{};
     defer reader.deinit(testing.allocator);
@@ -859,7 +1000,7 @@ test "HTTP: framing, security override, SSTP errors as HTTP 200, and HTTP-only p
 
 test "loopback: native and HTTP preserve the router's direct-only SAORI refusal" {
     const io = testing.io;
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     var fixture: Fixture = .{};
@@ -885,9 +1026,9 @@ test "loopback: native and HTTP preserve the router's direct-only SAORI refusal"
 
 test "loopback: expired reads time out and an HTTP interim response is not the SSTP result" {
     const io = testing.io;
-    const listener = try Tcp.listen(io, 0);
+    const listener = try Stream.listen(io, 0);
     defer listener.close(io);
-    const client = try Tcp.connect(io, try listener.port());
+    const client = try Stream.connect(io, try listener.port());
     defer client.close(io);
     const peer = try listener.accept(io);
     defer peer.close(io);
@@ -913,12 +1054,12 @@ test "an idle keep-alive expires before IPC completes, but queued responses stil
 
 test "HTTP: a peer waiting for 100 Continue receives the final reply after the body" {
     const io = testing.io;
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     var fixture: Fixture = .{};
     var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, fixture.handler(), null });
     defer server.cancel(io) catch {};
-    const stream = try Tcp.connect(io, try listener.port());
+    const stream = try Stream.connect(io, try listener.port());
     defer stream.close(io);
     const body = Fixture.saori ++ "\r\n";
     try writeAll(io, stream, Fixture.post ++ "Expect: 100-Continue\r\nConnection: close\r\nContent-Length: " ++
@@ -959,12 +1100,12 @@ test "loopback: an outstanding callback does not stall another client" {
         }
     };
     var gate: Gate = .{};
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 2, .{ .context = &gate, .handle = Gate.handle }, null });
     defer server.cancel(io) catch {};
-    const first = try Tcp.connect(io, port);
+    const first = try Stream.connect(io, port);
     defer first.close(io);
     try writeAll(io, first, Fixture.request);
     try gate.started.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(1) } });
@@ -988,7 +1129,7 @@ test "loopback: a legal full-sized SEND can expand in a persistent response head
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, .{ .context = &arena, .handle = Reply.handle }, null });
     defer server.cancel(io) catch {};
@@ -1015,7 +1156,7 @@ test "HTTP: a large POST retains its origin and streams a reply beyond the heade
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, 1, .{ .context = &arena, .handle = Echo.handle }, null });
     defer server.cancel(io) catch {};
@@ -1038,7 +1179,7 @@ test "loopback: browsers can read local HTTP responses without granting local SS
             return Fixture.response;
         }
     };
-    var listener = try Tcp.listen(io, 0);
+    var listener = try Stream.listen(io, 0);
     defer listener.close(io);
     const port = try listener.port();
     const allowed = [_]Bytes{ "http://localhost:3000", "https://127.0.0.1", "http://[::1]:9000" };

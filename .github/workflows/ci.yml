@@ -92,6 +92,8 @@ jobs:
         run: |
           zig build host fixtures
           python3 tests/host_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
+          # The hosted VM has its own /dev/shm, not a user's Ninix session.
+          YASSP_TEST_SHM=1 python3 tests/unix_direct_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
           python3 tests/stdio_smoke.py zig-out/bin/yassp
           python3 tests/loop_smoke.py zig-out/bin/yassp
           python3 tests/fetch_examples.py watersurface

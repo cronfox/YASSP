@@ -22,7 +22,8 @@ const help =
     \\
     \\  yassp [--profile ABSOLUTE_DIR] [--ghost NAME_OR_DIR ...] [--balloon NAME_OR_DIR] [--trace]
     \\        [--explorer]                  choose one or more Ghosts in the desktop Explorer
-    \\        [--sstp-listen PORT|none] [--headless [--direct] [--limit N]]
+    \\        [--sstp-listen PORT|none] [--headless [--limit N]] [--direct]
+    \\        Linux: --direct[=ninix-kagari|ninixw] publishes /ninix; headless Direct excludes TCP
     \\        [--media | --no-media]         override saved music and video sharing for this run
     \\  yassp FILE.nar [--ghost TARGET]     install a local package without running it
     \\  yassp --install [--accept-terms SHA256] FILE.nar [--ghost TARGET]
@@ -47,7 +48,7 @@ const help =
     \\  wine-prefixes                       list usable Linux Wine prefixes without running Wine
     \\  stdio MODE FILE PROGRAM [ARG]...    direct shiolink or shiori-exe exchange
     \\  send PORT [FILE|-]                  loopback SSTP or SSTP over HTTP
-    \\  direct NAME_OR_HWND [FILE|-]        Windows DirectSSTP
+    \\  direct TARGET [FILE|-]              DirectSSTP by name, UUID (Linux) or HWND (Windows)
     \\
     \\SHELL is an unpacked shell directory. GHOST contains ghost/master and shell/.
     \\Only start trusted Ghosts, modules and programs. Isolation is not a sandbox.
@@ -380,7 +381,6 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *
         .stdio => try out.writeAll(try stdioRequest(io, gpa, arena, args)),
         .send, .direct => {
             if (args.len == 0) return error.MissingArgument;
-            if (cmd == .direct and builtin.os.tag != .windows) return error.UnsupportedPlatform;
             const packet = try input(io, arena, args[1..]);
             const reply = if (cmd == .direct)
                 try direct.exchange(io, arena, args[0], packet)

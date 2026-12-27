@@ -219,12 +219,15 @@ directory (`libaya5.so`, `libsatori.so` or `libshiori.so`, respectively).
 
 The desktop serves loopback Socket SSTP and HTTP (`POST /api/sstp/v1`)
 by default, plus DirectSSTP/FMO on Windows. `--sstp-listen none` disables
-TCP. `--headless` uses the same SHIORI loop without windows; Windows
-`--headless --direct` selects DirectSSTP only. `--limit N` ends unattended
-sessions after N TCP connections or Direct requests. Use `direct NAME_OR_HWND
-FILE` to send on Windows. No Linux DirectSSTP. External requests cannot
-acquire local privileges by supplying a header. Script playback does not
-execute arbitrary OS commands.
+TCP. Linux [Ninix DirectSSTP](docs/usage.md#linuxninix-directsstp) is
+opt-in: `--direct` uses the documented ninix-kagari layout; `--direct=ninixw`
+uses the ninixw layout. Only one publisher can own `/ninix` at a time.
+`direct TARGET FILE` sends by name, Windows HWND or Linux UUID. The Linux
+client detects either layout. `--headless --direct` selects DirectSSTP
+without TCP or windows. `--limit N` ends unattended sessions after N TCP
+connections or Direct requests. External requests cannot acquire local
+privileges by supplying a header. Script playback does not execute
+arbitrary OS commands.
 
 ### Direct STDIO engines
 

@@ -17,6 +17,8 @@ pub const Target = struct {
     sakura: Bytes,
     kero: ?Bytes = null,
     charset: Bytes = "UTF-8",
+    id: ?[32]u8 = null,
+    root: ?Bytes = null,
     context: *anyopaque,
     request: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
     /// A live session handles its own SHIORI scripts, including ValueNotify.
@@ -88,6 +90,16 @@ const Reply = struct {
 /// One complete unwrapped request. The caller owns the per-message arena and
 /// connection, including any NUL terminator required by its transport.
 pub fn route(arena: Allocator, targets: []const Target, direct_index: ?usize, raw: Bytes) !Bytes {
+    return routeFrame(arena, targets, direct_index, raw, direct_index == null);
+}
+
+/// Like a message-window address, the socket identifies the recipient. Unlike
+/// WM_COPYDATA, the same connection can carry another complete request.
+pub fn routeDirectStream(arena: Allocator, targets: []const Target, index: usize, raw: Bytes) !Bytes {
+    return routeFrame(arena, targets, index, raw, true);
+}
+
+fn routeFrame(arena: Allocator, targets: []const Target, direct_index: ?usize, raw: Bytes, stream: bool) !Bytes {
     // Bound expansion when parsing densely tagged external SakuraScript.
     if (raw.len > 1024 * 1024) return (Reply{ .status = 413 }).frame(arena, "UTF-8", .implicit);
     const wire = protocol.parse(arena, raw) catch |err| {
@@ -112,7 +124,7 @@ pub fn route(arena: Allocator, targets: []const Target, direct_index: ?usize, ra
         };
         return std.fmt.allocPrint(arena, "SAORI/1.0 400 Bad Request\r\nCharset: {s}\r\nErrorDescription: {s}\r\n\r\n", .{ encoding, reason });
     }
-    const conn: Connection = if (direct_index != null or wire.protocol != .sstp)
+    const conn: Connection = if (!stream or wire.protocol != .sstp)
         .implicit
     else if (wire.get("Connection")) |value|
         if (is(std.mem.trim(u8, value, " \t"), "keep-alive")) .keep_alive else .close

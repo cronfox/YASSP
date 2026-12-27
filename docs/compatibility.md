@@ -50,7 +50,8 @@
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 调用 SHIORI、SAORI、PLUGIN、HEADLINE；管理器可启停插件、发送 `OnMenuExec`、获取 Headline、RSS 和 Atom | 不广播全部插件事件，不提供自动订阅轮询或通过 DirectSSTP 任意调用 SAORI |
 | [日历](https://ukatech.shillest.net/ukadoc-ssp/functions/calendar/) | 只读原生日历、手动更新 iCalendar 传感器、交给外部日历应用、皮肤配色与周起始日 | 不自建个人日程数据库；不支持旧式位图皮肤、日程 DLL、周期展开或到时提醒 |
 | [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限 |
-| DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面同时发布 Direct 端点；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送；`parse-fmo` 可离线读快照 | Linux 未实现 DirectSSTP；能读 FMO 文件不表示已接入实时发现 |
+| Windows DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面自动发布消息窗口；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送 | `parse-fmo` 在各平台只离线解析 Windows 映射 |
+| [Linux DirectSSTP](usage.md#linuxninix-directsstp) | `--direct` 或 `--direct=ninixw` 发布 Ninix 端点；按名称或 UUID 收发，复用现有 SSTP 路由 | 是传输层适配，不是 SSP 的 Unix 规范。`/ninix` 只能有一个发布者，需要匹配的本机 ABI；不实现未评审的项目草案 |
 | [本地安装](usage.md#安装-nar)、链接与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | 安装 NAR/ZIP、追加内容和组合包；管理器可手动检查、更新并制作 NAR、ZIP 和更新清单。`parse-link`、`parse-updates` 用于检查输入 | 不自动更新或注册外部服务，不支持加密包、LZH、自解压程序或完整 gitignore 语法 |
 
 ### 播放器通知

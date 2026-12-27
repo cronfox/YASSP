@@ -48,6 +48,17 @@ test "unattended transport limits are explicit and ghost lists stop at flags" {
     try std.testing.expectError(error.DuplicateOption, Options.parse(a, &.{ "--media", "--no-media" }));
     try std.testing.expectError(error.MissingArgument, Options.parse(a, &.{ "--ghost", "--trace" }));
     try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--explorer", "--headless" }));
+    if (builtin.os.tag == .linux) {
+        try std.testing.expectEqual(.off, (try Options.parse(a, &.{})).direct);
+        const local = try Options.parse(a, &.{ "--headless", "--direct", "--limit", "2" });
+        try std.testing.expectEqual(.kagari, local.direct);
+        try std.testing.expect(local.port == null);
+        const desktop = try Options.parse(a, &.{ "--direct=ninixw", "--sstp-listen", "9821" });
+        try std.testing.expectEqual(.ninixw, desktop.direct);
+        try std.testing.expectEqual(9821, desktop.port.?);
+        try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--direct", "--direct=ninixw" }));
+        try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--headless", "--direct=ninix-kagari", "--sstp-listen", "0" }));
+    }
     try std.testing.expectError(error.InvalidDataRoot, Options.parse(a, &.{ "--profile", "relative", "--explorer" }));
     const profile = if (windows) "C:\\YASSP profile" else "/test/YASSP profile";
     const shortcut = try Options.parse(a, &.{ "--profile", profile, "--ghost", "a", "b" });
@@ -63,7 +74,7 @@ const Options = struct {
     headless: bool = false,
     trace: bool = false,
     port: ?u16 = 9801,
-    only_direct: bool = false,
+    direct: Network.Direct = .off,
     limit: ?usize = null,
     share_media: ?bool = null,
 
@@ -90,8 +101,13 @@ const Options = struct {
                 opt.share_media = is(key, "--media");
             } else if (is(key, "--trace")) {
                 opt.trace = true;
-            } else if (is(key, "--direct")) {
-                opt.only_direct = true;
+            } else if (is(key, "--direct") or is(key, "--direct=ninix-kagari") or is(key, "--direct=ninixw")) {
+                if (opt.direct != .off) return error.ConflictingTransports;
+                opt.direct = switch (builtin.os.tag) {
+                    .windows => if (is(key, "--direct")) .win32 else return error.UnsupportedPlatform,
+                    .linux => if (is(key, "--direct=ninixw")) .ninixw else .kagari,
+                    else => return error.UnsupportedPlatform,
+                };
             } else if (is(key, "--ghost")) {
                 const start = it;
                 while (it < args.len and !std.mem.startsWith(u8, args[it], "--")) : (it += 1) {
@@ -117,12 +133,14 @@ const Options = struct {
             } else return error.UnknownOption;
         }
         if (opt.headless and opt.explorer) return error.ConflictingTransports;
-        if (opt.only_direct) {
-            if (!windows) return error.UnsupportedPlatform;
-            if (listen or !opt.headless) return error.ConflictingTransports;
+        if (opt.headless and opt.direct != .off) {
+            if (listen) return error.ConflictingTransports;
             opt.port = null;
+        } else if (windows and !opt.headless) {
+            if (opt.direct != .off) return error.ConflictingTransports;
+            opt.direct = .win32;
         }
-        if (opt.limit != null and (!opt.headless or opt.limit.? == 0 or (opt.port == null and !opt.only_direct))) return error.InvalidLimit;
+        if (opt.limit != null and (!opt.headless or opt.limit.? == 0 or (opt.port == null and opt.direct == .off))) return error.InvalidLimit;
         opt.roots = roots.items;
         return opt;
     }
@@ -185,7 +203,18 @@ const Instance = struct {
     }
 
     fn target(self: *Instance) router.Target {
-        return .{ .context = self, .name = self.g.name, .sakura = self.g.sakura, .kero = self.g.kero, .charset = self.g.charset, .request = request, .live_request = incoming, .script = play };
+        return .{
+            .context = self,
+            .name = self.g.name,
+            .sakura = self.g.sakura,
+            .kero = self.g.kero,
+            .charset = self.g.charset,
+            .id = self.id,
+            .root = self.g.root,
+            .request = request,
+            .live_request = incoming,
+            .script = play,
+        };
     }
 };
 
@@ -239,9 +268,7 @@ const App = struct {
         inst.io = self.io;
         inst.g = try ghost.load(self.io, inst.arena.allocator(), pack.path);
         const g = inst.g;
-        var random: [16]u8 = undefined;
-        self.io.random(&random);
-        inst.id = std.fmt.bytesToHex(random, .lower);
+        inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
         inst.replacement = null;
@@ -980,7 +1007,7 @@ const App = struct {
         defer pool.deinit();
         // The startup picker owns the profile lock and inbox, but must never
         // start SSTP, media monitoring or SHIORI until the user chooses Run.
-        var net = Network.init(self.io, self.gpa, null, false, false, null);
+        var net = Network.init(self.io, self.gpa, null, false, .off, null);
         defer net.shutdown();
         try self.manager.request(pool.allocator(), null, "ghost", true);
         while (self.manager.view != null and self.count == 0) {
@@ -1153,7 +1180,8 @@ const App = struct {
     fn drive(self: *App) !void {
         var pool = Arena.init(self.gpa);
         defer pool.deinit();
-        var net = Network.init(self.io, self.gpa, self.opts.port, self.opts.headless, self.opts.only_direct, self.opts.limit);
+        var net = Network.init(self.io, self.gpa, self.opts.port, self.opts.headless, self.opts.direct, self.opts.limit);
+        net.profile = self.base;
         defer net.shutdown();
         try self.publish(&net, null);
         try self.sendPeers(pool.allocator());

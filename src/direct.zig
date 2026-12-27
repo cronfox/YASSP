@@ -38,17 +38,37 @@ fn setRegistry(entries: []const Published) !void {
     registry = entries;
 }
 
+/// Keep the existing compact identity inside the supervisor. Ninix inserts
+/// the UUID separators only when publishing this same instance on the wire.
+pub fn instanceId(io: Io) [32]u8 {
+    var random: [16]u8 = undefined;
+    io.random(&random);
+    random[6] = (random[6] & 0x0f) | 0x40;
+    random[8] = (random[8] & 0x3f) | 0x80;
+    return std.fmt.bytesToHex(random, .lower);
+}
+
 pub fn serve(io: Io, allocator: Allocator, names: []const Bytes, max_requests: ?usize, context: *anyopaque, handle: Dispatch) !void {
     return serveUntil(io, allocator, names, max_requests, context, handle, &.init(false));
 }
 
-/// Run on a dedicated message thread; registration and all windows belong
-/// to this call, including during shutdown of an in-flight dispatch.
+/// All registrations belong to this call. The names-only API uses the
+/// documented Kagari layout on Linux. The supervisor also has full metadata.
 pub fn serveUntil(io: Io, gpa: Allocator, names: []const Bytes, limit: ?usize, context: *anyopaque, handle: Dispatch, stop: *const Stop) !void {
-    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    if (builtin.os.tag != .windows and builtin.os.tag != .linux) return error.UnsupportedPlatform;
     if (names.len == 0) return error.InvalidGhostName;
     for (names) |name| try validateName(name);
     if (limit == 0 or stop.load(.acquire)) return;
+    if (builtin.os.tag == .linux) {
+        const ninix = @import("transport/ninix.zig");
+        var ghosts: [32]ninix.Ghost = undefined;
+        if (names.len > ghosts.len) return error.TooManyGhosts;
+        for (names, ghosts[0..names.len]) |name, *ghost| {
+            ghost.* = .{ .id = @import("transport/ninix_fmo.zig").uuid(instanceId(io)), .name = name, .fullname = name };
+        }
+        var remaining = limit;
+        return ninix.serveUntil(io, gpa, .kagari, ghosts[0..names.len], &remaining, context, handle, stop);
+    }
 
     var server = Server{ .io = io, .allocator = gpa, .context = context, .handle = handle, .remaining = limit, .stop = stop };
     const entries = try gpa.alloc(Published, names.len);
@@ -79,7 +99,11 @@ pub fn serveUntil(io: Io, gpa: Allocator, names: []const Bytes, limit: ?usize, c
     try server.pump();
 }
 
-pub fn exchange(_: Io, arena: Allocator, target: Bytes, request: Bytes) !Bytes {
+pub fn exchange(io: Io, arena: Allocator, target: Bytes, request: Bytes) !Bytes {
+    if (builtin.os.tag == .linux) {
+        try validateName(target);
+        return @import("transport/ninix.zig").exchange(io, arena, target, request);
+    }
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
     if (request.len > max_payload) return error.PayloadTooLarge;
     const destination = try resolve(arena, target);
@@ -591,8 +615,13 @@ test "Direct: platform boundary and preflight reject invalid targets without ope
     };
     var context: u8 = 0;
     const windows = builtin.os.tag == .windows;
-    try std.testing.expectError(if (windows) error.InvalidGhostName else error.UnsupportedPlatform, serve(std.testing.io, std.testing.allocator, &.{""}, null, &context, HandlerFn.run));
-    try std.testing.expectError(if (windows) error.InvalidWindow else error.UnsupportedPlatform, exchange(std.testing.io, std.testing.allocator, "0", "SEND SSTP/1.0\r\n\r\n"));
+    const supported = windows or builtin.os.tag == .linux;
+    try std.testing.expectError(if (supported) error.InvalidGhostName else error.UnsupportedPlatform, serve(std.testing.io, std.testing.allocator, &.{""}, null, &context, HandlerFn.run));
+    if (builtin.os.tag == .linux) {
+        try std.testing.expectError(error.InvalidGhostName, exchange(std.testing.io, std.testing.allocator, "", "SEND SSTP/1.0\r\n\r\n"));
+    } else {
+        try std.testing.expectError(if (windows) error.InvalidWindow else error.UnsupportedPlatform, exchange(std.testing.io, std.testing.allocator, "0", "SEND SSTP/1.0\r\n\r\n"));
+    }
     try std.testing.expectEqual(0, (try published(std.testing.allocator)).len);
 }
 
