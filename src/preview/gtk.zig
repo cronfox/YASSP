@@ -12,6 +12,7 @@ const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
 const common = @import("common.zig");
 const feedback = @import("feedback.zig");
+const groups = @import("../window_groups.zig");
 const Point = common.Point;
 const Rect = common.Rect;
 const Size = common.Size;
@@ -99,6 +100,8 @@ const Api = struct {
     gdk_seat_get_pointer: *const fn (Handle) callconv(.c) ?Handle,
     gdk_device_get_position: *const fn (Handle, ?*Handle, *c_int, *c_int) callconv(.c) void,
     gdk_window_get_origin: *const fn (Handle, *c_int, *c_int) callconv(.c) c_int,
+    gdk_window_restack: *const fn (Handle, Handle, c_int) callconv(.c) void,
+    gdk_window_raise: *const fn (Handle) callconv(.c) void,
     gtk_widget_add_events: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_queue_draw: *const fn (*W) callconv(.c) void,
     gtk_widget_add_tick_callback: *const fn (*W, *const fn (*W, Handle, *Window) callconv(.c) c_int, *Window, ?Handle) callconv(.c) c_uint,
@@ -373,6 +376,7 @@ const Pump = struct {
     // address until the corresponding GtkWindow is destroyed.
     slots: [2 * t.max_scopes]?Window = @splat(null),
     order: [2 * t.max_scopes]*Window = undefined,
+    stack: groups.Stack = .{},
     count: usize = 0,
     cursors: std.EnumArray(@import("../surface/pointer.zig").Shape, ?Handle) = .initFill(null),
     im: ?Handle = null,
@@ -591,7 +595,7 @@ const Pump = struct {
         }
     }
 
-    fn sync(self: *Pump, frames: []const t.Frame, repaint: bool) !void {
+    fn sync(self: *Pump, frames: []const t.Frame, repaint: bool, mapping: ?*const groups.Table) !void {
         if (!repaint) {
             // No bitmap or membership changed. A Wayland subsurface still
             // needs a new *relative* offset if its parent moved underneath it.
@@ -605,8 +609,11 @@ const Pump = struct {
             return;
         }
         if (!self.sameWindows(frames)) try self.reconcile(frames);
-        var index: usize = 0;
-        while (index < frames.len) : (index += 2) {
+        var pair: usize = 0;
+        while (pair < frames.len) : (pair += 2) {
+            // Wayland has no sibling-restack protocol for layer surfaces.
+            // Submit new maps back-to-front, without changing layer or focus.
+            const index = if (mapping) |order| order.mappingIndex(frames, pair) else pair;
             const shell = self.order[index];
             const balloon = self.order[index + 1];
             const body = frames[index];
@@ -629,6 +636,7 @@ const Pump = struct {
     fn setMinimized(self: *Pump, minimized: bool) !void {
         if (self.minimized == minimized or self.mode != .desktop) return;
         self.minimized = minimized;
+        if (!minimized) self.stack.refresh = true;
         // Only the primary toplevel (or Wayland task anchor) has a taskbar
         // entry. Unmap its independent companions and layer surfaces too,
         // retaining the current backing stores for the eventual restore.
@@ -648,6 +656,25 @@ const Pump = struct {
         self.done = result.done;
     }
 
+    fn restack(self: *Pump, plan: *const groups.Plan) void {
+        if (!self.x11) return;
+        const order = &plan.order;
+        for (0..order.count) |g| {
+            var previous: ?Handle = null;
+            for (order.group(g)) |scope| {
+                const shell = self.find(.{ .scope = scope }) orelse continue;
+                if (!shell.visible) continue;
+                const native = gtk.api.gtk_widget_get_window(shell.widget) orelse continue;
+                if (previous) |above| self.api.gdk_window_restack(native, above, 0);
+                previous = native;
+            }
+        }
+        if (plan.raise) |scope| {
+            const shell = self.find(.{ .scope = scope }) orelse return;
+            if (shell.visible) self.api.gdk_window_raise(gtk.api.gtk_widget_get_window(shell.widget) orelse return);
+        }
+    }
+
     fn send(self: *Pump, input: t.Input) !void {
         if (self.done or self.updating or self.mode != .desktop) return;
         // Mapping/hiding a widget can synchronously emit GTK signals. Never
@@ -662,8 +689,8 @@ const Pump = struct {
             for (self.order[0..self.count]) |w| w.setTopmost();
         }
         if (update.show_taskbar) |enabled| try self.switcher(enabled);
-        if (update.frames) |frames| try self.sync(frames, update.repaint);
-        self.mode.desktop.didPresent();
+        const plan = self.stack.sync(input, &update);
+        if (update.frames) |frames| try self.sync(frames, update.repaint, if (self.x11 or plan == null) null else &plan.?.order);
         const source = if (input.kind != .tick) self.find(input.window) else null;
         if (source) |w| {
             if (input.kind == .down or input.kind == .double_click)
@@ -689,6 +716,8 @@ const Pump = struct {
                 gtk.api.gtk_window_present(task.widget);
             } else if (self.front()) |w| gtk.api.gtk_window_present(w.widget);
         }
+        if (plan) |*changes| self.restack(changes);
+        self.mode.desktop.didPresent();
         if (update.text_input != self.text_input) {
             self.text_input = update.text_input;
             if (!self.text_input) self.api.gtk_im_context_reset(self.im.?);
@@ -1081,6 +1110,7 @@ const Window = struct {
             // anchor) by focus alone, without clearing an iconified bit.
             if (!pump.x11 and self.iconOwner() and pump.minimized)
                 pump.setMinimized(false) catch |err| return pump.fail(err);
+            pump.stack.refresh = true;
             if (self.is_task) pump.raiseLayers(true);
             if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, gtk.api.gtk_widget_get_window(self.widget));
             if (pump.text_input) pump.imFocus(true);

@@ -124,7 +124,30 @@ pub const Storage = struct {
     }
 };
 
-pub const Group = struct { name: ?Bytes = null, windows: []const Window };
+pub const Group = struct { id: Bytes = "", name: ?Bytes = null, windows: []const Window };
+
+const MovementPeer = @import("window_move.zig").Peer;
+
+/// Preserve controller order for duplicate Sakura names. A work-relative
+/// layer surface can overlap its neighbors but is not a desktop move base.
+pub fn movementPeers(arena: Allocator, groups: []const Group, self_id: Bytes) ![]const MovementPeer {
+    var peers: std.ArrayList(MovementPeer) = .empty;
+    for (groups) |group| {
+        if (std.mem.eql(u8, group.id, self_id)) continue;
+        const name = group.name orelse continue;
+        var owned: ?Bytes = null;
+        for (group.windows) |win| {
+            if (win.relative_to != null) continue;
+            if (owned == null) owned = try arena.dupe(u8, name);
+            try peers.append(arena, .{
+                .sakura = owned.?,
+                .scope = win.scope,
+                .reference = .{ .area = win.rect, .base = win.surface_base },
+            });
+        }
+    }
+    return peers.items;
+}
 
 fn appendId(a: Allocator, list: *std.ArrayList(u8), name: ?Bytes, id: u32, separator: u8) !void {
     // Up to 32 residents with 16 scopes each. Bound repeated package names

@@ -11,6 +11,7 @@ const preferences = @import("settings/personal.zig");
 const Dress = preferences.Dress;
 const Motion = @import("motion.zig").Motion;
 const Moves = @import("window_move.zig").Moves;
+const Groups = @import("window_groups.zig").Groups;
 const Prompt = @import("prompt.zig").Prompt;
 const Ghost = @import("ghost.zig").Ghost;
 const sm = @import("surface/model.zig");
@@ -32,6 +33,7 @@ const Outfit = struct {
     pointer_state: pointer.State = .{},
     wardrobe: Wardrobe,
     characters: @import("property_metadata.zig").Characters,
+    groups: Groups,
     motion: Motion = .{},
     poses: std.AutoHashMapUnmanaged(u32, i32) = .empty,
     dimensions: std.AutoHashMapUnmanaged(u64, t.Point) = .empty,
@@ -57,7 +59,7 @@ const Outfit = struct {
         }
         const characters = try @import("property_metadata.zig").Characters.init(a, owner, text);
         const ids = try lists.shell(gpa, a, &defs);
-        return .{ .pool = pool, .definitions = defs, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids };
+        return .{ .pool = pool, .definitions = defs, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
@@ -77,7 +79,7 @@ test "an outfit owns large converted descriptors through the last wardrobe alloc
     const comment: [8192]u8 = @splat(0xb1);
     try tmp.dir.writeFile(io, .{
         .sub_path = "descript.txt",
-        .data = "charset,Shift_JIS\n//" ++ &comment ++ "\nsakura.bindgroup0.name,hat,\x95\x5c\n",
+        .data = "charset,Shift_JIS\n//" ++ &comment ++ "\nsakura.bindgroup0.name,hat,\x95\x5c\nseriko.zorder,2,1,0\nseriko.sticky-window,2,0\n",
     });
     var outfit = try Outfit.load(io, gpa, .{ .name = "Test", .path = path }, "");
     defer outfit.deinit(gpa);
@@ -86,6 +88,8 @@ test "an outfit owns large converted descriptors through the last wardrobe alloc
     const entries = try outfit.wardrobe.entries(scratch.allocator(), 0);
     try std.testing.expectEqual(1, entries.len);
     try std.testing.expect(std.mem.find(u8, entries[0].name, "表") != null);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1, 0 }, outfit.groups.zorder.members(1));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, outfit.groups.sticky.members(0));
 }
 
 test "an installed remembered Shell with unreadable resources falls back to the Ghost's own Shell" {
@@ -234,6 +238,7 @@ pub const Stage = struct {
     reset_balloons: bool = false,
     minimize: bool = false,
     moves: Moves = .{},
+    groups: Groups = .{},
     generation: u64 = 1,
     revision: u64 = 0,
     shell_revision: u64 = 0,
@@ -593,6 +598,7 @@ pub const Stage = struct {
             .reset = self.reset,
             .reset_balloons = self.reset_balloons,
             .minimize = self.minimize,
+            .groups = self.groups.resolve(&self.outfit.groups),
         };
         errdefer data.memory.deinit();
         const a = data.memory.allocator();

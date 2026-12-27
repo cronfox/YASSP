@@ -226,7 +226,7 @@ const Instance = struct {
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
-    relations_sent: bool = false,
+    geometry_pending: bool = false,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -362,7 +362,7 @@ const App = struct {
         inst.playback = .{};
         inst.dialog_dir = null;
         inst.windows_count = 0;
-        inst.relations_sent = false;
+        inst.geometry_pending = self.count != 0;
         inst.replacement = null;
         inst.closing = false;
         inst.disconnected = false;
@@ -439,12 +439,21 @@ const App = struct {
     }
 
     fn remove(self: *App, i: usize) void {
-        self.geometry_dirty = true;
+        self.windowsChanged(self.instances[i]);
         self.manager.dirty = true;
         self.pickers.forget(self.instances[i].id);
         self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
+    }
+
+    // A move may leave both relation sets unchanged. Only other residents
+    // need the new reference coordinates unless the relations also changed.
+    fn windowsChanged(self: *App, source: *Instance) void {
+        self.geometry_dirty = true;
+        for (self.instances[0..self.count]) |peer| {
+            if (peer != source) peer.geometry_pending = true;
+        }
     }
 
     // At most one comparison per controller round. New residents need the
@@ -456,7 +465,7 @@ const App = struct {
         var count: usize = 0;
         for (self.instances[0..self.count]) |peer| {
             if (peer.disconnected or peer.windows_count == 0) continue;
-            groups[count] = .{ .name = peer.g.sakura, .windows = peer.windows_seen[0..peer.windows_count] };
+            groups[count] = .{ .id = &peer.id, .name = peer.g.sakura, .windows = peer.windows_seen[0..peer.windows_count] };
             count += 1;
         }
         const next = try screen.collect(a, groups[0..count]);
@@ -468,15 +477,13 @@ const App = struct {
         }
         var encoded: ?Bytes = null;
         for (self.instances[0..self.count]) |peer| {
-            if (peer.closing or peer.disconnected or (!changed and peer.relations_sent)) continue;
-            if (peer.relations_sent or !next.eql(.{})) {
-                if (encoded == null) encoded = try relay.encode(a, relay.Notice{ .kind = .geometry, .relations = next });
-                _ = peer.call(a, .signal, encoded.?) catch |err| {
-                    std.log.warn("{s}: screen notifications: {t}", .{ peer.g.name, err });
-                    continue;
-                };
-            }
-            peer.relations_sent = true;
+            if (peer.closing or peer.disconnected or (!changed and !peer.geometry_pending)) continue;
+            if (encoded == null) encoded = try relay.encode(a, relay.Notice{ .kind = .geometry, .relations = next, .window_groups = groups[0..count] });
+            _ = peer.call(a, .signal, encoded.?) catch |err| {
+                std.log.warn("{s}: screen notifications: {t}", .{ peer.g.name, err });
+                continue;
+            };
+            peer.geometry_pending = false;
         }
     }
 
@@ -986,7 +993,7 @@ const App = struct {
                 if (report.len > t.max_scopes) return error.InvalidWorkerCommand;
                 @memcpy(inst.windows_seen[0..report.len], report);
                 inst.windows_count = report.len;
-                self.geometry_dirty = true;
+                self.windowsChanged(inst);
             },
             .surface => {
                 inst.ids = msg.ids;
@@ -1032,7 +1039,7 @@ const App = struct {
                     // A bounded diagnostic exchange must still address the dead
                     // endpoint (503), not silently send the next packet to a peer.
                     inst.disconnected = true;
-                    self.geometry_dirty = true;
+                    self.windowsChanged(inst);
                     return false;
                 }
                 // Once the requested service budget was served, a delayed

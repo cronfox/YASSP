@@ -557,6 +557,7 @@ pub const Desktop = struct {
             self.balloon_generation = data.generation;
             self.editor_visible = data.input;
         }
+        self.layout.sticky = data.groups.sticky;
         self.redraw(result, data.reset, data.reset_balloons) catch |err| {
             // Definitions can be valid even after a partial reinstall left
             // a broken bitmap. Recover once, without booting SHIORI twice.
@@ -570,6 +571,7 @@ pub const Desktop = struct {
             _ = self.bridge.submit(scratch.allocator(), .{ .signal = &.{ .kind = .recover_shell } }) catch return err;
             return self.sync(input, result);
         };
+        result.zorder = &self.current.?.groups.zorder;
         if (data.popup) |opening| {
             result.popup = .{ .point = opening.point, .options = self.options() };
         }

@@ -324,6 +324,10 @@ const Draft = struct {
                 const value = trim(right);
                 if (eq(key, "name")) {
                     if (value.len != 0) surface.name = value;
+                } else if (eq(key, "point.basepos.x")) {
+                    surface.base_x = number(i32, value) catch continue;
+                } else if (eq(key, "point.basepos.y")) {
+                    surface.base_y = number(i32, value) catch continue;
                 } else if (std.mem.cutPrefix(u8, key, "element")) |suffix| {
                     const id = number(u32, suffix) catch continue;
                     try elements.append(self.allocator, try element(id, value));

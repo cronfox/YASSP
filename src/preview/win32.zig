@@ -13,6 +13,7 @@ const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const common = @import("common.zig");
 const feedback = @import("feedback.zig");
+const groups = @import("../window_groups.zig");
 const Size = common.Size;
 const Point = common.Point;
 const Zoom = common.Zoom;
@@ -405,6 +406,7 @@ const Signals = struct {
     observed: ?struct { rect: t.Area, clipped: bool, monitor: usize } = null,
     size_changes: usize = 0,
     focus_lost: ?usize = null,
+    focused: bool = false,
     applying: bool = false,
     position: t.Point = .{},
     pending_move: ?t.Point = null,
@@ -480,6 +482,7 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
                     signals.moved(.{ .x = rect.left, .y = rect.top });
             },
             0x0005 => signals.resize(wp == 1), // WM_SIZE
+            0x0007 => signals.focused = true, // WM_SETFOCUS
             0x0008 => signals.focus_lost = wp, // WM_KILLFOCUS
             0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
             0x0018, 0x001a => { // WM_SHOWWINDOW / WM_SETTINGCHANGE (including work area)
@@ -819,6 +822,10 @@ const Part = struct {
     }
 
     fn notifications(self: *Part) !void {
+        if (self.signals.focused) {
+            self.signals.focused = false;
+            self.app.stack.refresh = true;
+        }
         if (self.signals.work_changed) {
             self.signals.work_changed = false;
             self.app.monitor = null;
@@ -843,6 +850,16 @@ const Part = struct {
             if (self.app.done) return;
             if (input.kind == .restore) {
                 for (self.app.windows()) |*part| part.signals.display_changed = true;
+                self.app.stack.refresh = true;
+            } else {
+                // Shells are independent popups so either one can be in
+                // front. Mirror the primary's minimize on all its helpers.
+                for (self.app.windows()) |*part| {
+                    if (part.frame.id.scope == 0 or !part.signals.visible) continue;
+                    part.signals.visible = false;
+                    part.signals.pending_move = null;
+                    _ = ShowWindow(part.hwnd, 0);
+                }
             }
         }
         if (self.signals.pending_move) |pos| {
@@ -968,6 +985,7 @@ const Live = struct {
     monitor: ?MonitorInfo = null,
     observations: geometry.Storage = .{},
     handles: Handles = .{},
+    stack: groups.Stack = .{},
     primary: ?*Part = null,
     started: bool = false,
     topmost: bool = false,
@@ -1010,7 +1028,9 @@ const Live = struct {
         const first = self.windows().len;
         const shell = &self.parts[first];
         const balloon = &self.parts[first + 1];
-        try shell.init(self, .{ .scope = scope }, if (self.primary) |part| part.hwnd else 0);
+        // An owned popup can never be placed behind its owner. Only a
+        // Balloon is owned; Shell z-order is independent of scope number.
+        try shell.init(self, .{ .scope = scope }, 0);
         errdefer shell.deinit();
         try balloon.init(self, .{ .scope = scope, .part = .balloon }, shell.hwnd);
         if (scope == 0) self.primary = shell;
@@ -1044,6 +1064,28 @@ const Live = struct {
             part.frame = frame;
         }
         for (self.windows()) |*part| try part.presentFrame();
+    }
+
+    fn restack(self: *Live, plan: *const groups.Plan) !void {
+        if (self.minimized()) return;
+        const order = &plan.order;
+        const flags = 0x0213; // NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
+        for (0..order.count) |g| {
+            var previous: ?usize = null;
+            for (order.group(g)) |scope| {
+                const part = self.byId(.{ .scope = scope }) orelse continue;
+                if (!part.signals.visible) continue;
+                if (previous) |above| {
+                    if (SetWindowPos(part.hwnd, above, 0, 0, 0, 0, flags) == 0) return error.WindowPositionFailed;
+                }
+                previous = part.hwnd;
+            }
+        }
+        if (plan.raise) |scope| {
+            const part = self.byId(.{ .scope = scope }) orelse return;
+            // HWND_TOP changes relative order, not the user's topmost policy.
+            if (part.signals.visible and SetWindowPos(part.hwnd, 0, 0, 0, 0, 0, flags) == 0) return error.WindowPositionFailed;
+        }
     }
 
     fn flushDrag(self: *Live) !void {
@@ -1124,10 +1166,8 @@ const Live = struct {
         }
         if (self.taskbar_pending and input.kind == .tick) try self.syncTaskbar();
         if (update.frames) |frames| try self.apply(frames, update.repaint);
-        self.driver.didPresent();
         if (update.minimize and !self.minimized()) {
-            // All other parts are owned by this Shell. WM_SIZE supplies
-            // exactly the same transition as minimizing via the taskbar.
+            // WM_SIZE drives both the SHIORI transition and hiding independent Shells.
             if (self.primary) |owner| {
                 _ = ShowWindow(owner.hwnd, 7); // SW_SHOWMINNOACTIVE
                 owner.signals.visible = true;
@@ -1140,6 +1180,8 @@ const Live = struct {
                 _ = SetForegroundWindow(part.hwnd);
             }
         }
+        if (self.stack.sync(input, &update)) |*plan| try self.restack(plan);
+        self.driver.didPresent();
         if (update.popup) |popup| self.pending_popup = popup;
         if (self.text_input and !update.text_input) {
             for (self.windows()) |*part| part.keys.high = null;

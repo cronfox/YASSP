@@ -24,6 +24,10 @@ fn bounds(frame: t.Frame) ?t.Area {
     return rectangle(frame.position, .from(frame.bitmap orelse return null));
 }
 
+fn reference(frame: t.Frame) ?move.Reference {
+    return .{ .area = bounds(frame) orelse return null, .base = frame.surface_base };
+}
+
 fn fit(area: t.Area, size: common.Size, point: Point) Point {
     // Fit in work-area coordinates so an oversized bitmap cannot overflow
     // while forming the far edge of a monitor at a signed desktop limit.
@@ -43,6 +47,16 @@ const Tween = struct {
     start: u64,
     from: Point,
     to: Point,
+    previous: Point,
+
+    // A fixed axis follows layout, not the rectangle measured at submission.
+    fn commanded(self: *const Tween, sample: Point, fallback: Point) Point {
+        const horizontal = self.request.x != null or self.request.base == .apart or self.request.base == .touch;
+        return .{
+            .x = if (horizontal) sample.x else fallback.x,
+            .y = if (self.request.y != null) sample.y else fallback.y,
+        };
+    }
 };
 
 // In native window coordinates, independent of the Shell's artwork scale.
@@ -66,6 +80,7 @@ const Pair = struct {
     area: t.Area,
     anchor: ?Point = null,
     saved_anchor: ?Point = null,
+    dragged_anchor: ?Point = null,
     drag: Point = .{},
     natural: Point = .{},
     right: ?bool = null,
@@ -219,6 +234,7 @@ pub const Layout = struct {
     completed: [t.max_scopes]move.Result = undefined,
     completed_count: usize = 0,
     pairs: [t.max_scopes]Pair = undefined,
+    sticky: @import("../window_groups.zig").Table = .{},
     count: usize = 0,
     // Indexed by the bounded preferences list, not the numeric scope.
     pending_anchors: [t.max_scopes]bool = @splat(true),
@@ -366,11 +382,11 @@ pub const Layout = struct {
             }
             pair.last_serial = req.serial;
             const shell = frames[2 * i];
-            const own = if (self.can_position) bounds(shell) else null;
-            const peer = if (req.peerScope()) |id| if (self.indexOf(id)) |j| bounds(frames[2 * j]) else null else null;
+            const own = if (self.can_position) reference(shell) else null;
+            const peer = if (req.peerScope()) |id| if (self.indexOf(id)) |j| reference(frames[2 * j]) else null else null;
             const target = if (own) |rect| req.target(rect, pair.area, self.primary, peer) else null;
             if (target) |to| {
-                pair.motion = .{ .request = req, .start = now, .from = shell.position, .to = to };
+                pair.motion = .{ .request = req, .start = now, .from = shell.position, .to = to, .previous = shell.position };
                 if (req.cancel) self.report(pair, shell.position, now, true);
             } else {
                 pair.motion = null;
@@ -380,6 +396,23 @@ pub const Layout = struct {
                     .canceled = true,
                     .position = if (own != null) shell.position else null,
                 });
+            }
+        }
+        // Two concurrent group walks must not feed their deltas back into
+        // each other. The latest request drives the group; solo walks coexist.
+        for (0..self.sticky.count) |g| {
+            var driver: ?usize = null;
+            for (self.sticky.group(g)) |scope| {
+                const i = self.indexOf(scope) orelse continue;
+                const motion = self.pairs[i].motion orelse continue;
+                if (motion.request.ignore_sticky) continue;
+                if (driver) |prev| {
+                    const newer = motion.request.serial > self.pairs[prev].motion.?.request.serial;
+                    const stop = if (newer) prev else i;
+                    self.report(&self.pairs[stop], frames[2 * stop].position, now, true);
+                    if (!newer) continue;
+                }
+                driver = i;
             }
         }
         _ = self.advance(frames, now);
@@ -393,23 +426,50 @@ pub const Layout = struct {
             .scope = pair.scope,
             .serial = motion.request.serial,
             .position = position,
-            .remaining = if (position) |pos| sub(motion.to, pos) else .{},
+            .remaining = if (position) |pos| motion.commanded(sub(motion.to, pos), .{}) else .{},
             .elapsed = elapsed,
             .canceled = canceled,
         });
         pair.motion = null;
     }
 
+    /// Only the actual displacement propagates. A follower is not another
+    /// tween and emits no completion; parking applies its own locked axes.
+    fn follow(self: *Layout, frames: []t.Frame, leader: u32, delta: Point, manual: bool) void {
+        if (delta.x == 0 and delta.y == 0) return;
+        for (self.sticky.members(leader)) |scope| {
+            if (scope == leader) continue;
+            const i = self.indexOf(scope) orelse continue;
+            const pair = &self.pairs[i];
+            const shell = &frames[2 * i];
+            if (pair.motion != null or shell.locked or shell.bitmap == null) continue;
+            const point = add(shell.position, delta);
+            const rect = rectangle(point, .from(shell.bitmap.?));
+            if (self.monitors) |lookup| {
+                if (lookup.at(lookup.context, rect)) |area| pair.area = area;
+            }
+            // Apply the leader's snap only once. A second magnetic snap per
+            // frame would absorb every small vertical tween step.
+            if (shell.desktop_alignment == .auto and delta.y != 0)
+                pair.docked = point.y == edgeY(pair.area, rect.h, .auto);
+            if (manual) pair.absolute = false;
+            pair.park(shell, shell.desktop_alignment, point, .resize);
+            pair.place(self, shell, &frames[2 * i + 1], true);
+            if (manual) pair.dragged_anchor = pair.anchor;
+        }
+    }
+
     pub fn advance(self: *Layout, frames: []t.Frame, now: u64) bool {
         var changed = false;
         for (self.pairs[0..self.count], 0..) |*pair, i| {
-            const motion = pair.motion orelse continue;
+            const motion = if (pair.motion) |*active| active else continue;
             const shell = &frames[2 * i];
             if (!self.can_position or shell.bitmap == null) {
                 self.report(pair, null, now, true);
                 continue;
             }
-            const pos = motion.request.interpolate(motion.from, motion.to, now -| motion.start);
+            const sample = motion.request.interpolate(motion.from, motion.to, now -| motion.start);
+            const pos = motion.commanded(sample, shell.position);
             const absolute = if (motion.request.y == null) pair.absolute else switch (motion.request.base) {
                 .global => true,
                 .me => pair.absolute,
@@ -435,7 +495,18 @@ pub const Layout = struct {
                 pair.place(self, shell, &frames[2 * i + 1], true);
                 changed = true;
             }
-            self.report(pair, shell.position, now, false);
+            // A new origin or a redocked bitmap can change shell.position
+            // without advancing time, or hide an entire step of the tween.
+            if (!std.meta.eql(sample, motion.previous)) {
+                if (!motion.request.ignore_sticky) self.follow(frames, pair.scope, sub(sample, motion.previous), false);
+                motion.previous = sample;
+                changed = true;
+            }
+        }
+        // Keep every solo driver marked until all group displacements for
+        // this frame have been applied, independent of numeric scope order.
+        for (self.pairs[0..self.count], 0..) |*pair, i| {
+            if (pair.motion != null) self.report(pair, frames[2 * i].position, now, false);
         }
         return changed;
     }
@@ -454,6 +525,14 @@ pub const Layout = struct {
         const frame = &frames[2 * i + @as(usize, @intFromBool(id.part == .balloon))];
         if (frame.locked or frame.bitmap == null) return;
         self.interrupt(frames, id, now);
+        if (id.part == .shell) {
+            for (self.pairs[0..self.count]) |*member| member.dragged_anchor = null;
+            for (self.sticky.members(id.scope)) |scope| {
+                const j = self.indexOf(scope) orelse continue;
+                const motion = self.pairs[j].motion orelse continue;
+                if (!motion.request.ignore_sticky) self.interrupt(frames, .{ .scope = scope }, now);
+            }
+        }
         const pair = &self.pairs[i];
         const from = if (id.part == .shell) pair.anchor orelse return else pair.drag;
         self.dragging = .{ .id = id, .from = from };
@@ -472,6 +551,10 @@ pub const Layout = struct {
         var memory = std.heap.ArenaAllocator.init(self.bridge.gpa);
         defer memory.deinit();
         try self.bridge.signal(memory.allocator(), .{ .kind = .personal, .personal = .{ .position = position } });
+        if (id.part == .shell) for (self.pairs[0..self.count]) |*pair| {
+            const anchor = pair.dragged_anchor orelse continue;
+            try self.bridge.signal(memory.allocator(), .{ .kind = .personal, .personal = .{ .position = .{ .scope = pair.scope, .anchor = anchor } } });
+        };
     }
 
     pub fn reposition(self: *Layout, frames: []t.Frame, id: t.WindowId, pos: Point, area: t.Area, now: u64) bool {
@@ -490,9 +573,13 @@ pub const Layout = struct {
         switch (id.part) {
             .shell => {
                 self.interrupt(frames, id, now);
+                const before = shell.position;
                 pair.area = dest;
                 pair.park(shell, shell.desktop_alignment, pos, .drag);
                 pair.place(self, shell, balloon, true);
+                if (self.dragging) |drag| {
+                    if (std.meta.eql(drag.id, id)) self.follow(frames, id.scope, sub(shell.position, before), true);
+                }
             },
             .balloon => {
                 const point = if (self.can_position) fit(dest, size, pos) else pos;
@@ -931,6 +1018,127 @@ test "an automatic Balloon can change sides at the edge without displacing the S
     layout.sync(&frames, &.{}, true, false, 1);
     try testing.expectEqual(orig, frames[0].position);
     try testing.expectEqual(orig.x - 17, frames[1].position.x);
+}
+
+test "sticky drags move both balloons and save only the grabbed group, with a constrained axis" {
+    const first = try testWindows(testing.allocator);
+    defer testing.allocator.free(first[0].bitmap.?.pixels);
+    var frames = first ++ first;
+    for (frames[4..]) |*frame| frame.id.scope += 30;
+    frames[2].desktop_alignment = .top;
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,12,0\nseriko.sticky-window,30,42").sticky;
+    layout.sync(&frames, &.{}, false, false, 0);
+    const before = frames;
+    const id = frames[0].id;
+    layout.startDrag(&frames, id, 1);
+    const step = Point{ .x = -22, .y = -80 };
+    try testing.expect(layout.reposition(&frames, id, add(before[0].position, step), test_area, 2));
+    try layout.endDrag(id);
+    try testing.expectEqual(add(before[0].position, step), frames[0].position);
+    // The primary Balloon's natural Y starts five pixels below the panel.
+    try testing.expectEqual(Point{ .x = before[1].position.x - 22, .y = 393 }, frames[1].position);
+    try testing.expectEqual(add(before[2].position, .{ .x = -22 }), frames[2].position);
+    try testing.expectEqual(add(before[3].position, .{ .x = -22 }), frames[3].position);
+    for (frames[4..], before[4..]) |actual, original| try testing.expectEqual(original.position, actual.position);
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var notices = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    const leader = (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.position;
+    const follower = (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.position;
+    try testing.expectEqual(Position{ .scope = 0, .anchor = sub(frames[0].position, frames[0].origin) }, leader);
+    try testing.expectEqual(Position{ .scope = 12, .anchor = frames[2].position }, follower);
+    try testing.expect(notices.next() == null);
+    layout.sync(&frames, &.{}, true, false, 3);
+    for (frames, before) |actual, original| try testing.expectEqual(original.position, actual.position);
+}
+
+test "sticky tweens follow cumulative displacement, standalone options and drag cancellation" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    layout.sync(&frames, &.{}, false, false, 0);
+    const before = frames;
+    var moves: move.Moves = .{};
+    defer moves.discard(testing.allocator);
+    _ = try moves.submit(testing.allocator, .{ .kind = .move, .scope = 12, .args = &.{ "moveasync", "--base=me", "--X=60", "--Y=-50", "--time=100" } }, 1, &.{});
+    const tween = [_]move.Request{moves.entries[0].request};
+    layout.sync(&frames, &tween, false, false, 10);
+    try testing.expect(layout.advance(&frames, 30));
+    layout.sync(&frames, &tween, false, false, 60);
+    for (frames, before, 0..) |actual, original, i| {
+        const initial_y = if (i == 1) 473 else original.position.y;
+        try testing.expectEqual(Point{ .x = original.position.x + 30, .y = initial_y - 25 }, actual.position);
+    }
+    layout.startDrag(&frames, frames[0].id, 70);
+    try testing.expect(!layout.advance(&frames, 110));
+    try testing.expect(layout.completed[0].canceled and layout.completed[0].scope == 12);
+    try layout.endDrag(frames[0].id);
+    _ = try moves.submit(testing.allocator, .{ .kind = .move, .scope = 0, .args = &.{ "move", "--base=me", "--X=21", "--option=ignore-sticky-window", "--option=unknown" } }, 1, &.{});
+    const solo = [_]move.Request{moves.entries[0].request};
+    layout.sync(&frames, &solo, false, false, 111);
+    try testing.expectEqual(before[0].position.x + 51, frames[0].position.x);
+    try testing.expectEqual(before[2].position.x + 30, frames[2].position.x);
+}
+
+test "sticky movement follows the tween, not a taller docked pose or a changed signed origin" {
+    var frames = try testWindows(testing.allocator);
+    const initial = frames[0].bitmap.?;
+    defer testing.allocator.free(initial.pixels);
+    const taller = try @import("../surface/model.zig").Bitmap.init(testing.allocator, 20, 52);
+    defer testing.allocator.free(taller.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    const walk = [_]move.Request{.{ .scope = 0, .serial = 1, .base = .me, .duration = 100, .x = 80 }};
+    layout.sync(&frames, &walk, false, false, 0);
+    try testing.expect(layout.advance(&frames, 25));
+    frames[0].bitmap = taller;
+    // Reflow places the leader at the next tween X already, but that is
+    // still 20 px of real travel for its follower. Height is not travel.
+    frames[0].origin.x += 20;
+    layout.sync(&frames, &walk, false, false, 50);
+    try testing.expectEqual(Point{ .x = -170, .y = 448 }, frames[0].position);
+    try testing.expectEqual(Point{ .x = -570, .y = 468 }, frames[2].position);
+    try testing.expect(layout.advance(&frames, 100));
+    try testing.expectEqual(Point{ .x = -130, .y = 448 }, frames[0].position);
+    try testing.expectEqual(Point{ .x = -530, .y = 468 }, frames[2].position);
+    try testing.expectEqual(Point{}, layout.completed[0].remaining);
+}
+
+test "simultaneous sticky and solo destinations remain exact through the final frame" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    const requests = [_]move.Request{
+        .{ .scope = 0, .serial = 1, .base = .me, .x = 20, .ignore_sticky = true },
+        .{ .scope = 12, .serial = 2, .base = .me, .x = 40 },
+    };
+    layout.sync(&frames, &requests, false, false, 0);
+    try testing.expectEqual(-190, frames[0].position.x);
+    try testing.expectEqual(-570, frames[2].position.x);
+    try testing.expectEqual(frames[0].position, layout.completed[0].position.?);
+    try testing.expectEqual(frames[2].position, layout.completed[1].position.?);
+    layout.completed_count = 0;
+    const competing = [_]move.Request{
+        .{ .scope = 0, .serial = 4, .base = .me, .x = -20 },
+        .{ .scope = 12, .serial = 3, .base = .me, .x = 100 },
+    };
+    layout.sync(&frames, &competing, false, false, 1);
+    try testing.expectEqual(-210, frames[0].position.x);
+    try testing.expectEqual(-590, frames[2].position.x);
+    try testing.expect(layout.completed[0].serial == 3 and layout.completed[0].canceled);
+    try testing.expect(layout.completed[1].serial == 4 and !layout.completed[1].canceled);
 }
 
 test "a timed move survives fresh frames, carries an adjusted balloon, and acknowledges only once" {

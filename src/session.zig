@@ -98,11 +98,7 @@ test "install feedback displays a bracketed translation and literal script chara
 }
 
 fn drainGestures(a: Allocator, session: *Session) !void {
-    while (session.bridge.next()) |job| {
-        var input = job.input;
-        defer input.memory.deinit();
-        try session.gesture(a, input.value);
-    }
+    while (session.bridge.next()) |job| try session.consumeInput(a, job.input);
 }
 
 test "session dispatches changed display defaults per field and defers dialogue settings until the next talk" {
@@ -766,12 +762,96 @@ test "move waits for its own result; async motion survives new speech and signal
     defer shell.memory.deinit();
     try std.testing.expect(shell.reset and !shell.reset_balloons);
 
+    try stage.start("\\![set,zorder,0,1]\\![set,sticky-window,1,0]\\4apart\\1\\5touch", false, 750);
+    try session.advance(750);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var apart = bridge.take() orelse return error.MissingFrame;
+    defer apart.memory.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, apart.groups.sticky.members(0));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, apart.groups.zorder.members(1));
+    try std.testing.expectEqualStrings("", apart.scene.actors[0].text);
+    try std.testing.expectEqual(1, apart.scene.moves[0].peerScope().?);
+    try session.movement(a, .{ .scope = 0, .serial = apart.scene.moves[0].serial, .canceled = false });
+    try session.advance(760);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var touch = bridge.take() orelse return error.MissingFrame;
+    defer touch.memory.deinit();
+    try std.testing.expectEqualStrings("apart", touch.scene.actors[0].text);
+    const partner = for (touch.scene.actors, 0..) |actor, index| {
+        if (actor.scope == 1) break index;
+    } else return error.MissingActor;
+    try std.testing.expectEqualStrings("", touch.scene.actors[partner].text);
+    try session.movement(a, .{ .scope = 1, .serial = touch.scene.moves[0].serial, .canceled = false });
+    try session.advance(770);
+    try std.testing.expectEqualStrings("touch", (try stage.player.actors(a))[partner].text);
+    try stage.start("\\![reset,sticky-window]\\![reset,zorder]\\4\\1\\5external", true, 780);
+    try session.advance(780);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var denied = bridge.take() orelse return error.MissingFrame;
+    defer denied.memory.deinit();
+    try std.testing.expectEqual(0, denied.scene.moves.len);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, denied.groups.sticky.members(0));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, denied.groups.zorder.members(1));
+    try stage.start("\\![reset,sticky-window]\\![reset,zorder]\\p[42]\\4\\5done", false, 790);
+    try session.advance(790);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var ungrouped = bridge.take() orelse return error.MissingFrame;
+    defer ungrouped.memory.deinit();
+    try std.testing.expectEqual(0, ungrouped.scene.moves.len);
+    try std.testing.expectEqualSlices(u32, &.{}, ungrouped.groups.sticky.members(0));
+    try std.testing.expectEqualSlices(u32, &.{}, ungrouped.groups.zorder.members(1));
+
     bridge.config.headless = true;
     try stage.start("\\![move,--event=missing]done", false, 800);
     try session.advance(800);
     try std.testing.expect(!stage.player.busy);
     try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
     try std.testing.expect(std.mem.find(u8, capture.last, "Reference2: canceled\r\nReference3: \r\nReference4: \r\nReference5: \r\nReference6: \r\nReference7: 0\r\n") != null);
+}
+
+test "movement peers resolve live foreign script bases by instance and forget removed windows" {
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const bridge = &fixture.bridge;
+    bridge.jobs = .initBuffer(&.{});
+    const s = &fixture.session;
+    const own = window_move.Reference{ .area = .{ .w = 30, .h = 50 }, .base = .{ .x = 6, .y = 10 } };
+    const command = "\\![moveasync,--base=相手/42,--X=5,--Y=-3,--base-offset=base.base,--move-offset=base.base]";
+    var peer = [_]screen.Window{.{ .scope = 42, .rect = .{ .x = -500, .y = -20, .w = 20, .h = 50 }, .surface_base = .{ .x = 11, .y = 18 } }};
+    const same = screen.Window{ .scope = 42, .rect = .{ .x = 50, .w = 10, .h = 10 } };
+    const unlocated = screen.Window{ .scope = 42, .rect = .{ .x = 30, .w = 10, .h = 10 }, .relative_to = .{ .w = 800, .h = 600 } };
+    const groups = [_]screen.Group{
+        .{ .id = bridge.config.identity.id, .name = "相手", .windows = &.{same} },
+        .{ .id = "wayland", .name = "相手", .windows = &.{unlocated} },
+        .{ .id = "foreign", .name = "相手", .windows = &peer },
+    };
+    const expected = [_]?t.Point{ .{ .x = -490, .y = -15 }, .{ .x = -410, .y = -15 }, null };
+    for (expected, 0..) |want, index| {
+        const visible: []const screen.Group = if (want != null) &groups else groups[0..2];
+        {
+            var wire = Arena.init(std.testing.allocator);
+            defer wire.deinit();
+            const message = relay.Notice{ .kind = .geometry, .relations = try screen.collect(a, visible), .window_groups = visible };
+            const decoded = try relay.decode(relay.Notice, wire.allocator(), try relay.encode(wire.allocator(), message));
+            try bridge.queueRelations(decoded.relations.?, decoded.window_groups);
+        }
+        try drainGestures(a, s);
+        try s.stage.start(command, false, index);
+        try s.advance(index);
+        try s.stage.publish(&s.properties, null, 0, &.{});
+        var frame = bridge.take() orelse return error.MissingFrame;
+        defer frame.memory.deinit();
+        const request = frame.scene.moves[0];
+        try std.testing.expectEqual(want, request.target(own, .{}, .{}, null));
+        try s.movement(a, .{ .scope = 0, .serial = request.serial, .canceled = want == null });
+        peer[0].rect.x = -420;
+    }
 }
 
 test "screen handover errors do not consume HWND discovery or fabricate panel origins" {
@@ -881,13 +961,13 @@ test "screen observations drive SHIORI changes, property callbacks and controlle
     const notice = try relay.decode(relay.Notice, a, try bridge.poll(a));
     const peer = screen.Window{ .scope = 1, .rect = .{ .x = -500, .y = 20, .w = 20, .h = 50 }, .clipped = true };
     const global = try screen.collect(a, &.{ .{ .name = "A", .windows = notice.windows.? }, .{ .name = "B", .windows = &.{peer} } });
-    try bridge.queueRelations(global);
+    try bridge.queueRelations(global, &.{});
     try drainGestures(a, session);
     try capture.event("GET", "OnOtherOverlap", "Reference0: A/0-A/23\x01A/23-B/1\r\nReference1: \r\n");
     try capture.event("GET", "OnOtherOffscreen", "Reference0: A/0\x01B/1\r\n");
     windows[0].rect.x = -590;
     try bridge.post(.{ .input = tick });
-    try bridge.queueRelations(global);
+    try bridge.queueRelations(global, &.{});
     try drainGestures(a, session);
     try std.testing.expectEqual(0, capture.frames.items.len);
 
@@ -896,7 +976,7 @@ test "screen observations drive SHIORI changes, property callbacks and controlle
     windows[0].clipped = false;
     displays[0].depth = 32;
     try bridge.post(.{ .input = tick });
-    try bridge.queueRelations(.{});
+    try bridge.queueRelations(.{}, &.{});
     try drainGestures(a, session);
     try capture.event("GET", "OnDisplayChange", "Reference0: 32\r\n");
     try capture.event("GET", "OnDisplayChangeEx", "Reference0: update\r\n");
@@ -5708,6 +5788,8 @@ const Session = struct {
     web_root: ?u64 = null,
     web_caller: struct { depth: u8, confidential: bool } = undefined,
     peers: Arena,
+    movement_peers: []const window_move.Peer = &.{},
+    movement_memory: ?Arena = null,
     observer: Arena,
     reserved_packages: []const Bytes = &.{},
     reservation_memory: ?Arena = null,
@@ -5780,6 +5862,7 @@ const Session = struct {
         self.properties.deinit(self.gpa);
         if (self.update_memory) |*mem| mem.deinit();
         self.geometry.deinit(self.gpa);
+        if (self.movement_memory) |*mem| mem.deinit();
         self.stage.deinit();
         self.peers.deinit();
         self.observer.deinit();
@@ -6211,7 +6294,7 @@ const Session = struct {
     fn startMove(self: *Session, a: Allocator, c: t.Control) !void {
         const stage = &self.stage;
         stage.dirty = true;
-        const started = try stage.moves.submit(self.gpa, c, self.depth + 1) orelse return;
+        const started = try stage.moves.submit(self.gpa, c, self.depth + 1, self.movement_peers) orelse return;
         if (started.synchronous) stage.waiting = .{ .movement = started.serial };
         if (self.bridge.config.headless)
             try self.movement(a, .{ .scope = c.scope, .serial = started.serial, .canceled = true });
@@ -6499,6 +6582,7 @@ const Session = struct {
                 try self.startMove(a, c);
                 return true;
             },
+            .window_group => if (!stage.groups.command(&stage.outfit.groups, c.args)) return false,
             .dress, .bind => {
                 if (try stage.outfit.wardrobe.change(c)) {
                     self.explorerChanged();
@@ -6796,6 +6880,23 @@ const Session = struct {
         };
         self.bridge.publishFeedback(try @import("preview/feedback.zig").Feedback.create(self.io, self.gpa, &self.stage, hit, g.feedback_id, tip orelse ""));
         self.feedback_id = if (tip != null) g.feedback_id else null;
+    }
+
+    fn consumeInput(self: *Session, a: Allocator, data: relay.Input) !void {
+        var memory = data.memory;
+        defer memory.deinit();
+        if (data.value.relations != null) {
+            // Transfer the queued peer names and rectangles before dispatch:
+            // even an OnOtherOverlap reply can move against the new snapshot.
+            if (self.movement_memory) |*previous| previous.deinit();
+            self.movement_memory = null;
+            self.movement_peers = data.movement_peers;
+            if (data.movement_peers.len != 0) {
+                self.movement_memory = memory;
+                memory = .init(self.gpa);
+            }
+        }
+        try self.gesture(a, data.value);
     }
 
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
@@ -7690,11 +7791,7 @@ const Session = struct {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);
                 },
-                .input => |data| {
-                    var memory = data.memory;
-                    defer memory.deinit();
-                    self.gesture(a, data.value) catch |err| std.log.warn("input: {t}", .{err});
-                },
+                .input => |data| self.consumeInput(a, data) catch |err| std.log.warn("input: {t}", .{err}),
             };
             if (self.channel.disconnection) |err| return err;
             if (self.done) break;

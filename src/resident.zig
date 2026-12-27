@@ -29,7 +29,7 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
                 return .{};
             }
             if (msg.kind == .geometry) {
-                try bridge.queueRelations(msg.relations orelse return error.InvalidWorkerCommand);
+                try bridge.queueRelations(msg.relations orelse return error.InvalidWorkerCommand, msg.window_groups);
                 return .{};
             }
             if (msg.kind == .settings) return .{ .settings = .{

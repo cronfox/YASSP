@@ -95,6 +95,8 @@ pub const Surface = struct {
     elements: []const Element = &.{},
     animations: []const Animation = &.{},
     balloon_offsets: []const BalloonOffset = &.{},
+    base_x: ?i32 = null,
+    base_y: ?i32 = null,
     collisions: []const Collision = &.{},
     ascend: bool = false,
 };

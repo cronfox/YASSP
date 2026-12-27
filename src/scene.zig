@@ -234,12 +234,17 @@ const Picture = struct {
         const max_origin = positioning.coordinate_limit - sm.Bitmap.max_dimension;
         if (farthest * displayScale(canvas.bitmap, max_display_scale) / 100 > max_origin)
             return error.InvalidMoveOrigin;
+        var base = SurfaceBase.resolve(scene.ghost_descriptor, metadata.descriptor, selection.scope);
+        if (metadata.surface) |surface| {
+            if (surface.base_x) |x| base.x = x;
+            if (surface.base_y) |y| base.y = y;
+        }
         return .{
             .pool = pool,
             .metadata = metadata,
             .canvas = canvas,
             .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
-            .base = SurfaceBase.resolve(scene.ghost_descriptor, metadata.descriptor, selection.scope),
+            .base = base,
         };
     }
 
@@ -883,6 +888,51 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         const script = "%property[currentghost.scope(0).x],%property[currentghost.scope(0).y]/%property[currentghost.scope(12).x],%property[currentghost.scope(12).y]/%property[currentghost.scope(0).rect]";
         try testing.expectEqualStrings(expected, try @import("translate.zig").expand(a, script, vars));
     }
+}
+
+test "surface base position overrides only the supplied descriptor axis at actual shell scale" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "surface0.png", 20, 30, blue);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\npoint.basepos.x,3\n}\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "sakura.defaultx,7\nsakura.defaulty,8\n" });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const scene = t.Scene{ .actors = &.{.{}}, .shell = try tmp.dir.realPathFileAlloc(testing.io, ".", a), .balloon = "", .alpha = "full", .shell_scale = 200 };
+    const result = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{ .x = 6, .y = 16 }, result.frames[0].surface_base.?);
+}
+
+test "overflowing optional base coordinates do not hide scaled surfaces or discard the valid axis" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "surface0.png", 20, 30, blue);
+    try swatch(a, tmp.dir, "surface1.png", 20, 30, blue);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface0
+        \\{
+        \\point.basepos.x,2147483647
+        \\point.basepos.y,9
+        \\}
+        \\surface1
+        \\{
+        \\point.basepos.x,3
+        \\point.basepos.y,-2147483648
+        \\}
+    });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const scene = t.Scene{ .actors = &.{ .{}, .{ .scope = 1, .surface = 1 } }, .shell = try tmp.dir.realPathFileAlloc(testing.io, ".", a), .balloon = "", .alpha = "full", .shell_scale = 200 };
+    const result = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(40, result.frames[0].bitmap.?.width);
+    try testing.expectEqual(t.Point{ .x = 20, .y = 18 }, result.frames[0].surface_base.?);
+    try testing.expectEqual(t.Point{ .x = 6, .y = 60 }, result.frames[2].surface_base.?);
 }
 
 test "scene resolves desktop alignment by scope, with Shell globals above Ghost overrides" {

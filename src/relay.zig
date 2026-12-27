@@ -39,6 +39,7 @@ pub const Notice = struct {
     calendar_cancelled: ?bool = null,
     web_allowed: ?bool = null,
     windows: ?[]const screen.Window = null,
+    window_groups: []const screen.Group = &.{},
     relations: ?screen.Relations = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
@@ -144,6 +145,7 @@ pub const Gesture = struct {
 pub const Input = struct {
     memory: Arena,
     value: Gesture,
+    movement_peers: []const @import("window_move.zig").Peer = &.{},
 
     fn copy(memory: Arena, gesture: Gesture) !Input {
         var result = Input{ .memory = memory, .value = gesture };
@@ -220,6 +222,7 @@ pub const Job = union(enum) { input: Input, request: *Request, settings: Setting
 pub const Snapshot = struct {
     memory: Arena,
     scene: t.Scene,
+    groups: @import("window_groups.zig").Groups = .{},
     shell: t.Pack,
     balloon: t.Pack,
     generation: u64,
@@ -404,8 +407,10 @@ pub const Bridge = struct {
         self.report_count = windows.len;
     }
 
-    pub fn queueRelations(self: *Bridge, relations: screen.Relations) !void {
-        const next_input = try Input.copy(.init(self.gpa), .{ .input = .{ .kind = .tick }, .relations = relations });
+    pub fn queueRelations(self: *Bridge, relations: screen.Relations, groups: []const screen.Group) !void {
+        var next_input = try Input.copy(.init(self.gpa), .{ .input = .{ .kind = .tick }, .relations = relations });
+        errdefer next_input.memory.deinit();
+        next_input.movement_peers = try screen.movementPeers(next_input.memory.allocator(), groups, self.config.identity.id);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) {

@@ -375,6 +375,7 @@ pub const Update = struct {
     // Full list, sorted Shell/Balloon pairs per scope. null means no change.
     // A position-only update reuses native backing stores without repainting.
     frames: ?[]const Frame = null,
+    zorder: ?*const @import("window_groups.zig").Table = null,
     repaint: bool = false,
     done: bool = false,
     activate: bool = false,
@@ -415,7 +416,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group },
     scope: u32 = 0,
     number: u32 = 0,
     value: Bytes = "",

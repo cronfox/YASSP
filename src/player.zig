@@ -1143,6 +1143,11 @@ pub const Player = struct {
             if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
             if (is(name, "i")) return animation(s.id, args, first);
             if (is(name, "v")) return .{ .control = .{ .kind = .window_state, .value = "stayontop" } };
+            if (s.id < 2 and (is(name, "4") or is(name, "5"))) return .{ .control = .{
+                .kind = .move,
+                .scope = s.id,
+                .args = if (is(name, "4")) &.{"4"} else &.{"5"},
+            } };
             if (is(name, "__c") or is(name, "__t")) return .{ .control = .{
                 .kind = if (is(name, "__c")) .communicate else .teach,
                 .scope = s.id,
@@ -1323,6 +1328,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     var c: t.Control = .{ .kind = .none, .args = args, .scope = scope, .value = value };
     if (is(verb, "move") or is(verb, "moveasync")) {
         c.kind = .move;
+    } else if ((is(verb, "set") or is(verb, "reset")) and (is(subject, "zorder") or is(subject, "sticky-window"))) {
+        c.kind = .window_group;
     } else if ((is(verb, "bind") or is(verb, "bind-noevent")) and args.len >= 3) {
         c.kind = .bind;
         c.value = subject;
