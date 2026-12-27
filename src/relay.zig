@@ -87,6 +87,7 @@ pub fn dialogResult(a: Allocator, item: *const dialogs.Entry, selection: dialogs
             error.UnrepresentableCharacter => {
                 event.id = "OnSystemDialogCancel";
                 event.refs = event.refs[0..2];
+                event.confidential = false;
             },
             else => return err,
         };

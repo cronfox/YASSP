@@ -124,7 +124,8 @@ pub const Entry = struct {
         return .{
             .id = if (value == null) "OnSystemDialogCancel" else if (std.mem.startsWith(u8, cmd.id, "On")) cmd.id else "OnSystemDialog",
             .refs = refs,
-            .confidential = true,
+            .confidential = value != null,
+            .confine_reply = true,
         };
     }
 };

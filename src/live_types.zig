@@ -90,6 +90,9 @@ pub const Event = struct {
     // Local policy, never a SHIORI header. Do not relay private replies or
     // their context through OnOtherGhostTalk, including deferred completion.
     confidential: bool = false,
+    // A private local acknowledgement has no untrusted input, but its
+    // reply and nested callbacks still belong to this Ghost alone.
+    confine_reply: bool = false,
     // Private supervisor provenance, never a wire header. Update data and
     // replies remain external even when our updater started the job.
     update_started: bool = false,

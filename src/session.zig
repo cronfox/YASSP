@@ -8262,7 +8262,8 @@ const Session = struct {
         var ev = event;
         if (ev.update_started) self.stage.clearBalloonCaption(.number);
         const prior_private = self.confidential_context;
-        ev.confidential = ev.confidential or prior_private or privateReferences(ev.refs);
+        const private_input = ev.confidential or prior_private or privateReferences(ev.refs);
+        ev.confidential = private_input or ev.confine_reply;
         self.confidential_context = ev.confidential;
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
@@ -8274,7 +8275,7 @@ const Session = struct {
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
         self.bytes_left -= answer.raw.len;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
-        ev.external = ev.external or answer.external or ev.confidential;
+        ev.external = ev.external or answer.external or private_input;
         // A BIFF grant names one Ghost. Keep its response local even when
         // the SHIORI supplies a communication target or a ValueNotify.
         const private_mail = biff.privateEvent(ev);
