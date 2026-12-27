@@ -6145,6 +6145,19 @@ test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions 
     try s.advance(relay.time(s.io));
     try s.sntp.poll(a, s.clockHost(), relay.time(s.io) + 120_001);
     try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[7]);
+
+    // A visible page may reach both the Balloon and surface deadlines while
+    // the user is still deciding whether to allow the comparison.
+    _ = try fixture.bridge.poll(a);
+    const now = relay.time(s.io);
+    try s.play(a, local, "\\_qWaiting\\7\\e", .replace, 0);
+    s.stage.player.balloon_timeout = 1000;
+    try s.advance(now);
+    const waiting = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try s.scheduled(a, now + 16001);
+    try std.testing.expectEqualStrings("Waiting", (try s.stage.player.actors(a))[0].text);
+    try s.notice(a, .{ .kind = .sntp_decision, .scope = waiting.scope, .sntp_allowed = false });
+    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[replies.ids.items.len - 1]);
 }
 
 test "resident web consent pauses only sync playback, rejects stale answers and preserves external authority" {
@@ -17215,7 +17228,7 @@ const Session = struct {
 
     fn restoreDeadline(self: *const Session) ?u64 {
         // Do not wake or replace a script still rendering (including waits).
-        return if (self.stage.player.busy) null else self.restore_at;
+        return if (self.stage.player.busy or self.sntp.active != null) null else self.restore_at;
     }
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
