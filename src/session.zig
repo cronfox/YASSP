@@ -1919,6 +1919,252 @@ test "appearance menu reset delegates once while script reset is direct and sile
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+test "locale menu bounds malformed reply storage and preserves the next valid caption" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var f: ExplorerTest = undefined;
+    try f.init(pool.allocator(), tmp.dir);
+    defer f.deinit();
+    try f.session.publish(pool.allocator(), null, 0, &.{});
+    f.session.client.call = struct {
+        fn exchange(_: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: closebutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Dismiss\r\n\r\n";
+            const prefix = "SHIORI/3.0 200 OK\r\nCharset: UTF-8\r\nValue: ";
+            const frame = try a.alloc(u8, 32 * 1024);
+            @memcpy(frame[0..prefix.len], prefix);
+            @memset(frame[prefix.len .. frame.len - 4], 0xff);
+            @memcpy(frame[frame.len - 4 ..], "\r\n\r\n");
+            return frame;
+        }
+    }.exchange;
+    // The menu turn can fit two malformed frames but not the entire sequence.
+    var memory: [96 * 1024]u8 = undefined;
+    var turn = std.heap.FixedBufferAllocator.init(&memory);
+    try f.session.openMenu(turn.allocator(), .{}, 0);
+    var frame = f.bridge.take() orelse return error.MissingMenu;
+    defer frame.memory.deinit();
+    try std.testing.expectEqual(1, frame.resources.len);
+    try std.testing.expectEqualStrings("Dismiss", frame.resources[0].value);
+}
+
+test "locale menu saved GBK name keeps Shift_JIS owner, catalog and boot slots on SHIORI 3 and 2.6" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const personal = @import("settings/personal.zig");
+    try personal.remember(io, a, root, root, .{ .encoding = .gbk }, .{});
+    const saved = try personal.load(io, a, root, root, .{});
+    const Recorder = struct {
+        legacy: bool,
+        owner: usize = 0,
+        peers: usize = 0,
+        installed: usize = 0,
+        identity: usize = 0,
+        resources: usize = 0,
+        changed: usize = 0,
+        boot: usize = 0,
+
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(arena, raw);
+            try std.testing.expectEqualStrings("Shift_JIS", msg.get("Charset").?);
+            const id = msg.get("ID") orelse msg.get("Event") orelse msg.method.?;
+            if (is(id, "ownerghostname") or is(id, "NOTIFY OwnerGhostName")) {
+                self.owner += 1;
+                try std.testing.expectEqualStrings("", msg.get(if (self.legacy) "Ghost" else "Reference0") orelse return error.MissingOwner);
+            } else if (is(id, "otherghostname") or is(id, "NOTIFY OtherGhostName")) {
+                self.peers += 1;
+                try std.testing.expectEqualStrings("\x0112\x01-1", msg.get(if (self.legacy) "GhostEx" else "Reference0").?);
+                try std.testing.expect(std.mem.find(u8, raw, "Next\x010\x0110\r\n") != null);
+            } else if (is(id, "installedghostname")) {
+                self.installed += 1;
+                try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("Next", msg.get("Reference1").?);
+            } else if (is(id, "OnNotifySelfInfo")) {
+                self.identity += 1;
+                try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("Partner", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("", msg.get("Reference3").?);
+                try std.testing.expectEqualStrings("/shell", msg.get("Reference4").?);
+                try std.testing.expectEqualStrings("Cloud", msg.get("Reference5").?);
+                try std.testing.expectEqualStrings("", msg.get("Reference6").?);
+            } else if (is(id, "OnGhostChanged")) {
+                self.changed += 1;
+                try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+                try std.testing.expect(msg.get("Reference1") == null);
+                try std.testing.expectEqualStrings("", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings("/peer", msg.get("Reference3").?);
+                try std.testing.expectEqualStrings("", msg.get("Reference7").?);
+            } else if (is(id, "OnBoot")) {
+                self.boot += 1;
+                try std.testing.expectEqualStrings("", msg.get("Reference0").?);
+            } else if (is(id, "name")) self.resources += 1;
+            return if (self.legacy) "SHIORI/2.6 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    inline for (.{ "3.0", "2.6" }) |version| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,\xba\xba\nshiori.encoding,Shift_JIS\nkero.name,Partner\nshiori.version," ++ version ++ "\n" });
+        const ghost = @import("ghost.zig");
+        try std.testing.expectEqualStrings("ｺｺ", (try ghost.load(io, a, root)).name);
+        const g = try ghost.loadConfigured(io, a, root, saved.encoding);
+        try std.testing.expectEqualStrings("汉", g.name);
+        var capture = Recorder{ .legacy = g.legacy != null };
+        const s = &f.session;
+        s.client = .{ .charset = g.charset, .legacy = g.legacy, .startup_default = g.startup_default, .context = &capture, .call = Recorder.exchange };
+        var info = s.stage.info;
+        info.name = g.name;
+        info.sakura = g.sakura;
+        info.kero = g.kero;
+        info.charset = g.charset;
+        info.legacy = g.legacy != null;
+        info.shell = .{ .name = "汉", .path = "/shell" };
+        info.balloon = .{ .name = "Cloud", .path = "/汉" };
+        info.others = &.{ "汉\x0112\x01-1", "Next\x010\x0110" };
+        info.installed = &.{ .{ .name = "汉", .sakura = "汉", .path = "/peer" }, .{ .name = "Next", .path = "/next" } };
+        info.origin = .{ .kind = .change, .sakura = "汉", .script = "汉", .name = "汉", .path = "/peer" };
+        _ = try lifecycle.initialize(a, s.dispatcher(), info);
+        try lifecycle.boot(a, s.dispatcher(), info);
+        try std.testing.expectEqual(1, capture.owner);
+        try std.testing.expectEqual(1, capture.peers);
+        try std.testing.expectEqual(@intFromBool(!info.legacy), capture.installed);
+        try std.testing.expectEqual(@intFromBool(!info.legacy), capture.identity);
+        try std.testing.expectEqual(@intFromBool(!info.legacy), capture.resources);
+        try std.testing.expectEqual(1, capture.changed);
+        try std.testing.expectEqual(1, capture.boot);
+    }
+}
+
+test "locale menu startup recovers unrepresentable names without resending or changing explicit wire charsets" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
+    const file = "ghost/master/descript.txt";
+    const descriptor = "charset,UTF-8\nname,\u{10000}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = descriptor });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const g = try @import("ghost.zig").loadConfigured(io, a, root, "Shift_JIS");
+    const Recorder = struct {
+        owner: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: ownerghostname\r\n") != null) {
+                self.owner += 1;
+                try std.testing.expect(std.mem.find(u8, raw, "Charset: Shift_JIS\r\n") != null);
+                try std.testing.expect(std.mem.find(u8, raw, "Reference0: \r\n") != null);
+            }
+            if (std.mem.find(u8, raw, "ID: name\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \u{10000}\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var recorder: Recorder = .{};
+    const s = &f.session;
+    s.client = .{ .charset = g.charset, .startup_default = g.startup_default, .context = &recorder, .call = Recorder.exchange };
+    var identity = s.stage.info;
+    identity.name = g.name;
+    identity.sakura = g.sakura;
+    identity.charset = g.charset;
+    identity.others = &.{"\u{10000}\x010\x0110"};
+    _ = try lifecycle.initialize(a, s.dispatcher(), identity);
+    try lifecycle.boot(a, s.dispatcher(), identity);
+    try std.testing.expectEqual(1, recorder.owner);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = descriptor ++ "shiori.encoding,Shift_JIS\n" });
+    const explicit = try @import("ghost.zig").loadConfigured(io, a, root, "GBK");
+    s.client.charset = explicit.charset;
+    s.client.startup_default = explicit.startup_default;
+    try std.testing.expectError(error.UnrepresentableCharacter, s.client.request(a, .{ .id = "ownerghostname", .notify = true, .refs = &.{explicit.name} }));
+    try std.testing.expectEqual(1, recorder.owner);
+}
+
+test "locale menu skips undecodable SHIORI resources and keeps later captions usable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    f.session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: configurationbutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nCharset: UTF-8\r\nValue: \xff\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: charsetbutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nCharset: GBK\r\nValue: \xd6\xd0\xce\xc4\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try f.session.openMenu(a, .{}, 0);
+    var frame = f.bridge.take() orelse return error.MissingMenu;
+    defer frame.memory.deinit();
+    try std.testing.expectEqual(1, frame.resources.len);
+    try std.testing.expectEqualStrings("charsetbutton.caption", frame.resources[0].id);
+    try std.testing.expectEqualStrings("中文", frame.resources[0].value);
+}
+
+test "locale menu selections are native only and publish the selected profile on reopening" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const old = lang.currentCode();
+    defer lang.apply(old);
+    try s.publish(a, null, 0, &.{});
+    const command = t.Control{ .kind = .language, .value = "ja" };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, command));
+    try s.userControl(a, command);
+    const request = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqual(.language, request.kind);
+    try std.testing.expectEqualStrings("ja", request.target);
+    try std.testing.expectEqual(old, lang.currentCode());
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnLanguageChange", .refs = &.{ "日本語", "ja", "", "" }, .reply = "live" },
+    } };
+    peer.attach(s);
+    const update = relay.SettingsUpdate{ .settings = .{ .language = lang.Code.parse("ja").?, .ghost_menu = false } };
+    try s.applySettings(a, update);
+    try s.applySettings(a, update);
+    try std.testing.expectEqual(0, peer.turns.len);
+    const encoding = t.Control{ .kind = .charset, .value = "GBK" };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, encoding));
+    try s.userControl(a, encoding);
+    const pref = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqual(.gbk, pref.personal.?.encoding);
+    try s.openMenu(a, .{}, 0);
+    var frame = f.bridge.take() orelse return error.MissingMenu;
+    defer frame.memory.deinit();
+    try std.testing.expectEqualStrings("ja", frame.popup.?.language.slice());
+    try std.testing.expectEqual(.gbk, frame.popup.?.encoding.?);
+}
+
 test "appearance language announcement cannot speak at startup but a live change can" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11209,6 +11455,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
             .context = &channel,
             .call = Channel.exchange,
             .charset = g.charset,
+            .startup_default = g.startup_default,
             .legacy = g.legacy,
             .trace = bridge.config.trace or bridge.config.settings.trace_shiori,
         },
@@ -11224,6 +11471,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         bridge.failure = err;
         return;
     };
+    self.client.startup_default = null;
     bridge.booted.set(bridge.io);
     self.loop() catch |err| {
         self.vanish.reset(self.gpa);
@@ -11479,7 +11727,7 @@ const Session = struct {
             const ranking = history.Ranking.init(self.properties.activity.view().ghost, now);
             try ranking.notify(a, self.dispatcher(), info.installed, self.client.charset);
             try self.languageChanged(a, true);
-            _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
+            _ = try self.send(a, try self.stage.outfit.wardrobe.info(a, self.client.charset));
             if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
         }
         if (startup_name) try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
@@ -12516,6 +12764,18 @@ const Session = struct {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
         }
+        if (cmd.kind == .language or cmd.kind == .charset) {
+            if (cmd.scope != 0 or self.close_by != null or self.bridge.config.headless) return;
+            if (cmd.kind == .language) {
+                if (lang.Code.parse(cmd.value) == null) return;
+                return self.bridge.signal(a, .{ .kind = .language, .target = cmd.value });
+            }
+            if (self.stage.encoding == null) return;
+            const encoding = @import("charset.zig").Fallback.parse(cmd.value) orelse return;
+            try self.persist(a, .{ .encoding = encoding });
+            self.stage.encoding = encoding;
+            return;
+        }
         // These come from an actual menu selection. The script playing in
         // the background does not confer (or remove) the user's authority.
         switch (cmd.kind) {
@@ -12647,7 +12907,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -12887,7 +13147,10 @@ const Session = struct {
 
     fn menuResource(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
         const self: *Session = @ptrCast(@alignCast(ctx));
-        return self.fire(a, event, .menu_resource, self.cause);
+        return self.fire(a, event, .menu_resource, self.cause) catch |err| switch (err) {
+            error.InvalidUtf8, error.InvalidEncoding, error.UnsupportedCharset => return .{},
+            else => return err,
+        };
     }
 
     fn revokeMenuActions(self: *Session) void {
@@ -12897,7 +13160,7 @@ const Session = struct {
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
-        const resources = if (self.stage.ghost_menu) try menu.query(a, .{ .context = self, .call = menuResource }, scope) else &.{};
+        const resources = if (self.stage.ghost_menu) try menu.query(a, self.gpa, .{ .context = self, .call = menuResource }, scope) else &.{};
         var local: [3]t.Resource = undefined;
         var flags = std.ArrayList(t.Resource).initBuffer(&local);
         if (self.synthesis != null) flags.appendAssumeCapacity(.{ .id = "yassp.synthesis", .value = "1" });

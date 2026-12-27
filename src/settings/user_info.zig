@@ -18,7 +18,7 @@ pub const Owner = struct {
     pub fn current(io: std.Io, ghost: *const @import("../ghost.zig").Ghost) !Owner {
         const stat = try std.Io.Dir.cwd().statFile(io, ghost.root, .{ .follow_symlinks = false });
         if (stat.kind != .directory) return error.StaleSelection;
-        return init(stat.inode, ghost.balloon_descriptor);
+        return init(stat.inode, ghost.profile_descriptor orelse ghost.balloon_descriptor);
     }
 };
 

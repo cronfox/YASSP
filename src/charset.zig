@@ -65,19 +65,61 @@ pub fn encode(arena: Allocator, utf8: Bytes, charset: Bytes) !Bytes {
     return convert(arena, utf8, .utf8, try Page.parse(charset));
 }
 
-/// Decode a definition file, preserving the declaration for descriptor parsers.
-pub fn text(arena: Allocator, bytes: Bytes) !Bytes {
-    const bom = "\u{feff}";
-    const has_bom = std.mem.startsWith(u8, bytes, bom);
-    const contents = if (has_bom) bytes[bom.len..] else bytes;
+/// Only these canonical labels may travel from a menu or a saved preference
+/// into SHIORI. An empty label keeps the existing automatic detection.
+pub const Fallback = enum {
+    automatic,
+    shift_jis,
+    utf8,
+    gbk,
+    gb18030,
+    big5,
+    euc_kr,
+
+    pub fn label(self: Fallback) Bytes {
+        return switch (self) {
+            .automatic => "",
+            .shift_jis => "Shift_JIS",
+            .utf8 => "UTF-8",
+            .gbk => "GBK",
+            .gb18030 => "GB18030",
+            .big5 => "Big5",
+            .euc_kr => "EUC-KR",
+        };
+    }
+
+    pub fn parse(value: Bytes) ?Fallback {
+        for (std.enums.values(Fallback)) |item| if (std.mem.eql(u8, value, item.label())) return item;
+        return null;
+    }
+
+    /// Discovery and launch must decode the same unmarked Ghost descriptor.
+    /// A mismatched saved page must not displace working automatic detection.
+    pub fn selected(self: Fallback, arena: Allocator, bytes: Bytes) !?Bytes {
+        if (self == .automatic or declared(bytes) != null) return null;
+        return decode(arena, bytes, self.label()) catch |err| switch (err) {
+            error.InvalidEncoding, error.InvalidUtf8 => null,
+            else => return err,
+        };
+    }
+};
+
+/// A definition's first line and BOM take precedence over any preference.
+pub fn declared(bytes: Bytes) ?Bytes {
+    const contents = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
     const first = contents[0 .. std.mem.findAny(u8, contents, "\r\n") orelse contents.len];
     if (std.mem.cutScalar(u8, first, ',')) |pair| {
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, pair[0], " \t"), "charset"))
-            return decode(arena, contents, pair[1]);
+            return pair[1];
     }
-    if (std.unicode.utf8ValidateSlice(contents)) return contents;
-    if (has_bom) return error.InvalidUtf8;
-    return convert(arena, contents, .cp932, .utf8);
+    return if (contents.len != bytes.len) "UTF-8" else null;
+}
+
+/// Decode a definition file, preserving the declaration for descriptor parsers.
+pub fn text(arena: Allocator, bytes: Bytes) !Bytes {
+    if (declared(bytes)) |label| return decode(arena, std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes, label);
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return convert(arena, bytes, .cp932, .utf8);
 }
 
 test "short CP932 kana can expand past 128 bytes and back without loss" {
@@ -118,6 +160,14 @@ fn reversible(page: Page, wire: Bytes, utf8: Bytes) bool {
         if (r.status == .input_empty) return expected.len == 0;
         input = input[r.read..];
     }
+}
+
+/// Optional metadata is positional. Leave an empty field rather than losing
+/// the entire notification or changing the Ghost's chosen wire encoding.
+pub fn metadata(value: Bytes, encoding: Bytes) Bytes {
+    if (std.mem.findAny(u8, value, "\r\n\x00") != null) return "";
+    check(value, encoding) catch return "";
+    return value;
 }
 
 /// A dry run for editable input and optional fields. Do not allocate a second

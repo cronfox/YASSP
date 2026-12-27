@@ -356,7 +356,8 @@ pub const Wardrobe = struct {
         return rows;
     }
 
-    pub fn info(self: *const Wardrobe, a: Allocator) !t.Event {
+    pub fn info(self: *const Wardrobe, a: Allocator, encoding: Bytes) !t.Event {
+        const metadata = @import("charset.zig").metadata;
         var count: usize = 0;
         for (self.scopes.values()) |*s| count += s.named;
         const refs = try a.alloc(?Bytes, count);
@@ -365,7 +366,7 @@ pub const Wardrobe = struct {
             for (s.parts.values()) |*part| {
                 if (part.name.len == 0) continue;
                 refs[i] = try std.fmt.allocPrint(a, "{d}\x01{s}\x01{s}\x01{s}\x01{d}\x01{s}", .{
-                    scope, part.category, part.name, part.options(), @intFromBool(part.enabled), part.thumbnail,
+                    scope, metadata(part.category, encoding), metadata(part.name, encoding), part.options(), @intFromBool(part.enabled), metadata(part.thumbnail, encoding),
                 });
                 i += 1;
             }
@@ -394,7 +395,7 @@ pub const Wardrobe = struct {
     }
 
     fn snapshot(self: *const Wardrobe, a: Allocator) !t.Event {
-        var event = try self.info(a);
+        var event = try self.info(a, "UTF-8");
         event.notify = false;
         return event;
     }
@@ -472,6 +473,19 @@ test "wardrobe preserves exclusive required defaults, menu ordering and source o
     try expectRef(events[2], 2, "1\x01服\x01Red\x01\x010\x01");
 }
 
+test "locale menu startup leaves unencodable dress fields empty without dropping a part" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const w = try Wardrobe.init(a,
+        \\sakura.bindgroup1.name,Hat,汉,red.png
+        \\sakura.bindgroup2.name,汉,Blue,汉.png
+    );
+    const event = try w.info(a, "Shift_JIS");
+    try expectRef(event, 0, "0\x01Hat\x01\x01\x010\x01red.png");
+    try expectRef(event, 1, "0\x01\x01Blue\x01\x010\x01");
+}
+
 test "wardrobe binds by scope and part, with category operations and silent changes" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
@@ -483,7 +497,7 @@ test "wardrobe binds by scope and part, with category operations and silent chan
         \\char12.bindoption1.group,Pin,multiple + mustselect
         \\char12.bindgroup7.name,Hat,Gold
     );
-    const start = try w.info(a);
+    const start = try w.info(a, "UTF-8");
     try testing.expect(start.notify);
     try expectRef(start, 0, "12\x01Pin\x01Silver\x01multiple,mustselect\x011\x01");
     const enable: t.Control = .{ .kind = .bind, .scope = 12, .args = &.{ "bind", "Pin", "Gold", "1" } };

@@ -3,6 +3,7 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const lang = @import("i18n.zig");
+const Fallback = @import("charset.zig").Fallback;
 const Kind = @FieldType(t.Control, "kind");
 const site_list = @import("menu/sites.zig");
 const Bytes = t.Bytes;
@@ -72,6 +73,9 @@ pub const Options = struct {
     mail: @import("biff.zig").Aliases = .{},
     resources: []const t.Resource,
     io: std.Io,
+    language: lang.Code = .{},
+    languages: []const lang.Choice = &.{},
+    encoding: ?Fallback = .automatic,
     skin_master: ?t.Bytes = null,
     popup_serial: u64 = 0,
     diagnostics_available: bool = false,
@@ -93,7 +97,7 @@ const Item = struct {
     kind: Kind = .none,
     value: t.Bytes = "",
     graph: ?t.GraphAction = null,
-    id: Button,
+    id: ?Button,
     label: lang.Key,
     group: enum { install, sites, tools, packages, information, exit } = .tools,
     legacy_caption: Bytes = "",
@@ -134,6 +138,7 @@ const items = [_]Item{
     .{ .id = button("configurationrootbutton"), .label = .menu_settings, .children = &.{
         .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
         .{ .kind = .ghost_options, .id = button("ghostconfigurationbutton"), .label = .menu_ghost_preferences },
+        .{ .kind = .charset, .id = button("charsetbutton"), .label = .menu_charset },
         .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
         .{ .kind = .talk_ghost, .id = button("switchtalkghostbutton"), .label = .menu_talk_ghost },
         .{ .kind = .compatible_mode, .id = button("switchcompatiblemodebutton"), .label = .menu_compatible_mode },
@@ -159,6 +164,7 @@ const items = [_]Item{
         .{ .kind = .open_inspector, .value = "scriptlog", .id = button("scriptlogbutton"), .label = .inspector_scripts },
         .{ .kind = .system_info, .id = button("systeminfobutton"), .label = .system_info },
     } },
+    .{ .kind = .language, .id = null, .label = .language, .group = .exit },
     .{ .kind = .vanish_ghost, .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
     .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
@@ -167,7 +173,8 @@ const items = [_]Item{
 fn buttonIds(comptime entries: []const Item) []const t.Bytes {
     comptime var ids: []const t.Bytes = &.{};
     inline for (entries) |item| {
-        ids = ids ++ [_]t.Bytes{ item.id.caption, item.id.visible } ++ buttonIds(item.children);
+        if (item.id) |id| ids = ids ++ [_]t.Bytes{ id.caption, id.visible };
+        ids = ids ++ buttonIds(item.children);
     }
     return ids;
 }
@@ -213,20 +220,25 @@ pub fn dressScope(resources: []const t.Resource, scope: u32) u32 {
 const Query = struct {
     a: std.mem.Allocator,
     dispatcher: t.Dispatcher,
+    scratch: std.heap.ArenaAllocator,
     rows: std.ArrayList(t.Resource) = .empty,
 
     fn fetch(self: *Query, id: Bytes, sites: bool) !void {
-        const answer = try self.dispatcher.send(self.a, .{ .id = id });
+        // Invalid replies fail before the event byte counter can charge them.
+        // Retain only accepted values; never borrow the next request's arena.
+        defer _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const answer = try self.dispatcher.send(self.scratch.allocator(), .{ .id = id });
         const value = answer.value orelse return;
         // Do not turn an externally supplied response into a local script.
         if (sites and answer.external) return;
         if (value.len == 0 or value.len > @as(usize, if (sites) site_list.max_bytes else 1024)) return;
-        try self.rows.append(self.a, .{ .id = try self.a.dupe(u8, id), .value = value });
+        try self.rows.append(self.a, .{ .id = try self.a.dupe(u8, id), .value = try self.a.dupe(u8, value) });
     }
 };
 
-pub fn query(a: std.mem.Allocator, dispatcher: t.Dispatcher, scope: u32) ![]const t.Resource {
-    var q = Query{ .a = a, .dispatcher = dispatcher };
+pub fn query(a: std.mem.Allocator, gpa: std.mem.Allocator, dispatcher: t.Dispatcher, scope: u32) ![]const t.Resource {
+    var q = Query{ .a = a, .dispatcher = dispatcher, .scratch = .init(gpa) };
+    defer q.scratch.deinit();
     var buf: [64]u8 = undefined;
     try q.fetch("leavepassivebutton.caption", false);
     try q.fetch(scopedId(&buf, scope, "popupmenu.visible"), false);
@@ -280,9 +292,9 @@ pub const Row = struct {
     }
 };
 
-// One row per caption/visible pair and two host-owned escape actions.
+// One row per caption/visible pair plus Language and two host-owned escape actions.
 pub const Rows = struct {
-    commands: [button_ids.len / 2 + 2]Row,
+    commands: [button_ids.len / 2 + 3]Row,
     portals: site_list.Entries,
     recommendations: site_list.Entries,
 };
@@ -323,6 +335,8 @@ pub const List = struct {
                 const value = scoped(o.resources, o.scope, if (kind == .portal) "portalsites" else "recommendsites");
                 return .{ .o = o, .kind = kind, .len = site_list.collect(entries, value), .sites = entries };
             },
+            .language => o.languages.len + 1,
+            .charset => if (o.encoding != null) std.enums.values(Fallback).len else 0,
             .shell_scale, .balloon_scale => scales.len,
             else => return null,
         };
@@ -349,6 +363,16 @@ pub const List = struct {
                 action.number = o.mail.serial;
                 action.value = o.mail.names[i - self.rows.len];
                 return .{ .action = action, .label = action.value, .divider = i != 0 and i == self.rows.len };
+            },
+            .language => {
+                const label = if (i == 0) lang.text(.automatic) else o.languages[i - 1].name;
+                if (i != 0) action.value = o.languages[i - 1].code.slice();
+                return .{ .action = action, .label = label, .checked = std.ascii.eqlIgnoreCase(action.value, o.language.slice()) };
+            },
+            .charset => {
+                const encoding = std.enums.values(Fallback)[i];
+                action.value = encoding.label();
+                return .{ .action = action, .label = if (encoding == .automatic) lang.text(.automatic) else action.value, .checked = encoding == o.encoding };
             },
             .shell_scale, .balloon_scale => {
                 action.number = scales[i];
@@ -432,8 +456,9 @@ fn rootList(buffer: *Rows, o: *const Options) List {
 
 fn caption(o: *const Options, item: Item, synthesis: bool) ?Bytes {
     const r = o.resources;
-    var visible = resource(r, item.id.visible);
-    var label = resource(r, item.id.caption);
+    const id = item.id orelse return "Language";
+    var visible = resource(r, id.visible);
+    var label = resource(r, id.caption);
     if (item.kind == .recommend) {
         const legacy = scoped(r, o.scope, "recommendbuttoncaption");
         if (legacy.len != 0 and (o.scope != 0 or label.len == 0)) label = legacy;
@@ -460,7 +485,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (brief and !item.brief) continue;
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
         if (o.scope != 0) switch (item.kind) {
-            .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode => continue,
+            .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode, .language, .charset => continue,
             else => {},
         };
         if (item.kind == .system_info and !o.diagnostics_available) continue;
@@ -765,6 +790,34 @@ test "recent menu retains MRU paths, distinguishes namesakes and respects indepe
         o.resources = &.{ .{ .id = "historyrootbutton.caption", .value = "Recents" }, .{ .id = id, .value = "0" } };
         try std.testing.expect(byLabel(rootList(&rows, &o), "Recents") == null);
     }
+}
+
+test "locale menu keeps Language fixed and routes automatic and installed languages separately" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.languages = &.{.{ .code = lang.Code.parse("ja").?, .name = "日本語" }};
+    o.resources = &.{
+        .{ .id = "languagebutton.caption", .value = "Renamed" },
+        .{ .id = "languagebutton.visible", .value = "0" },
+        .{ .id = "charsetbutton.caption", .value = "Encoding" },
+    };
+    const main = rootList(&rows, &o);
+    const language = byLabel(main, "Language") orelse return error.MissingLanguage;
+    const sub = language.submenu.?;
+    try std.testing.expect(sub.at(0).checked);
+    try std.testing.expectEqualStrings("", sub.at(0).action.value);
+    try std.testing.expectEqualStrings("ja", sub.at(1).action.value);
+    try std.testing.expect(!sub.at(1).checked);
+    const settings = byLabel(main, lang.text(.menu_settings)).?.submenu.?;
+    const encoding = byLabel(settings, "Encoding") orelse return error.MissingCharset;
+    try std.testing.expect(encoding.submenu.?.at(0).checked);
+    o.resources = &.{.{ .id = "charsetbutton.visible", .value = "0" }};
+    o.language = lang.Code.parse("ja").?;
+    const next = rootList(&rows, &o);
+    const rest = byLabel(next, lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(find(rest, .charset) == null);
+    const reopened = byLabel(next, "Language").?.submenu.?;
+    try std.testing.expect(reopened.at(1).checked and !reopened.at(0).checked);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

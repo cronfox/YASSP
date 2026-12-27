@@ -107,6 +107,7 @@ const Download = struct { record: *const Record, data: ?Bytes = null };
 const Changes = struct {
     allocator: Allocator,
     progress: *Progress,
+    encoding: charset.Fallback = .automatic,
     superseded: ?Format = null,
     downloads: std.ArrayList(Download) = .empty,
     removals: std.ArrayList(*const Record) = .empty,
@@ -208,7 +209,7 @@ const Changes = struct {
         // descriptor validation failure nor a failed swap changes the live one.
         if (changes.superseded) |format| try merged.deleteFile(io, format.name());
         const kind = changes.progress.kind;
-        library.validatePackage(io, changes.allocator, merged, kind) catch |err| {
+        library.validatePackage(io, changes.allocator, merged, kind, changes.encoding) catch |err| {
             const descriptor = if (kind == .ghost) "ghost/master/descript.txt" else "descript.txt";
             changes.progress.file = for (changes.downloads.items) |job| {
                 if (std.ascii.eqlIgnoreCase(job.record.path, descriptor)) break job.record.path;
@@ -299,7 +300,17 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
     if (progress.check or count == 0) {
         const current = try tree.openRoot(io, a, base, dest, inode);
         current.close(io);
-    } else try publish(io, a, base, dest, inode, kind, prefix, manifest, &changes);
+    } else {
+        // The private staged directory is not the profile key. Only the
+        // already authorized destination can supply a Ghost's saved page.
+        if (kind == .ghost) {
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            const pages = try @import("../settings/personal.zig").encodings(io, scratch.allocator(), base);
+            changes.encoding = pages.get(root) orelse .automatic;
+        }
+        try publish(io, a, base, dest, inode, kind, prefix, manifest, &changes);
+    }
     return count;
 }
 

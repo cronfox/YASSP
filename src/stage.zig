@@ -23,6 +23,7 @@ const pointer = @import("surface/pointer.zig");
 const surface = @import("surface.zig");
 const lists = @import("surface_lists.zig");
 const charset = @import("charset.zig");
+const lang = @import("i18n.zig");
 const library = @import("library.zig");
 const Arena = std.heap.ArenaAllocator;
 const Allocator = std.mem.Allocator;
@@ -227,6 +228,8 @@ pub const Stage = struct {
     prompt: Prompt = .{},
     ghost_menu: bool,
     mail_menu: biff.Menu = .{},
+    language: lang.Code,
+    encoding: ?charset.Fallback,
     show_taskbar: bool,
     talk_options: t.TalkOptions,
     display: relay.Display,
@@ -289,6 +292,8 @@ pub const Stage = struct {
             .bridge = bridge,
             .g = g,
             .ghost_menu = settings.ghost_menu,
+            .language = settings.language,
+            .encoding = g.encoding,
             .show_taskbar = settings.show_taskbar,
             .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
@@ -341,6 +346,7 @@ pub const Stage = struct {
         const settings = &update.settings;
         self.display_revision = settings.display_revision;
         self.ghost_menu = settings.ghost_menu;
+        self.language = settings.language;
         if (self.show_taskbar != settings.show_taskbar) {
             self.show_taskbar = settings.show_taskbar;
             self.dirty = true;
@@ -807,7 +813,16 @@ pub const Stage = struct {
         }
         data.scene.actors = actors;
         if (popup) |point| {
-            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu, .dialogue_mode = self.player.dialogue_mode, .talk = self.talk_options };
+            data.popup = .{
+                .point = point,
+                .scope = scope,
+                .ghost_menu = self.ghost_menu,
+                .dialogue_mode = self.player.dialogue_mode,
+                .talk = self.talk_options,
+                .language = self.language,
+                .languages = if (scope == 0 and self.player.dialogue_mode == .normal) try lang.menuChoices(self.bridge.io, a, self.bridge.config.base) else &.{},
+                .encoding = self.encoding,
+            };
             if (self.player.dialogue_mode == .normal) {
                 data.mail = try self.mail_menu.open(self.bridge.gpa, a, self.mailProvider(self.g.charset), scope);
                 var shells: std.ArrayList(t.Pack) = .empty;

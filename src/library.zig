@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const charset = @import("charset.zig");
+const personal = @import("settings/personal.zig");
 const fold = @import("filename.zig").fold;
 const t = @import("live_types.zig");
 const n = @import("nar/types.zig");
@@ -143,14 +144,15 @@ fn display(a: Allocator, value: Bytes) !Bytes {
 
 const Description = struct { pack: t.Pack, text: Bytes };
 
-fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind, root: Bytes) !Description {
+fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind, root: Bytes, encoding: charset.Fallback) !Description {
     var is_ghost = kind == .ghost or kind == null;
     const bytes = if (is_ghost) ghostDescriptor(io, scratch, dir) catch |err| blk: {
         if (kind != null or err != error.FileNotFound) return err;
         is_ghost = false;
         break :blk try descriptor(io, scratch, dir);
     } else try descriptor(io, scratch, dir);
-    const text = charset.text(scratch, bytes) catch |err| switch (err) {
+    const selected = if (is_ghost) try encoding.selected(scratch, bytes) else null;
+    const text = selected orelse charset.text(scratch, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDescriptor,
     };
@@ -212,8 +214,8 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
 
 /// A network update must leave a discoverable package in the private merged
 /// tree. Use exactly the same descriptor and charset rules as enumeration.
-pub fn validatePackage(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind) !void {
-    const description = try describe(io, a, a, dir, kind, "");
+pub fn validatePackage(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind, encoding: charset.Fallback) !void {
+    const description = try describe(io, a, a, dir, kind, "", encoding);
     if (std.mem.trim(u8, description.text, " \t\r\n").len == 0) return error.InvalidDescriptor;
 }
 
@@ -262,6 +264,7 @@ fn openChild(io: Io, dir: Io.Dir, name: Bytes) !?Io.Dir {
 const Scope = struct {
     dir: Io.Dir,
     root: Bytes,
+    encodings: personal.Encodings = .empty,
 
     fn child(self: Scope, io: Io, temp: Allocator, name: Bytes) !?Scope {
         const actual = childName(io, temp, self.dir, name) catch |err| switch (err) {
@@ -269,7 +272,7 @@ const Scope = struct {
             else => return err,
         };
         const root = try path.join(temp, &.{ self.root, actual });
-        return .{ .dir = try openChild(io, self.dir, actual) orelse return null, .root = root };
+        return .{ .dir = try openChild(io, self.dir, actual) orelse return null, .root = root, .encodings = self.encodings };
     }
 };
 
@@ -348,7 +351,8 @@ fn scanPackages(comptime Record: type, io: Io, a: Allocator, temp: Allocator, pa
         defer child.close(io);
         defer _ = scratch.reset(.retain_capacity);
         const root = try path.join(a, &.{ parent.root, name });
-        const data = describe(io, a, scratch.allocator(), child, kind, root) catch |err| switch (err) {
+        const encoding = if (kind == .ghost) parent.encodings.get(root) orelse .automatic else .automatic;
+        const data = describe(io, a, scratch.allocator(), child, kind, root, encoding) catch |err| switch (err) {
             error.FileNotFound,
             error.AmbiguousPath,
             error.UnsafePath,
@@ -426,7 +430,7 @@ const InventoryBuilder = struct {
                     const root = try path.join(a, &.{ scope.root, name });
                     const section = &@field(self, field);
                     try section.paths.append(a, root);
-                    try scanPackages(t.Pack, io, a, temp, .{ .dir = dir, .root = root }, "", @field(n.Kind, field), &section.packs);
+                    try scanPackages(t.Pack, io, a, temp, .{ .dir = dir, .root = root, .encodings = scope.encodings }, "", @field(n.Kind, field), &section.packs);
                 }
             }
         }
@@ -458,11 +462,12 @@ pub fn reloadInventory(io: Io, a: Allocator, base: Bytes, selection: Selection, 
 }
 
 fn scanInventory(io: Io, a: Allocator, base: Bytes, reload: ?Selection) !t.Inventory {
-    const profile = try profileRoot(io, base) orelse return .{};
+    var profile = try profileRoot(io, base) orelse return .{};
     defer profile.dir.close(io);
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
+    if (reload == null or reload.?.ghost) profile.encodings = try personal.encodings(io, temp, base);
     var builder: InventoryBuilder = .{};
     try builder.collect(io, a, profile, reload);
     if (try profile.child(io, temp, "groups")) |parent| {
@@ -470,7 +475,7 @@ fn scanInventory(io: Io, a: Allocator, base: Bytes, reload: ?Selection) !t.Inven
         for (try directories(io, temp, parent.dir)) |name| {
             const dir = try openChild(io, parent.dir, name) orelse continue;
             defer dir.close(io);
-            try builder.collect(io, a, .{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }) }, reload);
+            try builder.collect(io, a, .{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }), .encodings = profile.encodings }, reload);
         }
     }
     var result: t.Inventory = .{};
@@ -495,7 +500,7 @@ fn scanInventory(io: Io, a: Allocator, base: Bytes, reload: ?Selection) !t.Inven
 /// path doesn't stat packages or inspect README files. A null shell owner
 /// means the caller already supplied a canonical Ghost root as `base`.
 pub fn discover(comptime Record: type, io: Io, a: Allocator, base: Bytes, kind: n.Kind, owner: ?Bytes) ![]const Record {
-    const profile = try profileRoot(io, base) orelse return &.{};
+    var profile = try profileRoot(io, base) orelse return &.{};
     defer profile.dir.close(io);
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
@@ -519,13 +524,14 @@ pub fn discover(comptime Record: type, io: Io, a: Allocator, base: Bytes, kind: 
             try scan(Record, io, a, profile, "", kind, &rows);
         },
         .ghost, .balloon, .headline, .plugin => {
+            if (kind == .ghost) profile.encodings = try personal.encodings(io, temp, base);
             try scan(Record, io, a, profile, "", kind, &rows);
             const parent = try profile.child(io, temp, "groups") orelse return rows.items;
             defer parent.dir.close(io);
             for (try directories(io, temp, parent.dir)) |name| {
                 const dir = try openChild(io, parent.dir, name) orelse continue;
                 defer dir.close(io);
-                const scope = Scope{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }) };
+                const scope = Scope{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }), .encodings = profile.encodings };
                 const group = if (Record == t.Pack) "" else try a.dupe(u8, name);
                 try scan(Record, io, a, scope, group, kind, &rows);
             }
@@ -564,15 +570,16 @@ pub fn match(packs: []const t.Pack, selector: Bytes) ?t.Pack {
 }
 
 /// Only user-supplied selectors may name a directory outside the catalog.
-pub fn resolve(io: Io, a: Allocator, packs: []const t.Pack, selector: Bytes) !t.Pack {
+pub fn resolve(io: Io, a: Allocator, base: ?Bytes, packs: []const t.Pack, selector: Bytes) !t.Pack {
     if (match(packs, selector)) |pack| return pack;
     if (selector.len == 0 or std.mem.findScalar(u8, selector, 0) != null) return error.InvalidPath;
     const dir = try Io.Dir.cwd().openDir(io, selector, dir_options);
     defer dir.close(io);
     const root = try dir.realPathFileAlloc(io, ".", a);
-    var scratch = std.heap.ArenaAllocator.init(a);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    return (try describe(io, a, scratch.allocator(), dir, null, root)).pack;
+    const encoding = if (base) |profile| (try personal.encodings(io, scratch.allocator(), profile)).get(root) orelse .automatic else .automatic;
+    return (try describe(io, a, scratch.allocator(), dir, null, root, encoding)).pack;
 }
 
 test {
@@ -820,6 +827,62 @@ fn fixture(dir: Io.Dir, comptime folder: Bytes, text: Bytes) !void {
     try dir.writeFile(testing.io, .{ .sub_path = folder ++ "/descript.txt", .data = text });
 }
 
+test "locale menu discovery uses the exact profile and Ghost root for inventory, Explorer and explicit launches" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "another");
+    const other = try tmp.dir.realPathFileAlloc(io, "another", a);
+    const legacy = "name,\x90\x30\x81\x30\n";
+    try fixture(tmp.dir, "groups/Old/ghost/Twin/ghost/master", legacy);
+    try fixture(tmp.dir, "ghost/Twin/ghost/master", legacy);
+    try fixture(tmp.dir, "ghost/Normal/ghost/master", "name,Ordinary\n");
+    try tmp.dir.createDirPath(io, "groups/Old/ghost/Twin/shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "groups/Old/ghost/Twin/ghost/master/shiori.dll", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, "groups/Old/ghost/Twin", a);
+    try personal.remember(io, a, base, root, .{ .encoding = .gb18030 }, .{});
+    const catalog = try inventory(io, a, base);
+    try testing.expectEqual(2, catalog.ghosts.len);
+    const pack = match(catalog.ghosts, root) orelse return error.MissingGhost;
+    try testing.expectEqualStrings("\u{10000}", pack.name);
+    const rows = try @import("explorer/catalog.zig").list(io, a, base, .ghost, "");
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqualStrings("\u{10000}", rows[1].pack.name);
+    const explicit = try resolve(io, a, base, &.{}, try path.join(a, &.{ root, "." }));
+    const settings = try personal.load(io, a, base, explicit.path, .{});
+    const loaded = try @import("ghost.zig").loadConfigured(io, a, explicit.path, settings.encoding);
+    try testing.expectEqualStrings("\u{10000}", loaded.name);
+    try testing.expectEqualStrings(loaded.name, explicit.name);
+    try testing.expectError(error.InvalidDescriptor, resolve(io, a, other, &.{}, root));
+    try fixture(tmp.dir, "groups/Old/ghost/Twin/ghost/master", "\u{feff}name,表\n");
+    try testing.expectEqualStrings("表", (try resolve(io, a, base, &.{}, root)).name);
+    try fixture(tmp.dir, "groups/Old/ghost/Twin/ghost/master", "charset,UTF-8\n" ++ legacy);
+    try testing.expectEqual(1, (try list(io, a, base, .ghost)).len);
+}
+
+test "locale menu package validation confines a fallback to undeclared Ghost definitions" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const legacy = "name,\x90\x30\x81\x30\n";
+    try fixture(tmp.dir, "ghost/master", legacy);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = legacy });
+    const dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .ghost, .automatic));
+    try validatePackage(io, a, dir, .ghost, .gb18030);
+    try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .shell, .gb18030));
+    try fixture(tmp.dir, "ghost/master", "charset,UTF-8\n" ++ legacy);
+    try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .ghost, .gb18030));
+}
+
 test "portable catalog is flat, ordered by folder, and excludes missing, invalid and linked descriptors" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -851,9 +914,9 @@ test "portable catalog is flat, ordered by folder, and excludes missing, invalid
     try testing.expectEqualStrings("い", packs[0].sakura);
     try testing.expectEqualStrings("う", packs[0].kero);
     try testing.expectEqualStrings("Alpha", packs[1].sakura);
-    try testing.expectEqualStrings(packs[1].path, (try resolve(io, a, packs, "z")).path);
-    try testing.expectEqualStrings(packs[0].path, (try resolve(io, a, packs, "あ")).path);
-    const explicit = try resolve(io, a, &.{}, try path.join(a, &.{ root, "ghost", "a", "." }));
+    try testing.expectEqualStrings(packs[1].path, (try resolve(io, a, root, packs, "z")).path);
+    try testing.expectEqualStrings(packs[0].path, (try resolve(io, a, root, packs, "あ")).path);
+    const explicit = try resolve(io, a, root, &.{}, try path.join(a, &.{ root, "ghost", "a", "." }));
     try testing.expectEqualStrings(packs[0].path, explicit.path);
     try testing.expectEqualStrings("a", explicit.folder);
     try testing.expectEqualStrings("い", explicit.sakura);
@@ -881,14 +944,14 @@ test "mixed-case NAR directories and descriptors preserve installed spelling and
     const root = try path.join(a, &.{ base, "GHOST", "Sample" });
     try testing.expectEqualStrings(root, ghosts[0].path);
     try testing.expectEqualStrings("A", ghosts[0].sakura);
-    try testing.expectEqualStrings("B", (try resolve(io, a, &.{}, root)).kero);
+    try testing.expectEqualStrings("B", (try resolve(io, a, base, &.{}, root)).kero);
     const shells = try list(io, a, root, .shell);
     try testing.expectEqual(1, shells.len);
     try testing.expectEqualStrings(try path.join(a, &.{ root, "SHELL", "Black" }), shells[0].path);
     const balloons = try list(io, a, base, .balloon);
     try testing.expectEqual(1, balloons.len);
     try testing.expectEqualStrings(try path.join(a, &.{ base, "BALLOON", "Blue" }), balloons[0].path);
-    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, &.{}, balloons[0].path)).name);
+    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, null, &.{}, balloons[0].path)).name);
 }
 
 test "ordinal lookup rejects links and ambiguous case even with an exact match" {
@@ -937,11 +1000,11 @@ test "installed catalog stays inside the profile and selects shells relative to 
     const ghosts = try list(io, a, root, .ghost);
     try testing.expectEqual(1, ghosts.len);
     const shells = try list(io, a, ghosts[0].path, .shell);
-    try testing.expectEqualStrings("Default", (try resolve(io, a, shells, "MASTER")).name);
+    try testing.expectEqualStrings("Default", (try resolve(io, a, null, shells, "MASTER")).name);
     const balloons = try list(io, a, root, .balloon);
     try testing.expectEqual(1, balloons.len);
-    try testing.expectEqualStrings("blue", (try resolve(io, a, balloons, "Blue Sky")).folder);
-    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, &.{}, balloons[0].path)).name);
+    try testing.expectEqualStrings("blue", (try resolve(io, a, null, balloons, "Blue Sky")).folder);
+    try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, null, &.{}, balloons[0].path)).name);
     try testing.expect(match(ghosts, balloons[0].path) == null);
 }
 
@@ -961,7 +1024,7 @@ test "grouped launches and add-ons use the selected Ghost even when folders matc
     const owner = try path.join(a, &.{ base, "GroUps", "Books", "Ghost", "Twin" });
     const ghosts = try list(io, a, base, .ghost);
     try testing.expectEqual(2, ghosts.len);
-    try testing.expectEqualStrings("Original", (try resolve(io, a, ghosts, "Twin")).name);
+    try testing.expectEqualStrings("Original", (try resolve(io, a, base, ghosts, "Twin")).name);
     try remember(io, a, base, owner);
     const selected = match(ghosts, (try last(io, a, base)).?) orelse return error.GhostNotFound;
     try testing.expectEqualStrings("Two", selected.sakura);
@@ -969,7 +1032,7 @@ test "grouped launches and add-ons use the selected Ghost even when folders matc
     try testing.expectEqual(1, shells.len);
     try testing.expectEqualStrings("Summer", shells[0].name);
     const balloons = try list(io, a, base, .balloon);
-    try testing.expectEqualStrings("Sky", (try resolve(io, a, balloons, "blue")).name);
+    try testing.expectEqualStrings("Sky", (try resolve(io, a, null, balloons, "blue")).name);
 
     const target = @import("nar/target.zig");
     const result = try target.resolve(io, testing.allocator, a, base, .{ .items = &.{

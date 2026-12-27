@@ -1,6 +1,7 @@
 const std = @import("std");
 const release = @import("release");
 const t = @import("live_types.zig");
+const metadata = @import("charset.zig").metadata;
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const Engine = @import("settings/inspector.zig").Engine;
@@ -48,9 +49,12 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !?Engine {
 
     const refs = try a.alloc(?Bytes, info.others.len);
     defer a.free(refs);
-    try notify(a, d, "ownerghostname", &.{info.name});
-    // Each entry is an already packed sakura-name/SOH/surface0/SOH/surface1.
-    for (info.others, 0..) |other, i| refs[i] = other;
+    try notify(a, d, "ownerghostname", &.{metadata(info.name, info.charset)});
+    // Keep the SOH-separated surface numbers even if the name does not fit.
+    for (info.others, 0..) |other, i| {
+        const end = std.mem.findScalar(u8, other, 1) orelse other.len;
+        refs[i] = if (metadata(other[0..end], info.charset).len == end) other else other[end..];
+    }
     try notify(a, d, "otherghostname", refs[0..info.others.len]);
     if (info.legacy) return null;
     try catalog(a, d, info);
@@ -133,19 +137,25 @@ pub fn catalog(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     }
 }
 
+fn fields(encoding: Bytes, values: anytype) [values.len]?Bytes {
+    var refs: [values.len]?Bytes = undefined;
+    inline for (values, 0..) |value, i| refs[i] = metadata(value, encoding);
+    return refs;
+}
+
 fn selfInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    try notify(a, d, "OnNotifySelfInfo", &.{
+    try notify(a, d, "OnNotifySelfInfo", &fields(info.charset, .{
         info.name, info.sakura, info.kero, info.shell.name, info.shell.path, info.balloon.name, info.balloon.path,
-    });
+    }));
 }
 
 fn shellInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     try selfInfo(a, d, info);
-    try notify(a, d, "OnNotifyShellInfo", &.{ info.shell.name, info.shell.path, info.surfaces.all });
+    try notify(a, d, "OnNotifyShellInfo", &fields(info.charset, .{ info.shell.name, info.shell.path, info.surfaces.all }));
 }
 
 fn balloonInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    try notify(a, d, "OnNotifyBalloonInfo", &.{ info.balloon.name, info.balloon.path, info.balloon_ids });
+    try notify(a, d, "OnNotifyBalloonInfo", &fields(info.charset, .{ info.balloon.name, info.balloon.path, info.balloon_ids }));
 }
 
 pub fn balloonChanged(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
@@ -156,12 +166,13 @@ pub fn balloonChanged(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
 
 pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     if (!info.legacy) try shellInfo(a, d, info);
-    _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &.{ info.shell.name, info.name, info.shell.path } });
+    _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &fields(info.charset, .{ info.shell.name, info.name, info.shell.path }) });
 }
 
 pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     var refs: [8]?Bytes = @splat(null);
     var special: ?t.Event = null;
+    const shell = metadata(info.shell.name, info.charset);
     var count: [10]u8 = undefined;
     if (info.vanished) |old| {
         refs = try @import("vanish.zig").references(old, info.shell.name, d.charset);
@@ -170,15 +181,15 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         refs[0] = try std.fmt.bufPrint(&count, "{d}", .{info.vanish_count});
         special = .{ .id = "OnFirstBoot", .refs = refs[0..1] };
     } else if (info.origin) |sender| {
-        refs = .{ sender.sakura, sender.script, sender.name, sender.path, null, null, null, info.shell.name };
+        refs = .{ metadata(sender.sakura, info.charset), sender.script, metadata(sender.name, info.charset), metadata(sender.path, info.charset), null, null, null, shell };
         special = .{ .id = if (sender.kind == .change) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
     }
     if (special) |*event| {
         event.base = "OnBoot";
         if ((try d.send(a, event.*)).status != 204) return;
     }
-    const shell = if (info.vanished != null) refs[7] else info.shell.name;
-    _ = try d.send(a, .{ .id = "OnBoot", .refs = if (info.halted) |name| &.{ shell, null, null, null, null, null, "halt", name } else &.{shell} });
+    const boot_shell = if (info.vanished != null) refs[7] else shell;
+    _ = try d.send(a, .{ .id = "OnBoot", .refs = if (info.halted) |name| &.{ boot_shell, null, null, null, null, null, "halt", metadata(name, info.charset) } else &.{boot_shell} });
 }
 
 pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, menu_scope: ?u32, reason: Bytes) !void {

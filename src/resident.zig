@@ -397,12 +397,12 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
     const a = pool.allocator();
-    const g = try ghost.load(io, a, root);
     try ipc.send(io, .stdout(), .ready, "");
     const frame = try ipc.receive(io, a, .stdin()) orelse return;
     if (frame.kind == .shutdown) return;
     if (frame.kind != .configure) return error.InvalidWorkerCommand;
     const config = try relay.decode(relay.Config, a, frame.payload);
+    const g = try ghost.loadConfigured(io, a, root, config.personal.encoding);
     if (!config.headless) @import("ui/wx.zig").configure(exe);
     if (config.language_snapshot) |snapshot|
         try lang.restore(a, exe, snapshot)

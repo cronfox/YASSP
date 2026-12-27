@@ -7,6 +7,7 @@ const Io = std.Io;
 const same = @import("../library.zig").samePath;
 const Settings = @import("../settings.zig");
 const user = @import("user_info.zig");
+const Fallback = @import("../charset.zig").Fallback;
 const testing = std.testing;
 
 pub const Position = struct { scope: u32, anchor: ?t.Point = null, drag: ?t.Point = null };
@@ -83,6 +84,7 @@ pub const Personal = struct {
     wine_prefix: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
+    encoding: Bytes = "",
 
     pub fn overrides(self: Personal) Overrides {
         var result: Overrides = .{};
@@ -133,6 +135,7 @@ pub const Personal = struct {
 };
 
 pub const Change = union(enum) {
+    encoding: Fallback,
     shell: Bytes,
     balloon: Bytes,
     topmost: bool,
@@ -515,6 +518,25 @@ fn find(data: []const Record, root: Bytes) ?usize {
     return null;
 }
 
+/// Borrow one profile snapshot for an entire catalog walk, including groups.
+pub const Encodings = std.StringHashMapUnmanaged(Fallback);
+
+pub fn encodings(io: Io, scratch: Allocator, base: Bytes) !Encodings {
+    const data = records(io, scratch, base) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        // As at launch, unusable or untrusted preferences are not authority
+        // to hide otherwise readable packages or change their encoding.
+        else => return .empty,
+    };
+    var result: Encodings = .empty;
+    for (data) |record| {
+        if (record.root.len == 0 or record.choices.encoding.len == 0) continue;
+        const encoding = Fallback.parse(record.choices.encoding) orelse continue;
+        try result.put(scratch, record.root, encoding);
+    }
+    return result;
+}
+
 pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) !Personal {
     if (root.len == 0) return .{};
     const data = try records(io, a, base);
@@ -530,6 +552,7 @@ pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) 
 
 fn update(a: Allocator, choices: *Personal, change: Change) !void {
     switch (change) {
+        .encoding => |value| choices.encoding = value.label(),
         inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale, .talk => |value, tag| @field(choices, @tagName(tag)) = value,
         .reset_positions => choices.positions = &.{},
         .reset_shell_positions => {

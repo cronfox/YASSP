@@ -52,9 +52,9 @@ pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Enviro
     const values = choices.overrides();
     const owner: ?user.Owner = if (inode) |id| blk: {
         // Display settings remain available for broken or incomplete packages.
-        const g = ghost_loader.load(io, a, root) catch break :blk null;
+        const g = ghost_loader.loadConfigured(io, a, root, choices.encoding) catch break :blk null;
         if (!std.mem.eql(u8, g.root, root)) break :blk null;
-        break :blk .init(id, g.balloon_descriptor);
+        break :blk .init(id, g.profile_descriptor orelse g.balloon_descriptor);
     } else null;
     const shared = if (owner != null and choices.user_info != null) choices.user_info.?.authorized(owner.?) else null;
     const info = shared orelse user.Info{};
@@ -197,7 +197,8 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse, s
     const path: ?Bytes = if (!linux or (values.reset == 0 and same(choice, self.selected))) null else if (choice.len == 0) "" else try wine.canonical(io, a, choice);
     var profile: ?user.Grant = null;
     if (self.owner) |owner| {
-        const g = ghost_loader.load(io, a, self.root) catch return error.StaleSelection;
+        const saved = try personal.load(io, a, base, self.root, .{});
+        const g = ghost_loader.loadConfigured(io, a, self.root, saved.encoding) catch return error.StaleSelection;
         if (!std.meta.eql(owner, try user.Owner.current(io, &g))) return error.StaleSelection;
         profile = .{ .owner = owner, .info = switch (values.share) {
             0 => null,
@@ -214,8 +215,8 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse, s
             },
             else => return error.InvalidUserInfo,
         } };
+        if (display == null and !profile.?.changed(saved.user_info)) profile = null;
     }
-    if (display == null and profile != null and !profile.?.changed((try personal.load(io, a, base, self.root, .{})).user_info)) profile = null;
     if (display != null or path != null or profile != null) {
         const next = if (path) |p| try self.memory.allocator().dupe(u8, p) else self.selected;
         errdefer if (path != null) self.memory.allocator().free(next);

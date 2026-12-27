@@ -517,7 +517,7 @@ test "property metadata survives an absolute launch, peer transfer and path-only
             var temp = Arena.init(gpa);
             defer temp.deinit();
             const scratch = temp.allocator();
-            const pack = if (i == 0) try library.resolve(io, scratch, &.{}, root) else t.Pack{ .name = "", .path = root };
+            const pack = if (i == 0) try library.resolve(io, scratch, root, &.{}, root) else t.Pack{ .name = "", .path = root };
             const g = try ghost.load(io, scratch, pack.path);
             info.metadata = try launchMetadata(io, a, scratch, &.{}, pack, &g);
             try std.testing.expect(g.package_uuid != null);
@@ -637,6 +637,7 @@ const Instance = struct {
     cache_enabled: bool = false,
     replacement_key: ?t.RecentKey = null,
     recent: ?RecentRequest = null,
+    encoding_changed: bool = false,
     playback: media.History,
     status_cursor: statusfeed.Cursor = .{},
     bin_history: recycle.History = .{},
@@ -1018,7 +1019,9 @@ const App = struct {
         inst.arena = .init(self.gpa);
         errdefer inst.arena.deinit();
         inst.io = self.io;
-        inst.g = try ghost.load(self.io, inst.arena.allocator(), pack.path);
+        const prefs = launchPreferences(self.io, a, self.base, pack.path, self.settings.display_revision);
+        var choices = prefs.choices;
+        inst.g = try ghost.loadConfigured(self.io, inst.arena.allocator(), pack.path, choices.encoding);
         const g = inst.g;
         inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("direct.zig").instanceId(self.io);
@@ -1038,14 +1041,13 @@ const App = struct {
         inst.cache_enabled = ghost.cacheEnabled(&inst.g);
         inst.replacement_key = null;
         inst.recent = null;
+        inst.encoding_changed = false;
         inst.closing = false;
         inst.disconnected = false;
         inst.ai_graph = .{};
         inst.terms_pending = false;
         inst.inspector = null;
         const shells = try library.list(self.io, a, g.root, .shell);
-        const prefs = launchPreferences(self.io, a, self.base, g.root, self.settings.display_revision);
-        var choices = prefs.choices;
         inst.profile_owner = user.Owner.current(self.io, &g) catch null;
         if (choices.user_info) |*grant| {
             // Never put a previous occupant's profile in a resident's pipe.
@@ -2088,6 +2090,7 @@ const App = struct {
             },
             .used => if (msg.used) |used| try self.activity.record(self.gpa, used, history.moment(self.io)),
             .personal => if (msg.personal) |edit| {
+                if (edit == .encoding and (inst.closing or inst.disconnected or self.quitting or self.opts.headless)) return false;
                 const revision = self.settings.display_revision;
                 const pinned = switch (edit) {
                     inline .topmost, .shell_scale, .balloon_scale => |_, tag| blk: {
@@ -2112,7 +2115,20 @@ const App = struct {
                 personal.remember(self.io, a, self.base, inst.g.root, edit, revision) catch |err| {
                     std.log.warn("cannot save Ghost preferences: {t}", .{err});
                     if (!self.opts.headless) alert(lang.text(.settings_failed));
+                    return false;
                 };
+                // A warm restore keeps its interpreter and negotiated wire
+                // charset. An edited fallback needs a fresh launch instead.
+                if (edit == .encoding) inst.encoding_changed = inst.g.encoding != edit.encoding;
+            },
+            .language => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting) {
+                // Never commit a modeless settings draft through the popup.
+                if (self.settings_window) |*window| {
+                    window.raise();
+                    return false;
+                }
+                if (try lang.menuSelection(self.io, self.lifetime, self.exe, self.base, msg.target)) |code|
+                    self.selectLanguage(a, code);
             },
             .open_inspector => self.openInspector(a, inst, msg.target, msg.scope) catch |err| self.explorerError(a, err),
             .inspector_changed => if (inst.inspector) |*window| {
@@ -2307,7 +2323,7 @@ const App = struct {
                     return false;
                 }
                 if (library.samePath(next.path, inst.g.root)) request.kind = .reload;
-                request.cache_enabled = request.kind == .switch_ghost and inst.ticket == null and inst.cache_enabled and
+                request.cache_enabled = request.kind == .switch_ghost and inst.ticket == null and inst.cache_enabled and !inst.encoding_changed and
                     self.manager.job == null and self.reserved_packages.len == 0;
                 const path = try self.gpa.dupe(u8, next.path);
                 errdefer self.gpa.free(path);
@@ -2376,7 +2392,7 @@ const App = struct {
                     const event = try ghost_peers.closed(a, inst.g.sakura, inst.g.name, msg);
                     ghost_peers.announce(a, self.instances[0..self.count], inst.id, null, event) catch |err| std.log.warn("Ghost close notification: {t}", .{err});
                 }
-                var keep = msg.kind == .cache_suspended and path.len != 0 and !reload and inst.ticket == null and !self.quitting and
+                var keep = msg.kind == .cache_suspended and path.len != 0 and !reload and !inst.encoding_changed and inst.ticket == null and !self.quitting and
                     self.reserved_packages.len == 0 and self.manager.job == null;
                 if (keep) {
                     inst.address_bar = null;
@@ -4287,7 +4303,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .inventory = inventory,
         .saved = saved,
         .settings = saved.forLaunch(opts.share_media),
-        .selected = if (opts.balloon) |b| try library.resolve(io, a, inventory.balloons, b) else null,
+        .selected = if (opts.balloon) |b| try library.resolve(io, a, null, inventory.balloons, b) else null,
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();
@@ -4340,7 +4356,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
             break;
         };
     } else for (opts.roots) |selector| {
-        const pack = try library.resolve(io, a, ghosts, selector);
+        const pack = try library.resolve(io, a, base, ghosts, selector);
         app.open(pack, null, null, false) catch |err| {
             if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) {
                 if (app.count == 0) return 0;

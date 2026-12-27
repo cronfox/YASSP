@@ -28,10 +28,13 @@ pub const Ghost = struct {
     partner_surface: ?u32 = null,
     preferred_balloon: ?Bytes = null,
     balloon_descriptor: Bytes = "",
+    profile_descriptor: ?Bytes = null,
     legacy: ?Bytes = null,
     no_move: bool = false,
     always_translate: bool = false,
     charset: Bytes,
+    encoding: ?charset.Fallback = .automatic,
+    startup_default: ?Bytes = null,
     load_charset: Bytes = "UTF-8",
     // Ghost fallbacks only: renderWithOptions reads the current Shell on
     // every new picture, including when a replacement removes an override.
@@ -89,14 +92,35 @@ const Descriptor = struct {
     }
 
     fn read(io: Io, arena: Allocator, dir: Bytes) !Descriptor {
-        return parse(try readText(io, arena, dir));
+        return parse(try charset.text(arena, try readBytes(io, arena, dir)));
     }
 
-    fn readText(io: Io, arena: Allocator, dir: Bytes) !Bytes {
+    fn readBytes(io: Io, arena: Allocator, dir: Bytes) !Bytes {
         const file = try child(io, arena, dir, "descript.txt", .file);
-        const bytes = try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(4 * 1024 * 1024));
-        return charset.text(arena, bytes);
+        return Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(4 * 1024 * 1024));
     }
+
+    const Master = struct {
+        original: Bytes,
+        display: Bytes,
+        declared: bool,
+
+        fn read(io: Io, a: Allocator, dir: Bytes, encoding: charset.Fallback) !Master {
+            const bytes = try Descriptor.readBytes(io, a, dir);
+            const selected = try encoding.selected(a, bytes);
+            // A preference changes display names, not the module, transport,
+            // Shell or identity to which the user entrusted a profile.
+            const original = charset.text(a, bytes) catch |err| switch (err) {
+                error.InvalidEncoding => selected orelse return err,
+                else => return err,
+            };
+            return .{ .original = original, .display = selected orelse original, .declared = charset.declared(bytes) != null };
+        }
+
+        fn profile(self: Master) ?Bytes {
+            return if (std.mem.eql(u8, self.original, self.display)) null else self.original;
+        }
+    };
 
     fn parse(text: Bytes) Descriptor {
         var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -422,15 +446,21 @@ pub fn makotoPath(io: Io, a: Allocator, dir: Bytes, descriptor: Bytes) !?Bytes {
 /// Refresh presentation only. A changed descriptor must never redirect a live
 /// engine to a new binary, transport, argument vector or protocol.
 pub fn appearance(io: Io, a: Allocator, original: *const Ghost, master: ?Bytes, shell_text: Bytes) !Ghost {
-    const descriptor = if (master) |text| try a.dupe(u8, text) else try Descriptor.readText(io, a, original.master);
-    const ghost = Descriptor.parse(descriptor);
+    var result = original.*;
+    if (master) |text| {
+        result.balloon_descriptor = try a.dupe(u8, text);
+        if (original.profile_descriptor) |profile| result.profile_descriptor = try a.dupe(u8, profile);
+    } else {
+        const decoded = try Descriptor.Master.read(io, a, original.master, original.encoding orelse .automatic);
+        result.balloon_descriptor = decoded.display;
+        result.profile_descriptor = decoded.profile();
+    }
+    const ghost = Descriptor.parse(result.balloon_descriptor);
     var skin = Descriptor.parse(shell_text);
     // Only the Shell overrides borrow storage outside this descriptor.
     inline for (.{ "sakura.name", "sakura.name2", "kero.name" }) |field| {
         if (@field(skin, field)) |value| @field(skin, field) = try a.dupe(u8, value);
     }
-    var result = original.*;
-    result.balloon_descriptor = descriptor;
     try applyDisplay(a, &result, ghost, skin);
     return result;
 }
@@ -480,10 +510,16 @@ pub fn descriptorName(a: Allocator, text: Bytes) !?Bytes {
 /// Read a package without loading code. Paths are absolute; the returned
 /// strings and SHIOLINK argument vector borrow the caller's arena.
 pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
+    return loadConfigured(io, arena, root, "");
+}
+
+pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghost {
     const dir = try absolute(io, arena, root);
     const master = try child(io, arena, dir, "ghost/master", .directory);
-    const descriptor = try Descriptor.readText(io, arena, master);
-    const ghost = Descriptor.parse(descriptor);
+    const encoding = charset.Fallback.parse(saved) orelse .automatic;
+    const decoded = try Descriptor.Master.read(io, arena, master, encoding);
+    const ghost = Descriptor.parse(decoded.original);
+    const names = if (decoded.display.ptr == decoded.original.ptr) ghost else Descriptor.parse(decoded.display);
     const transport = try ghost.transport();
     const ini = if (transport == .dll) try shiolinkIni(io, arena, master, ghost.shiori) else null;
     const link: LinkCommand = if (ini) |file| try readShiolink(io, arena, master, file) else .{};
@@ -495,6 +531,8 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
     };
     const version = ghost.@"shiori.version" orelse "3.0";
     const legacy = @import("shiori_wire").legacy(version);
+    const automatic: Bytes = if (legacy) "Shift_JIS" else "UTF-8";
+    const use_saved = ghost.@"shiori.encoding" == null and encoding != .automatic;
     var result: Ghost = .{
         .root = dir,
         .master = master,
@@ -506,15 +544,18 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
         .default_surface = undefined,
         .alpha = undefined,
         .preferred_balloon = ghost.balloon,
-        .balloon_descriptor = descriptor,
+        .balloon_descriptor = decoded.display,
+        .profile_descriptor = decoded.profile(),
         .legacy = if (legacy) version else null,
         .dll = if (ini != null) link.executable else try shioriPath(io, arena, master, ghost.shiori, transport),
         .shell = shell,
         .shell_name = try displayName(arena, skin.name orelse "default"),
-        .charset = ghost.@"shiori.encoding" orelse if (legacy) "Shift_JIS" else "UTF-8",
+        .charset = ghost.@"shiori.encoding" orelse if (use_saved) encoding.label() else automatic,
+        .encoding = if (ghost.@"shiori.encoding" != null and decoded.declared) null else encoding,
+        .startup_default = if (use_saved) automatic else null,
         .load_charset = link.load_charset,
     };
-    try applyDisplay(arena, &result, ghost, skin);
+    try applyDisplay(arena, &result, names, skin);
     return result;
 }
 
@@ -545,6 +586,49 @@ pub fn findModule(io: Io, arena: Allocator, kind: Bytes, root: Bytes) !Bytes {
     const desc = try Descriptor.read(io, arena, dir);
     const file = if (eql(kind, "plugin")) desc.filename else if (eql(desc.type orelse "headline", "rss")) null else desc.dllname;
     return child(io, arena, dir, file orelse return error.NoModule, .file);
+}
+
+test "locale menu encoding survives reopening only its Ghost and never supersedes declarations or BOM" {
+    const personal = @import("settings/personal.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = "ghost/master/descript.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,\xd6\xd0\xce\xc4\nshiori.version,2.6\n" });
+    const owner = @import("settings/user_info.zig").Owner;
+    const grant = try owner.current(io, &try load(io, a, root));
+    _ = try personal.applyOptions(io, a, root, root, null, null, .{ .owner = grant, .info = .{ .nickname = "Pat" } });
+    try personal.remember(io, a, root, root, .{ .encoding = .gbk }, .{});
+    const saved = try personal.load(io, a, root, root, .{});
+    try testing.expectEqualStrings("", (try personal.load(io, a, root, "another", .{})).encoding);
+    const g = try loadConfigured(io, a, root, saved.encoding);
+    try testing.expectEqualStrings("中文", g.name);
+    try testing.expect(saved.user_info.?.authorized(try owner.current(io, &g)) != null);
+    const refreshed = try appearance(io, a, &g, null, "");
+    try testing.expectEqualStrings("中文", refreshed.name);
+    try testing.expect(saved.user_info.?.authorized(try owner.current(io, &refreshed)) != null);
+    try testing.expectEqualStrings("GBK", g.charset);
+    try testing.expectEqualStrings("2.6", g.legacy.?);
+    // A later release can include names that the automatic CP932 fallback
+    // cannot decode at all. The saved choice still needs to work on reload.
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,\x90\x30\x81\x30\n" });
+    try testing.expectEqualStrings("\u{10000}", (try loadConfigured(io, a, root, "GB18030")).name);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "charset,Shift_JIS\nname,\x95\x5c\nshiori.encoding,CP932\n" });
+    const declared = try loadConfigured(io, a, root, saved.encoding);
+    try testing.expectEqualStrings("表", declared.name);
+    try testing.expectEqualStrings("CP932", declared.charset);
+    try testing.expect(declared.encoding == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "\u{feff}name,表\n" });
+    try testing.expectEqualStrings("表", (try loadConfigured(io, a, root, saved.encoding)).name);
+    try personal.remember(io, a, root, root, .{ .encoding = .automatic }, .{});
+    try testing.expectEqualStrings("", (try personal.load(io, a, root, root, .{})).encoding);
 }
 
 test "ghost: only the Ghost descriptor's identity metadata determines its package UUID" {

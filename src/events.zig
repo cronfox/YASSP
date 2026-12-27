@@ -26,7 +26,7 @@ fn checkId(id: Bytes) !void {
 
 // Parse first so an untrusted encoding label cannot affect frame boundaries.
 // All supported code pages preserve ASCII; avoid a second parse for UTF-8.
-fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, comptime invalid: anyerror) !protocol.Message {
+fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, startup_default: ?Bytes, comptime invalid: anyerror) !protocol.Message {
     const msg = try protocol.parse(a, raw);
     if (msg.protocol != .shiori) return invalid;
     var label: ?Bytes = null;
@@ -35,7 +35,12 @@ fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, comptime invalid: anyerror
         if (label != null) return invalid;
         label = h.value;
     }
-    const utf8 = try charset.decode(a, raw, label orelse fallback);
+    const utf8 = charset.decode(a, raw, label orelse fallback) catch |err| retry: {
+        if (label != null or (err != error.InvalidEncoding and err != error.InvalidUtf8)) return err;
+        const automatic = startup_default orelse return err;
+        if (is(automatic, fallback)) return err;
+        break :retry try charset.decode(a, raw, automatic);
+    };
     return if (utf8.ptr == raw.ptr) msg else protocol.parse(a, utf8);
 }
 
@@ -161,7 +166,7 @@ const Incoming = struct {
     verbatim: bool,
 
     fn parse(a: Allocator, raw: Bytes, fallback: Bytes) !Incoming {
-        const msg = try decoded(a, raw, fallback, error.InvalidShioriRequest);
+        const msg = try decoded(a, raw, fallback, null, error.InvalidShioriRequest);
         const method = wire.classify(msg.version, msg.method orelse return error.InvalidShioriRequest) orelse
             return error.InvalidShioriRequest;
         var level: ?Bytes = null;
@@ -260,17 +265,28 @@ pub const Client = struct {
     charset: Bytes,
     legacy: ?Bytes = null,
     trace: bool = false,
+    // Only set during initial notifications for a user-selected default.
+    // Never relax explicit encodings, external frames or later input checks.
+    startup_default: ?Bytes = null,
 
     pub fn request(self: *Client, a: Allocator, ev: t.Event) !t.Answer {
         if (ev.wire) |raw| return self.forward(a, raw, ev.status);
         try checkId(ev.id);
         if (self.legacy) |version| if (!wire.legacy(version)) return error.UnsupportedVersion;
         const kind = methodFor(ev, self.legacy != null);
-        const raw = try encode(a, ev, self.charset, self.legacy orelse "3.0", kind);
+        var encoding = self.charset;
+        const version = self.legacy orelse "3.0";
+        const raw = encode(a, ev, encoding, version, kind) catch |err| fallback: {
+            if (err != error.UnrepresentableCharacter or self.startup_default == null or ev.external) return err;
+            // A name, peer or selected package may not fit a legacy page.
+            // Re-encode before transport: never send the event twice.
+            encoding = "UTF-8";
+            break :fallback try encode(a, ev, encoding, version, kind);
+        };
         // A legacy busy timer is still a GET Sentence, but its result must
         // be treated as a notification, not as an invitation to talk.
         const req: reply.Request = .{ .method = if (ev.notify) .notify else kind, .id = ev.id };
-        return self.exchange(a, raw, methodName(kind), req, self.charset, ev.external, ev.optional_reply);
+        return self.exchange(a, raw, methodName(kind), req, encoding, ev.external, ev.optional_reply);
     }
 
     pub fn word(self: *Client, a: Allocator, kind: Word) !t.Answer {
@@ -317,7 +333,7 @@ pub const Client = struct {
     fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool, optional_reply: bool) !t.Answer {
         if (self.trace) std.debug.print("SHIORI {s} {s}\n", .{ method, req.id });
         const raw = try self.call(self.context, a, frame);
-        return parseAnswer(a, raw, req, encoding, external) catch |err| {
+        return self.parseAnswer(a, raw, req, encoding, external) catch |err| {
             if (!optional_reply or err == error.OutOfMemory) return err;
             // The peer did respond. Keep the received bytes in the session's
             // event budget, but never play a partially decoded reply.
@@ -326,8 +342,10 @@ pub const Client = struct {
         };
     }
 
-    fn parseAnswer(a: Allocator, raw: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
-        const msg = try decoded(a, raw, encoding, error.InvalidShioriResponse);
+    fn parseAnswer(self: *const Client, a: Allocator, raw: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
+        const response = std.mem.cutPrefix(u8, raw, "\u{feff}") orelse raw;
+        const bom = response.len != raw.len;
+        const msg = try decoded(a, response, if (bom) "UTF-8" else encoding, if (bom or external) null else self.startup_default, error.InvalidShioriResponse);
         const status = msg.status orelse return error.InvalidShioriResponse;
         const success = status >= 200 and status < 300;
         var answer: t.Answer = .{ .raw = raw, .status = status, .external = external };
@@ -388,6 +406,18 @@ const Peer = struct {
         return .{ .context = self, .call = call, .charset = "UTF-8" };
     }
 };
+
+test "locale menu respects a UTF-8 BOM or an explicit Charset on a legacy resource reply" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var peer = Peer{ .response = "\u{feff}SHIORI/3.0 200 OK\r\nValue: 表\r\n\r\n" };
+    var client = peer.client();
+    client.charset = "GBK";
+    const event = t.Event{ .id = "charsetbutton.caption" };
+    try expectText("表", (try client.request(pool.allocator(), event)).value);
+    peer.response = "SHIORI/3.0 200 OK\r\nCharset: Shift_JIS\r\nValue: \x95\x5c\r\n\r\n";
+    try expectText("表", (try client.request(pool.allocator(), event)).value);
+}
 
 test "event client preserves numbered holes, empty values and CP932 script bytes" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);

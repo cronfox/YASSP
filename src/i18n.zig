@@ -42,6 +42,7 @@ pub const Key = enum {
     menu_calendar,
     menu_preferences,
     menu_ghost_preferences,
+    menu_charset,
     menu_install,
     menu_portal,
     menu_recommend,
@@ -911,6 +912,38 @@ pub fn rescan(io: Io, lifetime: Allocator, exe: Bytes, base: Bytes) !void {
     available.store(catalog, .release);
 }
 
+/// A popup borrows unchanged entries and owns the rest until its frame is
+/// retired. Discovery must not accidentally apply a pending language import.
+pub fn menuChoices(io: Io, arena: Allocator, base: Bytes) ![]const Choice {
+    const old = available.load(.acquire);
+    const scanned = try Catalog.scan(io, arena, old.exe, base, old.locale, &.{}, old);
+    const list = if (scanned) |catalog| catalog.list else old.list;
+    var named: ?[]Choice = null;
+    for (list, 0..) |*entry, i| {
+        for (list, 0..) |*other, j| {
+            if (i == j or !std.mem.eql(u8, entry.name, other.name)) continue;
+            if (named == null) named = try arena.dupe(Choice, list);
+            const code = entry.code.slice();
+            const label = try arena.allocSentinel(u8, entry.name.len + code.len + 3, 0);
+            _ = std.fmt.bufPrint(label, "{s} ({s})", .{ entry.name, code }) catch unreachable;
+            named.?[i].name = label;
+            break;
+        }
+    }
+    return named orelse list;
+}
+
+/// Revalidate in the profile owner. A delayed native action carries a code,
+/// never a filename, a translated label or an index into a different scan.
+pub fn menuSelection(io: Io, lifetime: Allocator, exe: Bytes, base: Bytes, target: Bytes) !?Code {
+    const code = Code.parse(target) orelse return null;
+    try rescan(io, lifetime, exe, base);
+    if (target.len == 0) return code;
+    const catalog = available.load(.acquire);
+    const i = catalog.find(code) orelse return null;
+    return catalog.list[i].code;
+}
+
 /// The highest-priority file that supplied a label, with its original spelling.
 pub fn choicePath(code: Code) Bytes {
     const catalog = available.load(.acquire);
@@ -1226,6 +1259,43 @@ test "user fields override executable fields individually and stay valid across 
     try testing.expectEqual(0, saved.ptr[saved.len]);
     catalog.select(Code.parse("unknown").?);
     try testing.expectEqualStrings("English override", catalog.label(.cancel));
+}
+
+test "locale menu rediscovers duplicate display names and refuses deleted language files and paths" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const exe = try std.fs.path.join(a, &.{ base, "bin", "yassp" });
+    const saved = current.load(.acquire);
+    const saved_available = available.load(.acquire);
+    defer current.store(saved, .release);
+    defer available.store(saved_available, .release);
+    try init(io, a, exe, base, Code.parse("en").?, &.{});
+    try tmp.dir.createDirPath(io, "i18n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "i18n/fr.lang", .data = "name=Local\nok=Oui" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i18n/de.lang", .data = "name=Local\nok=Ja" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i18n/it.lang", .data = "name=\xff" });
+    const list = try menuChoices(io, a, base);
+    try testing.expectEqual(5, list.len);
+    try testing.expectEqualStrings("de", list[3].code.slice());
+    try testing.expectEqualStrings("fr", list[4].code.slice());
+    try testing.expect(!std.mem.eql(u8, list[3].name, list[4].name));
+    try tmp.dir.deleteFile(io, "i18n/de.lang");
+    try testing.expect(try menuSelection(io, a, exe, base, "../fr") == null);
+    try testing.expect(try menuSelection(io, a, exe, base, list[3].code.slice()) == null);
+    const code = (try menuSelection(io, a, exe, base, list[4].code.slice())).?;
+    try testing.expectEqualStrings("English", text(.name));
+    apply(code);
+    try testing.expectEqualStrings("Oui", text(.ok));
+    const profile = @import("settings.zig"){ .language = code };
+    try profile.save(io, a, base);
+    const reopened = try @import("settings.zig").load(io, a, base);
+    try testing.expectEqualStrings("fr", reopened.language.slice());
+    try testing.expectEqual(4, (try menuChoices(io, a, base)).len);
 }
 
 test "language package rescans stage source changes and keep live translations until Apply" {
