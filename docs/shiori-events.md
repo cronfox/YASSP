@@ -483,7 +483,7 @@
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
-| [`basewareversion`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#basewareversion) | 通知基座版本、名称和详细版本号 | 是 | CROW、Ninix | 否 | 支持 | 启动时依次发送 `0.2.0`、`YASSP`、`200` |
+| [`basewareversion`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#basewareversion) | 通知基座版本、名称和详细版本号 | 是 | CROW、Ninix | 否 | 支持 | 启动时依次发送版本、`YASSP` 和数字版本号，例如 `0.2.1`、`YASSP`、`201` |
 | [`hwnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#hwnd) | 按角色通知外壳和气泡的窗口句柄 | 是 | Materia | 否 | 部分 | 仅 Windows 图形界面取得句柄后发送；主角、搭档和气泡共用一个窗口，不列出更多角色 |
 | [`uniqueid`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#uniqueid) | 通知运行中 Ghost 的唯一标识 | 是 | Materia | 否 | 支持 | 每次启动生成随机 ID；通知该 ID 不代表支持 Owned SSTP |
 | [`capability`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#capability) | 逐项通知支持的 SHIORI 扩展头 | 是 | — | 否 | 支持 | 声明请求头 `SenderType`、`SecurityLevel`、`Status`、`BaseID` 和响应头 `ValueNotify` |

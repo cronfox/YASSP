@@ -200,7 +200,7 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "name" },
         .{ .id = "OnInitialize", .notify = true, .refs = &.{"reload"} },
         .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify" } },
-        .{ .id = "basewareversion", .notify = true, .refs = &.{ "0.2.0", "YASSP", "200" } },
+        .{ .id = "basewareversion", .notify = true, .refs = &.{ release.version, "YASSP", release.number } },
         .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01456", "456\x01456" } },
         .{ .id = "uniqueid", .notify = true, .refs = &.{"test-id"} },
         .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },
