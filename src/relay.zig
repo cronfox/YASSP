@@ -255,6 +255,17 @@ pub const SettingsUpdate = struct {
         shell_scale: bool = false,
         balloon_scale: bool = false,
     } = .{},
+
+    // Both the pipe and a switching interpreter can coalesce several Applies.
+    // Keep effects from earlier snapshots, but use only the latest values.
+    pub fn retainChanges(self: *SettingsUpdate, old: *const SettingsUpdate) void {
+        self.reset_inspector = self.reset_inspector or old.reset_inspector or !old.settings.developer;
+        if (old.reload_language and std.meta.eql(old.settings.language, self.settings.language))
+            self.reload_language = true;
+        inline for (comptime std.meta.fieldNames(Display)) |field| {
+            if (@field(old.changed, field)) @field(self.changed, field) = true;
+        }
+    }
 };
 
 /// Keyboard and close messages belong to the window that received them,
@@ -583,7 +594,11 @@ pub const Bridge = struct {
     pub fn deferForMessenger(self: *Bridge, notice: ?*const Notice, raw: Bytes) !bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.deferred.closing and (notice == null or (notice.?.kind != .quit and notice.?.kind != .baseware_updating))) return error.GhostStopped;
+        // A switch queued behind OnCommunicate is still cancellable. A
+        // release retires a hold; it never acquires a new one or runs SHIORI.
+        const releasing = if (notice) |msg| msg.kind == .explorer and msg.explorer != null and
+            msg.explorer.?.kind == .reserve and msg.explorer.?.paths.len == 0 else false;
+        if (self.deferred.closing and !releasing and (notice == null or (notice.?.kind != .quit and notice.?.kind != .baseware_updating))) return error.GhostStopped;
         if (self.pending_message == null and !self.message_active and !self.deferred.busy()) return false;
         if (self.closed or self.stop.isSet()) return error.GhostStopped;
         const msg = notice orelse return error.PackageBusy;
@@ -607,7 +622,7 @@ pub const Bridge = struct {
                 // No new reservation can be acquired while this is pending.
                 // In particular, headline success commits the sensor cache;
                 // a queued and potentially discarded command is not delivery.
-                if (cmd.kind != .reserve or cmd.paths.len != 0) return error.PackageBusy;
+                if (!releasing) return error.PackageBusy;
                 self.deferred.release_packages = true;
             },
             .reset_display => {
@@ -982,12 +997,7 @@ pub const Bridge = struct {
         self.sound.allowDisc(self.io, !self.config.headless and update.settings.audio_cd);
         if (!update.settings.ghost_menu) self.site.invalidate(self.gpa);
         var merged = update;
-        if (self.pending_settings) |old| {
-            merged.reset_inspector = old.reset_inspector or !old.settings.developer;
-            if (old.reload_language and std.meta.eql(old.settings.language, update.settings.language))
-                merged.reload_language = true;
-            merged.changed = old.changed;
-        }
+        if (self.pending_settings) |*old| merged.retainChanges(old);
         const before = self.display_defaults orelse Display.from(&self.config.settings);
         const after = Display.from(&update.settings);
         if (!std.meta.eql(before, after)) {
@@ -1233,6 +1243,23 @@ test "local messenger coalesces manager proxy broadcasts across message and defe
     try std.testing.expect(bridge.next().?.manager_proxy);
     try std.testing.expect(bridge.next() == null);
     try bridge.queueMessenger(second);
+}
+
+test "local messenger admits a package release even after a switch is queued" {
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.queueMessenger(.{ .serial = 1, .body = "held" });
+    try std.testing.expect(try bridge.deferForMessenger(&.{ .kind = .switch_ghost }, "{\"kind\":\"switch_ghost\"}"));
+    const release: Notice = .{ .kind = .explorer, .explorer = .{ .kind = .reserve } };
+    try std.testing.expect(try bridge.deferForMessenger(&release, "{\"kind\":\"explorer\",\"explorer\":{\"kind\":\"reserve\"}}"));
+    try std.testing.expectError(error.GhostStopped, bridge.deferForMessenger(&.{ .kind = .explorer, .explorer = .{ .kind = .reserve, .paths = &.{"/balloon/cloud"} } }, ""));
+    try std.testing.expect(bridge.next().? == .release_packages);
 }
 
 test "local messenger bounds deferred peer traffic and always admits a pending quit" {

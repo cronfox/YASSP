@@ -1087,14 +1087,17 @@ const Instance = struct {
         return bound.inode == key.inode and is(self.g.name, key.name) and std.meta.eql(self.g.package_uuid, key.package_uuid);
     }
 
+    // A switch to another Ghost can still be cancelled or parked for later
+    // restoration. A same-path reload and a final farewell cannot resume.
+    fn canResume(self: *const Instance) bool {
+        if (!self.closing) return true;
+        const pack = self.replacement orelse return false;
+        return !library.samePath(pack.path, self.g.root);
+    }
+
     fn settingsFor(self: *const Instance, next: Settings, include_final: bool) ?Settings {
         if (self.disconnected) return null;
-        if (!self.closing) return next;
-        // A pending switch can be cancelled or parked for later restoration.
-        // Its resident still owns the live drive permission until then.
-        if (self.replacement) |pack| {
-            if (!library.samePath(pack.path, self.g.root)) return next;
-        }
+        if (self.canResume()) return next;
         // A final farewell or same-path reload must never acquire the drive,
         // even when a tracing change needs to reach the departing Ghost.
         if (!include_final) return null;
@@ -3389,8 +3392,11 @@ const App = struct {
     fn releasePackages(self: *App, a: Allocator) void {
         self.reserved_packages = &.{};
         for (self.instances[0..self.count]) |inst| {
-            if (inst.closing or inst.disconnected) continue;
-            _ = inst.manage(a, .{ .kind = .reserve }) catch |err| std.log.warn("release {s}: {t}", .{ inst.g.name, err });
+            if (inst.disconnected or !inst.canResume()) continue;
+            // Unlike ordinary Explorer commands, releasing an existing hold
+            // must reach a resident even during a cancellable farewell.
+            inst.send(a, .{ .kind = .explorer, .explorer = .{ .kind = .reserve } }) catch |err|
+                std.log.warn("release {s}: {t}", .{ inst.g.name, err });
         }
     }
 
@@ -4544,6 +4550,48 @@ test "FMO refresh restores private Ninix discovery for live instances without re
     try testing.expectEqual(1, net.local_remaining.?);
     try testing.expectError(error.NetworkClosed, net.republish(id.*));
     try testing.expectError(error.FileNotFound, locator.discover(a, object));
+}
+
+test "package update releases a switching resident before cancellation without accepting new reservations" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    {
+        const reply = try tmp.dir.createFile(io, "reply", .{});
+        defer reply.close(io);
+        try ipc.send(io, reply, .response, "");
+    }
+    const reply = try tmp.dir.openFile(io, "reply", .{});
+    defer reply.close(io);
+    const out = try tmp.dir.createFile(io, "release", .{});
+    defer out.close(io);
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.g.root = "/ghost/first";
+    inst.g.name = "First";
+    inst.id = @splat('a');
+    inst.closing = true;
+    inst.disconnected = false;
+    inst.replacement = .{ .name = "Next", .path = "/ghost/next" };
+    inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+    inst.client.child.id = null;
+    inst.client.child.stdin = out;
+    inst.client.child.stdout = reply;
+    var app: App = undefined;
+    app.instances[0] = &inst;
+    app.count = 1;
+    app.reserved_packages = &.{"/balloon/cloud"};
+    try std.testing.expectError(error.GhostStopped, inst.manage(a, .{ .kind = .reserve, .paths = app.reserved_packages }));
+    app.releasePackages(a);
+    const inbox = try tmp.dir.openFile(io, "release", .{});
+    defer inbox.close(io);
+    const frame = try ipc.receive(io, a, inbox) orelse return error.MissingPackageRelease;
+    const notice = try relay.decode(relay.Notice, a, frame.payload);
+    try std.testing.expect(notice.kind == .explorer and notice.explorer.?.kind == .reserve);
+    try std.testing.expectEqual(0, notice.explorer.?.paths.len);
 }
 
 test "manager proxy resynchronizes a cancelled switch and a restored resident without changing the route" {

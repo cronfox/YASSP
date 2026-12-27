@@ -12551,7 +12551,14 @@ test "resident Explorer reservations cover boot, popup and script choices until 
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     try std.testing.expectEqualStrings("", session.stage.info.balloon.path);
 
+    var farewell: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: Bye\\x\r\n\r\n" };
+    farewell.attach(session);
+    try session.close(a, .{ .kind = .switch_ghost, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    try session.advance(session.stage.player.due);
+    farewell.answer = "SHIORI/3.0 204 No Content\r\n\r\n";
+    try std.testing.expect(session.stage.player.waiting);
     _ = try fixture.run(a, .{ .kind = .reserve });
+    try session.interrupt(a);
     try std.testing.expect(try session.control(a, .{ .kind = .balloon, .value = "Cloud" }));
     try std.testing.expectEqualStrings(cloud, session.stage.info.balloon.path);
     try std.testing.expectEqualStrings("Cloud/1", try translate.expand(a, "%property[history.balloon.index(0).name]/%property[history.balloon.count]", try session.variables(a, false, null)));
@@ -13609,6 +13616,89 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     );
 }
 
+test "cancelled switch restores changed defaults and menu policy before the next manual scale edit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: Bye\\x\r\n\r\n" };
+    probe.attach(s);
+    try s.notice(a, .{ .kind = .switch_ghost, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    try s.advance(s.stage.player.due);
+    probe.answer = "SHIORI/3.0 204 No Content\r\n\r\n";
+
+    var next = fixture.bridge.config.settings;
+    next.language = lang.currentCode();
+    next.shell_scale = 120;
+    next.display_revision.shell_scale = 3;
+    fixture.bridge.queueSettings(.{ .settings = next });
+    try s.applySettings(a, fixture.bridge.next().?.settings);
+    next.ghost_menu = false;
+    next.balloon_scale = 85;
+    next.display_revision.balloon_scale = 2;
+    fixture.bridge.queueSettings(.{ .settings = next });
+    try s.applySettings(a, fixture.bridge.next().?.settings);
+    try std.testing.expect(s.stage.player.waiting and s.switching);
+    try std.testing.expectEqual(100, s.stage.display.shell_scale);
+
+    try s.interrupt(a);
+    try std.testing.expectEqual(.switch_cancelled, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    try std.testing.expectEqual(120, s.stage.display.shell_scale);
+    try std.testing.expectEqual(85, s.stage.display.balloon_scale);
+    try s.openMenu(a, .{}, 0);
+    var opened = fixture.bridge.take() orelse return error.MissingPopup;
+    defer opened.memory.deinit();
+    try std.testing.expect(!opened.popup.?.ghost_menu);
+    try s.userControl(a, .{ .kind = .shell_scale, .number = 135 });
+    const edit = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(135, edit.personal.?.shell_scale);
+    try std.testing.expectEqual(3, edit.display_revision.?.shell_scale);
+}
+
+test "cached resident applies settings queued across suspension before resuming" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    var next = fixture.bridge.config.settings;
+    next.language = lang.currentCode();
+    next.shell_scale = 115;
+    next.display_revision.shell_scale = 1;
+    fixture.bridge.queueSettings(.{ .settings = next });
+    try s.applySettings(a, fixture.bridge.next().?.settings);
+    try s.park(a);
+    next.ghost_menu = false;
+    fixture.bridge.queueSettings(.{ .settings = next });
+
+    // Run the parked interpreter with a restore followed by a silent exit.
+    var channel = Channel.init(s.io, s.gpa);
+    defer channel.deinit();
+    s.channel = &channel;
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    var restore: relay.Request = .{ .arena = a, .command = .{ .signal = &.{ .kind = .cache_restore } } };
+    var exit: relay.Request = .{ .arena = a, .command = .{ .signal = &.{ .kind = .reload } } };
+    fixture.bridge.jobs.pushBackAssumeCapacity(.{ .request = &restore });
+    fixture.bridge.jobs.pushBackAssumeCapacity(.{ .request = &exit });
+    try s.loop();
+    _ = try restore.result;
+    _ = try exit.result;
+    try std.testing.expect(!s.stage.ghost_menu);
+    try std.testing.expectEqual(115, s.stage.display.shell_scale);
+    try std.testing.expectEqual(1, s.stage.display_revision.shell_scale);
+}
+
 test "audio CD revocation while switching survives cache suspension and restoration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13995,6 +14085,7 @@ const Session = struct {
     translators: reloads.Translators = .{},
     parking: bool = false,
     cached: bool = false,
+    deferred_settings: ?relay.SettingsUpdate = null,
     lifetime: Allocator,
     cause: u8 = 0,
     client: events.Client,
@@ -16018,7 +16109,8 @@ const Session = struct {
 
     fn interrupt(self: *Session, a: Allocator) !void {
         self.abortVanish(a);
-        if (self.switching) {
+        const switching = self.switching;
+        if (switching) {
             try self.bridge.signal(a, .{ .kind = .switch_cancelled });
             // The supervisor skips reset requests from closing residents.
             // A canceled switch cannot leave the resumed menu blocked.
@@ -16029,6 +16121,7 @@ const Session = struct {
             self.stage.player.reading.enabled = self.synthesis != null;
         }
         self.bridge.sound.stop(self.io, self.gpa);
+        defer if (switching) self.resumeSettings(a);
         try self.dismissBalloon(a);
     }
 
@@ -16656,12 +16749,27 @@ const Session = struct {
         try self.replaceTalk(a, .{ .script = script, .external = true });
     }
 
+    fn deferSettings(self: *Session, update: relay.SettingsUpdate) void {
+        var latest = update;
+        if (self.deferred_settings) |*old| latest.retainChanges(old);
+        self.deferred_settings = latest;
+    }
+
+    fn resumeSettings(self: *Session, a: Allocator) void {
+        const update = self.deferred_settings orelse return;
+        self.deferred_settings = null;
+        self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err});
+    }
+
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
         const settings = update.settings;
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
         self.plugins.developer = settings.developer;
         self.inspector.unlocked = settings.developer and !self.bridge.config.headless;
         if (!self.inspector.unlocked or update.reset_inspector) self.inspector.reset(a, self.inspectorDispatcher());
+        // Scaling and language replies can replace the farewell. Keep the
+        // update until it is safe to dispatch them, even across suspension.
+        if (self.switching) return self.deferSettings(update);
         if (self.close_by != null) return;
         const before = self.stage.display;
         self.discardDeferredDisplay(update.changed, true);
@@ -16875,6 +16983,7 @@ const Session = struct {
                     try self.properties.activity.replace(self.gpa, snapshot);
                     try self.properties.activity.boot(self.gpa, .{ .name = info.name, .sakura = info.sakura, .kero = info.kero, .path = self.stage.g.root }, .{ .name = "", .path = "" }, true, self.idle_from);
                 }
+                self.resumeSettings(a);
                 _ = try self.send(a, .{ .id = "OnCacheRestore" });
                 if (msg.origin) |origin| {
                     self.stage.info.first = false;
@@ -17741,6 +17850,7 @@ const Session = struct {
                     },
                     .messenger => |queued| bridge.releaseMessenger(queued),
                     .deferred => |raw| bridge.releaseDeferred(raw),
+                    .settings => |update| self.deferSettings(update),
                     .release_packages => self.releasePackages(),
                     else => {},
                 } else bridge.wake.waitUncancelable(self.io);
