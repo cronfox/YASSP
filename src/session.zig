@@ -11,6 +11,7 @@ const biff = @import("biff.zig");
 const assets = @import("assets.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
+const profile_data = @import("settings/user_info.zig");
 const ipc = @import("ipc.zig");
 const Channel = @import("worker.zig").Channel;
 const reloads = @import("reload.zig");
@@ -9252,6 +9253,170 @@ test "offline voice rejects headless activation and reports recognition loss wit
         try testing.expect(std.mem.find(u8, frame, field) != null);
     }
 }
+
+test "user profile protects startup ValueNotify greetings and cached names even with unknown history" {
+    const Peer = struct {
+        greeted: bool = false,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnInitialize\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValueNotify: \\![raise,OnGreeting]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnGreeting\r\n") != null) {
+                self.greeted = true;
+                return "SHIORI/3.0 200 OK\r\nValue: Hello CachedName\r\n\r\n";
+            }
+            if (std.mem.find(u8, frame, "ID: username\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: CachedName\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]enum { authorized, revoked, unavailable, fresh }{ .authorized, .revoked, .unavailable, .fresh }) |grant_history| {
+        var pool = Arena.init(std.testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        var peer: Peer = .{};
+        const s = &fixture.session;
+        s.client.context = &peer;
+        s.client.call = Peer.exchange;
+        s.stage.info.others = &.{"Listener\x010\x011"};
+        const config = &fixture.bridge.config;
+        const owner = try profile_data.Owner.current(std.testing.io, &fixture.ghost);
+        switch (grant_history) {
+            .authorized => config.personal.user_info = .{ .owner = owner, .info = .{ .nickname = "CachedName" } },
+            .revoked => config.personal.user_info = .{ .owner = owner },
+            .unavailable => config.preferences_unavailable = true,
+            .fresh => {},
+        }
+        config.* = try relay.decode(relay.Config, a, try relay.encode(a, config.*));
+        try s.startup();
+        try std.testing.expect(peer.greeted);
+        const outbox = try fixture.bridge.poll(a);
+        if (grant_history == .fresh) {
+            try std.testing.expect(std.mem.find(u8, outbox, "Hello CachedName") != null);
+            try std.testing.expectEqualStrings("\"CachedName\"", fixture.bridge.public_username_json);
+        } else {
+            try std.testing.expect(std.mem.find(u8, outbox, "Hello CachedName") == null);
+            try std.testing.expectEqualStrings("", fixture.bridge.public_username_json);
+            if (grant_history != .authorized) try std.testing.expectEqualStrings("", s.username);
+        }
+    }
+}
+
+test "user profile notifies before username and boot, remains private on edit and clears on revoke" {
+    const Capture = struct {
+        notices: usize = 0,
+        booted: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID") orelse "";
+            if (is(id, "OnNotifyUserInfo")) {
+                try std.testing.expectEqualStrings("NOTIFY", msg.method.?);
+                try std.testing.expect(self.notices < 4);
+                try std.testing.expectEqualStrings(([_]Bytes{ "Alice", "Bob", "", "" })[self.notices], msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings(if (self.notices == 1) "2004,2,29" else "", msg.get("Reference2").?);
+                try std.testing.expectEqualStrings(if (self.notices == 1) "female" else "undef", msg.get("Reference3").?);
+                self.notices += 1;
+                return "SHIORI/3.0 200 OK\r\nValue: ignored\r\nValueNotify: \\![raise,OnLeaked]\r\n\r\n";
+            } else if (is(id, "username")) {
+                try std.testing.expect(self.notices != 0);
+                return if (self.notices == 1) "SHIORI/3.0 200 OK\r\nValue: Alice-san\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+            } else if (is(id, "OnBoot")) {
+                try std.testing.expectEqual(1, self.notices);
+                self.booted = true;
+            } else if (is(id, "OnLeaked")) return error.ProfileEscaped;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var capture: Capture = .{};
+    const s = &fixture.session;
+    s.client.context = &capture;
+    s.client.call = Capture.exchange;
+    const owner = profile_data.Owner.init((try tmp.dir.stat(std.testing.io)).inode, fixture.ghost.balloon_descriptor);
+    fixture.bridge.config.personal.user_info = .{ .owner = owner, .info = .{ .nickname = "Alice" } };
+    try s.startup();
+    try std.testing.expect(capture.booted);
+    try std.testing.expectEqualStrings("Alice-san", (try s.variables(a, false, null)).username);
+    try std.testing.expectEqualStrings("", fixture.bridge.public_username_json);
+    const update = relay.Notice{ .kind = .user_info, .user_info = .{ .owner = owner, .info = .{ .nickname = "Bob", .birthday = "2004-02-29", .gender = .female } } };
+    _ = try s.handle(a, .{ .signal = &try relay.decode(relay.Notice, a, try relay.encode(a, update)) });
+    try std.testing.expectEqualStrings("Bob", (try s.variables(a, false, null)).username);
+    try std.testing.expectEqualStrings("", (try s.variables(a, true, null)).username);
+    try s.play(a, .{ .id = "OnExample" }, "%username", .replace, 0);
+    try std.testing.expect(s.stage.player.confidential);
+    // A SHIORI can interpolate the name itself, not only via %username.
+    s.stage.info.others = &.{"Other\x010\x011"};
+    try s.play(a, .{ .id = "OnExample" }, "Hello Bob", .replace, 0);
+    try std.testing.expect(s.talk == null);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .user_info, .user_info = .{ .owner = owner } } });
+    try std.testing.expectEqualStrings("", (try s.variables(a, false, null)).username);
+    try std.testing.expectEqual(3, capture.notices);
+    // Reloading SHIORI must not replay the original launch grant.
+    try s.initializeEngine(a, true, false, relay.time(s.io));
+    try std.testing.expectEqual(4, capture.notices);
+    try std.testing.expectEqualStrings("", s.username);
+}
+
+test "user profile defaults share no fields and legacy grants send silent encoded sentences" {
+    const Peer = struct {
+        frames: std.ArrayList(Bytes) = .empty,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.frames.append(a, frame);
+            if (std.mem.startsWith(u8, frame, "GET Sentence "))
+                return "SHIORI/2.5 200 OK\r\nSentence: wrong\r\nValueNotify: \\![raise,OnLeaked]\r\n\r\n";
+            if (std.mem.startsWith(u8, frame, "GET String "))
+                return "SHIORI/2.5 200 OK\r\nString: \x95\x5c\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: Peer = .{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "CP932", .context = &peer, .call = Peer.exchange };
+    try s.userInfo(a, null);
+    try std.testing.expect(std.mem.endsWith(u8, peer.frames.items[0], "ID: OnNotifyUserInfo\r\nReference0: \r\nReference1: \r\nReference2: \r\nReference3: undef\r\n\r\n"));
+    peer.frames.clearRetainingCapacity();
+    s.stage.info.legacy = true;
+    s.client.legacy = "2.5";
+    const grant = profile_data.Grant{
+        .owner = try profile_data.Owner.current(std.testing.io, &fixture.ghost),
+        .info = .{ .nickname = "表", .full_name = "\u{20bb7}", .gender = .male },
+    };
+    try s.userInfo(a, grant);
+    try std.testing.expectEqual(2, peer.frames.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, peer.frames.items[0], "GET Sentence SHIORI/2.5\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, peer.frames.items[0], "Event: OnNotifyUserInfo\r\nReference0: \x95\x5c\r\nReference1: \r\nReference2: \r\nReference3: male\r\n\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, peer.frames.items[1], "ID: username\r\n\r\n"));
+    try std.testing.expectEqualStrings("表", s.username);
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectError(error.StaleSelection, s.userInfo(a, .{ .owner = .init(grant.owner.inode, "Other"), .info = grant.info }));
+    try std.testing.expectEqual(2, peer.frames.items.len);
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10803,6 +10968,9 @@ const Session = struct {
     listen_surface: bool = false,
     username: Bytes = "",
     install_names: @import("nar/requests.zig").Names = .{},
+    private_username: bool = false,
+    user_grant: ?profile_data.Grant = null,
+    user_memory: ?Arena = null,
     clock_second: i64 = 0,
     hour_pending: bool = false,
     idle_from: u64 = 0,
@@ -10886,6 +11054,7 @@ const Session = struct {
         self.stage.deinit();
         self.peers.deinit();
         self.observer.deinit();
+        if (self.user_memory) |*mem| mem.deinit();
         self.gpa.free(self.username);
         self.gpa.free(self.saved_public);
         self.install_names.deinit(self.gpa);
@@ -10927,6 +11096,10 @@ const Session = struct {
     }
 
     fn startup(self: *Session) !void {
+        // A startup ValueNotify can raise a greeting with a cached name
+        // before OnNotifyUserInfo. Unknown history must be private too.
+        self.user_grant = self.bridge.config.personal.user_info;
+        self.private_username = self.bridge.config.preferences_unavailable or self.user_grant != null;
         // Config outlives the interpreter. Establish the lock before even
         // OnInitialize can return a program that switches a package.
         self.reserved_packages = self.bridge.config.reserved_packages;
@@ -10982,16 +11155,14 @@ const Session = struct {
         }
         if (startup_name) try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
         try self.notifyVoice(a);
-        const name = try self.send(a, .{ .id = "username" });
-        const replacement = try self.gpa.dupe(u8, name.value orelse "");
-        self.gpa.free(self.username);
-        self.username = replacement;
-        if (startup_name) if (name.value) |value| {
-            // Only the explicit SHIORI resource is shareable, never an input
-            // box, OS username or a response marked as external.
-            if (name.status == 200 and !name.external and value.len <= 4096 and std.mem.findAny(u8, value, "\r\n\x00") == null)
-                self.bridge.public_username_json = try relay.encode(self.lifetime, value);
+        // Reloads use the latest committed grant, never the launch copy. A
+        // descriptor refresh may have changed the identity of the recipient.
+        if (!startup_name) if (self.user_grant) |*grant| {
+            if (grant.info != null) grant.info = grant.authorized(try profile_data.Owner.current(self.io, self.stage.g));
         };
+        try self.userInfo(a, self.user_grant);
+        if (startup_name and !self.private_username and self.username.len != 0)
+            self.bridge.public_username_json = try relay.encode(self.lifetime, self.username);
     }
 
     fn inspectorAllocator(self: *Session) Allocator {
@@ -11200,6 +11371,26 @@ const Session = struct {
         if (pending.next == pending.talks.items.len) self.cancelVoiceReply();
     }
 
+    fn userInfo(self: *Session, a: Allocator, grant: ?profile_data.Grant) !void {
+        self.gpa.free(self.username);
+        self.username = "";
+        if (grant != null) self.private_username = true;
+        var info: profile_data.Info = .{};
+        if (grant) |saved| {
+            if (saved.info != null) info = saved.authorized(try profile_data.Owner.current(self.io, self.stage.g)) orelse return error.StaleSelection;
+        }
+        const event = try profile_data.notification(a, info, self.client.charset);
+        // SHIORI/2.x uses silent GET Sentence for event notifications. Avoid
+        // introducing a new legacy sentence when no grant has ever existed.
+        if (!self.stage.info.legacy or grant != null) _ = try self.send(a, event);
+        const fallback = event.refs[0].?;
+        if (self.private_username and fallback.len == 0) return;
+        const name = try self.send(a, .{ .id = "username", .confidential = self.private_username });
+        const value = if (name.status == 200 and !name.external) name.value orelse fallback else fallback;
+        if (value.len > 4096 or std.mem.findAny(u8, value, "\r\n\x00") != null) return;
+        self.username = try self.gpa.dupe(u8, value);
+    }
+
     fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
         const code = lang.currentCode();
         const dir = lang.currentDirectory();
@@ -11330,6 +11521,9 @@ const Session = struct {
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
         const answer = try self.exchange(a, ev, mode);
+        // Both calls are data-only. A profile echo in a ValueNotify must not
+        // become a nested request, a timer or a peer communication.
+        if (ev.confidential and (is(ev.id, "OnNotifyUserInfo") or is(ev.id, "username"))) return answer;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
         ev.external = ev.external or answer.external or private_input;
         // A BIFF grant names one Ghost. Keep its response local even when
@@ -11394,7 +11588,9 @@ const Session = struct {
         const prior_private = self.confidential_context;
         self.confidential_context = prior_private or ev.confidential or ev.confine_reply or privateScript(text) or privateReferences(ev.refs);
         defer self.confidential_context = prior_private;
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context };
+        // A Ghost can interpolate saved fields itself. Once entrusted with a
+        // profile, its talks must not go into passive peer broadcasts.
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context or self.private_username };
         const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
         var script = if (self.stage.info.legacy or !self.online())
             try translate.expandWithWords(a, text, vars, if (self.online() and !ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
@@ -13057,6 +13253,25 @@ const Session = struct {
                 if (answer.status == 204 and is(event.id, "OnMusicPlayEx")) {
                     _ = try self.send(a, .{ .id = "OnMusicPlay", .external = true, .confidential = true, .refs = event.refs[0..2] });
                 }
+            },
+            .user_info => {
+                if (self.close_by != null) return;
+                // The notice expires at the end of this turn. Retire any old
+                // authorization even when delivery to this engine fails.
+                var grant = msg.user_info orelse return error.InvalidSettings;
+                self.private_username = true;
+                self.user_grant = .{ .owner = grant.owner };
+                if (self.user_memory) |*mem| mem.deinit();
+                self.user_memory = null;
+                if (grant.info) |*info| {
+                    self.user_memory = .init(self.gpa);
+                    const owner = self.user_memory.?.allocator();
+                    info.nickname = try owner.dupe(u8, info.nickname);
+                    info.full_name = try owner.dupe(u8, info.full_name);
+                    info.birthday = try owner.dupe(u8, info.birthday);
+                    self.user_grant = grant;
+                }
+                try self.userInfo(a, grant);
             },
             .ghost_options => {
                 if (self.close_by != null) return;

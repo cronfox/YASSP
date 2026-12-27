@@ -21,6 +21,7 @@ const requests = @import("nar/requests.zig");
 const Download = @import("nar/download.zig").Job;
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
+const user = @import("settings/user_info.zig");
 const GhostOptions = @import("settings/ghost.zig");
 const GraphWindow = @import("ui/statistics.zig");
 const InspectorWindow = @import("settings/inspector_window.zig");
@@ -575,6 +576,30 @@ const RecentRequest = struct {
     }
 };
 
+fn launchPreferences(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Settings.DisplayRevision) struct { choices: personal.Personal, unavailable: bool } {
+    const choices = personal.load(io, a, base, root, revision) catch |err| {
+        std.log.warn("cannot read Ghost preferences: {t}", .{err});
+        // Display defaults are safe, but the Ghost may remember private fields.
+        return .{ .choices = .{}, .unavailable = true };
+    };
+    return .{ .choices = choices, .unavailable = false };
+}
+
+test "user profile launch distinguishes missing preferences from unreadable authorization history" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const fresh = launchPreferences(io, a, base, "ghost", .{});
+    try std.testing.expect(!fresh.unavailable and fresh.choices.user_info == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-ghosts.json", .data = "[{\"root\":\"ghost\",\"choices\":" });
+    const failed = launchPreferences(io, a, base, "ghost", .{});
+    try std.testing.expect(failed.unavailable and failed.choices.user_info == null);
+}
+
 const Instance = struct {
     arena: Arena,
     io: Io,
@@ -583,6 +608,7 @@ const Instance = struct {
     client: ipc.Client,
     ids: [2]i32,
     username: ?Bytes = null,
+    profile_owner: ?user.Owner = null,
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     caller: ?model.Id = null,
@@ -981,10 +1007,13 @@ const App = struct {
         inst.terms_pending = false;
         inst.inspector = null;
         const shells = try library.list(self.io, a, g.root, .shell);
-        const choices = personal.load(self.io, a, self.base, g.root, self.settings.display_revision) catch |err| blk: {
-            std.log.warn("cannot read Ghost preferences: {t}", .{err});
-            break :blk personal.Personal{};
-        };
+        const prefs = launchPreferences(self.io, a, self.base, g.root, self.settings.display_revision);
+        var choices = prefs.choices;
+        inst.profile_owner = user.Owner.current(self.io, &g) catch null;
+        if (choices.user_info) |*grant| {
+            // Never put a previous occupant's profile in a resident's pipe.
+            grant.info = if (inst.profile_owner) |owner| grant.authorized(owner) else null;
+        }
         // Saved paths never go through resolve(): missing or moved choices
         // must not select a different item by name or open an external path.
         const shell = remembered(shells, choices.shell) orelse remembered(shells, g.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
@@ -1043,6 +1072,7 @@ const App = struct {
             .halted = halted,
             .reload = reload,
         } };
+        config.preferences_unavailable = prefs.unavailable;
         self.inventory.apply(&config.identity);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
         errdefer inst.client.close(self.io);
@@ -1600,12 +1630,33 @@ const App = struct {
             std.log.warn("Ghost settings: {t}", .{err});
             alert(lang.text(switch (err) {
                 error.InvalidWinePrefix => .wine_invalid,
+                error.InvalidUserInfo => .user_info_invalid,
                 error.StaleSelection => .ex_stale,
                 else => .settings_failed,
             }));
             return;
         };
         if (modal.failure) |err| return err;
+        if (result.user_info) |grant| {
+            if (self.cached) |cached| {
+                if (library.samePath(cached.g.root, window.root)) self.purgeCache();
+            }
+            for (self.instances[0..self.count]) |inst| {
+                if (inst.closing or inst.disconnected or !is(window.root, inst.g.root)) continue;
+                if (grant.info != null and (inst.profile_owner == null or !std.meta.eql(grant.owner, inst.profile_owner.?))) {
+                    alert(lang.text(.user_info_failed));
+                    break;
+                }
+                const published = inst.username != null;
+                inst.username = null;
+                inst.send(a, .{ .kind = .user_info, .user_info = grant }) catch |err| {
+                    std.log.warn("user info notification: {t}", .{err});
+                    alert(lang.text(.user_info_failed));
+                };
+                if (published) try self.sendPeers(a);
+                break;
+            }
+        }
         if (result.display) |display| {
             self.purgeCache();
             for (self.instances[0..self.count]) |inst| {

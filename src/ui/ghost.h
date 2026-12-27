@@ -17,6 +17,9 @@ typedef struct {
     const char *const *paths; // valid names, no synthetic automatic row
     size_t count;
     int selected;     // -1 inherits/auto; else index into paths
+    const char *recipient; // canonical path, null if unavailable or global
+    int share, gender; // 0 undefined, 1 male, 2 female
+    const char *nickname, *full_name, *birthday;
 } YasspGhostForm;
 
 typedef struct {
@@ -24,6 +27,8 @@ typedef struct {
     int selected;     // -1 inherit/auto, -2 custom folder, else original index
     const char *custom; // UTF-8 absolute custom folder when selected=-2
     int reset;        // explicitly reset, even when all controls already inherit
+    int share, gender;
+    const char *nickname, *full_name, *birthday;
 } YasspGhostValues;
 
 typedef struct {

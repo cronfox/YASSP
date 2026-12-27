@@ -43,6 +43,10 @@ struct YasspGhostOptions {
     wxCheckBox *pinTop = nullptr, *pinShell = nullptr, *pinBalloon = nullptr;
     wxChoice *top = nullptr, *prefix = nullptr;
     wxTextCtrl *readout = nullptr;
+    wxCheckBox *share = nullptr;
+    wxTextCtrl *nickname = nullptr, *fullName = nullptr, *birthday = nullptr;
+    wxChoice *gender = nullptr;
+    std::string savedNickname, savedFullName, savedBirthday;
     wxStaticText *missing = nullptr;
     bool resetPending = false;
     wxSpinCtrl *shell = nullptr, *balloon = nullptr;
@@ -65,6 +69,19 @@ struct YasspGhostOptions {
         if (!pinBalloon->IsChecked()) balloon->SetValue(defaultBalloon);
     }
 
+    void syncProfile() {
+        const bool enabled = share->IsChecked();
+        for (auto *text : {nickname, fullName, birthday}) text->Enable(enabled);
+        gender->Enable(enabled);
+    }
+
+    void clearProfile() {
+        share->SetValue(false);
+        for (auto *text : {nickname, fullName, birthday}) text->ChangeValue(wxEmptyString);
+        gender->SetSelection(0);
+        syncProfile();
+    }
+
     void reset() {
         resetPending = true;
         if (pinTop) {
@@ -72,6 +89,7 @@ struct YasspGhostOptions {
             syncDisplay();
         }
         if (prefix) selectPrefix(0);
+        if (share) clearProfile();
     }
 
     void selectPrefix(int row) {
@@ -85,7 +103,22 @@ struct YasspGhostOptions {
         if (pending != Idle) return;
         pending = action;
         if (action != Apply && action != Ok) return;
-        values = {-1, 0, 0, -1, nullptr, resetPending};
+        values = {};
+        values.topmost = values.selected = -1;
+        values.reset = resetPending;
+        if (share && share->IsChecked()) {
+            values.share = 1;
+            values.gender = gender->GetSelection();
+            const auto capture = [this](wxTextCtrl *field, std::string& bytes) {
+                const auto text = field->GetValue();
+                bytes = text.ToStdString(wxConvUTF8);
+                if ((!text.empty() && bytes.empty()) || bytes.find('\0') != std::string::npos) pending = Failed;
+                return bytes.c_str();
+            };
+            values.nickname = capture(nickname, savedNickname);
+            values.full_name = capture(fullName, savedFullName);
+            values.birthday = capture(birthday, savedBirthday);
+        }
         if (pinTop && pinTop->IsChecked()) values.topmost = top->GetSelection();
         if (pinShell && pinShell->IsChecked()) values.shell_scale = shell->GetValue();
         if (pinBalloon && pinBalloon->IsChecked()) values.balloon_scale = balloon->GetValue();
@@ -180,6 +213,45 @@ struct YasspGhostOptions {
             pinBalloon = pin("balloon_scale", form.balloon_scale != 0);
             balloon = scale(form.balloon_scale ? form.balloon_scale : defaultBalloon);
             syncDisplay();
+        }
+        if (form.recipient) {
+            auto *group = new wxStaticBoxSizer(wxVERTICAL, panel, tr("user_info_group"));
+            body->Add(group, 0, wxEXPAND | wxTOP, pad);
+            auto *box = group->GetStaticBox();
+            auto *recipient = new wxTextCtrl(box, wxID_ANY, folderLabel(wxString::FromUTF8(form.recipient)),
+                                               wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+            recipient->SetMinSize({1, -1});
+            group->Add(recipient, 0, wxEXPAND | wxALL, pad / 2);
+            note(group, "user_info_help");
+            share = new wxCheckBox(box, wxID_ANY, wxEmptyString);
+            share->SetLabelText(tr("user_info_share"));
+            share->SetValue(form.share != 0);
+            group->Add(share, 0, wxALL, pad / 2);
+            auto *grid = new wxFlexGridSizer(2, pad / 2, pad);
+            grid->AddGrowableCol(1);
+            group->Add(grid, 0, wxEXPAND | wxALL, pad / 2);
+            const auto label = [&](const char *key) {
+                auto *caption = new wxStaticText(box, wxID_ANY, wxEmptyString);
+                caption->SetLabelText(tr(key));
+                grid->Add(caption, 0, wxALIGN_CENTER_VERTICAL);
+            };
+            const auto field = [&](const char *key, const char *value) {
+                label(key);
+                auto *text = new wxTextCtrl(box, wxID_ANY, wxString::FromUTF8(value));
+                text->SetMaxLength(257);
+                grid->Add(text, 0, wxEXPAND);
+                return text;
+            };
+            nickname = field("user_info_nickname", form.nickname);
+            fullName = field("user_info_full_name", form.full_name);
+            birthday = field("user_info_birthday", form.birthday);
+            label("user_info_gender");
+            gender = new wxChoice(box, wxID_ANY);
+            for (auto key : {"user_info_undef", "user_info_male", "user_info_female"}) gender->Append(tr(key));
+            gender->SetSelection(form.gender);
+            grid->Add(gender, 0, wxEXPAND);
+            share->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { syncProfile(); });
+            syncProfile();
         }
         if (form.wine) {
             if (form.count > INT_MAX - 2 || form.selected < -1 || form.selected >= static_cast<int>(form.count))
@@ -296,6 +368,7 @@ void defaults(View *view, int topmost, int shell, int balloon) noexcept try {
 
 void saved(View *view, const char *effective, int missing) noexcept try {
     view->resetPending = false;
+    if (view->share && !view->values.share && !view->share->IsChecked()) view->clearProfile();
     if (view->readout && effective) {
         view->readout->ChangeValue(wxString::FromUTF8(effective));
         if (view->missing->Show(missing != 0)) view->dialog.Layout();

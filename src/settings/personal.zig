@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const same = @import("../library.zig").samePath;
 const Settings = @import("../settings.zig");
+const user = @import("user_info.zig");
 const testing = std.testing;
 
 pub const Position = struct { scope: u32, anchor: ?t.Point = null, drag: ?t.Point = null };
@@ -81,6 +82,7 @@ pub const Personal = struct {
     pinned: Pins = .{},
     wine_prefix: Bytes = "",
     talk: t.TalkOptions = .{},
+    user_info: ?user.Grant = null,
 
     pub fn overrides(self: Personal) Overrides {
         var result: Overrides = .{};
@@ -148,6 +150,34 @@ const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_
 const limit = 4 * 1024 * 1024;
 const Record = struct { root: Bytes, choices: Personal };
 const Revision = Settings.DisplayRevision;
+
+test "user profile grants stay bound to the selected Ghost and revocation erases the saved fields" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const owner = user.Owner.init(10, "name,One");
+    const grant = user.Grant{ .owner = owner, .info = .{ .nickname = "Pat", .full_name = "Private", .birthday = "2000-02-29", .gender = .female } };
+    try testing.expectError(error.InvalidGhostPreferences, applyOptions(io, a, base, "", null, null, grant));
+    try testing.expect(try applyOptions(io, a, base, "one", null, null, grant));
+    try testing.expect(!try applyOptions(io, a, base, "one", .{ .values = .{ .topmost = true } }, null, grant));
+    try remember(io, a, base, "one", .{ .shell_scale = 150 }, .{});
+    try testing.expect((try load(io, a, base, "two", .{})).user_info == null);
+    const saved = (try load(io, a, base, "one", .{})).user_info.?;
+    try testing.expectEqualStrings("Pat", saved.authorized(owner).?.nickname);
+    try testing.expect(saved.authorized(.init(11, "name,One")) == null);
+    try testing.expect(saved.authorized(.init(10, "name,Two")) == null);
+    try testing.expect(try applyOptions(io, a, base, "one", null, null, .{ .owner = owner }));
+    const revoked = try load(io, a, base, "one", .{});
+    try testing.expect(revoked.user_info.?.info == null);
+    try testing.expectEqual(true, revoked.topmost);
+    try testing.expectEqual(150, revoked.shell_scale);
+    const raw = try tmp.dir.readFileAlloc(io, file_name, a, .limited(limit));
+    for ([_]Bytes{ "Pat", "Private", "2000-02-29", "female" }) |value| try testing.expect(std.mem.find(u8, raw, value) == null);
+}
 
 test "per-Ghost choices survive restart without replacing defaults or other scopes" {
     const io = testing.io;
@@ -566,11 +596,22 @@ pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes, change: Change, 
 
 /// Null leaves a section untouched. Only Wine has a global key.
 pub fn configure(io: Io, a: Allocator, base: Bytes, root: Bytes, display: ?DisplayEdit, prefix: ?Bytes) !void {
-    if (display == null and prefix == null) return;
-    if (display != null and root.len == 0) return error.InvalidGhostPreferences;
+    _ = try applyOptions(io, a, base, root, display, prefix, null);
+}
+
+/// Only the supervisor's Ghost settings window can replace a grant. Commit
+/// all sections atomically before sending a change to the selected resident.
+pub fn applyOptions(io: Io, a: Allocator, base: Bytes, root: Bytes, display: ?DisplayEdit, prefix: ?Bytes, grant: ?user.Grant) !bool {
+    if (display == null and prefix == null and grant == null) return false;
+    if ((display != null or grant != null) and root.len == 0) return error.InvalidGhostPreferences;
     const data = try records(io, a, base);
     const index = find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
+    const changed = if (grant) |draft| draft.changed(choices.user_info) else false;
+    if (changed) {
+        if (grant.?.info) |info| try info.validate();
+        choices.user_info = grant;
+    } else if (display == null and prefix == null) return false;
     if (display) |edit| {
         edit.updatePins(&choices.pinned);
         inline for (comptime std.meta.fieldNames(Overrides)) |field| {
@@ -582,6 +623,7 @@ pub fn configure(io: Io, a: Allocator, base: Bytes, root: Bytes, display: ?Displ
     }
     if (prefix) |path| choices.wine_prefix = path;
     try store(io, a, base, data, index, .{ .root = root, .choices = choices });
+    return changed;
 }
 
 /// One startup decision, one file replacement. A Ghost with a missing

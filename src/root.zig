@@ -66,6 +66,8 @@ test {
     _ = @import("settings/help.zig");
     _ = @import("terms/documents.zig");
     _ = @import("settings/personal.zig");
+    _ = @import("settings/ghost.zig");
+    _ = @import("settings/user_info.zig");
     _ = @import("platform/win32.zig");
     _ = @import("platform/os_events.zig");
     _ = @import("platform/power.zig");

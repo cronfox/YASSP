@@ -7,6 +7,8 @@ const c = wx.c;
 const lang = @import("../i18n.zig");
 const Settings = @import("../settings.zig");
 const personal = @import("personal.zig");
+const user = @import("user_info.zig");
+const ghost_loader = @import("../ghost.zig");
 const t = @import("../live_types.zig");
 const prefix = @import("../wine/prefix.zig");
 const picker = @import("../wine/picker.zig");
@@ -23,12 +25,17 @@ api: *const c.YasspGhostOptionsApi,
 view: *c.YasspGhostOptions,
 root: Bytes,
 inode: ?Io.File.INode,
+owner: ?user.Owner,
 paths: []const Bytes,
 previous: personal.Overrides,
 selected: Bytes,
 environment: bool,
 
-pub const Result = struct { close: bool = false, display: ?personal.DisplayEdit = null };
+pub const Result = struct {
+    close: bool = false,
+    display: ?personal.DisplayEdit = null,
+    user_info: ?user.Grant = null,
+};
 
 pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Environ.Map, base: Bytes, pack: ?t.Pack, settings: Settings) !Window {
     const global = pack == null;
@@ -39,9 +46,19 @@ pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Enviro
     const retained = memory.allocator();
     const root = if (pack) |ghost| try retained.dupe(u8, ghost.path) else "";
     const inode = if (global) null else (try Io.Dir.cwd().statFile(io, root, .{ .follow_symlinks = false })).inode;
-    const values = if (global) personal.Overrides{} else (try personal.load(io, a, base, root, settings.display_revision)).overrides();
-    const saved = if (linux) try personal.prefixFor(io, retained, base, root) else personal.Prefix{};
-    const selected = if (global) saved.global else saved.individual;
+    const choices = try personal.load(io, a, base, root, settings.display_revision);
+    const values = choices.overrides();
+    const owner: ?user.Owner = if (inode) |id| blk: {
+        // Display settings remain available for broken or incomplete packages.
+        const g = ghost_loader.load(io, a, root) catch break :blk null;
+        if (!std.mem.eql(u8, g.root, root)) break :blk null;
+        break :blk .init(id, g.balloon_descriptor);
+    } else null;
+    const shared = if (owner != null and choices.user_info != null) choices.user_info.?.authorized(owner.?) else null;
+    const info = shared orelse user.Info{};
+    // Only the chosen paths, not every Ghost's preferences, outlive this call.
+    const saved = if (linux) try personal.prefixFor(io, a, base, root) else personal.Prefix{};
+    const selected = try retained.dupe(u8, if (global) saved.global else saved.individual);
     const override = if (linux) env.get("WINEPREFIX") orelse "" else "";
     const active = if (override.len != 0) override else saved.effective();
     const missing = linux and active.len != 0 and override.len == 0 and !try prefix.savedUsable(io, active);
@@ -52,7 +69,7 @@ pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Enviro
             if (path.len == 0) continue;
             for (paths.items) |item| {
                 if (same(item, path)) break;
-            } else try paths.append(retained, path);
+            } else try paths.append(retained, try retained.dupe(u8, path));
         }
     }
     const labels = try a.alloc([*:0]const u8, paths.items.len);
@@ -82,9 +99,15 @@ pub fn open(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Enviro
         .paths = @ptrCast(labels.ptr),
         .count = labels.len,
         .selected = index,
+        .recipient = if (owner == null) null else (try a.dupeSentinel(u8, root, 0)).ptr,
+        .share = @intFromBool(shared != null),
+        .nickname = (try a.dupeSentinel(u8, info.nickname, 0)).ptr,
+        .full_name = (try a.dupeSentinel(u8, info.full_name, 0)).ptr,
+        .birthday = (try a.dupeSentinel(u8, info.birthday, 0)).ptr,
+        .gender = @backingInt(info.gender),
     }) orelse return error.DialogUnavailable;
     api.present.?(view);
-    return .{ .memory = memory, .api = api, .view = view, .root = root, .inode = inode, .paths = paths.items, .selected = selected, .previous = values, .environment = override.len != 0 };
+    return .{ .memory = memory, .api = api, .view = view, .root = root, .inode = inode, .owner = owner, .paths = paths.items, .selected = selected, .previous = values, .environment = override.len != 0 };
 }
 
 pub fn deinit(self: *Window) void {
@@ -98,6 +121,35 @@ pub fn raise(self: *Window) void {
 
 pub fn defaults(self: *Window, settings: Settings) void {
     self.api.defaults.?(self.view, @intFromBool(settings.topmost), settings.shell_scale, settings.balloon_scale);
+}
+
+test "user profile cancel discards a changed share checkbox without revoking" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const owner = user.Owner.init((try tmp.dir.stat(io)).inode, "descriptor");
+    _ = try personal.applyOptions(io, a, base, base, null, null, .{ .owner = owner, .info = .{ .nickname = "Saved" } });
+    var api: c.YasspGhostOptionsApi = std.mem.zeroes(c.YasspGhostOptionsApi);
+    api.poll = struct {
+        fn cancel(_: ?*c.YasspGhostOptions, out: [*c]c.YasspGhostValues, _: wx.Pulse) callconv(.c) c_int {
+            out.* = .{ .share = 0 };
+            return 3;
+        }
+    }.cancel;
+    var window: Window = undefined;
+    window.api = &api;
+    window.view = @ptrCast(&api);
+    window.root = base;
+    window.inode = owner.inode;
+    window.owner = owner;
+    const result = try window.poll(io, a, base, .{ .context = null, .stop = null });
+    try std.testing.expect(result.close and result.user_info == null);
+    const saved = (try personal.load(io, a, base, base, .{})).user_info.?;
+    try std.testing.expectEqualStrings("Saved", saved.info.?.nickname);
 }
 
 fn percentage(value: c_int, comptime key: Settings.Numeric) !?u16 {
@@ -139,7 +191,27 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse) !
     else
         return error.InvalidSelection;
     const path: ?Bytes = if (!linux or (values.reset == 0 and same(choice, self.selected))) null else if (choice.len == 0) "" else try wine.canonical(io, a, choice);
-    if (result.display != null or path != null) {
+    var profile: ?user.Grant = null;
+    if (self.owner) |owner| {
+        const g = ghost_loader.load(io, a, self.root) catch return error.StaleSelection;
+        if (!std.meta.eql(owner, try user.Owner.current(io, &g))) return error.StaleSelection;
+        profile = .{ .owner = owner, .info = switch (values.share) {
+            0 => null,
+            1 => .{
+                .nickname = std.mem.span(values.nickname),
+                .full_name = std.mem.span(values.full_name),
+                .birthday = std.mem.span(values.birthday),
+                .gender = switch (values.gender) {
+                    0 => .undef,
+                    1 => .male,
+                    2 => .female,
+                    else => return error.InvalidUserInfo,
+                },
+            },
+            else => return error.InvalidUserInfo,
+        } };
+    }
+    if (result.display != null or path != null or profile != null) {
         const next = if (path) |p| try self.memory.allocator().dupe(u8, p) else self.selected;
         var effective: ?[*:0]const u8 = null;
         var missing = false;
@@ -149,7 +221,7 @@ pub fn poll(self: *Window, io: Io, a: Allocator, base: Bytes, pulse: wx.Pulse) !
             effective = if (active.len == 0) lang.text(.wine_automatic).ptr else (try picker.displayPath(a, &buffer, active)).ptr;
             missing = active.len != 0 and !try prefix.savedUsable(io, active);
         }
-        try personal.configure(io, a, base, self.root, result.display, path);
+        if (try personal.applyOptions(io, a, base, self.root, result.display, path, profile)) result.user_info = profile;
         self.selected = next;
         if (result.display) |display| self.previous = display.values;
         self.api.saved.?(self.view, effective, @intFromBool(missing));
