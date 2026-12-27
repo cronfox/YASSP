@@ -273,6 +273,7 @@ const Node = struct {
     name: Bytes,
     directory: bool,
     names: [4]?Bytes = @splat(null),
+    live_mode: ?Io.File.Permissions = null,
     shell_parent: bool = false,
     shell: ?*const n.Item = null,
 
@@ -308,6 +309,7 @@ const Stage = struct {
     targets: []const n.Target,
     root: *const n.Target,
     remaining: usize = 262144,
+    updating: bool = false,
 
     fn gather(self: *Stage, a: Allocator, nodes: *Nodes, layer: Layer, index: usize) !void {
         if (layer.mount.len != 0) {
@@ -322,13 +324,17 @@ const Stage = struct {
             if (self.remaining == 0) return error.TooManyFiles;
             self.remaining -= 1;
             if (!n.component(entry.name)) return error.InvalidPath;
-            const kind = (try dir.statFile(self.io, entry.name, .{ .follow_symlinks = false })).kind;
+            const stat = try dir.statFile(self.io, entry.name, .{ .follow_symlinks = false });
+            const kind = stat.kind;
             if (kind != .directory and kind != .file) return error.InvalidFileType;
+            if (self.updating and kind == .file and stat.nlink != 1) return error.InvalidFileType;
             if (layer.skip(entry.name)) continue;
             const name = try a.dupe(u8, entry.name);
             const node = try nodeFor(a, nodes, name, kind == .directory);
             if (node.names[index] != null) return error.InstallConflict;
             node.names[index] = name;
+            if (self.updating and Io.File.Permissions.has_executable_bit and index == 0 and kind == .file)
+                node.live_mode = .fromMode(stat.permissions.toMode() & 0o777);
         }
     }
 
@@ -370,6 +376,8 @@ const Stage = struct {
                     try retain(self.io, src, name, out, node.name);
                 } else {
                     try src.renamePreserve(name, out, node.name, self.io);
+                    // An update manifest, unlike a NAR, carries no file modes.
+                    if (node.live_mode) |mode| try out.setFilePermissions(self.io, node.name, mode, .{});
                 }
                 populated = true;
                 continue;
@@ -467,6 +475,38 @@ pub fn apply(io: Io, gpa: Allocator, base: Bytes, work: Bytes, targets: []const 
     try publish(io, home, scratch, swaps[0..count]);
 }
 
+/// An update is an overlay on one existing package, never a new install.
+/// Give the updater only the private merged tree for its checked deletions.
+pub fn applyUpdate(io: Io, gpa: Allocator, base: Bytes, work: Bytes, target: n.Target, inode: Io.File.INode, changes: anytype) !void {
+    const targets = [_]n.Target{target};
+    try validate(&targets);
+    const home = try Dir.openDirAbsolute(io, base, no_links);
+    defer home.close(io);
+    const scratch = try Dir.openDirAbsolute(io, work, no_links);
+    defer scratch.close(io);
+    var swaps = [_]Swap{try locate(io, home, target.dest)};
+    const swap = &swaps[0];
+    defer swap.parent.close(io);
+    if (swap.old != inode) return error.InstallConflict;
+    var stage: Stage = .{ .io = io, .gpa = gpa, .targets = &targets, .root = &targets[0], .updating = true };
+    try stage.prepare(scratch, swap.*);
+    {
+        const merged = try scratch.openDir(io, target.dest, listing);
+        defer merged.close(io);
+        try changes.finish(io, merged);
+    }
+
+    // A held parent can outlive its original path. Re-walk from the profile
+    // before publication, in addition to swapAll's last-moment inode check.
+    const current = try Dir.openDirAbsolute(io, base, no_links);
+    defer current.close(io);
+    const latest = try locate(io, current, target.dest);
+    defer latest.parent.close(io);
+    if (latest.old != inode or (try current.stat(io)).inode != (try home.stat(io)).inode or
+        (try latest.parent.stat(io)).inode != (try swap.parent.stat(io)).inode) return error.InstallConflict;
+    try publish(io, home, scratch, &swaps);
+}
+
 const Fixture = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
@@ -506,6 +546,32 @@ const Fixture = struct {
         try apply(testing.io, testing.allocator, try f.path("home"), try f.path("work"), targets);
     }
 };
+
+test "manual update rejects a parent detached during private preparation" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const ReplaceParent = struct {
+        tmp: Dir,
+
+        pub fn finish(self: @This(), io: Io, _: Dir) !void {
+            try self.tmp.renamePreserve("home/ghost", self.tmp, "detached", io);
+            try self.tmp.createDirPath(io, "home/ghost");
+        }
+    };
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("home/ghost/g/file", "before");
+    try f.put("source/file", "updated");
+    const inode = (try f.tmp.dir.statFile(testing.io, "home/ghost/g", .{})).inode;
+    const target: n.Target = .{
+        .dest = "ghost/g",
+        .exists = true,
+        .item = .{ .kind = .ghost, .name = "g", .source = try f.path("source") },
+    };
+    try testing.expectError(error.InstallConflict, applyUpdate(testing.io, testing.allocator, try f.path("home"), try f.path("work"), target, inode, ReplaceParent{ .tmp = f.tmp.dir }));
+    try f.expect("detached/g/file", "before");
+    try f.missing("home/ghost/g");
+    try f.missing("home/.yassp-backups");
+}
 
 test "merge keeps saves and executable mode; recovered old version is independent of live data" {
     var f = try Fixture.init();

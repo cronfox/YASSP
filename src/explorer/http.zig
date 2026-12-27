@@ -1,0 +1,301 @@
+const std = @import("std");
+const Io = std.Io;
+const Bytes = []const u8;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const ipc = @import("../ipc.zig");
+const builtin = @import("builtin");
+const max_body = 64 << 20; // largest updater record
+const block_size = 1 << 20;
+
+const max_url = 8192;
+const max_redirects = 5;
+
+fn checkText(text: Bytes) !void {
+    if (text.len == 0 or text.len > max_url or !std.unicode.utf8ValidateSlice(text)) return error.InvalidUrl;
+    for (text) |c| if (c <= ' ' or c == 127 or c == '\\') return error.InvalidUrl;
+}
+
+/// Reject userinfo rather than allowing Client to construct credentials.
+pub fn parse(url: Bytes) !std.Uri {
+    try checkText(url);
+    var uri = std.Uri.parse(url) catch return error.InvalidUrl;
+    if (uri.user != null or uri.password != null or uri.port == 0) return error.InvalidUrl;
+    uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        "https"
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        "http"
+    else
+        return error.InvalidUrl;
+    const host = uri.host orelse return error.InvalidUrl;
+    Io.net.HostName.validate(host.percent_encoded) catch return error.InvalidUrl;
+    return uri;
+}
+
+/// Both redirects and links embedded in feeds may be relative to the document.
+pub fn resolve(a: Allocator, base: std.Uri, location: Bytes) !Bytes {
+    try checkText(location);
+    var buf: [3 * max_url + 1]u8 = undefined;
+    @memcpy(buf[0..location.len], location);
+    var space: []u8 = &buf;
+    const resolved = std.Uri.resolveInPlace(base, location.len, &space) catch return error.InvalidUrl;
+    const url = try a.print("{f}", .{resolved});
+    _ = try parse(url);
+    return url;
+}
+
+fn redirect(a: Allocator, from: std.Uri, location: Bytes) !Bytes {
+    const to = try resolve(a, from, location);
+    if (std.mem.eql(u8, from.scheme, "https") and !std.ascii.startsWithIgnoreCase(to, "https:"))
+        return error.InsecureRedirect;
+    return to;
+}
+
+pub fn get(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
+    return (try download(io, a, url, max_bytes)).body;
+}
+
+pub const Response = struct { url: Bytes, body: Bytes };
+
+/// A single deadline includes connection, TLS, every redirect and the body.
+/// The caller's arena is used exclusively by this operation until it joins.
+pub fn download(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
+    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30));
+}
+
+fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.Duration) !Response {
+    var done: Io.Event = .unset;
+    _ = try parse(url);
+    var task = try io.concurrent(exchange, .{ io, a, url, @min(max_bytes, max_body), &done });
+    done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = limit } }) catch |err| {
+        _ = task.cancel(io) catch {};
+        return err;
+    };
+    return task.await(io);
+}
+
+// A synchronous OS resolver can outlive cancellation. Only the disposable
+// child does network I/O; canceling the parent IPC call kills and reaps it.
+fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event) !Response {
+    defer done.set(io);
+    const gpa = std.heap.smp_allocator;
+    // The Zig test runner does not implement the private command line. Run
+    // the real loopback transfer directly unless a compiled host is supplied.
+    const exe = if (builtin.is_test)
+        testing.environ.getAlloc(gpa, "YASSP_TEST_HTTP") catch |err| switch (err) {
+            error.EnvironmentVariableMissing => return request(io, a, url, max_bytes),
+            else => return err,
+        }
+    else
+        try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(exe);
+    var client = try ipc.Client.spawn(io, gpa, &.{ exe, "__http" });
+    defer client.close(io);
+
+    // Metadata is length (u64 LE), then URL. Payload frames go directly
+    // into the final allocation, including downloads above ipc.max_payload.
+    var buffer: [max_url + 8]u8 = undefined;
+    var meta = std.heap.FixedBufferAllocator.init(&buffer);
+    const reply = try client.call(io, meta.allocator(), .request, try metadata(a, max_bytes, url));
+    if (reply.kind == .failure) {
+        inline for (.{ error.NotFound, error.InvalidUrl, error.InsecureRedirect, error.InvalidRedirect, error.TooManyRedirects, error.StreamTooLong, error.TlsInitializationFailed, error.CertificateBundleLoadFailure, error.ReadFailed, error.OutOfMemory }) |err|
+            if (std.mem.eql(u8, reply.payload, @errorName(err))) return err;
+        return error.HttpFailure;
+    }
+    if (reply.payload.len < 8) return error.InvalidFrame;
+    const size = std.mem.readInt(u64, reply.payload[0..8], .little);
+    if (size > max_bytes) return error.StreamTooLong;
+    const effective = reply.payload[8..];
+    _ = try parse(effective);
+    const body = try a.alloc(u8, @intCast(size));
+    var rest = body;
+    while (rest.len != 0) {
+        const n = @min(rest.len, block_size);
+        var dest = std.heap.FixedBufferAllocator.init(rest[0..n]);
+        const data = try client.call(io, dest.allocator(), .request, "");
+        if (data.kind != .response or data.payload.len != n) return error.InvalidFrame;
+        rest = rest[n..];
+    }
+    return .{ .url = if (std.mem.eql(u8, effective, url)) url else try a.dupe(u8, effective), .body = body };
+}
+
+fn metadata(a: Allocator, size: usize, url: Bytes) !Bytes {
+    const header = try a.alloc(u8, 8 + url.len);
+    std.mem.writeInt(u64, header[0..8], size, .little);
+    @memcpy(header[8..], url);
+    return header;
+}
+
+/// Private __http endpoint. No URL or result ever enters argv or a file.
+pub fn worker(io: Io, a: Allocator) !void {
+    const out = Io.File.stdout();
+    const in = Io.File.stdin();
+    try ipc.send(io, out, .ready, "");
+    var buffer: [max_url + 8]u8 = undefined;
+    var meta = std.heap.FixedBufferAllocator.init(&buffer);
+    const query = try ipc.receive(io, meta.allocator(), in) orelse return;
+    if (query.kind == .shutdown) return;
+    if (query.kind != .request or query.payload.len < 8) return error.InvalidFrame;
+    const size = std.mem.readInt(u64, query.payload[0..8], .little);
+    if (size > max_body) return error.StreamTooLong;
+    var rest: Bytes = if (request(io, a, query.payload[8..], @intCast(size))) |result| blk: {
+        try ipc.send(io, out, .response, try metadata(a, result.body.len, result.url));
+        break :blk result.body;
+    } else |err| blk: {
+        try ipc.send(io, out, .failure, @errorName(err));
+        break :blk "";
+    };
+    while (try ipc.receive(io, meta.allocator(), in)) |frame| {
+        if (frame.kind == .shutdown) return;
+        if (frame.kind != .request or frame.payload.len != 0 or rest.len == 0) return error.InvalidFrame;
+        const n = @min(rest.len, block_size);
+        try ipc.send(io, out, .response, rest[0..n]);
+        rest = rest[n..];
+    }
+}
+
+fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
+    // Keep certificates and socket buffers out of the caller's long-lived
+    // arena, especially for updates fetching multiple files in succession.
+    var client: std.http.Client = .{ .io = io, .allocator = std.heap.smp_allocator };
+    defer client.deinit();
+    var current = url;
+    for (0..max_redirects + 1) |hop| {
+        const uri = try parse(current);
+        var req = try client.request(.GET, uri, .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = false,
+            .headers = .{ .user_agent = .{ .override = "YASSP" } },
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        const head = response.head;
+        switch (head.status) {
+            .ok => {},
+            .not_found => return error.NotFound,
+            .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
+                if (hop == max_redirects) return error.TooManyRedirects;
+                current = try redirect(a, uri, head.location orelse return error.InvalidRedirect);
+                continue;
+            },
+            else => return error.HttpFailure,
+        }
+        if (head.content_length) |size| if (size > max_bytes) return error.StreamTooLong;
+        var transfer: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        const reader = switch (head.content_encoding) {
+            .identity => response.reader(&transfer),
+            .gzip, .deflate => response.readerDecompressing(&transfer, &decompress, &window),
+            else => return error.UnsupportedCompressionMethod,
+        };
+        if (head.content_encoding == .identity and head.transfer_encoding == .none) {
+            if (head.content_length) |size| {
+                const body = try a.alloc(u8, @intCast(size));
+                try reader.readSliceAll(body);
+                return .{ .url = current, .body = body };
+            }
+        }
+        return .{ .url = current, .body = try reader.allocRemaining(a, .limited(max_bytes)) };
+    }
+    unreachable;
+}
+
+test "Explorer HTTP rejects unsafe targets and redirect downgrades before connection" {
+    for ([_]Bytes{ "file:///tmp/news", "ws://localhost", "http://name:secret@localhost", "https://localhost/\r\nFoo:", "http:///x", "http://localhost\\x" }) |url|
+        try testing.expectError(error.InvalidUrl, parse(url));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const secure = try parse("https://localhost/path/feed");
+    try testing.expectError(error.InsecureRedirect, redirect(a, secure, "HTTP://localhost/"));
+    try testing.expectError(error.InvalidUrl, redirect(a, secure, "//user@localhost/"));
+    try testing.expectEqualStrings("https://localhost/item?q=1", try resolve(a, secure, "../item?q=1"));
+}
+
+test "Explorer HTTP transfers multi-frame updates through the worker without exposing binary bytes as metadata" {
+    const io = testing.io;
+    const Fixture = struct {
+        fn serve(conn_io: Io, server: *Io.net.Server) !void {
+            const stream = try server.accept(conn_io);
+            defer stream.close(conn_io);
+            var buf: [1024]u8 = undefined;
+            var reader = stream.reader(conn_io, &buf);
+            while ((try reader.interface.takeDelimiterExclusive('\n')).len > 1) {}
+            var writer = stream.writer(conn_io, &buf);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1048579\r\n\r\n");
+            try writer.interface.splatByteAll(0xff, 1048576);
+            try writer.interface.writeAll("\x00\r\n");
+            try writer.interface.flush();
+        }
+    };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/z", .{server.socket.address.getPort()});
+    var task = try io.concurrent(Fixture.serve, .{ io, &server });
+    const result = download(io, a, url, 64 << 20) catch |err| {
+        _ = task.cancel(io) catch {};
+        return err;
+    };
+    try task.await(io);
+    try testing.expectEqualStrings(url, result.url);
+    try testing.expectEqual(1048579, result.body.len);
+    try testing.expectEqualSlices(u8, "\xff\x00\r\n", result.body[1048575..]);
+}
+
+test "Explorer HTTP deadline cancels a peer that never sends headers" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    try testing.expectError(error.Timeout, downloadWithin(io, a, url, 10, .fromMilliseconds(100)));
+}
+
+test "Explorer HTTP follows relative redirects, distinguishes missing files and bounds chunked bytes" {
+    const Fixture = struct {
+        fn serve(io: Io, server: *Io.net.Server) !void {
+            for ([_]Bytes{
+                "302 Found\r\nLocation: ../news\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: 3\r\n\r\n日",
+                "404 Missing\r\nContent-Length: 8\r\n\r\nnot here",
+                "500 Error\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+            }, 0..) |reply, i| {
+                const stream = try server.accept(io);
+                defer stream.close(io);
+                var buf: [1024]u8 = undefined;
+                var reader = stream.reader(io, &buf);
+                const request_line = try reader.interface.takeDelimiterExclusive('\n');
+                if (i == 1) try testing.expectEqualStrings("GET /news HTTP/1.1\r", request_line);
+                while ((try reader.interface.takeDelimiterExclusive('\n')).len > 1) {}
+                var writer = stream.writer(io, &.{});
+                try writer.interface.writeAll("HTTP/1.1 ");
+                try writer.interface.writeAll(reply);
+            }
+        }
+    };
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/dir/feed", .{listener.socket.address.getPort()});
+    var task = try io.concurrent(Fixture.serve, .{ io, &listener });
+    errdefer _ = task.cancel(io) catch {};
+    try testing.expectEqualStrings("日", try get(io, a, url, 3));
+    try testing.expectError(error.NotFound, get(io, a, url, 3));
+    try testing.expectError(error.HttpFailure, get(io, a, url, 3));
+    try testing.expectError(error.StreamTooLong, get(io, a, url, 3));
+    try task.await(io);
+}
