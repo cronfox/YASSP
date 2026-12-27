@@ -22,6 +22,14 @@ pub const Display = struct {
     stationary: bool = false,
 };
 
+fn cursorRole(editor: @FieldType(t.Hit, "editor"), link: bool, name: Bytes) Shape {
+    return switch (editor) {
+        .field => .text,
+        .ok, .cancel, .slider => .finger,
+        .none => if (link or name.len != 0) .finger else .arrow,
+    };
+}
+
 pub const Feedback = struct {
     memory: Arena,
     id: u64,
@@ -52,7 +60,7 @@ pub const Feedback = struct {
         defer files.close();
         const name = hit.region.name;
         const bust = !speech and std.ascii.eqlIgnoreCase(name, "Bust");
-        const normal: Shape = if (bust) .hand else if (hit.label != null or name.len != 0 or hit.editor == .ok or hit.editor == .cancel or hit.editor == .slider) .finger else if (stage.prompt.active()) .text else .arrow;
+        const normal: Shape = if (bust) .hand else cursorRole(hit.editor, hit.label != null, name);
         const pressed: Shape = if (bust) .grip else normal;
         result.wait = try files.default(state, speech, .wait);
         if (speech or name.len == 0) {
@@ -135,10 +143,9 @@ pub const Tracker = struct {
     invalidate: bool = false,
 
     pub fn sync(self: *Tracker, old: *const @import("../relay.zig").Snapshot, next: *const @import("../relay.zig").Snapshot) void {
+        const page_changed = old.generation != next.generation or (old.scene.balloon_locked and !next.scene.balloon_locked);
         if (old.scene.shell_revision != next.scene.shell_revision or old.pointer_version != next.pointer_version or
-            old.input != next.input or (self.label != null and (old.generation != next.generation or
-            (old.scene.balloon_locked and !next.scene.balloon_locked))))
-            self.invalidate = true;
+            (self.label != null and page_changed)) self.invalidate = true;
     }
 
     pub fn deinit(self: *Tracker, gpa: Allocator) void {
@@ -160,7 +167,7 @@ pub const Tracker = struct {
 
     pub fn observe(self: *Tracker, gpa: Allocator, input: t.Input, hit: t.Hit, now: u64, result: *t.Update) !u64 {
         switch (input.kind) {
-            .move, .down, .up, .wheel, .double_click, .drag_start, .drag_end, .leave, .focus_lost => {},
+            .tick, .move, .down, .up, .wheel, .double_click, .drag_start, .drag_end, .leave, .focus_lost => {},
             else => return 0,
         }
         if (hit.part == .empty) {
@@ -232,7 +239,7 @@ pub const Tracker = struct {
                 .wheel => f.wheel,
                 .wait => f.wait,
             };
-        } else if (busy) display.cursor.shape = .wait else if (self.label != null or self.name.items.len != 0 or self.editor == .ok or self.editor == .cancel or self.editor == .slider) display.cursor.shape = .finger;
+        } else display.cursor.shape = if (busy) .wait else cursorRole(self.editor, self.label != null, self.name.items);
         result.feedback = display;
     }
 };

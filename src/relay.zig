@@ -194,6 +194,7 @@ pub const Request = struct {
 
 pub const Gesture = struct {
     feedback_id: u64 = 0,
+    // Repaint changed the stationary target (cursor, tooltip and link hover).
     feedback_only: bool = false,
     visibility_interrupted: bool = false,
     input: t.Input,
@@ -1094,6 +1095,7 @@ pub const Bridge = struct {
         for (0..self.jobs.len) |i| {
             const job = self.jobs.atPtr(i);
             if (job.* != .input) continue;
+            if (job.input.value.feedback_only) return true;
             switch (job.input.value.input.kind) {
                 .move, .leave, .focus_lost, .minimize, .down, .up, .double_click, .wheel, .drag_start, .drag_end => return true,
                 else => {},

@@ -394,7 +394,8 @@ test "held choice survives partner erasure but not replacement in its own balloo
         stage.updateSpeech(now, effect != null and effect.? == .finished);
         try stage.publish(&.{}, null, 0, &.{});
         _ = try Desktop.update(&ui, tick);
-        try std.testing.expectEqual(now == 50, ui.hover != null);
+        // The replacement is under the pointer but does not inherit the press.
+        try std.testing.expectEqual(ui.view.hit(window, point).link_revision, ui.hover.?.revision);
         _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = point });
         while (bridge.next()) |job| {
             var input = job.input;
@@ -939,6 +940,33 @@ pub const Desktop = struct {
         return result;
     }
 
+    fn selectHover(self: *Desktop, hit: t.Hit, result: *t.Update) !void {
+        const data = &self.current.?;
+        const old = self.hover;
+        self.hover = if (self.balloon_generation == data.generation and hit.label != null)
+            .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision, .choice_revision = hit.choice_revision }
+        else
+            null;
+        if (!data.scene.balloon_locked and !std.meta.eql(old, self.hover)) try self.redraw(result, false, false);
+    }
+
+    fn rehit(self: *Desktop, now: u64, result: *t.Update) !void {
+        const window = self.pointer.window orelse return;
+        const hit = self.view.hit(window, self.pointer.point);
+        if (!self.pointer.changedTarget(hit)) return;
+        const input: t.Input = .{ .kind = .tick, .window = window, .point = self.pointer.point };
+        const id = try self.pointer.observe(self.bridge.gpa, input, hit, now, result);
+        // Even an empty pixel must retire a pending link hover.
+        if (id != 0 or window.part == .balloon) try self.bridge.post(.{
+            .input = input,
+            .hit = hit,
+            .feedback_only = true,
+            .feedback_id = id,
+            .generation = if (window.part == .balloon) self.balloon_generation else self.current.?.generation,
+        });
+        if (window.part == .balloon) try self.selectHover(hit, result);
+    }
+
     fn updateScene(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         const bridge = self.bridge;
@@ -965,22 +993,17 @@ pub const Desktop = struct {
                 result.restore_minimized = true;
             self.had_restore_route = can_restore;
             const now = relay.time(bridge.io);
-            if (result.repaint) if (self.pointer.window) |window| {
-                const hit = self.view.hit(window, self.pointer.point);
-                if (self.pointer.changedTarget(hit)) {
-                    const motion = t.Input{ .kind = .move, .window = window, .point = self.pointer.point };
-                    const id = try self.pointer.observe(bridge.gpa, motion, hit, now, &result);
-                    if (id != 0) try bridge.post(.{ .input = .{ .kind = .tick }, .hit = hit, .feedback_only = true, .feedback_id = id, .generation = if (hit.part == .balloon) self.balloon_generation else data.generation });
-                }
-            };
+            if (result.repaint) try self.rehit(now, &result);
             const since = bridge.requesting_since.load(.acquire);
             self.pointer.tick(bridge.takeFeedback(), now, since != 0 and now -| since >= 500, &result);
             return result;
         }
         if (input.kind == .reposition) {
             const frames = self.view.frames;
-            if (self.layout.reposition(frames, input.window, input.point, input.area, relay.time(bridge.io)))
+            const now = relay.time(bridge.io);
+            if (self.layout.reposition(frames, input.window, input.point, input.area, now))
                 try self.present(&result);
+            if (result.repaint) try self.rehit(now, &result);
             return result;
         }
         if (@import("interaction.zig").shortcut(&input)) |cmd| {
@@ -1062,6 +1085,18 @@ pub const Desktop = struct {
         if (hit.selection != null) {
             try bridge.post(.{ .input = input, .hit = hit, .generation = data.generation });
             return result;
+        }
+        if (input.kind == .wheel and hit.part == .balloon and !data.scene.balloon_locked) {
+            for (self.view.sizes) |size| {
+                if (size.scope != hit.scope or size.lines <= size.visible) continue;
+                const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
+                self.scroll = .{ .scope = hit.scope, .page = size.scroll_page, .first = first };
+                if (first == size.first) break;
+                try self.redraw(&result, false, false);
+                // Queue one wheel sample for the row actually on screen.
+                hit = self.view.hit(input.window, input.point);
+                break;
+            }
         }
         // Never resolve a frozen label against a newer page's callbacks.
         const generation = if (hit.part == .balloon) self.balloon_generation else data.generation;
@@ -1150,27 +1185,8 @@ pub const Desktop = struct {
         const feedback_id = try self.pointer.observe(bridge.gpa, input, hit, now, &result);
         const at = if (input.kind == .up or input.kind == .double_click) now else null;
         try bridge.post(.{ .input = input, .at = at, .feedback_id = feedback_id, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
-        if (input.kind == .move or input.kind == .leave or input.kind == .focus_lost) {
-            const old = self.hover;
-            self.hover = if (generation == data.generation and hit.label != null) .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision, .choice_revision = hit.choice_revision } else null;
-            if (!data.scene.balloon_locked and !std.meta.eql(old, self.hover)) {
-                try self.redraw(&result, false, false);
-            }
-        } else if (input.kind == .wheel and hit.part == .balloon and !data.scene.balloon_locked) {
-            for (self.view.sizes) |size| {
-                if (size.scope != hit.scope or size.lines <= size.visible) continue;
-                const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
-                self.scroll = .{ .scope = hit.scope, .page = size.scroll_page, .first = first };
-                try self.redraw(&result, false, false);
-                // The wheel may replace the choice under a stationary pointer.
-                const visible = self.view.hit(input.window, input.point);
-                if (self.pointer.changedTarget(visible)) {
-                    const id = try self.pointer.observe(bridge.gpa, input, visible, relay.time(bridge.io), &result);
-                    if (id != 0) try bridge.post(.{ .input = .{ .kind = .tick }, .hit = visible, .feedback_only = true, .feedback_id = id, .generation = data.generation });
-                }
-                break;
-            }
-        }
+        if (input.kind == .move or input.kind == .leave or input.kind == .focus_lost or input.kind == .wheel)
+            try self.selectHover(hit, &result);
         return result;
     }
 };

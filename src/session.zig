@@ -7960,6 +7960,139 @@ test "pointer resources prefer shell metadata, preserve literal replies and refr
     try std.testing.expectEqual(g.generation, s.stage.generation);
 }
 
+test "pointer repaint cancels a displaced choice before its deadline and reenters without motion" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [8]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    try s.stage.start("\\q[Pick,ID]\\_w[250]\\f[align,right]\\_w[250]\\f[align,left]\\_w[2000]", false, 0);
+    try s.advance(0);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const b = ui.view.hits[0].targets[0].bounds;
+    const motion: t.Input = .{ .kind = .move, .window = .{ .part = .balloon }, .point = .{ .x = b.left, .y = b.top } };
+    _ = try Desktop.update(&ui, motion);
+    try drainGestures(a, s);
+    try peer.expect(&.{ "OnChoiceEnter", "balloon_tooltip" });
+    const due = s.hover.?.at.?;
+    s.idle_from = 17;
+    try s.advance(250);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expectEqual(null, ui.view.hit(motion.window, motion.point).label);
+    // SHIORI may still be busy when the desktop queues the new hit.
+    try s.fireHover(a, due);
+    try peer.expect(&.{});
+    try drainGestures(a, s);
+    try s.fireHover(a, due);
+    try std.testing.expect(ui.hover == null);
+    try peer.arguments(0, &.{});
+    try peer.expect(&.{"OnChoiceEnter"});
+
+    try s.advance(500);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try drainGestures(a, s);
+    try std.testing.expectEqual(0, ui.hover.?.index);
+    try peer.arguments(0, &.{ "Pick", "ID" });
+    try peer.expect(&.{ "OnChoiceEnter", "balloon_tooltip" });
+    try std.testing.expectEqual(17, s.idle_from);
+    const next_due = s.hover.?.at.?;
+    try s.fireHover(a, next_due - 1);
+    try peer.expect(&.{});
+    try s.fireHover(a, next_due);
+    try peer.arguments(0, &.{ "Pick", "ID" });
+    try peer.expect(&.{"OnChoiceHover"});
+}
+
+test "pointer wheel retargets the partner balloon selection and callback to the displayed row" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [8]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    try s.stage.start("Hi\\1\\![set,autoscroll,disable]\\q[First,OnFirst]\\n\\q[Second,OnSecond]\\n[5000]end\\_w[2000]", false, 0);
+    try s.advance(0);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } });
+    const b = ui.view.hits[1].targets[0].bounds;
+    const window: t.WindowId = .{ .part = .balloon, .scope = 1 };
+    const point: t.Point = .{ .x = b.left, .y = b.top };
+    _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = point });
+    try drainGestures(a, s);
+    try peer.arguments(0, &.{ "First", "OnFirst" });
+    try peer.expect(&.{ "OnChoiceEnter", "balloon_tooltip" });
+    _ = try Desktop.update(&ui, .{ .kind = .wheel, .window = window, .point = point, .wheel = -1 });
+    try drainGestures(a, s);
+    try std.testing.expectEqual(1, ui.view.hit(window, point).label.?);
+    try std.testing.expectEqual(1, ui.hover.?.index);
+    try peer.arguments(0, &.{});
+    try peer.arguments(1, &.{ "Second", "OnSecond" });
+    try peer.expect(&.{ "OnChoiceEnter", "OnChoiceEnter", "balloon_tooltip" });
+    try s.fireHover(a, s.hover.?.at.?);
+    try peer.arguments(0, &.{ "Second", "OnSecond" });
+    try peer.expect(&.{"OnChoiceHover"});
+}
+
+test "pointer text cursor belongs only to the hit editor even with an active prompt" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\![open,inputbox,Name,-1]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(s.stage.prompt.active());
+    try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.balloon.mousecursor.arrow", "system:cross" } }, 0);
+    try s.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.balloon.mousecursor.text", "system:help" } }, 0);
+    const Shape = @import("surface/pointer.zig").Shape;
+    var tracker: @import("preview/feedback.zig").Tracker = .{};
+    defer tracker.deinit(s.gpa);
+    for ([_]t.Hit{
+        .{ .part = .shell },
+        .{ .part = .balloon, .scope = 1 },
+        .{ .part = .balloon },
+        .{ .part = .balloon, .editor = .field, .editor_serial = s.stage.prompt.serial },
+        .{ .part = .balloon, .editor = .ok, .editor_serial = s.stage.prompt.serial },
+    }, [_]Shape{ .arrow, .arrow, .arrow, .text, .finger }, [_]Shape{ .arrow, .cross, .cross, .help, .finger }) |hit, immediate, resolved| {
+        const input: t.Input = .{ .kind = .move, .window = .{ .scope = hit.scope, .part = if (hit.part == .shell) .shell else .balloon } };
+        var result: t.Update = .{};
+        const id = try tracker.observe(s.gpa, input, hit, 0, &result);
+        try std.testing.expectEqual(immediate, result.feedback.?.cursor.shape);
+        try s.gesture(a, .{ .input = input, .hit = hit, .generation = s.stage.generation, .feedback_id = id });
+        tracker.tick(fixture.bridge.takeFeedback(), 1, false, &result);
+        try std.testing.expectEqual(resolved, result.feedback.?.cursor.shape);
+    }
+}
+
 test "pointer frozen feedback follows the displayed page and refreshes a reused choice on unlock" {
     const Desktop = @import("desktop.zig").Desktop;
     var tmp = std.testing.tmpDir(.{});
@@ -8001,7 +8134,8 @@ test "pointer frozen feedback follows the displayed page and refreshes a reused 
     try stage.publish(&s.properties, null, 0, &.{});
     _ = try Desktop.update(&ui, tick);
     try drainGestures(a, s);
-    try peer.expect(&.{"balloon_tooltip"});
+    try peer.arguments(0, &.{ "Go", "OnNew" });
+    try peer.expect(&.{ "OnChoiceEnter", "balloon_tooltip" });
 }
 
 test "pointer feedback replaces a stationary choice after a same-step clear reuses its index" {
@@ -14556,7 +14690,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null, mode: Mode = .restricted_link };
+const Hover = struct { generation: u64, scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null, mode: Mode = .restricted_link };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -16878,7 +17012,10 @@ const Session = struct {
         const input = g.input;
         var hit = g.hit;
         const now = relay.time(self.io);
-        if (g.feedback_only) return self.feedback(a, g);
+        if (g.feedback_only) {
+            if (hit.part != .shell) try self.stationaryLink(a, g, now);
+            return self.feedback(a, g);
+        }
         if (input.kind != .tick) self.idle_from = now;
         if (input.kind != .tick or g.control != null) self.temporary_since = null;
         if (g.control) |cmd| return switch (cmd.kind) {
@@ -17028,6 +17165,7 @@ const Session = struct {
                 if (input.kind == .move) _ = try self.sampleStroke(a, input, hit);
             },
             .wheel => {
+                try self.stationaryLink(a, g, now);
                 if (g.feedback_id != 0) try self.feedback(a, g);
                 // Scrolling is independent of button capture, even if the
                 // native pump routes it to a different window.
@@ -17121,11 +17259,17 @@ const Session = struct {
         _ = try self.fire(a, ev, mode, self.cause);
     }
 
-    fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
+    fn stationaryLink(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
+        if (!self.currentBalloon(g) or self.vanish.playing()) return;
+        if (self.stage.player.critical) {
+            self.hover = null;
+            return;
+        }
+        try self.linkHover(a, g, now);
+    }
+
+    fn linkHover(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
         const hit = g.hit;
-        const input = g.input;
-        if (hit.part == .balloon and !self.currentBalloon(g)) return;
-        _ = try self.expiredBeforeInput(a, now);
         if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label or hit.link_revision != h.revision or hit.choice_revision != h.choice_revision) {
             self.hover = null;
             var leave = try interaction.hover(a, null, h.anchor, false);
@@ -17139,15 +17283,23 @@ const Session = struct {
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed, .mode = linkMode(link) };
+                    self.hover = .{ .generation = g.generation, .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed, .mode = linkMode(link) };
                     self.voice_origin = link.voice_generation;
                     defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = link.confidential;
                     try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed, linkMode(link));
-                } else self.hover.?.at = now +| 500;
+                } else if (g.input.kind == .move) self.hover.?.at = now +| 500;
             }
         };
+    }
+
+    fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
+        const hit = g.hit;
+        const input = g.input;
+        if (hit.part == .balloon and !self.currentBalloon(g)) return;
+        _ = try self.expiredBeforeInput(a, now);
+        try self.linkHover(a, g, now);
         const prev = self.pointer;
         const owner_changed = prev.part != hit.part or prev.scope != hit.scope;
         const changed = owner_changed or !is(prev.region.name, hit.region.name);
@@ -17998,7 +18150,7 @@ const Session = struct {
 
     fn invalidateStaleHover(self: *Session) void {
         const h = self.hover orelse return;
-        if (self.currentLink(h.scope, h.label, h.revision, h.choice_revision) == null) self.hover = null;
+        if (h.generation != self.stage.generation or self.currentLink(h.scope, h.label, h.revision, h.choice_revision) == null) self.hover = null;
     }
 
     fn fireHover(self: *Session, a: Allocator, now: u64) !void {
@@ -18014,7 +18166,7 @@ const Session = struct {
         const hover = self.hover orelse return;
         if (now < (hover.at orelse return) or self.bridge.pointerQueued()) return;
         self.hover.?.at = null;
-        if (self.stage.player.critical) return;
+        if (self.stage.player.critical or hover.generation != self.stage.generation) return;
         const link = self.currentLink(hover.scope, hover.label, hover.revision, hover.choice_revision) orelse return;
         self.voice_origin = link.voice_generation;
         defer self.voice_origin = null;
