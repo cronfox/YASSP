@@ -4034,6 +4034,154 @@ test "dialogue dismissal preserves source progress and callback playback across 
     try std.testing.expectEqual(Peer.turns.len, peer.next);
 }
 
+test "critical balloon double click interrupts once at the source cursor and preserves SSTP provenance" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{ .reply = "OnBalloonBreak" };
+    const s = peer.connect(&fixture);
+    const stage = &s.stage;
+    const player = &stage.player;
+    player.configure(&.{ .text_speed = 20 });
+    const local = "\\t\\t\\1春\\%風";
+    try stage.start(local, false, 0);
+    try s.advance(20);
+    const balloon: t.Hit = .{ .part = .balloon, .scope = 1 };
+    const pair: relay.Gesture = .{ .input = .{ .kind = .double_click }, .hit = balloon, .generation = stage.generation };
+    for ([_]@FieldType(t.Input, "kind"){ .move, .down, .up, .double_click, .wheel, .drag_start, .drag_end }) |kind|
+        try s.gesture(a, .{ .input = .{ .kind = kind }, .hit = .{ .part = .shell }, .generation = pair.generation });
+    try s.gesture(a, .{ .input = .{ .kind = .down }, .hit = balloon, .generation = pair.generation });
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = balloon, .generation = pair.generation });
+    try peer.expect(&.{});
+    try s.gesture(a, pair);
+    try s.gesture(a, pair);
+    try std.testing.expectEqualStrings("handled", player.source);
+    try std.testing.expect(!player.critical);
+    try peer.arguments(0, &.{ local, "1", "9" });
+    try std.testing.expectEqualStrings("local", peer.frames.items[0].get("SecurityLevel").?);
+    try peer.expect(&.{"OnBalloonBreak"});
+
+    const remote = "\\t\\![enter,nouserbreakmode]星空";
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = remote } });
+    try s.advance(player.due);
+    try s.gesture(a, .{ .input = pair.input, .hit = .{ .part = .balloon }, .generation = stage.generation });
+    try std.testing.expect(!player.busy);
+    try peer.arguments(0, &.{ remote, "0", "28" });
+    try std.testing.expectEqualStrings("external", peer.frames.items[0].get("SecurityLevel").?);
+    try peer.expect(&.{"OnSSTPBreak"});
+}
+
+test "critical balloon double click respects protected dialogue, drag, labels, selection and click waits" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const stage = &s.stage;
+    const player = &stage.player;
+    const balloon: t.Hit = .{ .part = .balloon };
+    const pair: t.Input = .{ .kind = .double_click };
+    try stage.start("\\t\\![enter,nouserbreakmode]A\\_w[10]\\![leave,nouserbreakmode]\\_a[OnInfo]B\\_a\\_w[10]", false, 0);
+    try s.advance(0);
+    try s.gesture(a, .{ .input = pair, .hit = balloon, .generation = stage.generation });
+    try std.testing.expect(player.no_break and player.busy);
+    try s.advance(10);
+    try s.gesture(a, .{ .input = pair, .hit = balloon, .moved = true, .generation = stage.generation });
+    try s.gesture(a, .{ .input = .{ .kind = .double_click, .button = 1 }, .hit = balloon, .generation = stage.generation });
+    try s.gesture(a, .{ .input = pair, .hit = .{ .part = .shell, .selection = .{ .epoch = 1, .endpoint = .{} } }, .generation = stage.generation });
+    try s.gesture(a, .{ .input = pair, .hit = .{ .part = .balloon, .label = 0 }, .generation = stage.generation });
+    try std.testing.expect(player.busy and !player.no_break);
+    try s.gesture(a, .{ .input = pair, .hit = balloon, .generation = stage.generation });
+    try peer.expect(&.{"OnBalloonBreak"});
+
+    try stage.start("\\tA\\x[noclear]\\q[B,OnPick]\\_w[100]", false, 0);
+    try s.advance(0);
+    try s.gesture(a, .{ .input = pair, .hit = balloon, .generation = stage.generation });
+    try std.testing.expect(player.waiting);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = balloon, .generation = stage.generation });
+    try s.advance(player.due);
+    try s.gesture(a, .{ .input = pair, .hit = balloon, .generation = stage.generation });
+    try std.testing.expect(player.critical and player.choices());
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0, .link_revision = player.linkRevision(0) }, .generation = stage.generation });
+    try peer.expect(&.{"OnPick"});
+    try std.testing.expect(!player.busy);
+
+    for ([_]Bytes{ "\\t\\![enter,passivemode]A\\_w[10]", "\\t\\![enter,inductionmode]B\\_w[10]" }) |protected| {
+        try stage.start(protected, false, 0);
+        try s.advance(0);
+        try s.gesture(a, .{ .input = pair, .hit = balloon, .generation = stage.generation });
+        try std.testing.expect(player.busy and player.critical);
+        try peer.expect(&.{});
+        try s.userControl(a, .{ .kind = .leave_dialogue });
+    }
+}
+
+test "critical balloon double click stays on the displayed partner page across a turn and repaint lock" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const stage = &s.stage;
+    var jobs: [16]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    const partner: t.WindowId = .{ .part = .balloon, .scope = 1 };
+    const point: t.Point = .{ .x = 10, .y = 10 };
+    const down: t.Input = .{ .kind = .down, .window = partner, .point = point };
+    const up: t.Input = .{ .kind = .up, .window = partner, .point = point };
+    const pair: t.Input = .{ .kind = .double_click, .window = partner, .point = point };
+    try stage.start("\\t\\1A\\x\\1B\\_w[100]", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, down);
+    _ = try Desktop.update(&ui, up);
+    try drainGestures(a, s);
+    try std.testing.expect(!stage.player.waiting);
+    try s.advance(stage.player.due);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, pair);
+    try drainGestures(a, s);
+    try peer.expect(&.{});
+
+    const script = "\\t\\![lock,balloonrepaint]\\1C\\_w[10]\\![unlock,balloonrepaint]\\0D\\_w[10]";
+    try stage.start(script, false, 0);
+    for ([_]u64{ 0, 10 }) |now| {
+        try s.advance(now);
+        try stage.publish(&s.properties, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+        _ = try Desktop.update(&ui, down);
+        _ = try Desktop.update(&ui, up);
+        _ = try Desktop.update(&ui, pair);
+        try drainGestures(a, s);
+        if (now == 0) try peer.expect(&.{});
+    }
+    try std.testing.expectEqual(1, peer.frames.items.len);
+    try peer.arguments(0, &.{ script, "1", "70" });
+    try peer.expect(&.{"OnBalloonBreak"});
+}
+
 test "dialogue deadlines reject expired choices and restore only the latest talk once" {
     const Peer = struct {
         events: std.ArrayList(u8) = .empty,
@@ -4513,6 +4661,8 @@ test "slider rapid second press captures motion and the final outside release" {
         const update = try Desktop.update(&ui, .{ .kind = kind, .window = window, .point = point });
         buttons.press(0, point, .from(kind, &update));
         if (i == 1) {
+            try drainGestures(a, s);
+            try std.testing.expectEqualStrings("50", stage.prompt.text.items);
             const outside: t.Point = .{ .x = -100, .y = 65 };
             try std.testing.expect(!buttons.move(outside));
             _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = outside });
@@ -4524,6 +4674,9 @@ test "slider rapid second press captures motion and the final outside release" {
         _ = try Desktop.update(&ui, up);
         try drainGestures(a, s);
         try std.testing.expectEqualStrings(if (i == 0) "50" else "100", stage.prompt.text.items);
+        // Move the thumb without moving the pointer. The next rapid press
+        // must update the rail immediately, before any motion or release.
+        if (i == 0) try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 36 }, .editor_serial = stage.prompt.serial });
     }
 }
 
@@ -10916,6 +11069,14 @@ const Session = struct {
                         .cancel => try self.edit(a, .{ .kind = .key, .vk = 27 }),
                         else => {},
                     }
+                    return;
+                }
+                // The native pair replaces the second press and release.
+                // Script break is a user action, not an OnMouse event.
+                if (hit.part == .balloon and input.kind == .double_click) {
+                    if (input.button == 0 and !g.moved and hit.label == null and self.currentBalloon(g) and
+                        player.busy and can_break and !player.waiting and !player.choices())
+                        try self.dismiss(a, hit.scope);
                     return;
                 }
                 // A critical section suppresses mouse events but may itself

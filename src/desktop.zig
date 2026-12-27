@@ -520,6 +520,7 @@ pub const Desktop = struct {
     blank: [2 * t.max_scopes]t.Frame = undefined,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
+    balloon_click: ?struct { generation: u64, scope: u32 } = null,
     sound_windows: @import("sound/windows_ui.zig") = .{},
     // Selection is not a native window drag. Other buttons can come and go
     // during the left grab without replacing its window or selection epoch.
@@ -824,6 +825,7 @@ pub const Desktop = struct {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
+        if (input.kind == .focus_lost or (input.kind == .down and input.button == 0)) self.balloon_click = null;
         // A slider is a captured edit, not a window drag or a click on the
         // link/button underneath the release. Native grabs survive leave.
         if (input.kind == .focus_lost) {
@@ -926,6 +928,15 @@ pub const Desktop = struct {
         } else if (input.kind == .focus_lost or input.kind == .double_click) {
             if (input.kind == .focus_lost) self.layout.dragging = null;
             self.press = null;
+            // The first release may already have turned the page or started
+            // a reply. A native double press belongs to that first page.
+            if (input.kind == .double_click and input.button == 0 and hit.slider_value == null) {
+                if (hit.part == .balloon) {
+                    const first = self.balloon_click orelse return result;
+                    moved = first.generation != generation or first.scope != hit.scope;
+                }
+                self.balloon_click = null;
+            }
         } else if (input.kind == .move or input.kind == .up) {
             if (self.press) |*press| {
                 const dx = @as(i64, input.point.x) - press.point.x;
@@ -951,6 +962,8 @@ pub const Desktop = struct {
                         hit.region = press.hit.region;
                     }
                     hit.region.nocontextmenu = press.hit.region.nocontextmenu;
+                    if (input.button == 0 and !moved and hit.part == .balloon and hit.label == null and hit.editor == .none)
+                        self.balloon_click = .{ .generation = generation, .scope = hit.scope };
                     self.press = null;
                 }
             }
