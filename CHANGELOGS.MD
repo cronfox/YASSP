@@ -17,6 +17,7 @@
 - Ghost 可为各角色指定初始位置、贴边方向和透明度，启动时优先沿用已保存的位置。支持临时置顶、取消置顶和最小化；在 Wayland 下激活任务栏图标可恢复整组窗口
 - Windows 上的本地 Ghost 脚本可用 `\![wait,syncobject]` 等待已有的命名事件、互斥量或信号量，支持超时和中断
 - Ghost 可预载、播放和循环包内音效，调节音量、声道平衡和速度，等待结束或暂停、恢复、停止播放；播放结束和出错时通知 Ghost
+- Ghost 可在自己的 `ghost/master/data` 内用 `compressarchive`、`extractarchive` 打包和解压 ZIP，支持 AES 密码、等待完成或异步事件，不会覆盖现有文件
 
 ## 0.3.0
 

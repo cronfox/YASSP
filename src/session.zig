@@ -41,6 +41,11 @@ fn speaks(reply: t.Answer) bool {
     return if (reply.script) |script| script.len != 0 else false;
 }
 
+fn privateReferences(values: []const ?Bytes) bool {
+    for (values) |value| if (std.mem.find(u8, value orelse continue, "--password") != null) return true;
+    return false;
+}
+
 fn refs(a: Allocator, args: []const Bytes) ![]const ?Bytes {
     const out = try a.alloc(?Bytes, args.len);
     for (out, args) |*dst, src| dst.* = src;
@@ -1764,6 +1769,169 @@ test "syncobject unavailable on this platform does not suspend playback" {
     try std.testing.expectEqualStrings("ABC", (try session.stage.player.actors(a))[0].text);
 }
 
+test "resident archive waits only for synchronous scripts, preserves detached callbacks and ignores external commands" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(io, "ghost/master/data/from");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/data/from/message", .data = "abcd" });
+    fixture.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    const Capture = struct {
+        pool: Allocator,
+        frame: Bytes = "",
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frame = try self.pool.dupe(u8, frame);
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{ .pool = a };
+    const s = &fixture.session;
+    s.client.context = &capture;
+    s.client.call = Capture.exchange;
+    const stage = &s.stage;
+    const script = "a\\![execute,compressarchive,data/test.zip,data/from]b\\![execute,extractarchive,data/test.zip,data/out,--event=OnUnzip]c";
+    try stage.start(script, true, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("abc", (try stage.player.actors(a))[0].text);
+    try std.testing.expect(!s.archives.pending());
+    try stage.start(script, false, 1);
+    try s.advance(1);
+    try std.testing.expectEqualStrings("a", (try stage.player.actors(a))[0].text);
+    try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    fixture.bridge.wake.reset();
+    try s.advance(2);
+    try std.testing.expectEqualStrings("abc", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", capture.frame);
+    try stage.start("replacement", false, 3);
+    try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    fixture.bridge.wake.reset();
+    try s.advance(3);
+    try std.testing.expect(std.mem.find(u8, capture.frame, "ID: OnUnzip\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, capture.frame, "Reference0: OnUnzip\r\nReference1: 1\r\nReference2: 132\r\nReference3: 4\r\n") != null);
+    try std.testing.expectEqualStrings("replacement", (try stage.player.actors(a))[0].text);
+
+    try stage.start("\\![execute,compressarchive,data/test2.zip,data/missing,--event=job]done", false, 4);
+    try s.advance(4);
+    try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try s.advance(5);
+    try std.testing.expect(std.mem.find(u8, capture.frame, "ID: OnCompressArchiveFailure\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, capture.frame, "Reference0: job\r\nReference1: directory not found\r\n") != null);
+}
+
+test "resident archive keeps restarted and reflected password scripts out of peer notices" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const Capture = struct {
+        const backup = "\\![execute,compressarchive,data/save.zip,data/from,--password=test-value,--event=task]visible";
+        timeout_received: bool = false,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnBackup\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: " ++ backup ++ "\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnBalloonTimeout\r\n") != null) {
+                self.timeout_received = std.mem.find(u8, frame, "Reference0: " ++ backup ++ "\r\n") != null;
+                return "SHIORI/3.0 200 OK\r\nValue: timeout\r\n\r\n";
+            }
+            if (std.mem.find(u8, frame, "ID: OnForward\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: message\r\nReference0: Other\r\nReference1: " ++ backup ++ "\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    const s = &fixture.session;
+    s.client.context = &capture;
+    s.client.call = Capture.exchange;
+    s.stage.info.others = &.{"Other"};
+    try s.stage.start("\\![embedrestart,OnBackup]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(s.confidential_talk);
+    try s.expireBalloon(a);
+    try std.testing.expect(capture.timeout_received);
+    try std.testing.expectEqualStrings("timeout", s.stage.player.source);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    // A local event can independently contain a script in any ReferenceN.
+    try s.play(a, .{ .id = "OnRead", .refs = &.{ "safe", Capture.backup } }, "ok", .replace, 0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    _ = try s.send(a, .{ .id = "OnForward" });
+    try std.testing.expect(std.mem.find(u8, try fixture.bridge.poll(a), "test-value") == null);
+}
+
+test "resident archive preserves synchronous execution after eight asynchronous operations" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(io, "ghost/master/data/from");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/data/from/entry", .data = "payload" });
+    fixture.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", pool.allocator());
+    const s = &fixture.session;
+    const burst: [8]Bytes = @splat("\\![execute,extractarchive,data/missing.zip,data/out,--event=queued]");
+    const script = try std.mem.concat(pool.allocator(), u8, &(burst ++ [_]Bytes{"\\![execute,compressarchive,data/final.zip,data/from]done"}));
+    try s.stage.start(script, false, 0);
+    try s.advance(0);
+    try std.testing.expect(s.stage.player.busy);
+    for (1..10) |i| {
+        try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        fixture.bridge.wake.reset();
+        try s.advance(i);
+        if (i < 9) try std.testing.expect(s.stage.player.busy);
+    }
+    try std.testing.expectEqualStrings("done", (try s.stage.player.actors(pool.allocator()))[0].text);
+    const data = try tmp.dir.readFileAlloc(io, "ghost/master/data/final.zip", pool.allocator(), .limited(1024));
+    try std.testing.expect(std.mem.find(u8, data, "entrypayload") != null);
+}
+
+test "resident archive malformed detached reply leaves replacement playback running" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const Capture = struct {
+        received: bool = false,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.received = std.mem.find(u8, frame, "ID: OnExtractArchiveFailure\r\n") != null;
+            return "invalid response\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    const s = &fixture.session;
+    s.client.context = &capture;
+    s.client.call = Capture.exchange;
+    try s.stage.start("\\![execute,extractarchive,data/missing.zip,data/out,--event=queued]", false, 0);
+    try s.advance(0);
+    try s.stage.start("replacement\\w9 complete", false, 1);
+    try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try s.advance(1);
+    try std.testing.expect(capture.received and s.stage.player.busy);
+    try s.advance(2000);
+    try std.testing.expectEqualStrings("replacement complete", (try s.stage.player.actors(pool.allocator()))[0].text);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2472,6 +2640,7 @@ const Session = struct {
     properties: Properties = .{},
     plugins: Plugins = .{},
     timers: directives.Timers = .{},
+    archives: @import("script_archive.zig").Queue = .{},
     peers: Arena,
     observer: Arena,
     reserved_packages: []const Bytes = &.{},
@@ -2516,6 +2685,7 @@ const Session = struct {
     fn deinit(self: *Session) void {
         self.cancelShell();
         self.bridge.sound.stop(self.io, self.gpa);
+        self.archives.deinit();
         self.cancelHeadlines();
         self.releasePackages();
         self.timers.deinit(self.gpa);
@@ -2641,7 +2811,9 @@ const Session = struct {
         for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
         if (speaks(answer) and !self.done) {
             const script = answer.script.?;
-            if (answer.target) |target| if (target.len != 0) {
+            if (answer.target) |target| if (target.len != 0 and std.mem.find(u8, script, "--password") == null and
+                std.mem.find(u8, target, "--password") == null and !privateReferences(answer.extras))
+            {
                 const args = try a.alloc(?Bytes, 2 + answer.extras.len);
                 args[0] = self.stage.info.sakura;
                 args[1] = script;
@@ -2697,15 +2869,21 @@ const Session = struct {
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         const now = relay.time(self.io);
+        const private = ev.confidential or std.mem.find(u8, script, "--password") != null or privateReferences(ev.refs);
         if (mode == .replace) {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
-            self.confidential_talk = ev.confidential;
+            self.confidential_talk = private;
             self.hover = null;
             self.timeout_at = null;
             self.restore_at = null;
-            if (!ev.confidential and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
-        } else try self.stage.player.embed(script, state.external, mode == .restart);
+            if (!self.confidential_talk and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
+        } else {
+            try self.stage.player.embed(script, state.external, mode == .restart);
+            // Only embedrestart changes the script repeated in timeout events.
+            if (mode == .restart and self.stage.player.busy and script.len != 0)
+                self.confidential_talk = self.confidential_talk or private;
+        }
         self.depth = depth;
     }
 
@@ -3508,6 +3686,7 @@ const Session = struct {
         if (self.close_by != null or self.done) return;
         self.close_by = relay.time(self.io) +| 10000;
         self.bridge.sound.beginShutdown(self.io, self.gpa);
+        self.archives.cancel();
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
         self.stage.moves.discard(self.gpa);
@@ -3767,6 +3946,14 @@ const Session = struct {
         }
     }
 
+    fn completeArchive(self: *Session, a: Allocator, now: u64) !void {
+        const stage = &self.stage;
+        const completion = try self.archives.take(a, stage.generation) orelse return;
+        if (completion.event) |event| {
+            _ = try self.fire(a, event, .replace, completion.depth);
+        } else stage.player.due = @max(stage.player.due, now);
+    }
+
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
         if (try stage.outfit.motion.tick(self.gpa, now)) stage.dirty = true;
@@ -3777,8 +3964,15 @@ const Session = struct {
             const completion = try self.bridge.sound.take(self.io, self.gpa, scratch.allocator()) orelse break;
             _ = try self.fire(scratch.allocator(), completion.event, .replace, completion.depth);
         }
+        // A detached callback may belong to a long-finished talk. Don't
+        // route its errors through playback cancellation. The loop still
+        // checks the transport's disconnection immediately after advance.
+        self.completeArchive(scratch.allocator(), now) catch |err| {
+            std.log.warn("archive callback: {t}", .{err});
+            return;
+        };
         for (0..64) |_| {
-            if (!stage.player.busy or self.done or !stage.ready(now)) break;
+            if (!stage.player.busy or self.done or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const effect = try stage.player.step(now);
@@ -3807,6 +4001,18 @@ const Session = struct {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
                     if (stage.player.sync_wait.active()) break;
                 },
+                .script_archive => |request| {
+                    if (stage.player.external or self.close_by != null) continue;
+                    if (request.event.len != 0 and self.depth >= max_depth) return error.EventChainLimit;
+                    self.archives.submit(self.io, self.gpa, &self.bridge.wake, stage.g.root, stage.g.master, request, stage.generation, self.depth + 1) catch |err| {
+                        if (request.event.len != 0) {
+                            _ = self.fire(a, try request.callback(a, err), .replace, self.depth + 1) catch |failure| {
+                                std.log.warn("archive callback: {t}", .{failure});
+                                return;
+                            };
+                        }
+                    };
+                },
                 .control => |c| {
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
@@ -3822,7 +4028,7 @@ const Session = struct {
         const wall = Io.Clock.real.now(self.io).toMilliseconds();
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
-        if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping() and !player.sync_wait.active())
+        if (player.busy and !player.waiting and self.stage.waiting == null and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;

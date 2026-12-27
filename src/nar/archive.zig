@@ -16,12 +16,32 @@ const max_total = 1 << 30;
 const max_path = 4096;
 const sentinel = std.math.maxInt(u32);
 const Entry = zip.Iterator.Entry;
+const aes = @import("zip_aes.zig");
+
+pub const Stats = struct { files: usize = 0, bytes: u64 = 0, archive: u64 = 0 };
+
+/// Script operations are smaller than package installs, cancellable, and must
+/// never grant executable permissions, even for a Unix ZIP carrying mode bits.
+pub const Runtime = struct {
+    password: Bytes,
+    cancel: *const Io.Event,
+
+    pub const entry_limit = 4096;
+    pub const file_limit = 16 << 20;
+    pub const total_limit = 64 << 20;
+    pub const archive_limit = 80 << 20;
+
+    fn check(self: Runtime) !void {
+        if (self.cancel.isSet()) return error.Canceled;
+    }
+};
 
 const Record = struct {
     entry: Entry,
     attributes: u32,
     unix: bool,
     zip64_sizes: bool,
+    encryption: ?aes.Format = null,
 
     fn before(_: void, a: Record, b: Record) bool {
         return a.entry.file_offset < b.entry.file_offset;
@@ -36,7 +56,12 @@ pub fn extract(io: Io, gpa: Allocator, path: Bytes, dest: Io.Dir) !void {
         return error.ZipSpecialFile;
     const input = try cwd.openFile(io, path, .{ .follow_symlinks = false });
     defer input.close(io);
+    _ = try extractOpened(io, gpa, input, dest, null);
+}
+
+pub fn extractOpened(io: Io, gpa: Allocator, input: Io.File, dest: Io.Dir, runtime: ?Runtime) !Stats {
     const stat = try input.stat(io);
+    if (runtime != null and stat.size > Runtime.archive_limit) return error.ZipTooLarge;
     if (stat.kind != .file) return error.ZipSpecialFile;
     if (stat.size > max_total) return error.ZipTooLarge;
     if (stat.size == 0) return error.ZipEmpty;
@@ -44,20 +69,21 @@ pub fn extract(io: Io, gpa: Allocator, path: Bytes, dest: Io.Dir) !void {
     var index_buf: [max_path]u8 = undefined;
     var index = Io.File.Reader.initSize(input, io, &index_buf, stat.size);
     var it = try iterator(&index, stat.size);
-    const records = try directory(gpa, &it);
+    const records = try directory(gpa, &it, runtime);
     defer gpa.free(records);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var tree: Tree = .{ .gpa = gpa, .names = arena.allocator() };
+    var tree: Tree = .{ .gpa = gpa, .names = arena.allocator(), .limit = if (runtime != null) Runtime.entry_limit * 2 else max_entries * 2 };
     defer tree.nodes.deinit(gpa);
 
     var buf: [max_path]u8 = undefined;
     var local = Io.File.Reader.initSize(input, io, &buf, stat.size);
-    var found_file = false;
+    var result: Stats = .{ .archive = stat.size };
     // Decoder tables cost work even for zero-length LZMA entries.
-    var model_budget: usize = max_total;
+    var model_budget: usize = if (runtime != null) Runtime.total_limit else max_total;
     for (records, 0..) |record, i| {
+        if (runtime) |rt| try rt.check();
         const entry = record.entry;
         const end = if (i + 1 == records.len) it.cd_zip_offset else records[i + 1].entry.file_offset;
         try index.seekTo(entry.header_zip_offset + @sizeOf(zip.CentralDirectoryFileHeader));
@@ -86,19 +112,22 @@ pub fn extract(io: Io, gpa: Allocator, path: Bytes, dest: Io.Dir) !void {
         if (is_dir and (kind == 0o100000 or entry.uncompressed_size != 0)) return error.ZipInvalid;
 
         const relative = name[0 .. name.len - @intFromBool(slash)];
-        try tree.register(io, dest, relative, is_dir);
-        const file = if (is_dir) null else try dest.createFile(io, relative, .{
+        const parent = try tree.register(io, dest, relative, is_dir, runtime != null);
+        defer if (parent) |dir| dir.close(io);
+        const file = if (is_dir) null else try (parent orelse dest).createFile(io, if (parent != null) std.fs.path.basename(relative) else relative, .{
             .exclusive = true,
             .permissions = if (Io.File.Permissions.has_executable_bit)
-                .fromMode(if (record.unix and (attr >> 16) & 0o100 != 0) 0o700 else 0o600)
+                .fromMode(if (runtime == null and record.unix and (attr >> 16) & 0o100 != 0) 0o700 else 0o600)
             else
                 .default_file,
         });
         defer if (file) |f| f.close(io);
-        try payload(gpa, &local, entry, file, &model_budget);
-        found_file = found_file or !is_dir;
+        try payload(gpa, &local, record, file, &model_budget, runtime);
+        if (!is_dir) result.files += 1;
+        result.bytes += entry.uncompressed_size;
     }
-    if (!found_file) return error.ZipEmpty;
+    if (result.files == 0) return error.ZipEmpty;
+    return result;
 }
 
 // Check the ZIP64 locator before Iterator.init follows an untrusted u64
@@ -121,11 +150,56 @@ fn iterator(reader: *Io.File.Reader, size: u64) !zip.Iterator {
     return it;
 }
 
-fn directory(gpa: Allocator, it: *zip.Iterator) ![]Record {
+// std.zip.Iterator refuses all encrypted members. Only opt in to WinZip
+// AES for a runtime request with a password, never for a package install.
+fn encryptedEntry(it: *zip.Iterator, h: zip.CentralDirectoryFileHeader, len: u64, encryption: *?aes.Format) !Entry {
+    if (!std.mem.eql(u8, &h.signature, &zip.central_file_header_sig) or h.disk_number != 0) return error.ZipInvalid;
+    if (h.compression_method != aes.method) return error.UnsupportedCompressionMethod;
+    if (h.compressed_size == sentinel or h.uncompressed_size == sentinel or h.local_file_header_offset == sentinel)
+        return error.ZipTooLarge;
+    const offset = it.cd_zip_offset + it.cd_record_offset;
+    const reader = it.input;
+    try reader.seekTo(offset + @sizeOf(@TypeOf(h)) + h.filename_len);
+    const end = reader.logicalPos() + h.extra_len;
+    while (reader.logicalPos() < end) {
+        if (end - reader.logicalPos() < 4) return error.ZipInvalid;
+        const id = try reader.interface.takeInt(u16, .little);
+        const size = try reader.interface.takeInt(u16, .little);
+        const next = reader.logicalPos() + size;
+        if (next > end) return error.ZipInvalid;
+        if (id == 0x9901) {
+            if (size != 7 or encryption.* != null) return error.ZipInvalid;
+            encryption.* = try aes.Format.parse(try reader.interface.take(7));
+        }
+        try reader.seekTo(next);
+    }
+    const format = encryption.* orelse return error.ZipInvalid;
+    if (h.compressed_size < format.size() or (format.version == 2 and h.crc32 != 0)) return error.ZipInvalid;
+    if (h.compressed_size > Runtime.file_limit + (1 << 20)) return error.ZipTooLarge;
+    it.cd_record_offset += len;
+    it.cd_record_index += 1;
+    return .{
+        .version_needed_to_extract = h.version_needed_to_extract,
+        .flags = h.flags,
+        .compression_method = h.compression_method,
+        .last_modification_time = h.last_modification_time,
+        .last_modification_date = h.last_modification_date,
+        .header_zip_offset = offset,
+        .crc32 = h.crc32,
+        .filename_len = h.filename_len,
+        .compressed_size = h.compressed_size,
+        .uncompressed_size = h.uncompressed_size,
+        .file_offset = h.local_file_header_offset,
+    };
+}
+
+fn directory(gpa: Allocator, it: *zip.Iterator, runtime: ?Runtime) ![]Record {
+    if (runtime != null and it.cd_record_count > Runtime.entry_limit) return error.ZipTooLarge;
     const records = try gpa.alloc(Record, @intCast(it.cd_record_count));
     errdefer gpa.free(records);
     var total: u64 = 0;
     for (records) |*record| {
+        if (runtime) |rt| try rt.check();
         // Iterator.Entry omits external attributes. Peek before next() and
         // check the record extent before std.zip adds its three u16 lengths.
         try it.input.seekTo(it.cd_zip_offset + it.cd_record_offset);
@@ -134,23 +208,31 @@ fn directory(gpa: Allocator, it: *zip.Iterator) ![]Record {
         if (len > it.cd_size - it.cd_record_offset) return error.ZipTruncated;
         if (len > std.math.maxInt(u16)) return error.ZipTooLarge;
         if (h.filename_len == 0 or h.filename_len > max_path) return error.ZipBadFilename;
-        const entry = try it.next() orelse return error.ZipTruncated;
+        var encryption: ?aes.Format = null;
+        const entry = if (h.flags.encrypted) blk: {
+            if (runtime == null or runtime.?.password.len == 0) return error.ZipEncryptionUnsupported;
+            break :blk try encryptedEntry(it, h, len, &encryption);
+        } else try it.next() orelse return error.ZipTruncated;
         const flags: u16 = @bitCast(entry.flags);
-        if (flags & 0x2041 != 0) return error.ZipEncryptionUnsupported;
-        if (flags & ~@as(u16, 0x80e) != 0) return error.ZipUnsupportedFlags;
+        if (flags & 0x2040 != 0) return error.ZipEncryptionUnsupported;
+        if (flags & ~@as(u16, 0x80f) != 0) return error.ZipUnsupportedFlags;
+        if (runtime != null and (entry.uncompressed_size > Runtime.file_limit or entry.uncompressed_size > Runtime.total_limit - total))
+            return error.ZipTooLarge;
         if (entry.uncompressed_size > max_file or entry.uncompressed_size > max_total - total)
             return error.ZipTooLarge;
         total += entry.uncompressed_size;
         if (entry.file_offset >= it.cd_zip_offset or entry.compressed_size > it.cd_zip_offset - entry.file_offset)
             return error.ZipInvalid;
-        switch (entry.compression_method) {
-            .store => if (entry.compressed_size != entry.uncompressed_size) return error.ZipInvalid,
+        const overhead = if (encryption) |f| f.size() else 0;
+        switch (if (encryption) |f| f.compression else entry.compression_method) {
+            .store => if (entry.compressed_size - overhead != entry.uncompressed_size) return error.ZipInvalid,
             .deflate, method_lzma => {},
             else => return error.UnsupportedCompressionMethod,
         }
         const os = h.version_made_by >> 8;
         record.* = .{
             .entry = entry,
+            .encryption = encryption,
             .attributes = h.external_file_attributes,
             .unix = os == 3 or os == 19,
             .zip64_sizes = h.compressed_size == sentinel or h.uncompressed_size == sentinel,
@@ -183,12 +265,17 @@ fn checkLocal(reader: *Io.File.Reader, record: Record, raw: Bytes, end: u64) !vo
     var uncompressed: u64 = h.uncompressed_size;
     const wide = h.compressed_size == sentinel or h.uncompressed_size == sentinel;
     var has_sizes = false;
+    var encryption: ?aes.Format = null;
     while (reader.logicalPos() < start) {
         if (start - reader.logicalPos() < 4) return error.ZipInvalid;
         const id = try r.takeInt(u16, .little);
         const len = try r.takeInt(u16, .little);
         const next = reader.logicalPos() + len;
         if (next > start) return error.ZipInvalid;
+        if (id == 0x9901 and record.encryption != null) {
+            if (len != 7 or encryption != null) return error.ZipInvalid;
+            encryption = try aes.Format.parse(try r.take(7));
+        }
         if (id == 1 and wide) {
             if (has_sizes) return error.ZipInvalid;
             has_sizes = true;
@@ -198,6 +285,7 @@ fn checkLocal(reader: *Io.File.Reader, record: Record, raw: Bytes, end: u64) !vo
         }
         try reader.seekTo(next);
     }
+    if (!std.meta.eql(encryption, record.encryption)) return error.ZipInvalid;
     const streamed = @as(u16, @bitCast(e.flags)) & 8 != 0;
     if ((wide and !has_sizes) or
         (h.crc32 != e.crc32 and !(streamed and h.crc32 == 0)) or
@@ -317,11 +405,32 @@ fn zipLzma(gpa: Allocator, source: *Io.Reader, out: *Output, eos: bool, model_bu
     }
 }
 
-fn payload(gpa: Allocator, reader: *Io.File.Reader, e: Entry, file: ?Io.File, model_budget: *usize) !void {
+fn payload(gpa: Allocator, reader: *Io.File.Reader, record: Record, file: ?Io.File, model_budget: *usize, runtime: ?Runtime) !void {
+    const e = record.entry;
     var input: [16384]u8 = undefined;
-    var limited = reader.interface.limited(.limited64(e.compressed_size), &input);
+    var decrypted: Io.Reader = undefined;
+    var member: ?[]u8 = null;
+    defer if (member) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+    };
+    var method = e.compression_method;
+    var size = e.compressed_size;
+    var source = &reader.interface;
+    if (record.encryption) |f| {
+        const bytes = try gpa.alloc(u8, @intCast(size));
+        member = bytes;
+        try source.readSliceAll(bytes);
+        const data = try aes.decrypt(f, bytes, runtime.?.password);
+        try runtime.?.check();
+        method = f.compression;
+        size = data.len;
+        decrypted = .fixed(data);
+        source = &decrypted;
+    }
+    var limited = source.limited(.limited64(size), &input);
     var out: Output = .{ .file = file, .io = reader.io, .remaining = e.uncompressed_size };
-    const result = switch (e.compression_method) {
+    const result = switch (method) {
         .store => out.copy(&limited.interface),
         .deflate => blk: {
             var window: [flate.max_window_len]u8 = undefined;
@@ -338,6 +447,7 @@ fn payload(gpa: Allocator, reader: *Io.File.Reader, e: Entry, file: ?Io.File, mo
     };
     if (out.remaining != 0 or limited.remaining != .nothing or limited.interface.bufferedLen() != 0)
         return error.ZipInvalid;
+    if (record.encryption) |f| if (f.version == 2) return;
     if (out.crc.final() != e.crc32) return error.ZipMismatchCrc32;
 }
 
@@ -349,9 +459,12 @@ const Tree = struct {
     nodes: std.StringHashMapUnmanaged(Node) = .empty,
     gpa: Allocator,
     names: Allocator,
+    limit: usize,
 
-    fn register(tree: *Tree, io: Io, dest: Io.Dir, path: Bytes, is_dir: bool) !void {
+    fn register(tree: *Tree, io: Io, dest: Io.Dir, path: Bytes, is_dir: bool, runtime: bool) !?Io.Dir {
         var parent: u32 = 0;
+        var held: ?Io.Dir = null;
+        errdefer if (held) |dir| dir.close(io);
         var start: usize = 0;
         var depth: usize = 0;
         while (true) {
@@ -374,17 +487,33 @@ const Tree = struct {
             } else {
                 // Implicit directories count too: long paths must not expand a
                 // small ZIP into millions of directories or retained names.
-                if (tree.nodes.count() > max_entries * 2) return error.ZipTooLarge;
+                if (tree.nodes.count() > tree.limit) return error.ZipTooLarge;
                 slot.key_ptr.* = try tree.names.dupe(u8, key);
                 node.* = .{ .id = tree.nodes.count(), .kind = kind, .spelling = try tree.names.dupe(u8, part) };
-                if (kind != .file) try dest.createDir(io, path[0..end], if (Io.File.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir);
+                if (kind != .file) try (held orelse dest).createDir(io, if (runtime) part else path[0..end], if (Io.File.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir);
             }
-            if (end == path.len) break;
+            if (end == path.len) return held;
+            // A Ghost can continue writing to its own data directory during
+            // extraction. Do not resolve a previously created parent by path.
+            if (runtime) {
+                const next = try openChild(io, held orelse dest, part, false);
+                if (held) |dir| dir.close(io);
+                held = next;
+            }
             parent = node.id;
             start = end + 1;
         }
     }
 };
+
+pub fn openChild(io: Io, parent: Io.Dir, name: Bytes, iterate: bool) !Io.Dir {
+    const stat = try parent.statFile(io, name, .{ .follow_symlinks = false });
+    if (stat.kind != .directory or (@import("builtin").os.tag == .windows and @backingInt(stat.permissions) & 0x400 != 0)) return error.UnsafePath;
+    const dir = try parent.openDir(io, name, .{ .follow_symlinks = false, .iterate = iterate });
+    errdefer dir.close(io);
+    if ((try dir.stat(io)).inode != stat.inode) return error.UnsafePath;
+    return dir;
+}
 
 const testing = std.testing;
 

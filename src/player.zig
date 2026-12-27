@@ -895,6 +895,7 @@ pub const Player = struct {
         } else if (!p.external) {
             if (is(verb, "wait") and is(subject, "syncobject"))
                 return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
+            if (@import("script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };
             if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
                 return animation(s.id, args, value);
             if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
