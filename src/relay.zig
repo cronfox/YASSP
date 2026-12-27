@@ -32,7 +32,7 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed },
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -48,6 +48,10 @@ pub const Notice = struct {
     shell: Bytes = "",
     vanish_id: ?u64 = null,
     vanished: ?t.Vanished = null,
+    descriptors: ?@import("reload.zig").Selection = null,
+    cache_enabled: ?bool = null,
+    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+    origin: ?t.GhostOrigin = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,

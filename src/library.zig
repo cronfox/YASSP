@@ -363,6 +363,32 @@ fn scanPackages(comptime Record: type, io: Io, a: Allocator, temp: Allocator, pa
     }
 }
 
+pub fn copyPack(a: Allocator, pack: t.Pack) !t.Pack {
+    var result: t.Pack = undefined;
+    inline for (comptime std.meta.fieldNames(t.Pack)) |key| {
+        if (comptime std.mem.eql(u8, key, "metadata")) {
+            result.metadata = if (pack.metadata) |data| try data.copy(a) else null;
+        } else @field(result, key) = try a.dupe(u8, @field(pack, key));
+    }
+    return result;
+}
+
+pub fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
+    const out = try a.alloc(t.Pack, items.len);
+    for (items, out) |pack, *item| item.* = try copyPack(a, pack);
+    return out;
+}
+
+pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, text: Bytes) !?*const @import("property_metadata.zig").Metadata {
+    var meta: @import("property_metadata.zig").Descriptor = .{};
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+        meta.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
+    }
+    return meta.finish(io, owner, scratch, root, true);
+}
+
 const InventoryBuilder = struct {
     const Section = struct {
         packs: std.ArrayList(t.Pack) = .empty,
@@ -376,13 +402,13 @@ const InventoryBuilder = struct {
 
     // A storage directory is part of the path list even without any valid
     // descriptors. Keep actual spelling and the same ordering as discovery.
-    fn collect(self: *InventoryBuilder, io: Io, a: Allocator, scope: Scope) !void {
+    fn collect(self: *InventoryBuilder, io: Io, a: Allocator, scope: Scope, reload: ?Selection) !void {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const temp = scratch.allocator();
         roots: for (try directories(io, temp, scope.dir)) |name| {
             inline for (comptime std.meta.fieldNames(InventoryBuilder)) |field| {
-                if (std.ascii.eqlIgnoreCase(field, name)) {
+                if ((reload == null or @field(reload.?, field)) and std.ascii.eqlIgnoreCase(field, name)) {
                     const dir = try openChild(io, scope.dir, name) orelse continue :roots;
                     defer dir.close(io);
                     const root = try path.join(a, &.{ scope.root, name });
@@ -397,19 +423,42 @@ const InventoryBuilder = struct {
 
 /// One descriptor walk per profile snapshot, shared by resident Ghosts.
 pub fn inventory(io: Io, a: Allocator, base: Bytes) !t.Inventory {
+    return scanInventory(io, a, base, null);
+}
+
+const Selection = @import("reload.zig").Selection;
+
+/// A partial descriptor reload retires the previous arena too. Copy unselected
+/// packages (including metadata) and their storage roots without reopening them.
+pub fn reloadInventory(io: Io, a: Allocator, base: Bytes, selection: Selection, previous: t.Inventory) !t.Inventory {
+    var result = if (selection.ghost or selection.balloon or selection.headline or selection.plugin) try scanInventory(io, a, base, selection) else t.Inventory{};
+    inline for (comptime std.meta.fieldNames(InventoryBuilder)) |field| {
+        if (!@field(selection, field)) @field(result, field ++ "s") = try copyList(a, @field(previous, field ++ "s"));
+    }
+    inline for (comptime std.meta.fieldNames(t.PackagePaths)) |field| {
+        if (!@hasField(Selection, field) or !@field(selection, field)) {
+            const values = try a.dupe(Bytes, @field(previous.paths, field));
+            for (values) |*value| value.* = try a.dupe(u8, value.*);
+            @field(result.paths, field) = values;
+        }
+    }
+    return result;
+}
+
+fn scanInventory(io: Io, a: Allocator, base: Bytes, reload: ?Selection) !t.Inventory {
     const profile = try profileRoot(io, base) orelse return .{};
     defer profile.dir.close(io);
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const temp = scratch.allocator();
     var builder: InventoryBuilder = .{};
-    try builder.collect(io, a, profile);
+    try builder.collect(io, a, profile, reload);
     if (try profile.child(io, temp, "groups")) |parent| {
         defer parent.dir.close(io);
         for (try directories(io, temp, parent.dir)) |name| {
             const dir = try openChild(io, parent.dir, name) orelse continue;
             defer dir.close(io);
-            try builder.collect(io, a, .{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }) });
+            try builder.collect(io, a, .{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }) }, reload);
         }
     }
     var result: t.Inventory = .{};
@@ -417,6 +466,7 @@ pub fn inventory(io: Io, a: Allocator, base: Bytes) !t.Inventory {
         @field(result, field ++ "s") = @field(builder, field).packs.items;
         @field(result.paths, field) = @field(builder, field).paths.items;
     }
+    if (reload != null) return result;
     if (try profile.child(io, temp, "calendar")) |calendar| {
         defer calendar.dir.close(io);
         inline for (.{ "skin", "plugin" }) |field| {

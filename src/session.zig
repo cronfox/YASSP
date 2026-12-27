@@ -10,7 +10,8 @@ const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
 const Change = @import("settings/personal.zig").Change;
 const ipc = @import("ipc.zig");
-const Backend = @import("worker.zig").Backend;
+const Channel = @import("worker.zig").Channel;
+const reloads = @import("reload.zig");
 const Ghost = @import("ghost.zig").Ghost;
 const library = @import("library.zig");
 const surface = @import("surface.zig");
@@ -149,7 +150,7 @@ test "session dispatches changed display defaults per field and defers dialogue 
         .exe = "",
         .lifetime = a,
         .bridge = &bridge,
-        .channel = undefined,
+        .channel = null,
         .client = .{ .charset = g.charset, .context = &bridge, .call = struct {
             fn scaling(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
                 if (std.mem.find(u8, frame, "ID: OnShellScaling\r\n") == null and
@@ -316,7 +317,7 @@ test "only accepted manual choices persist and survive a round trip between Shel
         .exe = "",
         .lifetime = a,
         .bridge = &bridge,
-        .channel = undefined,
+        .channel = null,
         .client = .{ .charset = g.charset, .context = &bridge, .call = struct {
             fn silent(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
                 return "SHIORI/3.0 204 No Content\r\n\r\n";
@@ -493,7 +494,7 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
         .exe = "",
         .lifetime = a,
         .bridge = &bridge,
-        .channel = undefined,
+        .channel = null,
         .client = .{ .charset = g.charset, .context = &peer, .call = Peer.call },
         .stage = try Stage.init(&bridge, &g),
         .peers = .init(gpa),
@@ -685,7 +686,7 @@ test "move waits for its own result; async motion survives new speech and signal
         .exe = "",
         .lifetime = a,
         .bridge = &bridge,
-        .channel = undefined,
+        .channel = null,
         .client = .{ .charset = g.charset, .context = &capture, .call = Capture.call },
         .stage = try Stage.init(&bridge, &g),
         .peers = .init(gpa),
@@ -1039,6 +1040,7 @@ const ExplorerTest = struct {
     answer_page: bool = false,
     answer_last: bool = false,
     appointments: usize = 0,
+    transitions: std.ArrayList(u8) = .empty,
 
     fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
         const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -1056,6 +1058,9 @@ const ExplorerTest = struct {
             try std.testing.expect(std.mem.find(u8, frame, "Reference1: \\\\![open,pluginexplorer]\r\n") != null);
             try std.testing.expect(std.mem.find(u8, frame, "Reference2: Hall\r\n") != null);
             return "SHIORI/3.0 200 OK\r\nValue: \\![open,pluginexplorer]read\r\n\r\n";
+        }
+        inline for (.{ "OnBoot", "OnClose", "OnGhostChanging", "OnCacheSuspend", "OnCacheRestore" }) |id| {
+            if (std.mem.find(u8, frame, "\r\nID: " ++ id ++ "\r\n") != null) try self.transitions.appendSlice(self.session.lifetime, id ++ " ");
         }
         const rss = std.mem.find(u8, frame, "ID: OnRSSComplete\r\n") != null;
         const page = std.mem.find(u8, frame, "ID: OnHeadlinesense.OnFind\r\n") != null;
@@ -1097,7 +1102,7 @@ const ExplorerTest = struct {
             .exe = "",
             .lifetime = a,
             .bridge = &self.bridge,
-            .channel = undefined,
+            .channel = null,
             .client = .{ .charset = "UTF-8", .context = self, .call = exchange },
             .stage = try Stage.init(&self.bridge, &self.ghost),
             .peers = .init(gpa),
@@ -6624,7 +6629,8 @@ test "vanish readiness requires successful OnDestroy, SHIORI-EXE unload acknowle
             \\printf 'unload:5\r\n%s\r\n\r\n' "$1"
             \\exit "$2"
         ;
-        var channel = Channel{ .io = io, .backend = .{ .direct = try @import("shiori_transport").Client.spawn(io, std.testing.allocator, .shiori_exe, &.{ "/bin/sh", "-c", peer, "fixture", case.ack, case.exit }, fixture.ghost.root) } };
+        var channel = Channel{ .io = io, .pool = .init(std.testing.allocator), .loaded = true, .backend = .{ .direct = try @import("shiori_transport").Client.spawn(io, std.testing.allocator, .shiori_exe, &.{ "/bin/sh", "-c", peer, "fixture", case.ack, case.exit }, fixture.ghost.root) } };
+        defer channel.deinit();
         s.channel = &channel;
         s.vanish.phase = .finished;
         s.done = true;
@@ -6632,7 +6638,7 @@ test "vanish readiness requires successful OnDestroy, SHIORI-EXE unload acknowle
             if (err == error.DestroyFailed) s.client.call = Peer.failedDestroy;
         }
         const result = s.teardown(a);
-        try std.testing.expect(channel.backend.disconnected());
+        try std.testing.expect(channel.backend == null and !channel.loaded);
         if (case.failure) |err| {
             try std.testing.expectError(err, result);
             try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
@@ -7531,33 +7537,274 @@ test "package sound rejects external commands, releases failed waits, skips miss
     try std.testing.expectEqualStrings("ready", (try stage.player.actors(a))[0].text);
 }
 
-const Channel = struct {
-    io: Io,
-    backend: Backend,
-    disconnection: ?anyerror = null,
-
-    fn exchange(context: *anyopaque, a: Allocator, input: Bytes) !Bytes {
-        const channel: *Channel = @ptrCast(@alignCast(context));
-        if (channel.disconnection) |err| return err;
-        const reply = channel.backend.call(channel.io, a, input) catch |err| {
-            // Locally rejected frames leave the channel usable. A dead peer
-            // cannot recover by dispatching yet another OnSecondChange.
-            if (channel.backend.disconnected()) channel.disconnection = err;
-            return err;
-        };
-        if (reply.kind != .response) return error.ChildRequestFailed;
-        return reply.payload;
+test "resident reload scopes descriptors, keeps previous snapshots and respects external provenance" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try tmp.dir.createDirPath(io, "balloon/test");
+    try tmp.dir.createDirPath(io, "ghost/master");
+    fixture.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    fixture.ghost.balloon_descriptor = "name,Test\nsakura.name,A\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/test/descript.txt", .data = "name,New\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/test/balloons2.png", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface17\n{\n}\n" });
+    try tmp.dir.createDirPath(io, "headline/news");
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/news/descript.txt", .data = "name,News\ncraftmanw,Publisher\n" });
+    try stage.reread(a, .{ .headline = true }, .descriptors, 0);
+    try std.testing.expectEqual(1, stage.info.headlines.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/news/descript.txt", .data = "name,Other\n" });
+    stage.info.balloon = .{ .path = try tmp.dir.realPathFileAlloc(io, "balloon/test", a), .name = "Old" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Updated\nsakura.name,B\nseriko.use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Night\nsakura.bindgroup4.name,Hat,Blue\n" });
+    try stage.start("\\![reload,descript,shell balloon]\\![reloadsurface]\\![reload,shell]suffix", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("Blue", (try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }))).dress[0].name);
+    try std.testing.expectEqualStrings("Night", stage.info.shell.name);
+    try std.testing.expectEqualStrings("New", stage.info.balloon.name);
+    try std.testing.expectEqualStrings("0:2", stage.info.balloon_ids);
+    try std.testing.expectEqualStrings("17", stage.info.surfaces.defined);
+    try std.testing.expectEqualStrings("News", stage.info.headlines[0].name);
+    try std.testing.expectEqualStrings("Publisher", stage.info.headlines[0].metadata.?.craftmanw.?);
+    try std.testing.expectEqualStrings("headline", std.fs.path.basename(stage.info.paths.headline[0]));
+    try std.testing.expectEqualStrings("Test", stage.info.name);
+    try std.testing.expectEqualStrings("suffix", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(3, stage.shell_revision);
+    try stage.start("\\![reload,descript,ghost]\\![reload,ghost]\\![unload,shiori]", true, 1);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("Test", stage.info.name);
+    try stage.start("\\![reload,descript,ghost]", false, 2);
+    try session.advance(2);
+    try std.testing.expectEqualStrings("Updated", stage.info.name);
+    try std.testing.expectEqualStrings("B", stage.info.sakura);
+    try std.testing.expectEqualStrings("B", (try session.variables(a, false, null)).selfname);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var previous = fixture.bridge.take().?;
+    defer previous.memory.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Third\n" });
+    try stage.start("\\![reload,balloon]\\![reload,descript,ghost]", false, 3);
+    try session.advance(3);
+    try std.testing.expectEqualStrings("Third", stage.info.name);
+    try std.testing.expectEqualStrings("1", previous.scene.alpha.?);
+    try std.testing.expectEqualStrings("name,Updated\nsakura.name,B\nseriko.use_self_alpha,1\n", previous.scene.ghost_descriptor);
+    try std.testing.expectEqual(3, stage.shell_revision);
+    try std.testing.expect(!try session.control(a, .{ .kind = .reload, .args = &.{ "reload", "makoto" } }));
+    try std.testing.expect(!try session.control(a, .{ .kind = .reload, .args = &.{ "reload", "descript", "shell bogus" } }));
+    try std.testing.expectEqual(3, stage.shell_revision);
+    {
+        const file = try tmp.dir.createFile(io, "surfaces.txt", .{});
+        defer file.close(io);
+        try file.setLength(io, (8 << 20) + 1);
     }
-};
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Evening\n" });
+    try stage.start("\\![reload,descript,shell]", false, 4);
+    try session.advance(4);
+    try std.testing.expectEqualStrings("Evening", stage.info.shell.name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Broken\n" });
+    try std.testing.expectError(error.FileTooBig, stage.reread(a, .{ .shell = true }, .shell, 5));
+    try std.testing.expectEqualStrings("Evening", stage.info.shell.name);
+    try std.testing.expectEqual(4, stage.shell_revision);
+}
+
+test "resident reload keeps visible pixels and hits through a broken refresh without freezing Shell alignment" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(gpa);
+    const image = @import("surface/image.zig");
+    var pixels = [_]@import("surface/model.zig").Pixel{.{ .r = 10, .g = 30, .b = 60, .a = 255 }};
+    const png = try image.encode(a, .{ .width = 1, .height = 1, .pixels = &pixels });
+    const base = "name,Day\nseriko.use_self_alpha,1\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = base });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,Old\n}\n" });
+    try stage.reread(a, .{ .shell = true }, .shell, 0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var first = fixture.bridge.take().?;
+    defer first.memory.deinit();
+    const view = try renderer.draw(io, gpa, a, first.scene);
+    const id = view.frames[0].bitmap_id;
+    try std.testing.expectEqualStrings("Old", view.hit(.{}, .{}).region.name);
+    {
+        const file = try tmp.dir.createFile(io, "surfaces.txt", .{});
+        defer file.close(io);
+        try file.setLength(io, (8 << 20) + 1);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = base ++ "seriko.alignmenttodesktop,top\n" });
+    try stage.start("\\![reload,descript,shell]", false, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var policy = fixture.bridge.take().?;
+    defer policy.memory.deinit();
+    const refreshed = try renderer.draw(io, gpa, a, policy.scene);
+    try std.testing.expectEqual(.top, refreshed.frames[0].desktop_alignment);
+    try std.testing.expectEqual(id, refreshed.frames[0].bitmap_id);
+    try std.testing.expectEqualStrings("Old", refreshed.hit(.{}, .{}).region.name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,New\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = "partial" });
+    try stage.reread(a, .{ .shell = true }, .shell, 2);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var broken = fixture.bridge.take().?;
+    defer broken.memory.deinit();
+    const retained = try renderer.draw(io, gpa, a, broken.scene);
+    try std.testing.expectEqual(id, retained.frames[0].bitmap_id);
+    try std.testing.expectEqualStrings("Old", retained.hit(.{}, .{}).region.name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = png });
+    try stage.reread(a, .{ .shell = true }, .shell, 3);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var repaired = fixture.bridge.take().?;
+    defer repaired.memory.deinit();
+    const after = try renderer.draw(io, gpa, a, repaired.scene);
+    try std.testing.expect(after.frames[0].bitmap_id != id);
+    try std.testing.expectEqualStrings("New", after.hit(.{}, .{}).region.name);
+}
+
+test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and recovers a refused load" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    fixture.ghost.master = fixture.ghost.root;
+    fixture.ghost.transport = .shiori_exe;
+    fixture.ghost.dll = try std.fs.path.join(a, &.{ fixture.ghost.root, "engine" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "engine", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\cr=$(printf '\r')
+        \\while IFS=: read -r verb n; do
+        \\  id= ref= method=
+        \\  while IFS= read -r line && [ "$line" != "$cr" ]; do
+        \\    case "$line" in
+        \\      "ID: "*|"Event: "*) id=${line#*: }; id=${id%"$cr"} ;;
+        \\      "Reference0: "*) ref=${line#*: }; ref=${ref%"$cr"} ;;
+        \\      *SHIORI/*) method=${line%"$cr"} ;;
+        \\    esac
+        \\  done
+        \\  case "$verb" in
+        \\    load|unload)
+        \\      echo "$verb" >> events
+        \\      ok=1
+        \\      if [ "$verb" = load ] && [ -f refuse ]; then ok=0; fi
+        \\      printf '%s:5\r\n%s\r\n\r\n' "$verb" "$ok" ;;
+        \\    request)
+        \\      case "$id" in
+        \\        OnInitialize|OnDestroy|OnBoot|OnClose|OnCache*|OnTest) echo "$method:$id:$ref" >> events ;;
+        \\      esac
+        \\      printf 'request:29\r\nSHIORI/3.0 204 No Content\r\n\r\n' ;;
+        \\    *) exit 2 ;;
+        \\  esac
+        \\done
+        \\
+    });
+    var channel = Channel.init(io, std.testing.allocator);
+    defer channel.deinit();
+    session.channel = &channel;
+    session.client.context = &channel;
+    session.client.call = Channel.exchange;
+    try channel.load(a, "", &fixture.ghost, null);
+    const pid = channel.backend.?.direct.child.id.?;
+    try session.stage.start("\\![reload,shiori]\\![unload,shiori]\\![unload,shiori]\\![raise,OnTest]after", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("after", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectError(error.ShioriUnloaded, session.handle(a, .{ .frame = .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTest\r\n\r\n" } }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "refuse", .data = "" });
+    try session.stage.start("\\![load,shiori]retry", false, 1);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("retry", (try session.stage.player.actors(a))[0].text);
+    try tmp.dir.deleteFile(io, "refuse");
+    try session.stage.start("\\![load,shiori]\\![load,shiori]\\![notify,OnTest]", false, 2);
+    try session.advance(2);
+    try std.testing.expectEqual(pid, channel.backend.?.direct.child.id.?);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Changed\nsakura.seriko.defaultsurface,31\nshiori,other.exe\n" });
+    // An active optional filter has become unreadable since its first load.
+    session.translators.clients[0] = try ipc.Client.spawn(io, std.testing.allocator, &.{
+        "/bin/sh", "-c",
+        \\printf 'YSP1\001\000\000\000\000'
+        \\IFS= read -r stop
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "makoto.dll", .data = "broken" });
+    try session.stage.start("\\![reload,ghost]obsolete", false, 3);
+    try session.advance(3);
+    try std.testing.expectEqual(pid, channel.backend.?.direct.child.id.?);
+    try std.testing.expect(!session.translators.active());
+    try std.testing.expectEqualStrings("Changed", session.stage.info.name);
+    try std.testing.expectEqual(31, session.stage.player.surfaces()[0]);
+    try std.testing.expectEqualStrings("", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings(fixture.ghost.dll, session.stage.g.dll);
+    session.client.legacy = "2.5";
+    session.stage.info.legacy = true;
+    try session.stage.start("\\![reload,shiori]\\![unload,shiori]", false, 3);
+    try session.advance(3);
+    try session.close(a, .{ .kind = .quit });
+    try std.testing.expect(session.done);
+    channel.deinit();
+    try std.testing.expectEqualStrings(
+        "load\nNOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\n" ++
+            "NOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\nNOTIFY SHIORI/3.0:OnTest:\n" ++
+            "NOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\n" ++
+            "GET Sentence SHIORI/2.5:OnDestroy:reload\nunload\nload\nGET Sentence SHIORI/2.5:OnInitialize:reload\nGET Sentence SHIORI/2.5:OnDestroy:reload\nunload\n",
+        try tmp.dir.readFileAlloc(io, "events", a, .limited(4096)),
+    );
+}
+
+test "resident reload cache parks a switching ghost without a second boot or stale timers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\![timerraise,200,1,OnTick]old", false, 0);
+    try s.advance(0);
+    try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    try s.park(a);
+    try std.testing.expect(s.cached and !s.done);
+    try std.testing.expect(s.timers.next() == null);
+    var hidden = fixture.bridge.take().?;
+    defer hidden.memory.deinit();
+    try std.testing.expectEqual(0, hidden.scene.actors[0].scope);
+    try std.testing.expectEqual(-1, hidden.scene.actors[0].surface);
+    try std.testing.expectEqual(-1, hidden.scene.actors[0].balloon);
+    try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .frame = .{ .kind = .script, .payload = "remote" } }));
+    try s.notice(a, .{ .kind = .cache_restore });
+    try std.testing.expect(!s.cached and !s.done and s.close_by == null);
+    try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
+}
 
 pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Allocator) void {
     defer bridge.finish();
-    var channel = Channel{ .io = bridge.io, .backend = Backend.spawn(bridge.io, lifetime, exe, g, bridge.config.wine_prefix) catch |err| {
+    var channel = Channel.init(bridge.io, bridge.gpa);
+    defer channel.deinit();
+    channel.load(lifetime, exe, g, bridge.config.wine_prefix) catch |err| {
         bridge.failure = err;
         return;
-    } };
-    var startup_owns_backend = true;
-    defer if (startup_owns_backend) channel.backend.close(bridge.io);
+    };
     var self: Session = .{
         .io = bridge.io,
         .gpa = bridge.gpa,
@@ -7592,7 +7839,6 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         bridge.signal(lifetime, .{ .kind = .failed }) catch {};
     };
     if (self.vanish.phase != .finished) self.reportDeparture() catch |err| std.log.warn("Ghost departure: {t}", .{err});
-    startup_owns_backend = false;
     self.teardown(lifetime) catch |err| {
         std.log.warn("SHIORI teardown: {t}", .{err});
         if (self.vanish.phase == .finished) bridge.signal(lifetime, .{ .kind = .failed }) catch {};
@@ -7605,7 +7851,10 @@ const Session = struct {
     gpa: Allocator,
     exe: Bytes,
     bridge: *relay.Bridge,
-    channel: *Channel,
+    channel: ?*Channel = null,
+    translators: reloads.Translators = .{},
+    parking: bool = false,
+    cached: bool = false,
     lifetime: Allocator,
     cause: u8 = 0,
     client: events.Client,
@@ -7698,6 +7947,7 @@ const Session = struct {
         self.releasePackages();
         self.timers.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
+        self.translators.close(self.io);
         self.properties.deinit(self.gpa);
         if (self.update_memory) |*mem| mem.deinit();
         self.geometry.deinit(self.gpa);
@@ -7709,17 +7959,21 @@ const Session = struct {
         self.gpa.free(self.saved_public);
         self.gpa.free(self.pointer.region.name);
         self.stroke.name.deinit(self.gpa);
+        if (self.switch_script) |script| self.gpa.free(script);
     }
 
     /// Always unload, even if OnDestroy failed. A normal-ended bridge alone
     /// is not permission to recycle; only successful teardown emits readiness.
     fn teardown(self: *Session, a: Allocator) !void {
-        const destroyed: anyerror!void = if (self.channel.disconnection) |err|
+        const channel = self.channel.?;
+        const destroyed: anyerror!void = if (channel.disconnection) |err|
             err
-        else if (self.client.legacy == null)
+        else if (channel.loaded and self.client.legacy == null)
             lifecycle.destroy(a, self.dispatcher(), self.reload)
         else {};
-        const unloaded = self.channel.backend.shutdown(self.io);
+        const unloaded: anyerror!void = if (channel.backend) |*backend| backend.shutdown(self.io) else {};
+        channel.backend = null;
+        channel.loaded = false;
         try destroyed;
         try unloaded;
         try self.vanish.report(self.bridge, a);
@@ -7751,27 +8005,19 @@ const Session = struct {
         self.idle_from = now;
         self.clock_second = Io.Clock.real.now(self.io).toSeconds();
         self.plugins.dispatcher = self.dispatcher();
-        const monitor = self.properties.monitor(self.io);
         self.power.start(self.io, self.gpa) catch |err| std.log.warn("power monitor: {t}", .{err});
         try self.stage.activate(a, now);
-        try lifecycle.initialize(a, self.dispatcher(), self.stage.info);
-        if (!self.stage.info.legacy) {
-            try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
-            try self.mailProvider().notify(a, self.dispatcher());
-            try self.languageChanged(a, true);
-            _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
-            if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
-        }
-        try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
-        const name = try self.send(a, .{ .id = "username" });
-        if (name.value) |value| {
-            self.username = try self.gpa.dupe(u8, value);
-            // Only the explicit SHIORI resource is shareable, never an input
-            // box, OS username or a response marked as external.
-            if (name.status == 200 and !name.external and value.len <= 4096 and std.mem.findAny(u8, value, "\r\n\x00") == null)
-                self.bridge.public_username_json = try relay.encode(self.lifetime, value);
-        }
+        try self.initializeEngine(a, self.stage.info.reload, true);
         if (!self.bridge.config.headless) try self.connectivity.poll(self.io, a, self.dispatcher(), true);
+        try self.boot(a);
+        // Layout consumes defaults once, at the first visible Shell. Run
+        // the ordinary bounded playback pass before exposing that frame,
+        // so leading OnBoot commands apply even on a fast display thread.
+        if (!self.bridge.config.headless and self.stage.player.busy) self.playback(a);
+        try self.publish(a, null, 0, &.{});
+    }
+
+    fn boot(self: *Session, a: Allocator) !void {
         const generation = self.stage.generation;
         try lifecycle.boot(a, self.dispatcher(), self.stage.info);
         if (self.stage.info.origin) |origin| {
@@ -7779,11 +8025,112 @@ const Session = struct {
             self.boot_pending = origin.kind == .call and speaking;
             if (!self.boot_pending) try self.reportBoot(a, if (speaking) self.publicScript() else "");
         }
-        // Layout consumes defaults once, at the first visible Shell. Run
-        // the ordinary bounded playback pass before exposing that frame,
-        // so leading OnBoot commands apply even on a fast display thread.
-        if (!self.bridge.config.headless and self.stage.player.busy) self.playback(a);
-        try self.publish(a, null, 0, &.{});
+    }
+
+    fn initializeEngine(self: *Session, a: Allocator, reloaded: bool, startup_name: bool) !void {
+        const monitor = self.properties.monitor(self.io);
+        var info = self.stage.info;
+        info.reload = reloaded;
+        try lifecycle.initialize(a, self.dispatcher(), info);
+        if (!info.legacy) {
+            try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
+            try self.mailProvider().notify(a, self.dispatcher());
+            try self.languageChanged(a, true);
+            _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
+            if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
+        }
+        if (startup_name) try self.power.poll(self.io, a, self.dispatcher(), self.client.charset, true);
+        const name = try self.send(a, .{ .id = "username" });
+        const replacement = try self.gpa.dupe(u8, name.value orelse "");
+        self.gpa.free(self.username);
+        self.username = replacement;
+        if (startup_name) if (name.value) |value| {
+            // Only the explicit SHIORI resource is shareable, never an input
+            // box, OS username or a response marked as external.
+            if (name.status == 200 and !name.external and value.len <= 4096 and std.mem.findAny(u8, value, "\r\n\x00") == null)
+                self.bridge.public_username_json = try relay.encode(self.lifetime, value);
+        };
+    }
+
+    fn online(self: *const Session) bool {
+        return if (self.channel) |channel| channel.loaded else true;
+    }
+
+    fn engineControl(self: *Session, a: Allocator, op: reloads.Operation) !bool {
+        const channel = self.channel orelse return false;
+        if (channel.loaded) {
+            if (op == .load) return false;
+            try lifecycle.destroy(a, self.dispatcher(), true);
+            try channel.unload(a, self.stage.g);
+            self.gpa.free(self.username);
+            self.username = "";
+            if (op == .unload) return true;
+        } else if (op == .unload) return false;
+        // SHIOLINK always goes through Backend.spawn, which checks its
+        // executable both here and on the very first launch.
+        if (self.stage.g.transport != .shiolink) try @import("ghost.zig").checkBackend(self.io, a, self.stage.g);
+        try channel.load(a, self.exe, self.stage.g, self.bridge.config.wine_prefix);
+        errdefer channel.unload(a, self.stage.g) catch channel.deinit();
+        try self.initializeEngine(a, true, false);
+        return true;
+    }
+
+    fn resourceControl(self: *Session, a: Allocator, command: reloads.Command, now: u64) !bool {
+        const stage = &self.stage;
+        if (self.close_by != null or self.done or stage.player.external) return false;
+        const selection: reloads.Selection = switch (command) {
+            .shiori => |op| return self.engineControl(a, op),
+            .makoto => |op| return self.translators.change(op, a, stage, self.exe),
+            .shell => .{ .shell = true },
+            .balloon => .{ .balloon = true },
+            .descript => |selection| selection,
+            .ghost => .all,
+        };
+        if ((selection.shell and self.reserved(stage.info.shell.path)) or
+            (selection.balloon and self.reserved(stage.info.balloon.path)) or
+            (selection.ghost and self.reserved(stage.g.root))) return false;
+        try stage.reread(a, selection, if (command == .ghost) .ghost else if (command == .shell) .shell else .descriptors, now);
+        // The resident Explorer owns cached headline/plugin rows. Plugins
+        // resolve their descriptors again on every dispatch, not on a timer.
+        try self.bridge.signal(a, .{
+            .kind = .descriptors_changed,
+            .descriptors = selection,
+            .others = &.{ stage.info.name, stage.info.sakura, stage.info.kero },
+            .cache_enabled = @import("ghost.zig").cacheEnabled(stage.g),
+            .metadata = stage.info.metadata,
+        });
+        if (command == .ghost) {
+            try self.finishTalk(a, true);
+            self.cancelShell();
+            self.placed_scopes = 0;
+            self.timers.deinit(self.gpa);
+            self.properties.deinit(self.gpa);
+            stage.prompt.deinit(self.gpa);
+            self.timeout_at = null;
+            self.restore_at = null;
+            self.hover = null;
+            self.bridge.revokeSites();
+            self.abortVanish(a);
+            self.web.deinit();
+            self.web_root = null;
+            self.archives.cancel();
+            self.bridge.sound.stop(self.io, self.gpa);
+            self.cancelPointer();
+            self.listen_talk = .disabled;
+            self.listen_surface = false;
+            try self.bridge.signal(a, .{ .kind = .surface, .ids = stage.player.surfaces() });
+            const reloaded = try self.engineControl(a, .reload);
+            if (self.translators.active()) {
+                _ = self.translators.change(.reload, a, stage, self.exe) catch |err| {
+                    self.translators.close(self.io);
+                    if (err == error.OutOfMemory or err == error.Canceled) return err;
+                    std.log.warn("MAKOTO reload: {t}", .{err});
+                    return reloaded;
+                };
+            }
+            return reloaded;
+        }
+        return true;
     }
 
     fn publish(self: *Session, a: Allocator, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
@@ -7898,6 +8245,7 @@ const Session = struct {
     }
 
     fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
+        if (!self.online()) return .{};
         if (depth > max_depth or self.nesting >= 8) return error.EventChainLimit;
         // A native popup walks a fixed set of keys, not a script-selected
         // event chain. Only those top-level reads are outside the causal
@@ -7986,13 +8334,15 @@ const Session = struct {
         defer self.confidential_context = prior_private;
         var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context };
         const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
-        const script = if (self.stage.info.legacy)
-            try translate.expandWithWords(a, text, vars, if (!ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
+        var script = if (self.stage.info.legacy or !self.online())
+            try translate.expandWithWords(a, text, vars, if (self.online() and !ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
                 .{ .context = &state, .call = Translation.word }
             else
                 null)
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
+        if (self.translators.active() and !state.external and !state.confidential and !privateScript(script) and !ev.notranslate)
+            script = try self.translators.filter(self.io, a, script, &self.bytes_left);
         const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
             try self.replaceTalk(a, script, state.external, private);
@@ -8031,7 +8381,8 @@ const Session = struct {
         for (references, ev.refs) |*out, ref| out.* = ref orelse "";
         const flags = try translate.flags(owner, ev) orelse "";
         const info = self.stage.info;
-        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = info.sakura, .refs = try owner.dupe(?Bytes, &.{ info.name, info.sakura, flags, try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
+        const sender = try owner.dupe(u8, info.sakura);
+        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = sender, .refs = try owner.dupe(?Bytes, &.{ try owner.dupe(u8, info.name), sender, flags, try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
         try self.bridge.signal(a, .{ .kind = .talk_before, .event = self.talk, .depth = depth + 1 });
     }
 
@@ -8045,7 +8396,7 @@ const Session = struct {
         }
         if (self.boot_pending) {
             self.boot_pending = false;
-            if (!interrupted) try self.reportBoot(a, self.publicScript());
+            if (!interrupted) try self.bridge.signal(a, .{ .kind = .peer_boot, .event = try ghost_peers.called(a, self.stage.info, self.publicScript()) });
         }
         var event = self.talk orelse return;
         defer {
@@ -8272,6 +8623,7 @@ const Session = struct {
 
     fn applyShell(self: *Session, a: Allocator, pack: t.Pack, user: bool) !void {
         try self.stage.changeShell(a, pack, relay.time(self.io));
+        self.translators.closeShell(self.io);
         self.stage.dirty = true;
         self.explorerChanged();
         if (user) try self.persist(a, .{ .shell = pack.path });
@@ -8426,6 +8778,10 @@ const Session = struct {
         // A native menu can outlive both the page and the mode it opened in.
         if (!self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
+        if (cmd.kind == .reload) {
+            if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
+            return;
+        }
         if (cmd.kind == .shell or cmd.kind == .balloon) {
             _ = try self.switchAppearance(a, cmd, true);
             return;
@@ -8573,13 +8929,22 @@ const Session = struct {
                 if (stage.player.external or stage.player.confidential) return false;
                 try self.requestGhost(a, c, false);
             },
-            .close, .quit, .force_quit, .reload => {
+            .reload => {
+                const command = reloads.Command.parse(c.args) orelse return false;
+                return self.resourceControl(a, command, now) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.EventChainLimit => return err,
+                    else => {
+                        std.log.warn("resource control: {t}", .{err});
+                        return false;
+                    },
+                };
+            },
+            .close, .quit, .force_quit => {
                 if (self.close_by != null and !(self.switching and (c.kind == .quit or c.kind == .force_quit))) return false;
                 try self.bridge.signal(a, .{ .kind = switch (c.kind) {
                     .close => .close,
                     .quit => .quit,
                     .force_quit => .force_quit,
-                    .reload => .reload,
                     else => unreachable,
                 }, .target = c.value, .scope = c.scope, .menu_scope = c.menu_scope });
             },
@@ -8706,6 +9071,7 @@ const Session = struct {
         if (self.switching) {
             try self.bridge.signal(a, .{ .kind = .switch_cancelled });
             self.switching = false;
+            self.parking = false;
             self.close_by = null;
         }
         self.bridge.sound.stop(self.io, self.gpa);
@@ -9274,6 +9640,7 @@ const Session = struct {
                     library.samePath(stage.info.shell.path, stage.g.shell)) return error.InvalidShell;
                 const original = Stage.defaultShell(stage.g, stage.info.shells);
                 try stage.changeShell(a, original, relay.time(self.io));
+                self.translators.closeShell(self.io);
                 try self.publish(a, null, 0, &.{});
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
             },
@@ -9313,6 +9680,7 @@ const Session = struct {
                 for (installed.items) |item| {
                     if (item.kind == .shell and library.samePath(item.path, self.stage.info.shell.path)) {
                         try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
+                        self.translators.closeShell(self.io);
                         self.explorerChanged();
                         if (notify) try lifecycle.changed(a, self.dispatcher(), self.stage.info);
                     } else if (item.kind == .balloon and library.samePath(item.path, self.stage.info.balloon.path)) {
@@ -9363,6 +9731,25 @@ const Session = struct {
             },
             .peer_declined => self.awaiting_peer = false,
             .close, .quit, .switch_ghost, .reload => try self.close(a, msg),
+            .cache_restore => {
+                if (!self.cached) return error.GhostNotCached;
+                self.cached = false;
+                self.close_by = null;
+                self.stage.dirty = true;
+                self.clock_second = Io.Clock.real.now(self.io).toSeconds();
+                self.idle_from = relay.time(self.io);
+                _ = try self.send(a, .{ .id = "OnCacheRestore" });
+                if (msg.origin) |origin| {
+                    self.stage.info.first = false;
+                    self.stage.info.vanished = null;
+                    self.stage.info.halted = null;
+                    // Only the immediate switch notification reads the source
+                    // strings. Deferred call completion uses the callee only.
+                    self.stage.info.origin = origin;
+                    defer self.stage.info.origin = null;
+                    try self.boot(a);
+                }
+            },
             else => {},
         }
     }
@@ -9370,6 +9757,7 @@ const Session = struct {
     fn close(self: *Session, a: Allocator, msg: relay.Notice) !void {
         if (self.done or (self.close_by != null and !(self.switching and msg.kind == .quit))) return;
         self.switching = false;
+        self.parking = false;
         self.awaiting_peer = false;
         self.bridge.revokeSites();
         self.abortVanish(a);
@@ -9390,9 +9778,13 @@ const Session = struct {
             return;
         }
         self.switching = msg.kind == .switch_ghost;
-        errdefer self.switching = false;
+        self.parking = self.switching and msg.cache_enabled == true and self.online();
+        errdefer {
+            self.switching = false;
+            self.parking = false;
+        }
         if (self.switching and msg.trigger == .script) {
-            self.switch_script = try self.lifetime.dupe(u8, msg.script);
+            self.switch_script = try self.gpa.dupe(u8, msg.script);
             self.done = true;
             return;
         }
@@ -9404,6 +9796,28 @@ const Session = struct {
             // balloon nor the E12 closing snapshot belongs to E5/E11.
             if (self.done) self.switch_script = "" else self.close_by = std.math.maxInt(u64);
         }
+    }
+
+    fn park(self: *Session, a: Allocator) !void {
+        self.parking = false;
+        self.done = true;
+        const script = try a.dupe(u8, self.switch_script orelse self.publicScript());
+        if (self.switch_script) |owned| self.gpa.free(owned);
+        self.switch_script = null;
+        self.switching = false;
+        _ = try self.send(a, .{ .id = "OnCacheSuspend" });
+        try self.finishTalk(a, true);
+        self.stage.clear();
+        self.stage.prompt.deinit(self.gpa);
+        self.stage.moves.discard(self.gpa);
+        self.timers.deinit(self.gpa);
+        self.timeout_at = null;
+        self.restore_at = null;
+        self.hover = null;
+        try self.stage.hideCached();
+        try self.bridge.signal(a, .{ .kind = .cache_suspended, .script = script, .shell = self.stage.info.shell.name });
+        self.cached = true;
+        self.done = false;
     }
 
     /// Read only the current interpreter state, including sparse scopes. The
@@ -9590,6 +10004,7 @@ const Session = struct {
     }
 
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
+        if (self.cached and (command != .signal or command.signal.kind != .cache_restore)) return error.GhostStopped;
         const frame = switch (command) {
             .signal => |msg| {
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
@@ -9611,6 +10026,7 @@ const Session = struct {
         if (self.close_by != null) return error.GhostStopped;
         switch (frame.kind) {
             .request, .request_untranslated => {
+                if (!self.online()) return error.ShioriUnloaded;
                 var ev = try self.client.incoming(a, frame.payload);
                 self.stage.clearBalloonCaption(.sender);
                 ev.notranslate = frame.kind == .request_untranslated and !self.stage.g.always_translate;
@@ -9927,7 +10343,7 @@ const Session = struct {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         const bridge = self.bridge;
-        while (!self.done) {
+        while (!self.done or self.parking) {
             _ = scratch.reset(.{ .retain_with_limit = 128 * 1024 });
             const a = scratch.allocator();
             self.exchanges_left = 128;
@@ -9935,8 +10351,28 @@ const Session = struct {
             // Reset before inspecting the queue: writers publishing during
             // this pass must wake the following wait, never the previous one.
             bridge.wake.reset();
-            if (bridge.stop.isSet() and (self.close_by == null or self.switching)) try self.close(a, .{ .kind = .quit, .reason = "system" });
+            if (bridge.stop.isSet()) {
+                if (self.cached) break;
+                self.parking = false;
+                if (self.close_by == null or self.switching) try self.close(a, .{ .kind = .quit, .reason = "system" });
+            }
+            if (self.parking and (self.done or !self.stage.player.busy or relay.time(self.io) >= self.close_by.?))
+                try self.park(a);
             const job = bridge.next();
+            if (self.cached) {
+                if (job) |item| switch (item) {
+                    .request => |req| {
+                        req.result = self.handle(req.arena, req.command);
+                        req.done.set(self.io);
+                    },
+                    .input => |data| {
+                        var memory = data.memory;
+                        memory.deinit();
+                    },
+                    else => {},
+                } else bridge.wake.waitUncancelable(self.io);
+                continue;
+            }
             if (job) |item| switch (item) {
                 .exit => |exit| self.userControl(a, exit.control()) catch |err| std.log.warn("exit: {t}", .{err}),
                 .movement => |result| self.movement(a, result) catch |err| std.log.warn("movement: {t}", .{err}),
@@ -9947,14 +10383,20 @@ const Session = struct {
                 },
                 .input => |data| self.consumeInput(a, data) catch |err| std.log.warn("input: {t}", .{err}),
             };
-            if (self.channel.disconnection) |err| return err;
-            if (self.done) break;
+            if (self.channel.?.disconnection) |err| return err;
+            if (self.done) {
+                if (self.parking) continue;
+                break;
+            }
             const now = relay.time(self.io);
             if (self.close_by) |deadline| {
-                if (now >= deadline or !self.stage.player.busy) break;
+                if (now >= deadline or !self.stage.player.busy) {
+                    if (self.parking) continue;
+                    break;
+                }
             } else self.scheduled(a, now) catch |err| std.log.warn("scheduled: {t}", .{err});
             self.playback(a);
-            if (self.channel.disconnection) |err| return err;
+            if (self.channel.?.disconnection) |err| return err;
             try self.publish(a, null, 0, &.{});
             if (!self.done and job == null) self.wait(relay.time(self.io));
         }

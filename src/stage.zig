@@ -13,7 +13,9 @@ const Motion = @import("motion.zig").Motion;
 const Moves = @import("window_move.zig").Moves;
 const Groups = @import("window_groups.zig").Groups;
 const Prompt = @import("prompt.zig").Prompt;
-const Ghost = @import("ghost.zig").Ghost;
+const ghost = @import("ghost.zig");
+const Ghost = ghost.Ghost;
+const Selection = @import("reload.zig").Selection;
 const sm = @import("surface/model.zig");
 const pointer = @import("surface/pointer.zig");
 const surface = @import("surface.zig");
@@ -25,12 +27,30 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
 
+fn descriptor(io: Io, a: Allocator, path: Bytes, shell_cursors: ?*pointer.Defaults) !Bytes {
+    const dir = try Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    const data = library.descriptor(io, a, dir) catch |err| blk: {
+        if (shell_cursors != null and err == error.FileNotFound) break :blk "";
+        return err;
+    };
+    const text = try charset.text(a, data);
+    if (shell_cursors) |cursors| {
+        cursors.* = pointer.descriptor(text);
+        if (cursors[0] == null) {
+            if (library.childName(io, a, dir, "cursor.cur")) |name| cursors[0] = name else |_| {}
+        }
+    }
+    return text;
+}
+
 const Outfit = struct {
     pool: Arena,
     definitions: sm.Shell,
     ids: t.SurfaceLists,
     descriptor: Bytes,
     pointer_state: pointer.State = .{},
+    wardrobe_pool: Arena,
     wardrobe: Wardrobe,
     characters: @import("property_metadata.zig").Characters,
     groups: Groups,
@@ -43,28 +63,19 @@ const Outfit = struct {
         errdefer pool.deinit();
         const a = pool.allocator();
         var defs = try surface.readDefinitions(io, a, shell.path);
-        const dir = try Io.Dir.openDirAbsolute(io, shell.path, .{ .iterate = true, .follow_symlinks = false });
-        defer dir.close(io);
-        const data = library.descriptor(io, a, dir) catch |err| switch (err) {
-            error.FileNotFound => "",
-            else => return err,
-        };
-        // Finish all allocations before moving the arena: its head can change
-        // while decoding the descriptor or parsing a large bind menu.
-        const text = try charset.text(a, data);
-        const wardrobe = try Wardrobe.init(a, text);
-        defs.pointer.defaults = pointer.descriptor(text);
-        if (defs.pointer.defaults[0] == null) {
-            if (library.childName(io, a, dir, "cursor.cur")) |name| defs.pointer.defaults[0] = name else |_| {}
-        }
-        const characters = try @import("property_metadata.zig").Characters.init(a, owner, text);
+        var wardrobe_pool = Arena.init(gpa);
+        errdefer wardrobe_pool.deinit();
+        const text = try descriptor(io, wardrobe_pool.allocator(), shell.path, &defs.pointer.defaults);
+        const wardrobe = try Wardrobe.init(wardrobe_pool.allocator(), text);
+        const characters = try @import("property_metadata.zig").Characters.init(wardrobe_pool.allocator(), owner, text);
         const ids = try lists.shell(gpa, a, &defs);
-        return .{ .pool = pool, .definitions = defs, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
+        return .{ .pool = pool, .definitions = defs, .wardrobe_pool = wardrobe_pool, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
         self.pointer_state.deinit(gpa);
         self.motion.deinit(gpa);
+        self.wardrobe_pool.deinit();
         self.pool.deinit();
     }
 };
@@ -186,22 +197,6 @@ test "disabling Ghost menus shows hidden shells and clothes without clearing Gho
     }
 }
 
-fn copyPack(a: Allocator, pack: t.Pack) !t.Pack {
-    var result: t.Pack = undefined;
-    inline for (comptime std.meta.fieldNames(t.Pack)) |key| {
-        if (comptime std.mem.eql(u8, key, "metadata")) {
-            result.metadata = if (pack.metadata) |data| try data.copy(a) else null;
-        } else @field(result, key) = try a.dupe(u8, @field(pack, key));
-    }
-    return result;
-}
-
-fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
-    const out = try a.alloc(t.Pack, items.len);
-    for (items, out) |pack, *item| item.* = try copyPack(a, pack);
-    return out;
-}
-
 // Launch includes remembered menu choices; explicit overrides use the same
 // fallback to the current profile's display defaults.
 fn effectiveDisplay(settings: *const Settings, choices: anytype) relay.Display {
@@ -218,6 +213,7 @@ pub const Stage = struct {
     info: t.Identity,
     catalog: Arena,
     last_installed: @import("appearance.zig").Installed,
+    appearance_pool: ?Arena = null,
     dress_pool: Arena,
     dress: std.ArrayList(Dress) = .empty,
     outfit: Outfit,
@@ -243,6 +239,7 @@ pub const Stage = struct {
     generation: u64 = 1,
     revision: u64 = 0,
     shell_revision: u64 = 0,
+    artwork_revision: u64 = 0,
     waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: u64 } = null,
 
     /// An implicit master Shell without a named descriptor can be used by
@@ -359,9 +356,151 @@ pub const Stage = struct {
         self.player.deinit();
         self.outfit.deinit(self.bridge.gpa);
         self.bridge.gpa.free(self.info.balloon_ids);
+        if (self.appearance_pool) |*pool| pool.deinit();
         self.catalog.deinit();
         self.dress_pool.deinit();
         self.cursor_pool.deinit();
+    }
+
+    /// Build the replacement in separate arenas before retiring any active
+    /// resources. A descriptor refresh does not reparse surfaces or reset motion.
+    pub fn reread(self: *Stage, scratch: Allocator, selection: Selection, mode: enum { descriptors, shell, ghost }, now: u64) !void {
+        const io = self.bridge.io;
+        const gpa = self.bridge.gpa;
+        const base = self.bridge.config.base;
+        var next = Arena.init(gpa);
+        defer next.deinit();
+        const a = next.allocator();
+        var info = self.info;
+        const inventory = try library.reloadInventory(io, a, base, selection, .{
+            .ghosts = info.installed,
+            .balloons = info.balloons,
+            .headlines = info.headlines,
+            .plugins = info.plugins,
+            .paths = info.paths,
+        });
+        inventory.apply(&info);
+        const installed = try self.last_installed.updated(a, .{ .items = &.{} });
+        info.shells = if (selection.shell) try library.list(io, a, self.g.root, .shell) else try library.copyList(a, info.shells);
+        info.shell = library.match(info.shells, info.shell.path) orelse try library.copyPack(a, info.shell);
+        info.balloon = library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
+        if (selection.balloon and info.balloon.path.len != 0) {
+            const text = try descriptor(io, scratch, info.balloon.path, null);
+            if (try ghost.descriptorName(scratch, text)) |name| info.balloon.name = try a.dupe(u8, name);
+        }
+
+        var fresh: ?Outfit = if (mode != .descriptors) try Outfit.load(io, gpa, info.shell, self.g.balloon_descriptor) else null;
+        defer if (fresh) |*outfit| outfit.deinit(gpa);
+        var wardrobe_pool = Arena.init(gpa);
+        defer wardrobe_pool.deinit();
+        var cursors: pointer.Defaults = undefined;
+        const text = if (fresh) |*outfit| outfit.descriptor else if (selection.shell)
+            try descriptor(io, wardrobe_pool.allocator(), info.shell.path, &cursors)
+        else
+            self.outfit.descriptor;
+        var wardrobe: Wardrobe = undefined;
+        if (selection.shell) {
+            if (try ghost.descriptorName(scratch, text)) |name| info.shell.name = try a.dupe(u8, name);
+            const choices = if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items;
+            if (fresh) |*outfit| {
+                outfit.wardrobe.restore(info.shell.path, choices);
+            } else {
+                wardrobe = try Wardrobe.init(wardrobe_pool.allocator(), text);
+                wardrobe.restore(info.shell.path, choices);
+            }
+        }
+        const balloon_ids = if (selection.balloon) try lists.balloon(io, gpa, info.balloon.path) else null;
+        var pending_ids = balloon_ids;
+        defer if (pending_ids) |ids| gpa.free(ids);
+        if (selection.ghost or (selection.shell and self.g.balloon_descriptor.len != 0)) {
+            var memory = Arena.init(gpa);
+            errdefer memory.deinit();
+            const updated = try memory.allocator().create(Ghost);
+            updated.* = try ghost.appearance(io, memory.allocator(), self.g, if (selection.ghost) null else self.g.balloon_descriptor, text);
+            info.name = updated.name;
+            info.sakura = updated.sakura;
+            info.kero = updated.kero;
+            info.selfname2 = updated.selfname2;
+            info.metadata = if (library.match(info.installed, updated.root) == null)
+                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, updated.balloon_descriptor)
+            else
+                null;
+            if (fresh == null or selection.ghost) {
+                const characters = try @import("property_metadata.zig").Characters.init(memory.allocator(), updated.balloon_descriptor, text);
+                if (fresh) |*outfit| outfit.characters = characters else self.outfit.characters = characters;
+            }
+            if (self.appearance_pool) |*old| old.deinit();
+            self.appearance_pool = memory;
+            self.g = updated;
+            self.ghost_cursors = pointer.descriptor(updated.balloon_descriptor);
+            self.player.defaults = .{ std.math.cast(i32, updated.default_surface) orelse -1, if (updated.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
+            self.outfit.dimensions.clearRetainingCapacity();
+        } else if (selection.shell and fresh == null) {
+            self.outfit.characters = try @import("property_metadata.zig").Characters.init(wardrobe_pool.allocator(), "", text);
+        }
+        if (balloon_ids) |ids| {
+            gpa.free(info.balloon_ids);
+            info.balloon_ids = ids;
+            pending_ids = null;
+        }
+        if (fresh) |*outfit| info.surfaces = outfit.ids;
+        if (selection.ghost or selection.shell or selection.balloon) self.balloon_metrics = .{};
+        self.last_installed = installed;
+        std.mem.swap(Arena, &self.catalog, &next);
+        self.info = info;
+        self.dirty = true;
+        if (selection.balloon) self.loadBalloonCursors();
+        if (!selection.shell) {
+            if (selection.ghost) self.pointerState().version +%= 1;
+            return;
+        }
+        self.shell_revision +%= 1;
+        // Always expire stale dress rows. Leave the renderer's artwork key
+        // intact for descriptor-only changes to layout or labels.
+        if (fresh != null or ghost.artworkChanged(self.outfit.descriptor, text))
+            self.artwork_revision = self.shell_revision;
+        if (fresh) |*outfit| {
+            std.mem.swap(Outfit, &self.outfit, outfit);
+            self.outfit.pointer_state.balloon(self.balloon_cursors);
+            self.moves.discard(gpa);
+            self.waiting = null;
+            if (mode == .ghost) {
+                self.clear();
+                self.groups = .{};
+                const timing = self.player.preferences;
+                self.player.deinit();
+                self.player = .init(gpa, self.g.default_surface, self.g.partner_surface);
+                self.player.preferences = timing;
+            }
+            try self.activate(scratch, now);
+        } else {
+            std.mem.swap(Arena, &self.outfit.wardrobe_pool, &wardrobe_pool);
+            self.outfit.descriptor = text;
+            self.outfit.wardrobe = wardrobe;
+            self.outfit.groups = Groups.descriptor(text);
+            self.outfit.definitions.pointer.defaults = cursors;
+            self.pointerState().version +%= 1;
+            self.outfit.dimensions.clearRetainingCapacity();
+            for (try self.player.actors(scratch)) |actor| try self.applyBinds(scratch, actor.scope, now);
+        }
+    }
+
+    pub fn hideCached(self: *Stage) !void {
+        if (self.bridge.config.headless) return;
+        // Keep scope membership so GTK handles and per-scope desktop
+        // positions survive the switch. No old text or images are published.
+        const empty: t.Pack = .{ .name = "", .path = "" };
+        var memory = Arena.init(self.bridge.gpa);
+        errdefer memory.deinit();
+        const actors = try self.player.actors(memory.allocator());
+        for (actors) |*actor| actor.* = .{ .scope = actor.scope, .surface = -1, .balloon = -1 };
+        self.bridge.publish(.{
+            .memory = memory,
+            .scene = .{ .actors = actors, .shell = "", .balloon = "" },
+            .shell = empty,
+            .balloon = empty,
+            .generation = self.generation,
+        });
     }
 
     pub fn refresh(self: *Stage, snapshot: ?*const t.Inventory, installed: @import("nar/types.zig").Result) !void {
@@ -374,10 +513,10 @@ pub const Stage = struct {
         // Supervisor refreshes borrow the IPC frame. A live Explorer choice
         // instead needs fresh disk data to reject a stale selection.
         if (snapshot) |data| {
-            info.installed = try copyList(a, data.ghosts);
-            info.balloons = try copyList(a, data.balloons);
-            info.headlines = try copyList(a, data.headlines);
-            info.plugins = try copyList(a, data.plugins);
+            info.installed = try library.copyList(a, data.ghosts);
+            info.balloons = try library.copyList(a, data.balloons);
+            info.headlines = try library.copyList(a, data.headlines);
+            info.plugins = try library.copyList(a, data.plugins);
             inline for (comptime std.meta.fieldNames(t.PackagePaths)) |key| {
                 const values = try a.dupe(Bytes, @field(data.paths, key));
                 for (values) |*value| value.* = try a.dupe(u8, value.*);
@@ -388,8 +527,8 @@ pub const Stage = struct {
             data.apply(&info);
         }
         info.shells = try library.list(io, a, self.g.root, .shell);
-        info.shell = library.match(info.shells, info.shell.path) orelse try copyPack(a, info.shell);
-        info.balloon = library.match(info.balloons, info.balloon.path) orelse try copyPack(a, info.balloon);
+        info.shell = library.match(info.shells, info.shell.path) orelse try library.copyPack(a, info.shell);
+        info.balloon = library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
         self.last_installed = try self.last_installed.updated(a, installed);
         self.catalog.deinit();
         self.catalog = next;
@@ -447,6 +586,7 @@ pub const Stage = struct {
         self.info.shell = pack;
         self.info.surfaces = fresh.ids;
         self.shell_revision +%= 1;
+        self.artwork_revision = self.shell_revision;
         self.moves.discard(self.bridge.gpa);
         self.waiting = null;
         try self.activate(a, now);
@@ -591,7 +731,18 @@ pub const Stage = struct {
             .memory = .init(self.bridge.gpa),
             .shell = self.info.shell,
             .balloon = self.info.balloon,
-            .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.display.shell_scale, .balloon_scale = self.display.balloon_scale },
+            .scene = .{
+                .actors = &.{},
+                .shell = self.info.shell.path,
+                .shell_revision = self.artwork_revision,
+                .shell_descriptor_revision = if (self.artwork_revision != self.shell_revision) self.shell_revision else null,
+                .balloon = self.info.balloon.path,
+                .alpha = self.g.alpha,
+                .paint_black = self.g.paint_black,
+                .no_move = self.g.no_move,
+                .shell_scale = self.display.shell_scale,
+                .balloon_scale = self.display.balloon_scale,
+            },
             .generation = self.generation,
             .pointer_version = self.outfit.pointer_state.version,
             .input = self.prompt.active() and self.player.balloon_lock == .unlocked,
@@ -606,14 +757,19 @@ pub const Stage = struct {
         const a = data.memory.allocator();
         // A package refresh may retire a catalog while a frame or submenu
         // is still on screen. Only popup frames need the full catalog.
-        data.shell = try copyPack(a, self.info.shell);
-        data.balloon = try copyPack(a, self.info.balloon);
+        data.shell = try library.copyPack(a, self.info.shell);
+        data.balloon = try library.copyPack(a, self.info.balloon);
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
         data.scene.shell_locked = self.player.shell_lock != .unlocked;
         data.scene.balloon_locked = self.player.balloon_lock != .unlocked;
         data.scene.autoscroll = self.player.autoscroll;
-        data.scene.ghost_descriptor = self.g.balloon_descriptor;
+        // Launch metadata outlives the desktop, but a reloaded descriptor can
+        // be retired on the VM thread before the next frame has been drawn.
+        if (self.appearance_pool != null) {
+            data.scene.ghost_descriptor = try a.dupe(u8, self.g.balloon_descriptor);
+            if (self.g.alpha) |alpha| data.scene.alpha = try a.dupe(u8, alpha);
+        } else data.scene.ghost_descriptor = self.g.balloon_descriptor;
         data.scene.master = self.g.master;
         data.scene.moves = try self.moves.snapshot(a);
         data.scene.collision_mode = self.shell_modes.collision_mode;
@@ -644,10 +800,10 @@ pub const Stage = struct {
                 var shells: std.ArrayList(t.Pack) = .empty;
                 for (self.info.shells) |pack| {
                     if (self.ghost_menu and !properties.shellVisible(pack)) continue;
-                    try shells.append(a, try copyPack(a, pack));
+                    try shells.append(a, try library.copyPack(a, pack));
                 }
-                data.ghosts = try copyList(a, self.info.installed);
-                data.balloons = try copyList(a, self.info.balloons);
+                data.ghosts = try library.copyList(a, self.info.installed);
+                data.balloons = try library.copyList(a, self.info.balloons);
                 data.shells = shells.items;
                 var dress: std.ArrayList(Menu.Dress) = .empty;
                 const owner = Menu.dressScope(resources, scope);

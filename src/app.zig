@@ -211,6 +211,7 @@ test "Ghost lifecycle lastinstalled survives a real catalog refresh but not remo
     controller.last_installed_ghost = "";
     const installed = try tmp.dir.realPathFileAlloc(io, "ghost/new", a);
     try controller.refresh(a, .{ .items = &.{.{ .kind = .ghost, .name = "Newest", .path = installed, .replaced = false }} });
+    try controller.readCatalog(.{ .ghost = true });
     try controller.refresh(a, .{ .items = &.{} });
     var source: Instance = undefined;
     source.g.root = "/other";
@@ -219,6 +220,84 @@ test "Ghost lifecycle lastinstalled survives a real catalog refresh but not remo
     try tmp.dir.deleteFile(io, "ghost/new/ghost/master/descript.txt");
     try controller.refresh(a, .{ .items = &.{} });
     try std.testing.expect(controller.destination(&source, change) == null);
+}
+
+test "resident reload reopens the requested Ghost when the cached backend disconnected" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ghost/a/ghost/master");
+    try tmp.dir.createDirPath(io, "ghost/a/shell/master");
+    const root = try tmp.dir.realPathFileAlloc(io, "ghost/a", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/a/ghost/master/descript.txt", .data = "name,A\nshiori.transport,shiori-exe\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/a/ghost/master/shiori.exe", .data = "" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "resident",
+        .flags = .{ .permissions = .executable_file },
+        .data =
+        \\#!/bin/sh
+        \\[ "$1" = "__live" ] || exit 2
+        \\printf 'YSP1\001\005\000\000\000fresh'
+        \\printf 'YSP1\003\000\000\000\000'
+        \\IFS= read -r stop
+        \\
+        ,
+    });
+    const exe = try tmp.dir.realPathFileAlloc(io, "resident", a);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var app: App = .{
+        .io = io,
+        .gpa = gpa,
+        .exe = exe,
+        .base = base,
+        .env = &env,
+        .opts = .{ .headless = true },
+        .guard = undefined,
+        .inbox = undefined,
+        .catalog = .init(gpa),
+        .inventory = .{},
+        .selected = null,
+        .saved = .{},
+        .settings = .{},
+        .lifetime = a,
+        .manager = try .init(io, gpa, base, exe),
+    };
+    defer app.manager.deinit();
+    defer app.purgeCache();
+    defer while (app.count != 0) app.remove(app.count - 1);
+    const cached = try gpa.create(Instance);
+    cached.* = .{
+        .io = io,
+        .arena = .init(gpa),
+        .id = @splat('0'),
+        .g = try ghost.load(io, a, root),
+        .ids = .{ 0, -1 },
+        .playback = .{},
+        .wine_prefix = null,
+        .pins = .{},
+        .display_epoch = .{},
+        .dialog_dir = null,
+        .closing = true,
+        .client = try ipc.Client.spawnGhost(io, gpa, &.{
+            "/bin/sh", "-c",
+            \\printf 'YSP1\001\000\000\000\000'
+            \\printf 'YSP1\004\021\000\000\000ChildDisconnected'
+            \\IFS= read -r stop
+        }),
+    };
+    app.cached = cached;
+    try app.open(.{ .name = "A", .path = root }, null, .{ .kind = .change, .name = "Previous", .sakura = "B", .path = "/previous" }, false);
+    try std.testing.expectEqual(1, app.count);
+    try std.testing.expect(app.cached == null);
+    try std.testing.expectEqualStrings("fresh", app.instances[0].client.ready);
+    try std.testing.expectEqualStrings(root, app.instances[0].g.root);
 }
 
 const Options = struct {
@@ -355,13 +434,7 @@ fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const
     if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
     // Reloads and switch rollbacks retain only the authorized path. Reuse the
     // loader's already-decoded descriptor rather than reopening the package.
-    var descriptor: property_metadata.Descriptor = .{};
-    var lines = std.mem.tokenizeAny(u8, g.balloon_descriptor, "\r\n");
-    while (lines.next()) |line| {
-        const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
-        descriptor.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
-    }
-    return descriptor.finish(io, owner, scratch, g.root, true);
+    return library.ghostMetadata(io, owner, scratch, g.root, g.balloon_descriptor);
 }
 
 const Instance = struct {
@@ -377,6 +450,8 @@ const Instance = struct {
     caller: ?model.Id = null,
     installed: ?vanish.Bound = null,
     ticket: ?vanish.Ticket = null,
+    names: ?Arena = null,
+    cache_enabled: bool = false,
     playback: media.History,
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
@@ -398,6 +473,7 @@ const Instance = struct {
         defer self.arena.deinit();
         self.clearReplacement(gpa);
         if (self.dialog_dir) |path| gpa.free(path);
+        if (self.names) |*names| names.deinit();
         self.cancelVanish();
         try self.client.shutdown(self.io);
     }
@@ -408,13 +484,14 @@ const Instance = struct {
     }
 
     fn call(self: *Instance, a: Allocator, kind: ipc.Kind, data: Bytes) !Bytes {
-        return payload(self.g.name, try self.client.call(self.io, a, kind, data));
+        return payload(&self.id, try self.client.call(self.io, a, kind, data));
     }
 
     fn payload(name: Bytes, frame: ipc.Frame) !Bytes {
         if (frame.kind == .failure) {
             if (is(frame.payload, "InvalidShioriResponse")) return error.InvalidShioriResponse;
             if (is(frame.payload, "Timeout")) return error.Timeout;
+            if (is(frame.payload, "ChildDisconnected")) return error.ChildDisconnected;
             if (is(frame.payload, "GhostStopped")) return error.GhostStopped;
             std.log.warn("{s}: {s}", .{ name, frame.payload });
             return error.ChildRequestFailed;
@@ -559,6 +636,7 @@ const App = struct {
     geometry_dirty: bool = false,
     relations: screen.Relations = .{},
     instances: [max_ghosts]*Instance = undefined,
+    cached: ?*Instance = null,
     count: usize = 0,
     failed: bool = false,
     quitting: bool = false,
@@ -581,6 +659,39 @@ const App = struct {
             index += 1;
         }
         return profiles;
+    }
+
+    // A single opt-in slot keeps a switch back cheap, without making cached
+    // Ghosts discoverable peers or holding package locks across an update.
+    fn purgeCache(self: *App) void {
+        if (self.cached) |old| old.destroy(self.gpa) catch |err| std.log.warn("cached Ghost teardown: {t}", .{err});
+        self.cached = null;
+    }
+
+    fn restore(self: *App, a: Allocator, path: Bytes, caller: ?model.Id, origin: ?t.GhostOrigin) !bool {
+        const cached = self.cached orelse return false;
+        if (!library.samePath(path, cached.g.root)) return false;
+        self.cached = null;
+        cached.send(a, .{ .kind = .cache_restore, .origin = origin }) catch |err| {
+            cached.destroy(self.gpa) catch |shutdown_err| std.log.warn("cached Ghost teardown: {t}", .{shutdown_err});
+            // A dead parked engine is a cache miss, not a failed switch.
+            // Fall through to normal checked startup for the requested pack.
+            return switch (err) {
+                error.ChildDisconnected, error.GhostStopped, error.Timeout => false,
+                else => err,
+            };
+        };
+        cached.closing = false;
+        cached.playback = .{};
+        cached.caller = caller;
+        cached.windows_count = 0;
+        cached.geometry_pending = self.count != 0;
+        self.geometry_dirty = true;
+        self.instances[self.count] = cached;
+        self.count += 1;
+        self.manager.dirty = true;
+        library.remember(self.io, a, self.base, path) catch |err| std.log.warn("launch history: {t}", .{err});
+        return true;
     }
 
     fn residentAt(self: *const App, path: Bytes) ?*Instance {
@@ -654,6 +765,7 @@ const App = struct {
         if (self.residentAt(pack.path)) |live| return live.send(a, .{ .kind = .activate });
         if (self.manager.reserved(pack.path)) return error.PackageBusy;
         if (self.count == max_ghosts) return error.TooManyGhosts;
+        if (vanished == null and try self.restore(a, pack.path, caller, origin)) return;
         const inst = try self.gpa.create(Instance);
         errdefer self.gpa.destroy(inst);
         inst.arena = .init(self.gpa);
@@ -672,6 +784,8 @@ const App = struct {
         inst.caller = caller;
         inst.ticket = null;
         inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
+        inst.names = null;
+        inst.cache_enabled = ghost.cacheEnabled(&inst.g);
         inst.closing = false;
         inst.disconnected = false;
         const shells = try library.list(self.io, a, g.root, .shell);
@@ -761,13 +875,17 @@ const App = struct {
     }
 
     fn removeChecked(self: *App, i: usize) !void {
+        const inst = self.instances[i];
+        self.detach(i);
+        try inst.destroy(self.gpa);
+    }
+
+    fn detach(self: *App, i: usize) void {
         self.windowsChanged(self.instances[i]);
         self.manager.dirty = true;
         self.pickers.forget(self.instances[i].id);
-        const result = self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
-        try result;
     }
 
     // A move may leave both relation sets unchanged. Only other residents
@@ -878,6 +996,19 @@ const App = struct {
         try net.publish(targets[0..count]);
     }
 
+    fn readCatalog(self: *App, selection: @import("reload.zig").Selection) !void {
+        var fresh = Arena.init(self.gpa);
+        defer fresh.deinit();
+        if (selection.ghost or selection.balloon or selection.headline or selection.plugin) {
+            const inventory = try library.reloadInventory(self.io, fresh.allocator(), self.base, selection, self.inventory);
+            self.last_installed = try self.last_installed.updated(fresh.allocator(), .{ .items = &.{} });
+            self.last_installed_ghost = if (remembered(inventory.ghosts, self.last_installed_ghost)) |pack| pack.path else "";
+            std.mem.swap(Arena, &fresh, &self.catalog);
+            self.inventory = inventory;
+        }
+        self.manager.dirty = true;
+    }
+
     fn refresh(self: *App, a: Allocator, result: n.Result) !void {
         var fresh = Arena.init(self.gpa);
         errdefer fresh.deinit();
@@ -934,6 +1065,7 @@ const App = struct {
 
     fn installOne(self: *App, a: Allocator, source: ?*Instance, req: mail.Request, from_drop: bool, feedback: *nar.Feedback) !n.Result {
         if (self.manager.job != null) return error.PackageBusy;
+        self.purgeCache();
         // Startup Explorer can receive an archive before any SHIORI exists.
         const receiver = source orelse {
             const result = try nar.install(self.io, self.gpa, a, self.base, req.path, .{
@@ -1091,6 +1223,7 @@ const App = struct {
         };
         if (modal.failure) |err| return err;
         if (result.display) |display| {
+            self.purgeCache();
             for (self.instances[0..self.count]) |inst| {
                 if (inst.closing or inst.disconnected or !library.samePath(window.root, inst.g.root)) continue;
                 const next = display.advance(inst.display_epoch);
@@ -1179,6 +1312,7 @@ const App = struct {
         const next = change.resolve(before);
         const switching = change == .apply and (!std.meta.eql(before.language, next.language) or lang.needsApply(next.language));
         if (!self.unsaved and !switching and std.meta.eql(before, next)) return;
+        self.purgeCache();
         const saved_before = self.saved;
         self.saved.update(before, next);
         self.settings = next;
@@ -1272,6 +1406,7 @@ const App = struct {
     /// The owner has already been unpublished and its IPC client reaped.
     fn finishVanish(self: *App, a: Allocator, ticket: *vanish.Ticket, attached: bool) !void {
         if (self.manager.reserved(ticket.source.path)) return error.PackageBusy;
+        self.purgeCache();
         try ticket.recycle(self.io, a, self.base, .{}, .stopped, try self.currentResidents(a));
         ticket.record(self.io, a, self.base) catch |err| self.explorerError(a, err);
         var draft = self.manager.store.data;
@@ -1386,6 +1521,30 @@ const App = struct {
                     _ = inst.manage(a, .{ .kind = .headline, .headline_depth = msg.depth, .events = try headline.failure(a, false, error.PackageBusy) }) catch |err| std.log.warn("headline: {t}", .{err});
                 }
             },
+            .descriptors_changed => {
+                const names = msg.others;
+                if (inst.closing or self.quitting or names.len != 3) return false;
+                if (msg.cache_enabled) |enabled| inst.cache_enabled = enabled;
+                if (msg.descriptors) |selection| self.readCatalog(selection) catch |err| std.log.warn("descriptors: {t}", .{err});
+                const same_names = is(inst.g.name, names[0]) and is(inst.g.sakura, names[1]) and is(inst.g.kero, names[2]);
+                const same_metadata = if (inst.metadata) |meta| msg.metadata != null and meta.same(msg.metadata.?.*) else msg.metadata == null;
+                if (same_names and same_metadata) return false;
+                {
+                    var next = Arena.init(self.gpa);
+                    errdefer next.deinit();
+                    const owner = next.allocator();
+                    const storage = try std.mem.concat(owner, u8, names);
+                    const metadata = if (msg.metadata) |meta| try meta.copy(owner) else null;
+                    if (inst.names) |*old| old.deinit();
+                    inst.names = next;
+                    inst.metadata = metadata;
+                    inst.g.name = storage[0..names[0].len];
+                    inst.g.sakura = storage[names[0].len..][0..names[1].len];
+                    inst.g.kero = storage[storage.len - names[2].len ..];
+                }
+                if (!same_names) try self.publish(net, null);
+                try self.sendPeers(a);
+            },
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
@@ -1472,6 +1631,8 @@ const App = struct {
                     return false;
                 }
                 if (library.samePath(next.path, inst.g.root)) request.kind = .reload;
+                request.cache_enabled = request.kind == .switch_ghost and inst.ticket == null and inst.cache_enabled and
+                    self.manager.job == null and self.reserved_packages.len == 0;
                 const path = try self.gpa.dupe(u8, next.path);
                 inst.send(a, request) catch |err| {
                     self.gpa.free(path);
@@ -1481,7 +1642,7 @@ const App = struct {
                 inst.replacement = .{ .name = "", .path = path };
                 inst.closing = true;
             },
-            .stopped, .failed => {
+            .stopped, .failed, .cache_suspended => {
                 if (msg.kind == .failed and !self.quitting)
                     library.recordHalt(self.io, self.base, inst.g.name) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
                 if (msg.kind == .failed and self.opts.limit != null and self.count > 1 and !self.quitting) {
@@ -1529,10 +1690,25 @@ const App = struct {
                     const event = try ghost_peers.closed(a, inst.g.sakura, inst.g.name, msg);
                     ghost_peers.announce(a, self.instances[0..self.count], inst.id, null, event) catch |err| std.log.warn("Ghost close notification: {t}", .{err});
                 }
-                self.remove(i);
+                var keep = msg.kind == .cache_suspended and next != null and inst.ticket == null and !self.quitting and
+                    self.reserved_packages.len == 0 and self.manager.job == null;
+                if (keep) {
+                    self.detach(i);
+                    inst.clearReplacement(self.gpa);
+                } else self.remove(i);
+                // Leave the old slot available until open() can restore it.
+                defer if (keep) {
+                    self.purgeCache();
+                    self.cached = inst;
+                };
                 if (next != null) {
                     self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
                         std.log.err("change Ghost: {t}", .{err});
+                        if (keep) {
+                            self.purgeCache();
+                            self.cached = inst;
+                            keep = false;
+                        }
                         if (prev) |old| self.open(.{ .name = "", .path = old.path }, null, null, true) catch {
                             self.failed = true;
                         } else self.failed = true;
@@ -1637,6 +1813,7 @@ const App = struct {
     fn checkSelection(ctx: *anyopaque, a: Allocator, selected: []const *const model.Row) !void {
         try checkDialogue(ctx, a);
         const self: *App = @ptrCast(@alignCast(ctx));
+        self.purgeCache();
         const active = try self.currentResidents(a);
         for (selected) |row| {
             try row.verify(self.io, a);
@@ -1660,6 +1837,7 @@ const App = struct {
     fn reserve(ctx: *anyopaque, a: Allocator, roots: []const Bytes) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (roots.len == 0) return self.releasePackages(a);
+        self.purgeCache();
         errdefer self.releasePackages(a);
         for (self.instances[0..self.count]) |inst| {
             _ = try inst.manage(a, .{ .kind = .reserve, .paths = roots });
@@ -1676,6 +1854,7 @@ const App = struct {
     }
 
     fn unloadPlugin(self: *App, a: Allocator, path: Bytes) !void {
+        self.purgeCache();
         for (self.instances[0..self.count]) |inst| {
             if (!inst.closing and !inst.disconnected) _ = try inst.manage(a, .{ .kind = .unload_plugin, .path = path });
         }
@@ -2277,6 +2456,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     defer app.pickers.deinit();
     defer app.closeGhostOptions();
     defer app.catalog.deinit();
+    defer app.purgeCache();
     defer while (app.count > 0) app.remove(app.count - 1);
     if (opts.roots.len == 0 and !opts.headless and (opts.explorer or saved.choose_ghost or ghosts.len == 0)) {
         try app.chooseGhosts();

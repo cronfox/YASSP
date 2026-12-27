@@ -24,6 +24,8 @@ pub const Kind = enum(u8) {
     request_untranslated = 11,
     script_untranslated = 12,
     value_notify = 13,
+    module_unload = 14,
+    module_load = 15,
 
     fn requestsShiori(kind: Kind) bool {
         return kind == .request or kind == .request_untranslated;
@@ -141,6 +143,7 @@ pub const Client = struct {
     pub fn call(self: *Client, io: Io, arena: Allocator, kind: Kind, input: Bytes) !Frame {
         switch (kind) {
             .request, .render, .script => {},
+            .module_unload, .module_load => if (self.ghost or input.len != 0) return error.InvalidFrame,
             .configure, .poll, .signal, .request_untranslated, .script_untranslated, .value_notify => if (!self.ghost) return error.InvalidFrame,
             else => return error.InvalidFrame,
         }

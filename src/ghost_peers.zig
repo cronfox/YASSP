@@ -47,9 +47,13 @@ fn summary(a: Allocator, id: Bytes, sakura: Bytes, script: Bytes, name: Bytes, s
     return .{ .id = id, .refs = try a.dupe(?Bytes, &.{ sakura, script, name, null, null, null, null, shell }) };
 }
 
+pub fn called(a: Allocator, info: t.Identity, script: Bytes) !t.Event {
+    return summary(a, "OnOtherGhostBooted", info.sakura, script, info.name, info.shell.name);
+}
+
 pub fn booted(a: Allocator, info: t.Identity, script: Bytes) !t.Event {
     const prev = info.origin.?;
-    if (prev.kind == .call) return summary(a, "OnOtherGhostBooted", info.sakura, script, info.name, info.shell.name);
+    if (prev.kind == .call) return called(a, info, script);
     return .{ .id = "OnOtherGhostChanged", .refs = try a.dupe(?Bytes, &.{
         prev.sakura, info.sakura, prev.script, script,          prev.name, info.name,
         null,        null,        null,        null,            null,      null,

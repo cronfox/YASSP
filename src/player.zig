@@ -1433,7 +1433,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";
-    } else if (is(verb, "reload") or is(verb, "reloadsurface")) {
+    } else if (is(verb, "reload") or is(verb, "reloadsurface") or is(verb, "load") or is(verb, "unload")) {
         c.kind = .reload;
         c.value = subject;
     }

@@ -22,6 +22,9 @@ const Operation = union(enum) {
     load: Bytes,
     request: struct { arena: Allocator, input: Bytes },
     unload,
+    pause,
+    resume_exe: Bytes,
+    finish,
 };
 
 /// Owns one engine, one codec session and the child's buffered stdout.
@@ -33,20 +36,26 @@ pub const Client = struct {
     allocator: Allocator,
     reader: Io.File.Reader,
     mutex: Io.Mutex = .init,
+    paused: bool = false,
 
     /// argv[0] is an executable path, absolute or relative to cwd, never a
     /// PATH lookup. cwd is an absolute native path. The allocator must remain
     /// valid through close; path and argument slices are borrowed only here.
     pub fn spawn(io: Io, allocator: Allocator, mode: Mode, argv: []const Bytes, cwd: Bytes) !Client {
-        return spawnWithLoadDir(io, allocator, mode, argv, cwd, loadPath(cwd));
+        return spawnWithLoadDir(io, allocator, mode, null, argv, cwd, loadPath(cwd));
     }
 
     /// Like spawn, but load_dir is already encoded for the engine. Remove
     /// trailing directory separators BEFORE encoding, for both protocols:
     /// a final 0x5c can be part of a multibyte character. The SHIORI-EXE
     /// codec adds its required separator.
-    pub fn spawnWithLoadDir(io: Io, allocator: Allocator, mode: Mode, argv: []const Bytes, cwd: Bytes, load_dir: Bytes) !Client {
+    /// A pinned executable is independent of argv[0], which may be an applet alias.
+    pub fn spawnWithLoadDir(io: Io, allocator: Allocator, mode: Mode, executable: ?Bytes, argv: []const Bytes, cwd: Bytes, load_dir: Bytes) !Client {
         if (argv.len == 0 or argv[0].len == 0) return error.InvalidArgument;
+        if (executable) |image| {
+            if (!path.isAbsolute(image) or std.mem.findScalar(u8, image, 0) != null) return error.InvalidArgument;
+            if (image.len > Io.Dir.max_path_bytes) return error.NameTooLong;
+        }
         var remaining = common.max_payload;
         for (argv) |arg| {
             if (arg.len >= remaining) return error.ArgumentListTooLong;
@@ -60,7 +69,7 @@ pub const Client = struct {
             return error.InvalidDirectory;
 
         const buffer = try allocator.alloc(u8, 4096);
-        const child = startChild(allocator, argv, cwd) catch |err| {
+        const child = startChild(allocator, executable, argv, cwd) catch |err| {
             allocator.free(buffer);
             return err;
         };
@@ -85,7 +94,29 @@ pub const Client = struct {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         if (self.child.id == null) return error.ChildDisconnected;
+        if (self.paused) return error.ShioriUnloaded;
         return (try self.transact(io, .{ .request = .{ .arena = arena, .input = input } })).?;
+    }
+
+    // SHIORI-EXE acknowledges unload. A persistent server can then accept
+    // another load on the same pipe. SHIOLINK's *U: instead ends the stream.
+    pub fn pauseExe(self: *Client, io: Io) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (self.child.id == null) return error.ChildDisconnected;
+        if (self.codec != .shiori_exe) return error.InvalidArgument;
+        if (self.paused) return;
+        _ = try self.transact(io, .pause);
+        self.paused = true;
+    }
+
+    pub fn resumeExe(self: *Client, io: Io, dir: Bytes) !void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (self.child.id == null) return error.ChildDisconnected;
+        if (!self.paused) return;
+        if (try self.transact(io, .{ .resume_exe = loadPath(dir) }) != null) return error.LoadFailed;
+        self.paused = false;
     }
 
     /// Use shutdown when an unload failure must be reported to the caller.
@@ -98,7 +129,7 @@ pub const Client = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.child.id == null) return;
-        _ = try self.transact(io, .unload);
+        _ = try self.transact(io, if (self.paused) .finish else .unload);
         const term = try self.reap(io);
         if (!term.success()) return error.ChildExitFailed;
     }
@@ -115,10 +146,10 @@ pub const Client = struct {
         errdefer {
             terminate(self.child.id.?);
             if (work.cancel(io)) |late| {
-                if (late) |bytes| op.request.arena.free(bytes);
+                if (op == .request) if (late) |bytes| op.request.arena.free(bytes);
             } else |_| {}
         }
-        const timeout: Io.Duration = if (op == .unload) .fromSeconds(2) else .fromSeconds(5);
+        const timeout: Io.Duration = if (op == .unload or op == .pause or op == .finish) .fromSeconds(2) else .fromSeconds(5);
         try done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = timeout } });
         return work.await(io) catch |err| switch (err) {
             error.EndOfStream, error.BrokenPipe => error.ChildDisconnected,
@@ -141,12 +172,19 @@ pub const Client = struct {
                         return codec.request(r, w, req.arena, req.input) catch |err|
                             return self.pipeError(&writer, err);
                     },
-                    .unload => codec.unload(r, w),
+                    .unload, .pause => codec.unload(r, w),
+                    .finish => {},
+                    .resume_exe => |dir| codec.load(r, w, dir) catch |err| {
+                        // A complete negative acknowledgement leaves framing
+                        // intact. All I/O failures must still reap the child.
+                        if (err == error.LoadFailed) return "";
+                        return self.pipeError(&writer, err);
+                    },
                 };
                 result catch |err| return self.pipeError(&writer, err);
             },
         }
-        if (op == .unload) {
+        if (op == .unload or op == .finish) {
             self.child.stdin.?.close(io);
             self.child.stdin = null;
             try waitForExit(self.child.id.?);
@@ -175,12 +213,12 @@ fn loadPath(cwd: Bytes) Bytes {
     return cwd[0..end];
 }
 
-fn startChild(allocator: Allocator, argv: []const Bytes, cwd: Bytes) !Child {
-    if (builtin.os.tag == .linux) return process.spawn(allocator, argv, .{ .cwd = cwd });
+fn startChild(allocator: Allocator, executable: ?Bytes, argv: []const Bytes, cwd: Bytes) !Child {
+    if (builtin.os.tag == .linux) return process.spawn(allocator, argv, .{ .cwd = cwd, .executable = executable });
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    return Windows.spawn(scratch.allocator(), argv, cwd);
+    return Windows.spawn(scratch.allocator(), executable orelse argv[0], argv, cwd);
 }
 
 // Zig's Windows spawn scans PATHEXT even with .exe.explicit, and may
@@ -228,11 +266,11 @@ const Windows = struct {
         return std.unicode.wtf8ToWtf16LeAllocZ(a, buf.items);
     }
 
-    fn spawn(a: Allocator, argv: []const Bytes, cwd: Bytes) !Child {
-        const ext = path.extension(argv[0]);
+    fn spawn(a: Allocator, executable: Bytes, argv: []const Bytes, cwd: Bytes) !Child {
+        const ext = path.extension(executable);
         if (!std.ascii.eqlIgnoreCase(ext, ".exe") and !std.ascii.eqlIgnoreCase(ext, ".com"))
             return error.InvalidExe;
-        const exe = if (path.isAbsolute(argv[0])) argv[0] else try path.join(a, &.{ cwd, argv[0] });
+        const exe = if (path.isAbsolute(executable)) executable else try path.join(a, &.{ cwd, executable });
         const app = try std.unicode.wtf8ToWtf16LeAllocZ(a, exe);
         var kind: u32 = undefined;
         if (!GetBinaryTypeW(app.ptr, &kind).toBool()) return lastError();
@@ -333,7 +371,9 @@ test "reject unsafe paths and argv before starting the engine" {
     const cwd = if (builtin.os.tag == .windows) "D:\\ghost\\master" else "/ghost/master";
     const argv = &.{"engine.exe"};
     try t.expectError(error.InvalidDirectory, Client.spawn(t.io, t.allocator, .shiolink, argv, "relative"));
-    try t.expectError(error.InvalidDirectory, Client.spawnWithLoadDir(t.io, t.allocator, .shiolink, argv, cwd, "dir\n*S:fake"));
+    try t.expectError(error.InvalidDirectory, Client.spawnWithLoadDir(t.io, t.allocator, .shiolink, null, argv, cwd, "dir\n*S:fake"));
+    try t.expectError(error.InvalidArgument, Client.spawnWithLoadDir(t.io, t.allocator, .shiolink, "relative", argv, cwd, cwd));
+    try t.expectError(error.InvalidArgument, Client.spawnWithLoadDir(t.io, t.allocator, .shiolink, "/bad\x00path", argv, cwd, cwd));
     try t.expectError(error.InvalidArgument, Client.spawn(t.io, t.allocator, .shiori_exe, &.{}, cwd));
     try t.expectError(error.InvalidArgument, Client.spawn(t.io, t.allocator, .shiori_exe, &.{ "engine.exe", "bad\x00arg" }, cwd));
     if (builtin.os.tag == .windows)

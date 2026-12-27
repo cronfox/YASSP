@@ -288,6 +288,7 @@ pub const Scene = struct {
     shell_locked: bool = false,
     balloon_locked: bool = false,
     autoscroll: bool = true,
+    shell_descriptor_revision: ?u64 = null,
     alpha: ?Bytes = null,
     paint_black: ?bool = null,
     no_move: bool = false,

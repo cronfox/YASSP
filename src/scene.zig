@@ -456,16 +456,23 @@ const Slot = struct {
         self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
         self.alpha = actor.alpha;
         if (self.request) |*key| {
-            if (key.shell_revision != scene.shell_revision or !std.mem.eql(u8, key.path, scene.shell)) {
+            if (!std.mem.eql(u8, key.path, scene.shell)) {
                 self.deinit(gpa);
                 self.request = null;
                 self.picture = null;
-            } else if (key.matches(scene, actor)) return;
+            } else if (key.shell_revision == scene.shell_revision and key.matches(scene, actor)) return;
         }
         if (actor.surface < 0) return;
         var next = try Request.init(gpa, scene, actor);
         errdefer next.pool.deinit();
-        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null)) |picture| {
+        // Keep a same-Shell picture and hit map together until the replacement
+        // has decoded. Remember a broken request too: retry on a new revision
+        // or pose, not once per glyph. Launch and cross-Shell errors propagate.
+        const replacement = Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null) catch |err| switch (err) {
+            error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => if (self.picture != null) null else return err,
+            else => return err,
+        };
+        if (replacement) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
         }
@@ -704,7 +711,7 @@ const ShellText = struct {
         const text = try read(io, a, scene.shell);
         const path = try gpa.dupe(u8, scene.shell);
         errdefer gpa.free(path);
-        return .{ .path = path, .revision = scene.shell_revision, .text = try gpa.dupe(u8, text) };
+        return .{ .path = path, .revision = scene.shell_descriptor_revision orelse scene.shell_revision, .text = try gpa.dupe(u8, text) };
     }
 
     fn deinit(self: ShellText, gpa: Allocator) void {
@@ -743,11 +750,15 @@ pub const Renderer = struct {
         std.mem.sort(*const t.Actor, actors, {}, before);
 
         if (self.shell_text) |cached| {
-            if (cached.revision != scene.shell_revision or !std.mem.eql(u8, cached.path, scene.shell)) {
+            if (cached.revision != (scene.shell_descriptor_revision orelse scene.shell_revision) or !std.mem.eql(u8, cached.path, scene.shell)) {
                 cached.deinit(gpa);
                 self.shell_text = null;
             }
         }
+        // A descriptor-only reload supersedes the text embedded in the
+        // retained picture, without parsing surfaces.txt or touching pixels.
+        if (scene.shell_descriptor_revision != null and self.shell_text == null)
+            self.shell_text = try ShellText.load(io, gpa, arena, scene);
         var descriptor: ?t.Bytes = if (self.shell_text) |cached| cached.text else null;
         const frames = try arena.alloc(t.Frame, 2 * actors.len);
         const hits = try arena.alloc(HitMap, actors.len);
@@ -784,7 +795,9 @@ pub const Renderer = struct {
             defer if (actor.selection != null and slot.picture != null) {
                 descriptor = shared_descriptor;
             };
-            if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
+            if (actor.selection != null or scene.shell_descriptor_revision == null) {
+                if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
+            }
             var bubble: ?balloon.Result = null;
             if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.online or actor.balloon_sender != null or actor.balloon_number != null)) {
                 if (descriptor == null) {
@@ -803,8 +816,8 @@ pub const Renderer = struct {
                 };
             }
             // A Shell global outranks even a scope-specific Ghost preference.
-            const shell_alignment = if (slot.picture) |*picture|
-                picture.shell_alignment
+            const shell_alignment = if (scene.shell_descriptor_revision == null and slot.picture != null)
+                slot.picture.?.shell_alignment
             else
                 desktopAlignment(descriptor orelse "", actor.scope, .shell);
             body.desktop_alignment = actor.desktop_alignment orelse shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;

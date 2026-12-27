@@ -37,7 +37,9 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     if (!info.legacy) {
         for ([_]Bytes{ "version", "craftman", "craftmanw", "name" }) |id|
             _ = try d.send(a, .{ .id = id });
-        try notify(a, d, "OnInitialize", if (info.reload) &.{"reload"} else &.{});
+    }
+    try notify(a, d, "OnInitialize", if (info.reload) &.{"reload"} else &.{});
+    if (!info.legacy) {
         try notify(a, d, "capability", &.{
             "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify",
         });
@@ -320,11 +322,12 @@ test "startup sends resources before notifications and keeps installed identitie
     try trace.end();
 }
 
-test "legacy initialization uses only ghost notifications and can clear a stale peer list" {
+test "legacy initialization notifies startup and can clear a stale peer list" {
     var info = example;
     info.legacy = true;
     info.others = &.{};
     var trace = Trace{ .expected = &.{
+        .{ .id = "OnInitialize", .notify = true },
         .{ .id = "ownerghostname", .notify = true, .refs = &.{"Sun and Moon"} },
         .{ .id = "otherghostname", .notify = true },
         .{ .id = "OnShellChanged", .refs = &.{ "summer", "Sun and Moon", "/ghost/shell/1" } },

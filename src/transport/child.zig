@@ -10,6 +10,8 @@ const Argv = [*:null]const ?[*:0]const u8;
 pub const EnvOverride = struct { key: Bytes, value: Bytes };
 
 pub const Options = struct {
+    /// Pinned image for an argv[0] alias. Never resolved via PATH.
+    executable: ?Bytes = null,
     cwd: ?Bytes = null,
     env_override: ?EnvOverride = null,
     search_path: bool = false,
@@ -96,6 +98,10 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
         z.* = (try a.dupeSentinel(u8, arg, 0)).ptr;
     }
 
+    const executable = if (options.executable) |image| blk: {
+        if (options.search_path or !std.fs.path.isAbsolute(image) or std.mem.findScalar(u8, image, 0) != null) return error.InvalidArgument;
+        break :blk (try a.dupeSentinel(u8, image, 0)).ptr;
+    } else args[0].?;
     const envp = try environment(a, options.env_override);
     var attrs: Attributes = undefined;
     if (options.new_process_group) try check(posix_spawnattr_init(&attrs));
@@ -132,7 +138,7 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
 
     const launch = if (options.search_path) &posix_spawnp else &posix_spawn;
     var pid: std.posix.pid_t = undefined;
-    try check(launch(&pid, args[0].?, &actions, if (options.new_process_group) &attrs else null, args.ptr, envp));
+    try check(launch(&pid, executable, &actions, if (options.new_process_group) &attrs else null, args.ptr, envp));
     return .{
         .id = pid,
         .thread_handle = {},

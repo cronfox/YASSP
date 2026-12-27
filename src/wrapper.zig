@@ -207,7 +207,7 @@ const Module = struct {
     fn open(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !Module {
         const headline = std.mem.eql(u8, kind, "headline");
         const saori = std.mem.eql(u8, kind, "saori");
-        if (!headline and !saori and !std.mem.eql(u8, kind, "plugin") and !std.mem.eql(u8, kind, "shiori"))
+        if (!headline and !saori and !std.mem.eql(u8, kind, "plugin") and !std.mem.eql(u8, kind, "shiori") and !std.mem.eql(u8, kind, "makoto"))
             return error.UnsupportedModuleKind;
 
         var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -306,14 +306,14 @@ pub fn run(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !void {
 }
 
 fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !void {
-    const module = Module.open(io, allocator, kind, dll_path) catch |err|
+    var module: ?Module = Module.open(io, allocator, kind, dll_path) catch |err|
         return ipc.send(io, output, .failure, @errorName(err));
-    const result = requests(io, allocator, module, input, output);
-    try module.close();
+    const result = requests(io, allocator, &module, kind, dll_path, input, output);
+    if (module) |active| try active.close();
     try result;
 }
 
-fn requests(io: Io, allocator: Allocator, module: Module, input: Io.File, output: Io.File) !void {
+fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !void {
     try ipc.send(io, output, .ready, "");
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -321,8 +321,34 @@ fn requests(io: Io, allocator: Allocator, module: Module, input: Io.File, output
         defer _ = scratch.reset(.retain_capacity);
         switch (frame.kind) {
             .shutdown => return,
+            .module_unload, .module_load => {
+                // The parent cannot supply a different library on this pipe.
+                if (frame.payload.len != 0 or !(std.mem.eql(u8, kind, "shiori") or std.mem.eql(u8, kind, "makoto"))) {
+                    try ipc.send(io, output, .failure, "UnsupportedFrame");
+                    continue;
+                }
+                if (frame.kind == .module_unload) {
+                    if (module.*) |active| {
+                        module.* = null;
+                        active.close() catch |err| {
+                            try ipc.send(io, output, .failure, @errorName(err));
+                            continue;
+                        };
+                    }
+                } else if (module.* == null) {
+                    module.* = Module.open(io, allocator, kind, dll_path) catch |err| {
+                        try ipc.send(io, output, .failure, @errorName(err));
+                        continue;
+                    };
+                }
+                try ipc.send(io, output, .response, "");
+            },
             .request => {
-                const response = module.call(frame.payload) catch |err| {
+                const active = module.* orelse {
+                    try ipc.send(io, output, .failure, "ModuleUnloaded");
+                    continue;
+                };
+                const response = active.call(frame.payload) catch |err| {
                     try ipc.send(io, output, .failure, @errorName(err));
                     continue;
                 };

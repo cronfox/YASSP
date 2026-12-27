@@ -110,7 +110,10 @@ const Job = struct {
     depth: u8 = 0,
     generation: u64 = 0,
     bridge: *relay.Bridge = undefined,
-    ghost: *const Ghost = undefined,
+    // These strings belong to the resident launch, not the replaceable
+    // presentation descriptor that supplied them.
+    root: Bytes = "",
+    master: Bytes = "",
     encoding: Bytes = "UTF-8",
     future: ?Io.Future(anyerror!t.Event) = null,
     started: u64 = 0,
@@ -164,7 +167,7 @@ const Job = struct {
         if (req.filename) |name| {
             if (success) {
                 charset.check(self.path, encoding) catch return self.failed(a, "fileio");
-                save(self.bridge.io, self.ghost.root, self.ghost.master, name, body) catch return self.failed(a, "fileio");
+                save(self.bridge.io, self.root, self.master, name, body) catch return self.failed(a, "fileio");
                 content = self.path;
             }
         } else if (!req.rss) {
@@ -301,7 +304,8 @@ pub const Manager = struct {
             .generation = generation,
             .depth = depth,
             .bridge = bridge,
-            .ghost = ghost,
+            .root = ghost.root,
+            .master = ghost.master,
             .encoding = ghost.charset,
         };
         // Do not start the network deadline while the native dialog is open.
@@ -484,6 +488,43 @@ test "web idle timeout cancels the stalled job and reports elapsed seconds befor
     try testing.expectEqualStrings("OnSlowFailure", result.event.id);
     try testing.expectEqualStrings("timeout", result.event.refs[4].?);
     try testing.expect(!manager.waiting(0));
+}
+
+test "web output stays in the requesting package after descriptor replacement" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "first/ghost/master");
+    try tmp.dir.createDirPath(io, "other/ghost/master");
+    var ghost = Ghost{
+        .root = try tmp.dir.realPathFileAlloc(io, "first", a),
+        .master = try tmp.dir.realPathFileAlloc(io, "first/ghost/master", a),
+        .name = "First",
+        .sakura = "A",
+        .kero = "",
+        .dll = "",
+        .shell = "",
+        .default_surface = 0,
+        .charset = "UTF-8",
+        .alpha = null,
+    };
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
+    defer bridge.deinit();
+    var manager: Manager = .{};
+    defer manager.deinit();
+    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }) == null);
+    const job = manager.jobs[0].?;
+    // Reusing the descriptor's storage must not redirect an in-flight save.
+    ghost.root = try tmp.dir.realPathFileAlloc(io, "other", a);
+    ghost.master = try tmp.dir.realPathFileAlloc(io, "other/ghost/master", a);
+    job.response.status = 200;
+    const result = try job.complete(a, "received", job.encoding);
+    try testing.expectEqualStrings("OnNews", result.id);
+    try testing.expectEqualStrings("received", try tmp.dir.readFileAlloc(io, "first/ghost/master/var/news.txt", a, .limited(16)));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "other/ghost/master/var", .{}));
 }
 
 test "web output remains in Ghost var and never overwrites a preexisting file or follows links" {

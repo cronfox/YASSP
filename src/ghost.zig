@@ -54,6 +54,8 @@ const Descriptor = struct {
     @"kero.seriko.defaultsurface": ?Bytes = null,
     balloon: ?Bytes = null,
     @"shiori.version": ?Bytes = null,
+    @"shiori.cache": ?Bytes = null,
+    makoto: ?Bytes = null,
     @"disable.onmousemove": ?Bytes = null,
     @"don't need onmousemove": ?Bytes = null,
     @"sstp.alwaystranslate": ?Bytes = null,
@@ -207,9 +209,14 @@ fn shiolinkIni(io: Io, arena: Allocator, master: Bytes, shiori: ?Bytes) !?Bytes 
     };
 }
 
+const LinkExecutable = struct {
+    executable: Bytes,
+    argv0: Bytes,
+};
+
 // Only a bare command from legacy SHIOLINK.ini may use PATH. Never let an
 // empty or relative entry change meaning after the worker changes directory.
-fn searchPath(io: Io, arena: Allocator, program: Bytes, dirs: Bytes) !Bytes {
+fn searchPath(io: Io, arena: Allocator, program: Bytes, dirs: Bytes) !LinkExecutable {
     var candidate: std.ArrayList(u8) = .empty;
     var entries = std.mem.tokenizeScalar(u8, dirs, path.delimiter);
     while (entries.next()) |entry| {
@@ -234,14 +241,19 @@ fn searchPath(io: Io, arena: Allocator, program: Bytes, dirs: Bytes) !Bytes {
             error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NameTooLong, error.BadPathName => continue,
             else => return err,
         };
-        if (stat.kind == .file) return candidate.items;
+        // Pin the executable, but keep the selected name for multi-call
+        // interpreters that choose their applet from the basename of argv[0].
+        if (stat.kind == .file) return .{
+            .executable = try Io.Dir.cwd().realPathFileAlloc(io, candidate.items, arena),
+            .argv0 = candidate.items,
+        };
     }
     return error.FileNotFound;
 }
 
-fn linkExecutable(io: Io, arena: Allocator, master: Bytes, program: Bytes) !Bytes {
+fn linkExecutable(io: Io, arena: Allocator, master: Bytes, program: Bytes) !LinkExecutable {
     if (child(io, arena, master, program, .file)) |local| {
-        return local;
+        return .{ .executable = local, .argv0 = local };
     } else |err| {
         if (err != error.FileNotFound or std.mem.findAny(u8, program, "/\\") != null) return err;
     }
@@ -249,7 +261,7 @@ fn linkExecutable(io: Io, arena: Allocator, master: Bytes, program: Bytes) !Byte
         const name = if (path.extension(program).len == 0) blk: {
             const exe = try std.mem.concat(arena, u8, &.{ program, ".exe" });
             if (child(io, arena, master, exe, .file)) |local| {
-                return local;
+                return .{ .executable = local, .argv0 = local };
             } else |err| if (err != error.FileNotFound) return err;
             break :blk exe;
         } else program;
@@ -262,6 +274,7 @@ fn linkExecutable(io: Io, arena: Allocator, master: Bytes, program: Bytes) !Byte
 }
 
 const LinkCommand = struct {
+    executable: Bytes = "",
     argv: []const Bytes = &.{},
     load_charset: Bytes = "UTF-8",
 };
@@ -302,9 +315,10 @@ fn readShiolink(io: Io, arena: Allocator, master: Bytes, ini: Bytes) !LinkComman
     const program = it.next() orelse return error.InvalidShiolinkCommand;
     if (program.len == 0) return error.InvalidShiolinkCommand;
     var argv: std.ArrayList(Bytes) = .empty;
-    try argv.append(arena, try linkExecutable(io, arena, master, program));
+    const selected = try linkExecutable(io, arena, master, program);
+    try argv.append(arena, selected.argv0);
     while (it.next()) |arg| try argv.append(arena, arg);
-    return .{ .argv = argv.items, .load_charset = encoding };
+    return .{ .executable = selected.executable, .argv = argv.items, .load_charset = encoding };
 }
 
 fn shioriPath(io: Io, arena: Allocator, master: Bytes, explicit: ?Bytes, transport: Transport) !Bytes {
@@ -349,6 +363,93 @@ fn detectShiori(io: Io, arena: Allocator, master: Bytes, comptime os: std.Target
     return path.join(arena, &.{ master, selected[0..names[best].len] });
 }
 
+/// Revalidate the pinned binary before a second load, including components
+/// that might have been replaced by symlinks since the initial package scan.
+pub fn checkBackend(io: Io, a: Allocator, g: *const Ghost) !void {
+    if (std.mem.cutPrefix(u8, g.dll, g.root)) |tail| {
+        if (tail.len > 1 and path.isSep(tail[0])) {
+            const actual = try child(io, a, g.root, tail[1..], .file);
+            if (!std.mem.eql(u8, actual, g.dll)) return error.UnsafePath;
+            return;
+        }
+    }
+    // An INI can resolve a bare interpreter name on the original PATH.
+    // Never perform a new PATH lookup for a reload.
+    if (g.transport != .shiolink or g.argv.len == 0) return error.UnsafePath;
+    const stat = try Io.Dir.cwd().statFile(io, g.dll, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.UnsafePath;
+    const target = try Io.Dir.cwd().realPathFileAlloc(io, g.dll, a);
+    if (!std.mem.eql(u8, target, g.dll)) return error.UnsafePath;
+    if (builtin.os.tag != .windows) try Io.Dir.accessAbsolute(io, target, .{ .execute = true });
+}
+
+pub fn cacheEnabled(g: *const Ghost) bool {
+    return eql(Descriptor.parse(g.balloon_descriptor).@"shiori.cache" orelse "0", "1");
+}
+
+/// A control names only the module class, never an executable or a path.
+pub fn makotoPath(io: Io, a: Allocator, dir: Bytes, descriptor: Bytes) !?Bytes {
+    if (dir.len == 0) return null;
+    const parent = try Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false });
+    defer parent.close(io);
+    const file = Descriptor.parse(descriptor).makoto orelse "makoto.dll";
+    if (!eql(path.extension(file), ".dll") and !eql(path.extension(file), ".so")) return error.UnsafePath;
+    return child(io, a, dir, file, .file) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+/// Refresh presentation only. A changed descriptor must never redirect a live
+/// engine to a new binary, transport, argument vector or protocol.
+pub fn appearance(io: Io, a: Allocator, original: *const Ghost, master: ?Bytes, shell_text: Bytes) !Ghost {
+    const descriptor = if (master) |text| try a.dupe(u8, text) else try Descriptor.readText(io, a, original.master);
+    const ghost = Descriptor.parse(descriptor);
+    var skin = Descriptor.parse(shell_text);
+    // Only the Shell overrides borrow storage outside this descriptor.
+    inline for (.{ "sakura.name", "sakura.name2", "kero.name" }) |field| {
+        if (@field(skin, field)) |value| @field(skin, field) = try a.dupe(u8, value);
+    }
+    var result = original.*;
+    result.balloon_descriptor = descriptor;
+    try applyDisplay(a, &result, ghost, skin);
+    return result;
+}
+
+fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descriptor) !void {
+    const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
+    const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
+    result.name = try displayName(a, ghost.name orelse return error.MissingGhostName);
+    result.sakura = if ((if (override) skin.@"sakura.name" else null) orelse ghost.@"sakura.name") |value| try displayName(a, value) else result.name;
+    result.kero = try displayName(a, (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
+    result.selfname2 = try displayName(a, (if (override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse "");
+    result.default_surface = try std.fmt.parseInt(u32, skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0", 10);
+    const second = skin.@"kero.seriko.defaultsurface" orelse ghost.@"kero.seriko.defaultsurface";
+    result.partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (result.kero.len > 0) 10 else null;
+    result.alpha = ghost.@"seriko.use_self_alpha";
+    result.paint_black = ghost.paintBlack();
+    result.no_move = eql(no_move, "1") or eql(no_move, "true");
+    const translate = ghost.@"sstp.alwaystranslate" orelse "0";
+    result.always_translate = eql(translate, "1") or eql(translate, "true");
+}
+
+/// The remaining Shell descriptor fields affect layout or wardrobe, not
+/// decoded images and their hit maps. Bind changes have their own scene key.
+pub fn artworkChanged(before: Bytes, after: Bytes) bool {
+    if (std.mem.eql(u8, before, after)) return false;
+    const old = Descriptor.parse(before);
+    const new = Descriptor.parse(after);
+    inline for (.{ "seriko.use_self_alpha", "seriko.paint_transparent_region_black", "disable.onmousemove", "don't need onmousemove" }) |field| {
+        if (!std.mem.eql(u8, @field(old, field) orelse "", @field(new, field) orelse "")) return true;
+    }
+    return false;
+}
+
+pub fn descriptorName(a: Allocator, text: Bytes) !?Bytes {
+    const name = Descriptor.parse(text).name orelse return null;
+    return try displayName(a, name);
+}
+
 /// Read a package without loading code. Paths are absolute; the returned
 /// strings and SHIOLINK argument vector borrow the caller's arena.
 pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
@@ -356,7 +457,6 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
     const master = try child(io, arena, dir, "ghost/master", .directory);
     const descriptor = try Descriptor.readText(io, arena, master);
     const ghost = Descriptor.parse(descriptor);
-    const name = try displayName(arena, ghost.name orelse return error.MissingGhostName);
     const transport = try ghost.transport();
     const ini = if (transport == .dll) try shiolinkIni(io, arena, master, ghost.shiori) else null;
     const link: LinkCommand = if (ini) |file| try readShiolink(io, arena, master, file) else .{};
@@ -366,48 +466,36 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
         error.FileNotFound => Descriptor{},
         else => return err,
     };
-    const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
-    const surface = skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0";
-    const partner = (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "";
-    const second = skin.@"kero.seriko.defaultsurface" orelse ghost.@"kero.seriko.defaultsurface";
     const version = ghost.@"shiori.version" orelse "3.0";
     const legacy = @import("shiori_wire").legacy(version);
-    const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
-    const translate = ghost.@"sstp.alwaystranslate" orelse "0";
-    return .{
+    var result: Ghost = .{
         .root = dir,
         .master = master,
         .transport = if (ini != null) .shiolink else transport,
         .argv = link.argv,
-        .name = name,
-        .package_uuid = @import("ghost_uuid.zig").compute(.{
-            .name = name,
-            .metainfo = ghost.metainfo,
-            .githubrepo = ghost.githubrepo,
-            .homeurl = ghost.homeurl,
-            .uuid_base = ghost.uuid_base,
-        }),
-        .sakura = if ((if (override) skin.@"sakura.name" else null) orelse ghost.@"sakura.name") |value|
-            try displayName(arena, value)
-        else
-            name,
-        .selfname2 = try displayName(arena, (if (override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse ""),
-        .kero = try displayName(arena, partner),
-        .partner_surface = if (second) |s| std.fmt.parseUnsigned(u32, s, 10) catch null else if (partner.len > 0) 10 else null,
+        .name = undefined,
+        .sakura = undefined,
+        .kero = undefined,
+        .default_surface = undefined,
+        .alpha = undefined,
         .preferred_balloon = ghost.balloon,
         .balloon_descriptor = descriptor,
         .legacy = if (legacy) version else null,
-        .no_move = eql(no_move, "1") or eql(no_move, "true"),
-        .always_translate = eql(translate, "1") or eql(translate, "true"),
-        .dll = if (ini != null) link.argv[0] else try shioriPath(io, arena, master, ghost.shiori, transport),
+        .dll = if (ini != null) link.executable else try shioriPath(io, arena, master, ghost.shiori, transport),
         .shell = shell,
         .shell_name = try displayName(arena, skin.name orelse "default"),
-        .default_surface = try std.fmt.parseInt(u32, surface, 10),
         .charset = ghost.@"shiori.encoding" orelse if (legacy) "Shift_JIS" else "UTF-8",
         .load_charset = link.load_charset,
-        .alpha = ghost.@"seriko.use_self_alpha",
-        .paint_black = ghost.paintBlack(),
     };
+    try applyDisplay(arena, &result, ghost, skin);
+    result.package_uuid = @import("ghost_uuid.zig").compute(.{
+        .name = result.name,
+        .metainfo = ghost.metainfo,
+        .githubrepo = ghost.githubrepo,
+        .homeurl = ghost.homeurl,
+        .uuid_base = ghost.uuid_base,
+    });
+    return result;
 }
 
 /// A module command accepts a library file or a module directory. A SHIORI
@@ -508,8 +596,13 @@ test "ghost: sibling SHIOLINK INI uses master cwd or a bare interpreter, not arb
     try testing.expectEqualStrings("Shift_JIS", g.charset);
     try testing.expectEqual(@as(usize, 3), g.argv.len);
     try testing.expect(path.isAbsolute(g.argv[0]));
-    try testing.expectEqualStrings(if (windows) "cscript.exe" else "awk", path.basename(g.argv[0]));
-    if (!windows) try Io.Dir.accessAbsolute(io, g.argv[0], .{ .execute = true });
+    if (windows) {
+        try testing.expectEqualStrings("cscript.exe", path.basename(g.argv[0]));
+    } else {
+        try testing.expectEqualStrings("awk", path.basename(g.argv[0]));
+        try testing.expectEqualStrings(try Io.Dir.cwd().realPathFileAlloc(io, g.argv[0], a), g.dll);
+        try checkBackend(io, a, &g);
+    }
     try testing.expectEqualStrings(if (windows) "/Nologo" else "-f", g.argv[1]);
     try testing.expectEqualStrings(if (windows) "文 件.js" else "文 件.awk", g.argv[2]);
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/local", .data = "" });
@@ -540,7 +633,80 @@ test "ghost: PATH ignores relative directories and non-executable interpreter fi
     const rejected = try std.fmt.allocPrint(a, ":.zig-cache/tmp/{s}/relative:{s}", .{ tmp.sub_path, root });
     try testing.expectError(error.FileNotFound, searchPath(io, a, "awk", rejected));
     const dirs = try std.mem.concat(a, u8, &.{ rejected, ":/usr/bin" });
-    try testing.expectEqualStrings("/usr/bin/awk", try searchPath(io, a, "awk", dirs));
+    const selected = try searchPath(io, a, "awk", dirs);
+    try testing.expectEqualStrings("/usr/bin/awk", selected.argv0);
+    try testing.expectEqualStrings(try Io.Dir.cwd().realPathFileAlloc(io, "/usr/bin/awk", a), selected.executable);
+}
+
+test "resident reload pins a PATH interpreter behind a symlink, not the alias or a replacement symlink" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "package");
+    try tmp.dir.createDirPath(io, "bin");
+    const root = try tmp.dir.realPathFileAlloc(io, "package", a);
+    const bin = try tmp.dir.realPathFileAlloc(io, "bin", a);
+    for ([_]Bytes{ "bin/python3.13", "bin/other" }) |file|
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.symLink(io, "python3.13", "bin/python3", .{});
+    const pinned = try searchPath(io, a, "python3", bin);
+    const g: Ghost = .{ .root = root, .master = root, .name = "test", .sakura = "A", .kero = "", .shell = root, .default_surface = 0, .charset = "UTF-8", .alpha = null, .transport = .shiolink, .dll = pinned.executable, .argv = &.{ pinned.argv0, "engine.py" } };
+    try checkBackend(io, a, &g);
+    try tmp.dir.deleteFile(io, "bin/python3");
+    try tmp.dir.symLink(io, "other", "bin/python3", .{});
+    try checkBackend(io, a, &g);
+    try testing.expectEqualStrings(try path.join(a, &.{ bin, "python3.13" }), g.dll);
+    try testing.expectEqualStrings(try path.join(a, &.{ bin, "python3" }), g.argv[0]);
+    try tmp.dir.deleteFile(io, "bin/python3.13");
+    try tmp.dir.symLink(io, "other", "bin/python3.13", .{});
+    try testing.expectError(error.UnsafePath, checkBackend(io, a, &g));
+}
+
+test "resident reload launches the pinned SHIOLINK interpreter but preserves applet argv zero" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.symLink(io, "/bin/sh", "local-applet", .{});
+    const selected = try searchPath(io, a, "local-applet", root);
+    // Without an explicit command-name argument, sh -c exposes its real
+    // argv[0] as $0. Like a multi-call binary it sees the caller's alias.
+    const program =
+        \\IFS= read -r load || exit 2
+        \\printf '%s\n' "$0" >> invocations
+        \\IFS= read -r stop || exit 3
+    ;
+    const g: Ghost = .{
+        .root = root,
+        .master = root,
+        .name = "test",
+        .sakura = "A",
+        .kero = "",
+        .shell = root,
+        .default_surface = 0,
+        .charset = "UTF-8",
+        .alpha = null,
+        .transport = .shiolink,
+        .dll = selected.executable,
+        .argv = &.{ selected.argv0, "-c", program },
+    };
+    var channel = @import("worker.zig").Channel.init(io, testing.allocator);
+    defer channel.deinit();
+    try channel.load(a, "", &g, null);
+    try channel.unload(a, &g);
+    try tmp.dir.deleteFile(io, "local-applet");
+    try channel.load(a, "", &g, null);
+    try channel.unload(a, &g);
+    const invocation = try path.join(a, &.{ root, "local-applet" });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ invocation, invocation }), try tmp.dir.readFileAlloc(io, "invocations", a, .limited(2 * Io.Dir.max_path_bytes + 2)));
 }
 
 test "ghost: external transports select executables and retain Ghost paint defaults across shell changes" {

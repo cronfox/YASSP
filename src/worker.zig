@@ -89,9 +89,14 @@ fn surfaceId(bytes: Bytes) !u32 {
     return std.fmt.parseUnsigned(u32, bytes, 10) catch error.InvalidSurfaceId;
 }
 
-fn lifecycle(arena: Allocator, encoding: Bytes, comptime event: Bytes, reference: Bytes) !Bytes {
+fn lifecycle(arena: Allocator, encoding: Bytes, legacy: ?Bytes, comptime event: Bytes, reference: Bytes) !Bytes {
     if (std.mem.findAny(u8, reference, "\r\n\x00") != null) return error.InvalidReference;
     const encoded = try charset.encode(arena, reference, encoding);
+    if (legacy) |version| {
+        if (!wire.legacy(version)) return error.UnsupportedVersion;
+        return std.fmt.allocPrint(arena, "GET Sentence SHIORI/{s}\r\nCharset: {s}\r\nSender: YASSP\r\n" ++
+            "SecurityLevel: local\r\nEvent: " ++ event ++ "\r\nReference0: {s}\r\n\r\n", .{ version, encoding, encoded });
+    }
     return std.fmt.allocPrint(arena, "GET SHIORI/3.0\r\nCharset: {s}\r\nSender: YASSP\r\n" ++
         "SenderType: internal\r\nSecurityLevel: local\r\nID: " ++ event ++ "\r\nReference0: {s}\r\n\r\n", .{ encoding, encoded });
 }
@@ -176,10 +181,13 @@ pub const Backend = union(enum) {
             .shiolink, .shiori_exe => {
                 try ipc.protectPipes();
                 const argv: []const Bytes = if (g.argv.len != 0) g.argv else &.{g.dll};
-                const client = if (g.transport == .shiolink)
-                    try stdio.Client.spawnWithLoadDir(io, arena, .shiolink, argv, g.master, try charset.encode(arena, g.master, g.load_charset))
-                else
-                    try stdio.Client.spawn(io, arena, .shiori_exe, argv, g.master);
+                const client = if (g.transport == .shiolink) blk: {
+                    // *U: ends the stream. Validate the pinned image here on
+                    // the initial launch and every subsequent explicit load.
+                    try ghost.checkBackend(io, arena, g);
+                    const pinned = if (std.mem.eql(u8, g.dll, argv[0])) null else g.dll;
+                    break :blk try stdio.Client.spawnWithLoadDir(io, arena, .shiolink, pinned, argv, g.master, try charset.encode(arena, g.master, g.load_charset));
+                } else try stdio.Client.spawn(io, arena, .shiori_exe, argv, g.master);
                 return .{ .direct = client };
             },
         }
@@ -219,6 +227,86 @@ pub const Backend = union(enum) {
     }
 };
 
+/// Resident transport. Keep the allocator pinned for the entire child lifetime;
+/// it owns the pipe reader, any Wine view and launch arguments, not event data.
+pub const Channel = struct {
+    io: Io,
+    pool: Arena,
+    backend: ?Backend = null,
+    loaded: bool = false,
+    disconnection: ?anyerror = null,
+
+    pub fn init(io: Io, gpa: Allocator) Channel {
+        return .{ .io = io, .pool = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Channel) void {
+        if (self.backend) |*backend| backend.close(self.io);
+        self.backend = null;
+        self.loaded = false;
+        self.disconnection = null;
+        _ = self.pool.reset(.free_all);
+    }
+
+    pub fn load(self: *Channel, a: Allocator, exe: Bytes, g: *const ghost.Ghost, prefix: ?Bytes) !void {
+        if (self.loaded) return;
+        if (self.backend) |*backend| switch (backend.*) {
+            .dll => |*module| {
+                const reply = module.client.call(self.io, a, .module_load, "") catch |err| {
+                    self.deinit();
+                    return err;
+                };
+                if (reply.kind != .response) return error.ModuleLoadFailed;
+            },
+            .direct => |*client| client.resumeExe(self.io, g.master) catch |err| {
+                if (err == error.LoadFailed) return err;
+                self.deinit();
+                // Single-use EXE servers exit after acknowledging unload.
+                // Only an explicit load may open their successor.
+                if (err != error.ChildDisconnected) return err;
+            },
+        };
+        if (self.backend == null) {
+            errdefer self.deinit();
+            self.backend = try Backend.spawn(self.io, self.pool.allocator(), exe, g, prefix);
+        }
+        self.loaded = true;
+    }
+
+    pub fn unload(self: *Channel, a: Allocator, g: *const ghost.Ghost) !void {
+        if (!self.loaded) return;
+        self.loaded = false;
+        errdefer self.deinit();
+        switch (self.backend.?) {
+            .dll => |*module| {
+                // A patched Wine launch needs a fresh temporary view at load.
+                if (linux and module.view != null) return self.deinit();
+                const reply = try module.client.call(self.io, a, .module_unload, "");
+                if (reply.kind != .response) return error.ModuleUnloadFailed;
+            },
+            .direct => |*client| {
+                if (g.transport == .shiolink) {
+                    try client.shutdown(self.io);
+                    self.deinit();
+                } else try client.pauseExe(self.io);
+            },
+        }
+    }
+
+    pub fn exchange(context: *anyopaque, a: Allocator, input: Bytes) !Bytes {
+        const self: *Channel = @ptrCast(@alignCast(context));
+        if (!self.loaded) return error.ShioriUnloaded;
+        if (self.disconnection) |err| return err;
+        const backend = &self.backend.?;
+        const reply = backend.call(self.io, a, input) catch |err| {
+            if (backend.disconnected()) self.disconnection = err;
+            return err;
+        };
+        if (reply.kind != .response) return error.ChildRequestFailed;
+        return reply.payload;
+    }
+};
+
 const Shiori = struct {
     requests: Io.Queue(*Job),
     replies: *Replies,
@@ -251,7 +339,7 @@ const Shiori = struct {
         var client = Backend.spawn(io, pool.allocator(), self_exe, g, null) catch |err| return self.publish(io, failure(err));
         defer client.close(io);
 
-        const boot = lifecycle(startup, g.charset, "OnBoot", g.shell_name) catch |err| return self.publish(io, failure(err));
+        const boot = lifecycle(startup, g.charset, g.legacy, "OnBoot", g.shell_name) catch |err| return self.publish(io, failure(err));
         const hello = request(io, allocator, startup, &client, g.charset, boot) catch |err| return self.publish(io, failure(err));
         self.publish(io, hello);
         if (hello.kind == .failure) return;
@@ -262,7 +350,7 @@ const Shiori = struct {
             self.replies.finish(io, job, frame);
         } else |_| {}
 
-        const close = lifecycle(pool.allocator(), g.charset, "OnClose", "user") catch |err| return std.log.warn("OnClose: {t}", .{err});
+        const close = lifecycle(pool.allocator(), g.charset, g.legacy, "OnClose", "user") catch |err| return std.log.warn("OnClose: {t}", .{err});
         const result = request(io, allocator, pool.allocator(), &client, g.charset, close) catch |err| return std.log.warn("OnClose: {t}", .{err});
         if (result.kind == .failure) std.log.warn("OnClose: {s}", .{result.payload});
     }
@@ -370,6 +458,41 @@ test "worker honors SHIORI-EXE load refusal without routing the executable throu
     });
     const g = try ghost.load(io, a, try tmp.dir.realPathFileAlloc(io, ".", a));
     try testing.expectError(error.LoadFailed, Backend.spawn(io, a, "nonexistent-wrapper", &g, null));
+}
+
+test "resident reload supports single-use EXE servers that exit after unload" {
+    if (!linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "single",
+        .flags = .{ .permissions = .executable_file },
+        .data =
+        \\#!/bin/sh
+        \\IFS= read -r verb && IFS= read -r dir && IFS= read -r end || exit 2
+        \\case "$verb" in load:*) ;; *) exit 3 ;; esac
+        \\echo load >> events
+        \\printf 'load:5\r\n1\r\n\r\n'
+        \\IFS= read -r verb && IFS= read -r end || exit 4
+        \\case "$verb" in unload:*) ;; *) exit 5 ;; esac
+        \\echo unload >> events
+        \\printf 'unload:5\r\n1\r\n\r\n'
+        \\
+        ,
+    });
+    const g: ghost.Ghost = .{ .root = root, .master = root, .transport = .shiori_exe, .name = "Test", .sakura = "A", .kero = "", .dll = try std.fs.path.join(a, &.{ root, "single" }), .shell = root, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var channel = Channel.init(io, testing.allocator);
+    defer channel.deinit();
+    try channel.load(a, "", &g, null);
+    try channel.unload(a, &g);
+    try channel.load(a, "", &g, null);
+    channel.deinit();
+    try testing.expectEqualStrings("load\nunload\nload\nunload\n", try tmp.dir.readFileAlloc(io, "events", a, .limited(128)));
 }
 
 test "worker launches SHIOLINK in master directly, orders render replies and closes after a malformed script" {
@@ -690,10 +813,15 @@ test "worker encodes shell display name for OnBoot without allowing extra header
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    const boot = try protocol.parse(a, try lifecycle(a, "CP932", "OnBoot", "あ"));
+    const boot = try protocol.parse(a, try lifecycle(a, "CP932", null, "OnBoot", "あ"));
     try testing.expectEqualStrings("\x82\xa0", boot.get("Reference0").?);
     try testing.expectEqualStrings("CP932", boot.get("Charset").?);
-    try testing.expectError(error.InvalidReference, lifecycle(a, "UTF-8", "OnBoot", "s\r\nReference1: fake"));
+    try testing.expectError(error.InvalidReference, lifecycle(a, "UTF-8", null, "OnBoot", "s\r\nReference1: fake"));
+    const close = try protocol.parse(a, try lifecycle(a, "CP932", "2.5", "OnClose", "user"));
+    try testing.expectEqualStrings("2.5", close.version);
+    try testing.expectEqualStrings("GET Sentence", close.method.?);
+    try testing.expectEqualStrings("OnClose", close.get("Event").?);
+    try testing.expect(close.get("ID") == null);
 }
 
 test "worker accepts only unsigned decimal render IDs in range" {
