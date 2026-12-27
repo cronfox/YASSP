@@ -4380,6 +4380,187 @@ test "dialogue deadlines reject expired choices and restore only the latest talk
     try std.testing.expectEqualStrings("OnSurfaceRestore:0:-1;OnBalloonClose:pinned\\![set,balloontimeout,0]:;", peer.events.items);
 }
 
+test "legacy dialogue switches preserve the 2.x wire, skip blocked minutes and survive reopening" {
+    const Peer = struct {
+        ai: usize = 0,
+        old: usize = 0,
+        blocked: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            try std.testing.expectEqualStrings("2.3", msg.version);
+            try std.testing.expectEqualStrings("GET Sentence", msg.method.?);
+            const id = msg.get("Event") orelse return error.MissingEvent;
+            if (is(id, "OnMinuteChange") or is(id, "OnSecondChange")) {
+                try std.testing.expectEqualStrings(if (self.blocked) "0" else "1", msg.get("Reference3").?);
+                if (self.blocked) return "SHIORI/2.3 200 OK\r\nSentence: ignored\r\n\r\n";
+            } else if (is(id, "OnAITalk")) {
+                self.ai += 1;
+                return "SHIORI/2.3 200 OK\r\nSentence: \r\n\r\n";
+            } else if (is(id, "OnTalk")) {
+                self.old += 1;
+                if (self.old == 1) return "SHIORI/2.3 200 OK\r\nSentence: legacy\\e\r\n\r\n";
+            } else return error.UnexpectedShioriRequest;
+            return "SHIORI/2.3 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer = Peer{};
+    s.client = .{ .context = &peer, .call = Peer.exchange, .charset = "CP932", .legacy = "2.3" };
+    s.stage.info.legacy = true;
+    try s.timeEvent(a, 0, "OnMinuteChange");
+    try std.testing.expectEqual(0, peer.ai);
+    try s.userControl(a, .{ .kind = .talk_ghost });
+    try s.timeEvent(a, 1000, "OnSecondChange");
+    try std.testing.expectEqual(0, peer.ai);
+    try s.timeEvent(a, 60_000, "OnMinuteChange");
+    try std.testing.expectEqual(1, peer.ai);
+    try std.testing.expect(!s.stage.player.busy and peer.old == 0);
+    try s.userControl(a, .{ .kind = .compatible_mode });
+    const personal = @import("settings/personal.zig");
+    var edits = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    while (edits.next()) |line| {
+        const notice = try relay.decode(relay.Notice, a, line);
+        try personal.remember(s.io, a, f.ghost.root, "first", notice.personal.?, .{});
+    }
+    f.bridge.config.identity.legacy = true;
+    f.bridge.config.personal = try personal.load(s.io, a, f.ghost.root, "first", .{});
+    try std.testing.expectEqual(t.TalkOptions{}, (try personal.load(s.io, a, f.ghost.root, "other", .{})).talk);
+    const reopened = try Stage.init(&f.bridge, &f.ghost);
+    s.stage.deinit();
+    s.stage = reopened;
+    try s.stage.publish(&s.properties, .{}, 0, &.{});
+    var menu_view = f.bridge.take() orelse return error.MissingMenu;
+    defer menu_view.memory.deinit();
+    try std.testing.expectEqual(t.TalkOptions{ .talk_ghost = false, .compatible_mode = true }, menu_view.popup.?.talk);
+    try s.timeEvent(a, 120_000, "OnMinuteChange");
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("legacy", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(2, peer.ai);
+    try std.testing.expectEqual(1, peer.old);
+
+    peer.blocked = true;
+    s.setDialogueMode(.passive, 180_000);
+    try s.timeEvent(a, 180_000, "OnMinuteChange");
+    s.setDialogueMode(.normal, 180_000);
+    s.minimized = true;
+    try s.timeEvent(a, 240_000, "OnMinuteChange");
+    s.minimized = false;
+    try std.testing.expect(!s.stage.player.busy);
+    try s.stage.start("\\q[Stay,pick]", false, 0);
+    try s.timeEvent(a, 300_000, "OnMinuteChange");
+    try s.advance(0);
+    try s.timeEvent(a, 360_000, "OnMinuteChange");
+    try std.testing.expect(s.stage.player.choices());
+    try std.testing.expectEqual(2, peer.ai);
+    try std.testing.expectEqual(1, peer.old);
+    try s.interrupt(a);
+    peer.blocked = false;
+    try s.timeEvent(a, 420_000, "OnMinuteChange");
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectEqual(2, peer.old);
+    try s.userControl(a, .{ .kind = .talk_ghost });
+    try s.timeEvent(a, 480_000, "OnMinuteChange");
+    try std.testing.expectEqual(3, peer.ai);
+    try std.testing.expectEqual(2, peer.old);
+}
+
+test "legacy dialogue switches only adapt local 3.0 random talk requests" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnAITalk" },
+        .{ .id = "OnTalk", .reply = "classic" },
+        .{ .id = "OnAITalk" },
+        .{ .id = "OnAITalk" },
+    } };
+    peer.attach(s);
+    try s.userControl(a, .{ .kind = .compatible_mode });
+    try s.stage.start("\\a", false, 0);
+    try s.advance(0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("classic", (try s.stage.player.actors(a))[0].text);
+    try s.stage.start("\\a", true, 0);
+    try s.advance(0);
+    try s.userControl(a, .{ .kind = .compatible_mode });
+    try s.stage.start("\\a", false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(0, peer.turns.len);
+    try std.testing.expect(!s.stage.player.busy);
+}
+
+test "legacy dialogue switches keep 3.0 clock and AI replies authoritative" {
+    const Peer = struct {
+        minute: usize = 0,
+        ai: usize = 0,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            try std.testing.expectEqualStrings("3.0", msg.version);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate")) return empty;
+            if (is(id, "OnMinuteChange")) {
+                self.minute += 1;
+                if (self.minute == 1) return "SHIORI/3.0 200 OK\r\nValue: clock\r\n\r\n";
+                if (self.minute == 2) {
+                    try std.testing.expectEqualStrings("NOTIFY", msg.method.?);
+                    try std.testing.expectEqualStrings("0", msg.get("Reference3").?);
+                    return "SHIORI/3.0 200 OK\r\nValue: ignored\r\n\r\n";
+                }
+                return empty;
+            }
+            if (!is(id, "OnAITalk")) return error.UnexpectedShioriRequest;
+            try std.testing.expectEqualStrings("GET", msg.method.?);
+            self.ai += 1;
+            return "SHIORI/3.0 200 OK\r\nValue: requested\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer = Peer{};
+    s.client = .{ .context = &peer, .call = Peer.exchange, .charset = "UTF-8" };
+    try s.userControl(a, .{ .kind = .talk_ghost });
+    try s.userControl(a, .{ .kind = .compatible_mode });
+    try s.timeEvent(a, 60_000, "OnMinuteChange");
+    try s.timeEvent(a, 120_000, "OnMinuteChange");
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("clock", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(0, peer.ai);
+    s.hour_pending = true;
+    try s.timeEvent(a, 180_000, "OnMinuteChange");
+    try std.testing.expectEqual(0, peer.ai);
+    s.hour_pending = false;
+    try s.timeEvent(a, 240_000, "OnMinuteChange");
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("requested", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(1, peer.ai);
+}
+
 test "dialogue hover and selection use current link arguments and defer the hourly signal" {
     const Peer = struct {
         trace: std.ArrayList(u8) = .empty,
@@ -10136,6 +10317,10 @@ const Session = struct {
             }
             return;
         }
+        // Local \a requests share the same compatibility path as the clock.
+        // Do not reinterpret external requests, notifications or custom arguments.
+        if (d.kind == .raise and d.target == null and !d.external and d.refs.len == 0 and is(d.id, "OnAITalk"))
+            return self.requestTalk(a, depth + 1, "internal,raise");
         const inline_event = d.kind == .embed or d.kind == .embedrestart;
         const event: t.Event = .{
             .id = d.id,
@@ -10443,6 +10628,14 @@ const Session = struct {
             } else entry.memory.deinit();
             return;
         }
+        if (cmd.kind == .talk_ghost or cmd.kind == .compatible_mode) {
+            if (self.close_by != null) return;
+            var talk = self.stage.talk_options;
+            if (cmd.kind == .talk_ghost) talk.talk_ghost = !talk.talk_ghost else talk.compatible_mode = !talk.compatible_mode;
+            try self.persist(a, .{ .talk = talk });
+            self.stage.talk_options = talk;
+            return;
+        }
         if (cmd.kind == .reload) {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
@@ -10559,7 +10752,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -11846,6 +12039,19 @@ const Session = struct {
         return self.vanish.phase == .idle and !player.busy and self.headlines == null and self.pending_biff == null and self.pending_drop == null and self.install_feedback.len == 0 and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
     }
 
+    fn unanswered(answer: t.Answer) bool {
+        return (answer.status == 204 or answer.status == 200) and !speaks(answer) and
+            answer.notifies.len == 0 and !answer.external;
+    }
+
+    fn requestTalk(self: *Session, a: Allocator, depth: u8, sender_type: Bytes) !void {
+        const answer = try self.fire(a, .{ .id = "OnAITalk", .sender_type = sender_type }, .replace, depth);
+        // Old handlers (including the SHIORI/1.x bridge) understand OnTalk.
+        // Fall back once by event name, never by changing the wire protocol.
+        if (self.stage.talk_options.compatible_mode and unanswered(answer))
+            _ = try self.fire(a, .{ .id = "OnTalk", .sender_type = sender_type }, .replace, depth);
+    }
+
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
         const free = self.canTalk();
         if (is(id, "OnHourTimeSignal")) {
@@ -11863,7 +12069,12 @@ const Session = struct {
             .offscreen = self.offscreen,
             .overlapping = self.geometry.local.overlap.len != 0,
         });
-        _ = try self.send(a, ev);
+        const answer = try self.send(a, ev);
+        // Keep delivering ordinary clock events. Only an unused minute slot
+        // invites a host-timed talk; missed slots never queue behind speech.
+        if (!self.stage.talk_options.talk_ghost and free and !self.hour_pending and
+            is(id, "OnMinuteChange") and unanswered(answer))
+            try self.requestTalk(a, self.cause, "internal");
     }
 
     fn balloonDeadline(self: *const Session) ?u64 {

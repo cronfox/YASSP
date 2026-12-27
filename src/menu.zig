@@ -27,6 +27,7 @@ pub const Options = struct {
     balloon_scale: u32,
     topmost: bool,
     dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
+    talk: t.TalkOptions = .{},
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -76,6 +77,8 @@ const items = [_]Item{
         .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
         .{ .kind = .ghost_options, .id = button("ghostconfigurationbutton"), .label = .menu_ghost_preferences },
         .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
+        .{ .kind = .talk_ghost, .id = button("switchtalkghostbutton"), .label = .menu_talk_ghost },
+        .{ .kind = .compatible_mode, .id = button("switchcompatiblemodebutton"), .label = .menu_compatible_mode },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
     .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
@@ -184,7 +187,11 @@ pub const Row = struct {
     divider: bool = false,
 
     pub fn checkable(self: Row) bool {
-        return self.checked or self.action.kind == .topmost or (self.action.kind == .dress and self.submenu == null);
+        return switch (self.action.kind) {
+            .topmost, .talk_ghost, .compatible_mode => true,
+            .dress => self.submenu == null,
+            else => self.checked,
+        };
     }
 
     pub fn hint(self: Row) t.Bytes {
@@ -359,8 +366,10 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
     for (entries) |item| {
         if (brief and !item.brief) continue;
         if (!o.dialogue_mode.allowsUser(item.kind)) continue;
-        if ((item.kind == .settings or item.kind == .ghost_options) and o.scope != 0) continue;
-        if (item.kind == .portal and o.scope != 0) continue;
+        if (o.scope != 0) switch (item.kind) {
+            .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode => continue,
+            else => {},
+        };
         const label = caption(o, item) orelse continue;
         if (item.kind == .vanish_ghost) {
             for (o.ghosts) |pack| {
@@ -381,7 +390,12 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .label = label,
             .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .number = if (item.kind == .check_biff) o.mail.serial else 0, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
             .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
-            .checked = item.kind == .topmost and o.topmost,
+            .checked = switch (item.kind) {
+                .topmost => o.topmost,
+                .talk_ghost => o.talk.talk_ghost,
+                .compatible_mode => o.talk.compatible_mode,
+                else => false,
+            },
             .submenu = submenu,
             .mnemonic = true,
             .divider = last != null and last != item.group,
@@ -557,6 +571,32 @@ test "vanish menu respects legacy and owner-draw resources and never targets a l
     o.resources = &.{};
     o.ghost.path = "/outside/current";
     try std.testing.expect(find(rootList(&rows, &o), .vanish_ghost) == null);
+}
+
+test "legacy dialogue switches honor separate captions, visibility and check marks" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    const labels = [_]t.Resource{
+        .{ .id = "switchcompatiblemodebutton.caption", .value = "Older Ghost" },
+        .{ .id = "switchtalkghostbutton.caption", .value = "Self-timed" },
+        .{ .id = "switchcompatiblemodebutton.visible", .value = "0" },
+    };
+    o.resources = labels[0..2];
+    const initial = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    const compatibility = byLabel(initial, "Older Ghost") orelse return error.MissingCompatibilitySwitch;
+    const timing = byLabel(initial, "Self-timed") orelse return error.MissingTimingSwitch;
+    try std.testing.expect(compatibility.checkable() and !compatibility.checked);
+    try std.testing.expect(timing.checkable() and timing.checked);
+    try std.testing.expectEqual(.compatible_mode, compatibility.action.kind);
+    try std.testing.expectEqual(.talk_ghost, timing.action.kind);
+    o.talk = .{ .talk_ghost = false, .compatible_mode = true };
+    const changed = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(byLabel(changed, "Older Ghost").?.checked);
+    try std.testing.expect(!byLabel(changed, "Self-timed").?.checked);
+    o.resources = &labels;
+    const filtered = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(byLabel(filtered, "Older Ghost") == null);
+    try std.testing.expect(byLabel(filtered, "Self-timed") != null);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

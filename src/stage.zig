@@ -228,6 +228,7 @@ pub const Stage = struct {
     ghost_menu: bool,
     mail_menu: biff.Menu = .{},
     show_taskbar: bool,
+    talk_options: t.TalkOptions,
     display: relay.Display,
     pinned: preferences.Pins,
     display_revision: Settings.DisplayRevision = .{},
@@ -289,6 +290,7 @@ pub const Stage = struct {
             .g = g,
             .ghost_menu = settings.ghost_menu,
             .show_taskbar = settings.show_taskbar,
+            .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
             .pinned = personal.pinned,
             .display_revision = settings.display_revision,
@@ -805,7 +807,7 @@ pub const Stage = struct {
         }
         data.scene.actors = actors;
         if (popup) |point| {
-            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu, .dialogue_mode = self.player.dialogue_mode };
+            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu, .dialogue_mode = self.player.dialogue_mode, .talk = self.talk_options };
             if (self.player.dialogue_mode == .normal) {
                 data.mail = try self.mail_menu.open(self.bridge.gpa, a, self.mailProvider(self.g.charset), scope);
                 var shells: std.ArrayList(t.Pack) = .empty;

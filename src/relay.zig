@@ -257,7 +257,7 @@ pub const Snapshot = struct {
     input: bool = false,
     editor_serial: u64 = 0,
     topmost: bool = false,
-    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode, serial: u64 = 0 } = null,
+    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool, dialogue_mode: @import("dialogue_mode.zig").Mode, serial: u64 = 0, talk: t.TalkOptions = .{} } = null,
     resources: []const t.Resource = &.{},
     shells: []const t.Pack = &.{},
     ghosts: []const t.Pack = &.{},

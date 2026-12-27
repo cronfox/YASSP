@@ -13,6 +13,8 @@ pub const Key = enum {
     menu_talk,
     menu_hide,
     menu_topmost,
+    menu_talk_ghost,
+    menu_compatible_mode,
     menu_reset,
     menu_settings,
     menu_functions,

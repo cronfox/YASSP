@@ -80,6 +80,7 @@ pub const Personal = struct {
     dress: []const Dress = &.{},
     pinned: Pins = .{},
     wine_prefix: Bytes = "",
+    talk: t.TalkOptions = .{},
 
     pub fn overrides(self: Personal) Overrides {
         var result: Overrides = .{};
@@ -139,6 +140,7 @@ pub const Change = union(enum) {
     reset_positions,
     reset_shell_positions,
     dress: Dress, // explicit user choice, not dependencies
+    talk: t.TalkOptions,
 };
 
 const file_name = ".yassp-ghosts.json";
@@ -498,7 +500,7 @@ pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) 
 
 fn update(a: Allocator, choices: *Personal, change: Change) !void {
     switch (change) {
-        inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale => |value, tag| @field(choices, @tagName(tag)) = value,
+        inline .shell, .balloon, .topmost, .shell_scale, .balloon_scale, .talk => |value, tag| @field(choices, @tagName(tag)) = value,
         .reset_positions => choices.positions = &.{},
         .reset_shell_positions => {
             var kept: std.ArrayList(Position) = .empty;
