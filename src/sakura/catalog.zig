@@ -110,7 +110,7 @@ const modules = names(.misc, &.{ "shiori", "makoto" });
 const bang = blk: {
     @setEvalBranchQuota(100_000);
     break :blk names(.surface, &.{ "bind", "bind-noevent", "effect", "effect2", "filter", "move", "moveasync" }) ++
-        names(.balloon_text, &.{"*"}) ++ names(.wait, &.{"quicksection"}) ++
+        names(.balloon_text, &.{"*"}) ++ names(.wait, &.{ "quicksection", "quicksession" }) ++
         names(.event, &.{
             "updatebymyself", "updateother",  "executesntp", "biff",             "vanishbymyself",    "embed",            "embedrestart",
             "raise",          "raiseother",   "raiseplugin", "timerraise",       "timerraiseother",   "timerraiseplugin", "notify",
@@ -238,6 +238,7 @@ test "shared bang verbs dispatch on the entire command path, not data" {
     try expect(classify("!", &.{ "raise", "OnCustom", "unknown" }) == .event);
     try expect(classify("!", &.{ "set", "property", "custom.key", "value" }) == .property);
     try expect(classify("!", &.{ "set", "syncobject", "x" }) == .wait);
+    try expect(classify("!", &.{ "quicksession", "1" }) == .wait);
     try expect(classify("!", &.{ "set", "choicetimeout", "10" }) == .choice);
     try expect(classify("!", &.{ "lock", "balloonmove" }) == .balloon_text);
     try expect(classify("!", &.{ "execute", "resetwindowpos" }) == .surface);

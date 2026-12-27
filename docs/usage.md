@@ -39,6 +39,8 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 
 常驻模式自动发送初始化、启动、时钟和关闭事件。`OnFirstBoot` 返回 204 时转到 `OnBoot`；`\![raise,OnExample,A,,C]` 产生三个按位置编号的参数，非空新回复替换当前脚本。`embed` 在当前位置插入回复，`notify` 忽略普通 `Value`。事件指令按播放时刻执行，不会预先执行 `\e` 后的内容。秒、分钟事件在说话或等待选择时以 `NOTIFY` 发送。`--headless` 不创建窗口，仍运行同一事件循环。
 
+`\![quicksection]` 或 `\![quicksection,true]` 开始即时显示，`false` 结束；也识别旧拼写 `quicksession`。即时显示只跳过逐字延迟，不会跳过脚本中的显式等待。
+
 ## 独立窗口和移动
 
 常驻模式下，每个角色都有自己的外壳（Shell）窗口和气球（Balloon）窗口。双人 Ghost 的主角和搭档可以放在不同位置，不会随着对方的台词重新排队。

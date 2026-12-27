@@ -868,8 +868,8 @@ pub const Player = struct {
         const verb = args[0];
         const subject = arg(args, 1);
         const value = arg(args, 2);
-        if (is(verb, "quicksection")) {
-            p.quick = boolean(subject) orelse p.quick;
+        if (is(verb, "quicksection") or is(verb, "quicksession")) {
+            p.quick = if (args.len == 1) true else boolean(subject) orelse p.quick;
         } else if (is(verb, "*") or (is(verb, "set") and is(subject, "balloonmarker"))) {
             const mark = is(verb, "*") or value.len != 0;
             if (s.marker != mark and s.balloon >= 0) p.revision +%= 1;
@@ -1049,6 +1049,21 @@ test "player paces whole UTF-8 characters and stops at raise before the suffix" 
     try expectStep(&p, 2000, .finished);
     try testing.expectEqualStrings("桜子next", (try actor(&p, 0)).text);
     try testing.expect(try p.step(2000) == null);
+}
+
+test "both quick section spellings start explicitly, honor waits, then resume paced dialogue" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 40 });
+    inline for (.{ "quicksection", "quicksession" }) |name| {
+        try p.start("\\![" ++ name ++ "]AB\\![" ++ name ++ ",true]CD\\_w[20]EF\\![" ++ name ++ ",0]GH", false, 0);
+        try testing.expect(try p.step(0) == null);
+        try testing.expectEqualStrings("ABCD", (try actor(&p, 0)).text);
+        try testing.expect(try p.step(20) == null);
+        try testing.expectEqualStrings("ABCDEFG", (try actor(&p, 0)).text);
+        try expectStep(&p, 100, .finished);
+        try testing.expectEqualStrings("ABCDEFGH", (try actor(&p, 0)).text);
+    }
 }
 
 test "player scales balloon waits from the talk's character delay, not the previous directive" {
