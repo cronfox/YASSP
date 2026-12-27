@@ -494,8 +494,7 @@ pub const Stage = struct {
         if (fresh) |*outfit| {
             std.mem.swap(Outfit, &self.outfit, outfit);
             self.outfit.pointer_state.balloon(self.balloon_cursors);
-            self.moves.discard(gpa);
-            self.waiting = null;
+            self.discardShellMotion();
             if (mode == .ghost) {
                 self.clear();
                 self.groups = .{};
@@ -665,9 +664,16 @@ pub const Stage = struct {
         } else self.bridge.config.personal.movementFor(pack.path);
         self.shell_revision +%= 1;
         self.artwork_revision = self.shell_revision;
-        self.moves.discard(self.bridge.gpa);
-        self.waiting = null;
+        self.discardShellMotion();
         try self.activate(a, now);
+    }
+
+    fn discardShellMotion(self: *Stage) void {
+        self.moves.discard(self.bridge.gpa);
+        if (self.waiting) |wait| switch (wait) {
+            .movement, .animation => self.waiting = null,
+            .sound => {},
+        };
     }
 
     pub fn activate(self: *Stage, a: Allocator, now: u64) !void {

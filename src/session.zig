@@ -13184,6 +13184,8 @@ const SoundRequests = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         _ = a;
         try self.frames.append(std.testing.allocator, try std.testing.allocator.dupe(u8, frame));
+        if (std.mem.find(u8, frame, "ID: OnGhostChanging\r\n") != null)
+            return "SHIORI/3.0 200 OK\r\nValue: \\![sound,loop,bye.wav,--window=true]\\_v[stale.wav]\\![raise,OnSlow]\\e\r\n\r\n";
         if (std.mem.find(u8, frame, "ID: OnClose\r\n") != null)
             return "SHIORI/3.0 200 OK\r\nValue: fare\\_v[fresh.wav]\\![raise,OnSlow]\\_w[25]well\r\n\r\n";
         if (std.mem.find(u8, frame, "ID: OnSoundError\r\n") != null and std.mem.find(u8, frame, "Reference2: stale.wav\r\n") != null)
@@ -13420,6 +13422,98 @@ test "package sound delivers terminal events even when stop follows a slow SHIOR
     try session.advance(4);
     try std.testing.expectEqual(4, requests.frames.items.len);
     try std.testing.expect(std.mem.find(u8, requests.frames.items[3], "Reference0: quiet.wav\r\nReference1: end\r\n") != null);
+}
+
+test "package sound drops queued errors when a Ghost reload replaces the script" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "stale.wav", .data = "broken" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "descript.txt", .data = "name,Reloaded\nsakura.name,A\n" });
+    var requests: SoundRequests = .{ .during_raise = &fixture.bridge };
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    fixture.bridge.wake.reset();
+    try session.stage.start("\\_v[stale.wav]\\![raise,OnSlow]\\![reload,ghost]old", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("Reloaded", session.stage.info.name);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("", (try session.stage.player.actors(a))[0].text);
+    for (requests.frames.items) |frame| try std.testing.expect(std.mem.find(u8, frame, "ID: OnSoundError\r\n") == null);
+}
+
+test "package sound stops farewell loops and discards their pending callbacks before caching" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bye.wav", .data = @import("sound/clip.zig").silence });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale.wav", .data = "broken" });
+    var requests: SoundRequests = .{ .during_raise = &fixture.bridge };
+    defer requests.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    // A queued error must not replace the farewell script at the next advance.
+    fixture.bridge.wake.reset();
+    try session.stage.start("\\_v[stale.wav]\\![raise,OnSlow]", false, 0);
+    try session.advance(0);
+    try session.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+    fixture.bridge.wake.reset();
+    try session.advance(session.stage.player.due);
+    try std.testing.expect(session.parking and session.done);
+    try std.testing.expect(fixture.bridge.sound.visible.load(.acquire));
+    try session.park(a);
+    try std.testing.expect(!fixture.bridge.sound.visible.load(.acquire));
+    try session.notice(a, .{ .kind = .cache_restore });
+    try session.advance(1);
+    for (requests.frames.items) |frame| try std.testing.expect(std.mem.find(u8, frame, "ID: OnSoundError\r\n") == null);
+}
+
+test "package sound keeps a paused wait across user Shell changes and Shell reloads" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quiet.wav", .data = @import("sound/clip.zig").silence });
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.start("A\\![sound,play,quiet.wav,--rate=1]\\![sound,pause]\\_VB", false, 0);
+    try session.advance(0);
+    _ = try fixture.run(a, .{ .kind = .shell, .path = night });
+    try std.testing.expectEqualStrings(night, stage.info.shell.path);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+    try stage.reread(a, .{ .shell = true }, .shell, 2);
+    try session.advance(2);
+    try std.testing.expectEqualStrings("A", (try stage.player.actors(a))[0].text);
+    try session.restricted(a, "\\![sound,stop]", false, 0, false);
+    try session.advance(3);
+    try std.testing.expectEqualStrings("AB", (try stage.player.actors(a))[0].text);
 }
 
 test "package sound discards pre-close backlog without suppressing events from the shutdown dialogue" {
@@ -13710,6 +13804,16 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     session.client.call = Channel.exchange;
     try channel.load(a, "", &fixture.ghost, null);
     const pid = channel.backend.?.direct.child.id.?;
+    // A SHIORI-only reload must also retire callbacks awaiting the next
+    // playback pass, even though this reload preserves the current script.
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale.wav", .data = "broken" });
+    fixture.bridge.wake.reset();
+    try session.restricted(a, "\\![sound,play,stale.wav]", false, 0, false);
+    try fixture.bridge.wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } });
+    try std.testing.expect(try session.resourceControl(a, .{ .shiori = .reload }, 0));
+    try std.testing.expect(try fixture.bridge.sound.take(io, session.gpa, a) == null);
+
+    session.exchanges_left = 128;
     try session.stage.start("\\![reload,shiori]\\![unload,shiori]\\![unload,shiori]\\![raise,OnTest]after", false, 0);
     try session.advance(0);
     try std.testing.expectEqualStrings("after", (try session.stage.player.actors(a))[0].text);
@@ -13758,6 +13862,7 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     channel.deinit();
     try std.testing.expectEqualStrings(
         "load\nNOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\n" ++
+            "NOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\n" ++
             "NOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\nNOTIFY SHIORI/3.0:OnTest:\n" ++
             "NOTIFY SHIORI/3.0:OnDestroy:reload\nunload\nload\nNOTIFY SHIORI/3.0:OnInitialize:reload\n" ++
             "GET Sentence SHIORI/2.5:OnDestroy:reload\nunload\nload\nGET Sentence SHIORI/2.5:OnInitialize:reload\nGET Sentence SHIORI/2.5:OnDestroy:reload\nunload\n",
@@ -14626,17 +14731,22 @@ const Session = struct {
             if (op == .load) return false;
             self.inspector.reset(a, self.inspectorDispatcher());
             try lifecycle.destroy(a, self.dispatcher(), true);
-            self.gpa.free(self.username);
-            self.username = "";
+        } else if (op == .unload) return false;
+        // Even after a full Ghost reset, OnDestroy can issue more sound
+        // commands. Retire those before handing callbacks to a new engine.
+        self.bridge.sound.beginShutdown(self.io, self.gpa);
+        if (channel.loaded) {
             try channel.unload(a, self.stage.g);
             self.inspector.clearScripts();
             self.inspector = .{ .unlocked = self.inspector.unlocked };
             if (self.inspector_memory) |*memory| _ = memory.reset(.free_all);
+            self.gpa.free(self.username);
+            self.username = "";
             if (op == .unload) {
                 if (published) try self.bridge.signal(a, .{ .kind = .public_username });
                 return true;
             }
-        } else if (op == .unload) return false;
+        }
         // SHIOLINK always goes through Backend.spawn, which checks its
         // executable both here and on the very first launch.
         if (self.stage.g.transport != .shiolink) try @import("ghost.zig").checkBackend(self.io, a, self.stage.g);
@@ -14692,7 +14802,7 @@ const Session = struct {
             self.web.deinit();
             self.web_root = null;
             self.archives.cancel();
-            self.bridge.sound.stop(self.io, self.gpa);
+            self.bridge.sound.beginShutdown(self.io, self.gpa);
             self.cancelPointer();
             self.listen_talk = .disabled;
             self.listen_surface = false;
@@ -17255,7 +17365,7 @@ const Session = struct {
         self.close_by = relay.time(self.io) +| 10000;
         self.cancelInstallation();
         errdefer self.close_by = null;
-        if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);
+        self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.archives.cancel();
         self.web.deinit();
         self.inspector.reset(a, self.inspectorDispatcher());
@@ -17312,6 +17422,8 @@ const Session = struct {
         self.switch_script = null;
         self.switching = false;
         _ = try self.send(a, .{ .id = "OnCacheSuspend" });
+        // Both the farewell and OnCacheSuspend's ValueNotify can start audio.
+        self.bridge.sound.beginShutdown(self.io, self.gpa);
         try self.finishTalk(a, true);
         self.stage.clear();
         self.stage.prompt.deinit(self.gpa);
