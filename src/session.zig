@@ -1872,6 +1872,60 @@ test "appearance shell change honors options, cancellation and installed-only se
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+test "desktop lifecycle keeps script native and forced minimize acknowledgements independent" {
+    const Recorder = struct {
+        trace: std.ArrayList(u8) = .empty,
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const request = try @import("protocol.zig").parse(a, raw);
+            const id = request.get("ID") orelse return error.MissingEvent;
+            try self.trace.print(std.testing.allocator, "{s}:{s}\n", .{ id, request.get("Reference0") orelse "" });
+            return "SHIORI/3.0 200 OK\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var recorder: Recorder = .{};
+    defer recorder.trace.deinit(std.testing.allocator);
+    const session = &fixture.session;
+    session.client = .{ .context = &recorder, .call = Recorder.exchange, .charset = "UTF-8" };
+    const bridge = &fixture.bridge;
+    bridge.jobs = .initBuffer(&.{});
+    var history: @import("platform/os_events.zig").History = .{};
+    for ([_]bool{ false, true }) |restore_during_fullscreen| {
+        try session.stage.start("\\![set,windowstate,minimize]", false, 0);
+        try session.advance(0);
+        try session.stage.publish(&session.properties, null, 0, &.{});
+        var frame = bridge.take() orelse return error.MissingFrame;
+        defer frame.memory.deinit();
+        try std.testing.expect(frame.minimize);
+        const hide = history.observe(.{ .fullscreen = true }, false).?;
+        const show = history.observe(.{ .fullscreen = false }, false).?;
+        try bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &hide });
+        try bridge.post(.{ .input = .{ .kind = .minimize } });
+        if (restore_during_fullscreen) try bridge.post(.{ .input = .{ .kind = .restore } });
+        try bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &show });
+        try drainGestures(a, session);
+        try std.testing.expectEqual(!restore_during_fullscreen, session.minimized);
+        if (!restore_during_fullscreen) {
+            try bridge.post(.{ .input = .{ .kind = .restore } });
+            try drainGestures(a, session);
+        }
+    }
+    try bridge.post(.{ .input = .{ .kind = .minimize } });
+    try bridge.post(.{ .input = .{ .kind = .restore } });
+    try drainGestures(a, session);
+    try std.testing.expectEqualStrings("OnFullScreenAppMinimize:fullscreen\nOnWindowStateRestore:script\n" ++
+        "OnFullScreenAppMinimize:fullscreen\nOnFullScreenAppRestore:fullscreen\n" ++
+        "OnWindowStateMinimize:system\nOnWindowStateRestore:system\n", recorder.trace.items);
+}
+
 test "script window states are absolute, session-only and minimize survives frame coalescing once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5323,6 +5377,83 @@ test "headless startup notifies installed font families once before boot" {
     }
 }
 
+test "desktop lifecycle sends startup status before boot, and cancels pending native events on close" {
+    const Recorder = struct {
+        stage: enum { new, initialized, online, booted, suspended } = .new,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, request: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, request, "ID: OnInitialize\r\n") != null) self.stage = .initialized;
+            if (std.mem.find(u8, request, "ID: OnNetworkStatusChange\r\n") != null) {
+                try std.testing.expect(self.stage == .initialized);
+                try std.testing.expect(std.mem.startsWith(u8, request, "NOTIFY SHIORI/3.0\r\n"));
+                self.stage = .online;
+            }
+            if (std.mem.find(u8, request, "ID: OnBoot\r\n") != null) {
+                try std.testing.expect(self.stage == .online);
+                self.stage = .booted;
+            }
+            if (std.mem.find(u8, request, "ID: OnSysSuspend\r\n") != null) {
+                try std.testing.expect(self.stage == .booted);
+                try std.testing.expect(std.mem.startsWith(u8, request, "NOTIFY SHIORI/3.0\r\n"));
+                self.stage = .suspended;
+            }
+            if (std.mem.find(u8, request, "ID: OnSysResume\r\n") != null) return error.LateResume;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var recorder: Recorder = .{};
+    const session = &fixture.session;
+    session.client = .{ .context = &recorder, .call = Recorder.exchange, .charset = "UTF-8" };
+    try session.startup();
+    session.offscreen = true;
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .os_event = &.{ .change = .system_suspend } });
+    session.close_by = 1;
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .os_event = &.{ .change = .{ .resume_from_sleep = .normal } } });
+    try std.testing.expect(recorder.stage == .suspended and session.offscreen);
+}
+
+test "desktop lifecycle preserves both screensaver events on a CP932 SHIORI 2.3 wire" {
+    const Recorder = struct {
+        started: bool = false,
+        ended: bool = false,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, request: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.mem.startsWith(u8, request, "GET Sentence SHIORI/2.3\r\n"));
+            try std.testing.expect(std.mem.find(u8, request, "Reference0: stars\r\nReference1: \r\nReference2: 60\r\n") != null);
+            if (std.mem.find(u8, request, "Event: OnScreenSaverStart\r\n") != null) self.started = true;
+            if (std.mem.find(u8, request, "Event: OnScreenSaverEnd\r\n") != null) self.ended = self.started;
+            return "SHIORI/2.3 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var recorder: Recorder = .{};
+    const session = &fixture.session;
+    session.client = .{ .context = &recorder, .call = Recorder.exchange, .charset = "CP932", .legacy = "2.3" };
+    for ([_]bool{ true, false }) |active| {
+        try session.gesture(a, .{ .input = .{ .kind = .tick }, .os_event = &.{
+            .change = .{ .saver = .{ .active = active, .name = "stars", .path = "C:\\\u{10000}\\stars.scr", .seconds = 60 } },
+        } });
+    }
+    try std.testing.expect(recorder.ended);
+}
+
 test "resident Explorer reservations cover boot, popup and script choices until replaced or released" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6003,6 +6134,8 @@ const Session = struct {
     minimized: bool = false,
     script_minimize: bool = false,
     placed_scopes: usize = 0,
+    os_window: @import("platform/os_events.zig").WindowState = .{},
+    connectivity: @import("platform/connectivity.zig").History = .{},
     timeout_at: ?u64 = null,
     sstp_talk: bool = false,
     // Dismissal callbacks repeat the script, which may echo masked input.
@@ -6099,6 +6232,7 @@ const Session = struct {
             if (name.status == 200 and !name.external and value.len <= 4096 and std.mem.findAny(u8, value, "\r\n\x00") == null)
                 self.bridge.public_username_json = try relay.encode(self.lifetime, value);
         }
+        if (!self.bridge.config.headless) try self.connectivity.poll(self.io, a, self.dispatcher(), true);
         try lifecycle.boot(a, self.dispatcher(), self.stage.info);
         // Layout consumes defaults once, at the first visible Shell. Run
         // the ordinary bounded playback pass before exposing that frame,
@@ -7087,7 +7221,19 @@ const Session = struct {
         try self.gesture(a, data.value);
     }
 
+    fn cancelPointer(self: *Session) void {
+        self.pointer_at = null;
+        self.clicks = .{};
+        self.stroke.cancel();
+    }
+
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
+        if (g.os_event) |event| {
+            if (self.close_by != null or self.done) return;
+            defer if (self.minimized) self.cancelPointer();
+            try event.dispatch(a, self.dispatcher(), &self.minimized, &self.os_window, self.client.charset);
+            return;
+        }
         const input = g.input;
         var hit = g.hit;
         const now = relay.time(self.io);
@@ -7145,15 +7291,10 @@ const Session = struct {
                 if (observation_error) |err| return err;
             },
             .minimize, .restore => {
-                if (self.minimized == (input.kind == .minimize)) return;
-                self.minimized = input.kind == .minimize;
-                if (self.minimized) {
-                    self.pointer_at = null;
-                    self.clicks = .{};
-                    self.stroke.cancel();
-                }
                 const reason: Bytes = if (self.script_minimize) "script" else "system";
-                if (!self.minimized) self.script_minimize = false;
+                if (input.kind == .restore) self.script_minimize = false;
+                if (!self.os_window.manualChanged(input.kind == .minimize, &self.minimized)) return;
+                if (self.minimized) self.cancelPointer();
                 _ = try self.send(a, .{
                     .id = if (self.minimized) "OnWindowStateMinimize" else "OnWindowStateRestore",
                     .notify = self.minimized,
@@ -7819,6 +7960,7 @@ const Session = struct {
                     if (try monitor.next(a)) |event| _ = try self.send(a, event);
                 }
             }
+            if (!self.bridge.config.headless) try self.connectivity.poll(self.io, a, self.dispatcher(), false);
             try self.timeEvent(a, now, "OnSecondChange");
             if (elapsed_minutes != 0) try self.timeEvent(a, now, "OnMinuteChange");
         }

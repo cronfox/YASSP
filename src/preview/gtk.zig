@@ -171,6 +171,7 @@ const Api = struct {
     g_strfreev: *const fn (Strings) callconv(.c) void,
     g_timeout_add: *const fn (u32, *const fn (*Pump) callconv(.c) c_int, *Pump) callconv(.c) u32,
     g_source_remove: *const fn (u32) callconv(.c) c_int,
+    g_get_monotonic_time: *const fn () callconv(.c) i64,
 };
 
 fn zoomKey(key: u32) ?Zoom.Action {
@@ -378,6 +379,7 @@ const Pump = struct {
     // Querying the X11 work area can make multiple server round trips.
     // Reuse a monitor's answer across the tick, layout and drag callbacks.
     work: ?struct { monitor: Handle, area: Rect } = null,
+    lifecycle: @import("../platform/os_linux.zig").Source = .{},
     // Only this pointer array changes order. Signal data stays at a fixed
     // address until the corresponding GtkWindow is destroyed.
     slots: [2 * t.max_scopes]?Window = @splat(null),
@@ -796,6 +798,8 @@ const Pump = struct {
     }
 
     fn tick(self: *Pump) !void {
+        const native_shell = if (self.find(.{})) |w| gtk.api.gtk_widget_get_window(w.widget) else null;
+        try self.lifecycle.poll(self.mode.desktop, self.screen, native_shell, self.api.g_get_monotonic_time());
         if (self.raised and self.focused == null) self.raiseLayers(false);
         if (self.x11) {
             self.work = null;
@@ -1606,6 +1610,8 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     const diagnostics = diagnosticStream();
     var pump = try Pump.init(gpa, .{ .desktop = driver });
     defer pump.deinit();
+    pump.lifecycle.start(pump.x11);
+    defer pump.lifecycle.deinit();
     try pump.run(io, diagnostics);
 }
 
@@ -1631,6 +1637,7 @@ test "Wayland task activation restores the minimized group without an iconified-
             .context = &states,
             .title = "",
             .update = Transitions.update,
+            .os_change = undefined,
             .command = undefined,
             .acknowledge = undefined,
             .ended = undefined,

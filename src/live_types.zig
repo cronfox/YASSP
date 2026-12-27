@@ -410,6 +410,7 @@ pub const Driver = struct {
     update: *const fn (*anyopaque, Input) anyerror!Update,
     acknowledge: *const fn (*anyopaque) void,
     command: *const fn (*anyopaque, Control) anyerror!void,
+    os_change: *const fn (*anyopaque, @import("platform/os_events.zig").Change) anyerror!void,
     ended: *const std.Io.Event,
     presented: *std.Io.Event,
 

@@ -134,6 +134,7 @@ pub const Gesture = struct {
     input: t.Input,
     // Capture click time before queueing: SHIORI may still be speaking.
     at: ?u64 = null,
+    os_event: ?*const @import("platform/os_events.zig").Transition = null,
     hit: t.Hit = .{},
     moved: bool = false,
     generation: u64 = 0,
@@ -329,6 +330,8 @@ pub const Bridge = struct {
     // order, without allocating a queue or competing with pointer events.
     window_minimized: bool = false,
     window_changes: u64 = 0,
+    window_delivered: u64 = 0,
+    os_events: @import("platform/os_events.zig").Pending = .{},
     pending_relations: ?Input = null,
     cursor: ?t.Point = null,
     window_report: [t.max_scopes]screen.Window = undefined,
@@ -370,6 +373,7 @@ pub const Bridge = struct {
         if (self.pending_feedback) |*f| f.memory.deinit();
         if (self.pending_display) |*entry| entry.memory.deinit();
         if (self.pending_relations) |*entry| entry.memory.deinit();
+        self.os_events.deinit();
         self.outbox.deinit(self.gpa);
     }
 
@@ -503,6 +507,8 @@ pub const Bridge = struct {
             // Quit All wins; repeats must not erase the original scope.
             if (self.pending_exit) |prior| if (prior.kind == .quit or prior.kind == exit.kind) return;
             self.pending_exit = exit;
+        } else if (gesture.os_event) |event| {
+            try self.os_events.push(self.gpa, event, self.window_delivered +% self.window_changes);
         } else if (gesture.input.kind == .minimize or gesture.input.kind == .restore) {
             const minimized = gesture.input.kind == .minimize;
             if (self.window_minimized == minimized) return;
@@ -671,9 +677,13 @@ pub const Bridge = struct {
             self.pending_settings = null;
             return .{ .settings = update };
         }
+        if (self.os_events.pop(self.window_delivered)) |event| {
+            return .{ .input = .{ .memory = event.memory, .value = .{ .input = .{ .kind = .tick }, .os_event = event.value } } };
+        }
         if (self.window_changes != 0) {
             const minimized = if (self.window_changes % 2 == 1) self.window_minimized else !self.window_minimized;
             self.window_changes -= 1;
+            self.window_delivered +%= 1;
             return .{ .input = .{
                 .memory = .init(self.gpa),
                 .value = .{ .input = .{ .kind = if (minimized) .minimize else .restore } },

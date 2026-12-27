@@ -7,6 +7,7 @@ const interaction = @import("../interaction.zig");
 const model = @import("../surface/model.zig");
 const win = std.os.windows;
 const user = @import("../platform/win32.zig");
+const OsSource = @import("../platform/os_windows.zig").Source;
 const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -450,6 +451,7 @@ fn appendPath(gpa: std.mem.Allocator, paths: *std.ArrayList(u8), path: []const u
 const deferred_char = 0x8000 + 0x0102; // WM_APP + WM_CHAR
 const Signals = struct {
     cursor: win.HCURSOR,
+    lifecycle: ?*OsSource = null,
     layer: *const Layer = undefined,
     primary: bool = false,
     visible: bool = false,
@@ -534,6 +536,10 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
             },
             0x0005 => signals.resize(wp == 1), // WM_SIZE
             0x0007 => signals.focused = true, // WM_SETFOCUS
+            0x0218, 0x02b1 => {
+                if (signals.lifecycle) |source| source.receive(msg, wp, user.GetTickCount64());
+                return user.DefWindowProcW(hwnd, msg, wp, lp);
+            },
             0x0008 => signals.focus_lost = wp, // WM_KILLFOCUS
             0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
             0x0018, 0x001a => { // WM_SHOWWINDOW / WM_SETTINGCHANGE (including work area)
@@ -1070,6 +1076,7 @@ const Live = struct {
     handles: Handles = .{},
     stack: groups.Stack = .{},
     primary: ?*Part = null,
+    lifecycle: OsSource = .{},
     started: bool = false,
     topmost: bool = false,
     show_taskbar: bool = false,
@@ -1084,6 +1091,7 @@ const Live = struct {
     }
 
     fn deinit(self: *Live) void {
+        self.lifecycle.deinit();
         // Owned windows must go before their owners.
         var i = self.windows().len;
         while (i > 0) {
@@ -1116,7 +1124,11 @@ const Live = struct {
         try shell.init(self, .{ .scope = scope }, 0);
         errdefer shell.deinit();
         try balloon.init(self, .{ .scope = scope, .part = .balloon }, shell.hwnd);
-        if (scope == 0) self.primary = shell;
+        if (scope == 0) {
+            self.primary = shell;
+            shell.signals.lifecycle = &self.lifecycle;
+            self.lifecycle.start(shell.hwnd);
+        }
         self.handles.insert(.{ .scope = scope, .shell = shell.hwnd, .balloon = balloon.hwnd });
     }
 
@@ -1298,6 +1310,7 @@ const Live = struct {
     }
 
     fn tick(self: *Live) !void {
+        try self.lifecycle.poll(self.driver, user.GetTickCount64());
         // The first layout precedes HWND creation. The primary work area is
         // also needed later when recovering windows from a removed monitor.
         const home = MonitorFromPoint(.{ .x = 0, .y = 0 }, 1);

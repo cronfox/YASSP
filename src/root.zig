@@ -66,6 +66,7 @@ test {
     _ = @import("settings/model.zig");
     _ = @import("settings/personal.zig");
     _ = @import("platform/win32.zig");
+    _ = @import("platform/os_events.zig");
     _ = @import("i18n.zig");
     _ = @import("runtime_properties.zig");
     _ = @import("plugin_events.zig");

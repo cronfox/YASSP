@@ -10,6 +10,7 @@ const menu = @import("menu.zig");
 const ghost = @import("ghost.zig");
 const Arena = std.heap.ArenaAllocator;
 const Native = @import("platform.zig").Native;
+const os_events = @import("platform/os_events.zig");
 
 pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     if (Native == void) return error.UnsupportedPlatform;
@@ -24,6 +25,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
         .update = Desktop.update,
         .acknowledge = Desktop.didPresent,
         .command = Desktop.command,
+        .os_change = Desktop.osChange,
         .ended = &bridge.ended,
         .presented = &bridge.presented,
     });
@@ -447,6 +449,53 @@ test "selectmode captures outside motion, ignores an orphaned release and restor
     try std.testing.expectEqual(null, normal.value.hit.selection);
 }
 
+test "desktop lifecycle restores the current z-order without waiting for a new script frame" {
+    const groups = @import("window_groups.zig");
+    var bridge = relay.Bridge{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    const pack = t.Pack{ .name = "test", .path = "" };
+    const image = try @import("surface/model.zig").Bitmap.init(testing.allocator, 2, 2);
+    defer testing.allocator.free(image.pixels);
+    var frames = [_]t.Frame{
+        .{ .id = .{}, .bitmap = image, .input_bitmap = image },
+        .{ .id = .{ .part = .balloon } },
+        .{ .id = .{ .scope = 42 }, .bitmap = image },
+        .{ .id = .{ .scope = 42, .part = .balloon } },
+    };
+    var ui = Desktop{
+        .bridge = &bridge,
+        .pack = pack,
+        .layout = .{ .bridge = &bridge },
+        .canvas = .init(testing.allocator),
+        .view = .{ .frames = &frames, .sizes = &.{}, .hits = &.{} },
+        .current = .{
+            .memory = .init(testing.allocator),
+            .scene = .{ .actors = &.{}, .shell = "", .balloon = "" },
+            .groups = groups.Groups.descriptor("seriko.zorder,42,0\n"),
+            .shell = pack,
+            .balloon = pack,
+            .generation = 0,
+        },
+    };
+    defer ui.current.?.memory.deinit();
+    defer ui.canvas.deinit();
+    const tick = t.Input{ .kind = .tick };
+    try Desktop.osChange(&ui, .{ .fullscreen = true });
+    const hidden = try Desktop.update(&ui, tick);
+    try testing.expect(hidden.frames.?[0].bitmap == null);
+    try Desktop.osChange(&ui, .{ .fullscreen = false });
+    const restored = try Desktop.update(&ui, tick);
+    var stack: groups.Stack = .{};
+    const plan = stack.sync(tick, &restored) orelse return error.MissingWindowOrder;
+    try testing.expectEqualSlices(u32, &.{ 42, 0 }, plan.order.members(42));
+    try testing.expect(hidden.frames.?[0].input_bitmap == null and restored.frames.?[0].input_bitmap != null);
+}
+
 const empty_view: scene.View = .{ .frames = &.{}, .sizes = &.{}, .hits = &.{} };
 
 pub const Desktop = struct {
@@ -466,6 +515,9 @@ pub const Desktop = struct {
     handles: [t.max_scopes]t.WindowHandles = undefined,
     handle_count: usize = 0,
     offscreen: bool = false,
+    os_history: os_events.History = .{},
+    suppressed: bool = false,
+    blank: [2 * t.max_scopes]t.Frame = undefined,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
@@ -661,7 +713,42 @@ pub const Desktop = struct {
         }
     }
 
+    fn osChange(context: *anyopaque, change: os_events.Change) !void {
+        const self: *Desktop = @ptrCast(@alignCast(context));
+        if (self.bridge.ended.isSet()) return;
+        const event = self.os_history.observe(change, @import("builtin").os.tag == .windows) orelse return;
+        try self.bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &event });
+    }
+
     pub fn update(context: *anyopaque, input: t.Input) !t.Update {
+        const self: *Desktop = @ptrCast(@alignCast(context));
+        if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
+        var result = try updateScene(context, input);
+        if (result.done) return result;
+        // Hide every Shell and Balloon without taking focus, destroying HWNDs
+        // or reviving a script-hidden actor. On return use the latest frame.
+        const hidden = self.os_history.hidden();
+        if (hidden != self.suppressed) {
+            self.suppressed = hidden;
+            result.zorder = &self.current.?.groups.zorder;
+            result.frames = self.view.frames;
+            result.repaint = true;
+        }
+        if (hidden) {
+            if (result.frames) |frames| {
+                const blank = self.blank[0..frames.len];
+                for (blank, frames) |*dst, src| {
+                    dst.* = src;
+                    dst.bitmap = null;
+                    dst.input_bitmap = null;
+                }
+                result.frames = blank;
+            }
+        }
+        return result;
+    }
+
+    fn updateScene(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         const bridge = self.bridge;
         if (bridge.ended.isSet()) return .{ .done = true };
