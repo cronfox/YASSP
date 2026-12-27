@@ -201,6 +201,8 @@ pub const Frame = struct {
     right: bool = false,
     position: Point = .{},
     desktop_alignment: DesktopAlignment = .auto,
+    // Where a compositor with exclusive panel zones should anchor the pair.
+    reference: enum { top, bottom, output } = .top,
     locked: bool = false,
 };
 pub const Input = struct {

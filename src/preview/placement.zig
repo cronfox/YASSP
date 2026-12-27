@@ -65,6 +65,7 @@ const Pair = struct {
     // null until a real Shell has been placed. A Balloon can appear first.
     alignment: ?t.DesktopAlignment = null,
     docked: bool = false,
+    absolute: bool = false,
     motion: ?Tween = null,
     last_serial: u64 = 0,
 
@@ -84,7 +85,10 @@ const Pair = struct {
 
     fn park(self: *Pair, shell: *const t.Frame, alignment: t.DesktopAlignment, point: Point, cause: enum { initial, restore, drag, resize }) void {
         const size = common.Size.from(shell.bitmap.?);
-        var pos = fit(self.area, size, point);
+        // Only fit X for user placement or a changed work area. A temporary
+        // pose may grow past a side without changing the logical X anchor.
+        var pos = if (cause == .resize and self.last_bounds != null) point else fit(self.area, size, point);
+        if (cause != .resize) self.absolute = false;
         const edge = edgeY(self.area, @intCast(size.h), alignment);
         self.docked = switch (alignment) {
             .free => false,
@@ -121,6 +125,8 @@ const Pair = struct {
                 }
             }
         }
+        shell.reference = if (self.absolute) .output else if (self.docked and self.alignment != .top) .bottom else .top;
+        balloon.reference = shell.reference;
         const anchor = self.anchor.?;
         const size = common.Size.from(balloon.bitmap orelse return);
         const drag = if (balloon.locked) Point{} else self.drag;
@@ -314,6 +320,7 @@ pub const Layout = struct {
                 pair.alignment = null;
                 pair.last_bounds = null;
                 pair.docked = false;
+                pair.absolute = false;
             } else pair.restore(self, shell);
             if (reset_balloons) pair.drag = .{};
             if ((pair.alignment == null and shell.bitmap != null) or (pair.anchor == null and balloon.bitmap != null))
@@ -379,14 +386,20 @@ pub const Layout = struct {
                 continue;
             }
             const pos = motion.request.interpolate(motion.from, motion.to, now -| motion.start);
-            if (!std.meta.eql(pos, shell.position)) {
+            const absolute = if (motion.request.y == null) pair.absolute else switch (motion.request.base) {
+                .global => true,
+                .me => pair.absolute,
+                else => false,
+            };
+            if (absolute != pair.absolute or !std.meta.eql(pos, shell.position)) {
+                pair.absolute = absolute;
                 // Never fit a script target. An X-only walk along the same
                 // edge can keep its dock; a move away releases it.
                 const rect = rectangle(pos, .from(shell.bitmap.?));
                 if (self.monitors) |lookup| {
                     if (lookup.at(lookup.context, rect)) |area| pair.area = area;
                 }
-                if (pair.docked and pos.y != edgeY(pair.area, rect.h, shell.desktop_alignment)) pair.docked = false;
+                if (pair.docked and (absolute or pos.y != edgeY(pair.area, rect.h, shell.desktop_alignment))) pair.docked = false;
                 pair.last_bounds = rect;
                 pair.anchor = sub(pos, shell.origin);
                 pair.place(self, shell, &frames[2 * i + 1], true);
@@ -529,6 +542,33 @@ test "a late Shell docks its bitmap, not the Balloon or signed origin, through s
     _ = layout.configure(.{ .kind = .tick, .area = limit });
     layout.sync(&frames, &.{}, false, false, 4);
     try testing.expectEqual(Point{ .x = limit.x, .y = limit.y }, frames[0].position);
+}
+
+test "docking preserves a right-edge anchor through a wider pose and a scripted horizontal exit" {
+    var frames = try testWindows(testing.allocator);
+    const initial = frames[0].bitmap.?;
+    defer testing.allocator.free(initial.pixels);
+    const wide = try @import("../surface/model.zig").Bitmap.init(testing.allocator, 80, 64);
+    defer testing.allocator.free(wide.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .bridge = &bridge, .area = test_area, .primary = test_area };
+    layout.sync(&frames, &.{}, false, false, 0);
+    try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -20, .y = 468 }, test_area, 1));
+    frames[0].bitmap = wide;
+    layout.sync(&frames, &.{}, false, false, 2);
+    try testing.expectEqual(Point{ .x = -20, .y = 436 }, frames[0].position);
+    frames[0].bitmap = initial;
+    layout.sync(&frames, &.{}, false, false, 3);
+    try testing.expectEqual(Point{ .x = -20, .y = 468 }, frames[0].position);
+    layout.sync(&frames, &.{.{ .scope = 0, .serial = 1, .base = .global, .x = 42 }}, false, false, 4);
+    frames[0].bitmap = wide;
+    layout.sync(&frames, &.{}, false, false, 5);
+    try testing.expectEqual(Point{ .x = 42, .y = 436 }, frames[0].position);
+    layout.sync(&frames, &.{.{ .scope = 0, .serial = 2, .base = .global, .y = 0 }}, false, false, 6);
+    try testing.expectEqual(Point{ .x = 42 }, frames[0].position);
+    try testing.expectEqual(.output, frames[0].reference);
+    try testing.expectEqual(.output, frames[1].reference);
 }
 
 test "automatic docking attracts a drag near the panel but preserves a saved gap and a deliberate free drag" {

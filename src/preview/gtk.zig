@@ -69,6 +69,7 @@ const Api = struct {
     gtk_window_set_decorated: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_transient_for: *const fn (*W, *W) callconv(.c) void,
     gtk_window_set_focus_on_map: *const fn (*W, c_int) callconv(.c) void,
+    gtk_window_set_accept_focus: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_skip_taskbar_hint: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_hide: *const fn (*W) callconv(.c) void,
     gtk_window_set_titlebar: *const fn (*W, *W) callconv(.c) void,
@@ -82,6 +83,10 @@ const Api = struct {
     gtk_window_begin_move_drag: *const fn (*W, c_int, c_int, c_int, u32) callconv(.c) void,
     gtk_widget_set_app_paintable: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_set_size_request: *const fn (*W, c_int, c_int) callconv(.c) void,
+    gtk_widget_get_allocated_width: *const fn (*W) callconv(.c) c_int,
+    gtk_widget_get_allocated_height: *const fn (*W) callconv(.c) c_int,
+    gtk_widget_set_opacity: *const fn (*W, f64) callconv(.c) void,
+    gtk_widget_input_shape_combine_region: *const fn (*W, Handle) callconv(.c) void,
     gtk_widget_set_visual: *const fn (*W, Handle) callconv(.c) void,
     gdk_display_get_default_screen: *const fn (Handle) callconv(.c) Handle,
     gdk_window_get_origin: *const fn (Handle, *c_int, *c_int) callconv(.c) c_int,
@@ -96,6 +101,7 @@ const Api = struct {
     gdk_window_get_height: *const fn (Handle) callconv(.c) c_int,
     gdk_display_get_primary_monitor: *const fn (Handle) callconv(.c) ?Handle,
     gdk_display_get_monitor: *const fn (Handle, c_int) callconv(.c) ?Handle,
+    gdk_display_get_n_monitors: *const fn (Handle) callconv(.c) c_int,
     gdk_display_get_monitor_at_window: *const fn (Handle, Handle) callconv(.c) ?Handle,
     gdk_display_get_monitor_at_point: *const fn (Handle, c_int, c_int) callconv(.c) ?Handle,
     gdk_monitor_get_workarea: *const fn (Handle, *Rect) callconv(.c) void,
@@ -115,6 +121,7 @@ const Api = struct {
     cairo_surface_flush: *const fn (Handle) callconv(.c) void,
     cairo_surface_mark_dirty: *const fn (Handle) callconv(.c) void,
     cairo_surface_destroy: *const fn (Handle) callconv(.c) void,
+    cairo_region_create: *const fn () callconv(.c) Handle,
     cairo_region_create_rectangles: *const fn ([*]const Rect, c_int) callconv(.c) Handle,
     cairo_region_status: *const fn (Handle) callconv(.c) c_int,
     cairo_region_destroy: *const fn (Handle) callconv(.c) void,
@@ -332,6 +339,7 @@ const Pump = struct {
     screen: Handle,
     x11: bool,
     layer: ?*const Layer,
+    outputs: std.ArrayList(Layer.WorkArea) = .empty,
     // Querying the X11 work area can make multiple server round trips.
     // Reuse a monitor's answer across the tick, layout and drag callbacks.
     work: ?struct { monitor: Handle, area: Rect } = null,
@@ -390,6 +398,8 @@ const Pump = struct {
             i -= 1;
             if (self.slots[i]) |*w| w.deinit();
         }
+        for (self.outputs.items) |output| output.deinit();
+        self.outputs.deinit(self.gpa);
         if (self.hand) |hand| gtk.api.g_object_unref(hand);
     }
 
@@ -414,7 +424,29 @@ const Pump = struct {
         return self.primaryMonitor();
     }
 
+    fn refreshOutputs(self: *Pump, layer: *const Layer) !bool {
+        const count: usize = @intCast(self.api.gdk_display_get_n_monitors(self.display));
+        var changed = false;
+        try self.outputs.ensureTotalCapacity(self.gpa, count);
+        for (0..count) |i| {
+            const handle = self.api.gdk_display_get_monitor(self.display, @intCast(i)) orelse return error.NoMonitor;
+            if (i == self.outputs.items.len) {
+                self.outputs.appendAssumeCapacity(.init(layer, self.api, self.screen, handle));
+            } else if (self.outputs.items[i].monitor != handle) {
+                self.outputs.items[i].deinit();
+                self.outputs.items[i] = .init(layer, self.api, self.screen, handle);
+            }
+            if (self.outputs.items[i].refresh(self.api)) changed = true;
+        }
+        while (self.outputs.items.len > count) {
+            self.outputs.pop().?.deinit();
+            changed = true;
+        }
+        return changed;
+    }
+
     fn bounds(self: *Pump, monitor_handle: Handle) Rect {
+        for (self.outputs.items) |output| if (output.monitor == monitor_handle) return output.bounds;
         if (self.work) |work| if (work.monitor == monitor_handle) return work.area;
         var area: Rect = undefined;
         self.api.gdk_monitor_get_workarea(monitor_handle, &area);
@@ -506,7 +538,8 @@ const Pump = struct {
             for (frames, self.order[0..frames.len], 0..) |*frame, w, i| {
                 std.debug.assert(std.meta.eql(w.id, frame.id));
                 if (!w.visible) continue;
-                if (!w.subsurface() and std.meta.eql(w.at, frame.position)) continue;
+                if (!w.subsurface() and std.meta.eql(w.at, frame.position) and
+                    (w.placement == null or w.placement.?.reference == frame.reference)) continue;
                 try w.apply(frame.*, if (w.id.part == .balloon) self.order[i - 1] else null, false, false);
             }
             return;
@@ -641,6 +674,7 @@ const Pump = struct {
                 if (self.done) return;
             }
         }
+        const resized = if (self.layer) |layer| try self.refreshOutputs(layer) else false;
         const front_window = if (self.x11) self.front() else null;
         const current = try self.monitor(if (front_window) |w| monitorPoint(w.rectangle(w.at)) else null);
         const primary = try self.primaryMonitor();
@@ -667,6 +701,11 @@ const Pump = struct {
             }
         }
         try self.send(input);
+        // A new output origin can change native margins without changing
+        // logical positions, including when only a secondary output moved.
+        if (resized and !self.done) for (self.order[0..self.count]) |w| {
+            if (w.visible) try w.placeLayer(w.placement.?.reference);
+        };
     }
 
     fn timeout(self: *Pump) callconv(.c) c_int {
@@ -756,7 +795,7 @@ const Window = struct {
     zoom: Zoom = .{},
     wheel: f32 = 0,
     at: t.Point = .{},
-    layer_top: bool = false,
+    placement: ?Layer.Placement = null,
     relative: t.Point = .{},
     buttons: Buttons = .{},
     press: Sample = .{},
@@ -892,6 +931,24 @@ const Window = struct {
         self.visible = false;
     }
 
+    fn placeLayer(self: *Window, reference: @FieldType(t.Frame, "reference")) !void {
+        const rect = self.rectangle(self.at);
+        const monitor = try self.pump.monitor(monitorPoint(rect));
+        var area: Rect = undefined;
+        if (reference == .output)
+            self.api.gdk_monitor_get_geometry(monitor, &area)
+        else
+            area = self.pump.bounds(monitor);
+        const pos = Layer.Placement{
+            .monitor = monitor,
+            .margin = layerMargins(area, rect, reference != .bottom),
+            .reference = reference,
+        };
+        if (self.placement) |old| if (std.meta.eql(old, pos)) return;
+        self.pump.layer.?.place(self.widget, pos);
+        self.placement = pos;
+    }
+
     fn apply(self: *Window, frame: t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
         const moved = !self.visible or !std.meta.eql(self.at, frame.position);
         self.at = frame.position;
@@ -915,14 +972,9 @@ const Window = struct {
                 self.move(.{ .x = offset.x, .y = offset.y });
                 self.relative = offset;
             }
-        } else if (self.pump.layer) |layer| {
-            const top = if (parent) |shell| shell.layer_top else frame.desktop_alignment == .top;
-            if (moved or resized or top != self.layer_top) {
-                self.layer_top = top;
-                const rect = self.rectangle(self.at);
-                const monitor = try self.pump.monitor(monitorPoint(rect));
-                layer.place(self.widget, monitor, layerMargins(self.pump.bounds(monitor), rect, top), top);
-            }
+        } else if (self.pump.layer != null) {
+            if (moved or resized or self.placement.?.reference != frame.reference)
+                try self.placeLayer(frame.reference);
         } else if (moved and self.pump.x11) {
             self.move(.{ .x = self.at.x, .y = self.at.y });
         }

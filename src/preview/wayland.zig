@@ -1,10 +1,12 @@
 //! Optional GTK 3 layer-shell ABI. A compositor without on-demand keyboard
 //! focus uses ordinary xdg toplevels and GDK subsurfaces instead.
 const std = @import("std");
-const W = @import("../platform/gtk.zig").Widget;
-const Point = @import("../live_types.zig").Point;
+const gtk = @import("../platform/gtk.zig");
+const W = gtk.Widget;
+const t = @import("../live_types.zig");
+const Rect = @import("common.zig").Rect;
 const Layer = @This();
-const Edge = enum(c_int) { left = 0, top = 2, bottom = 3 };
+const Edge = enum(c_int) { left = 0, right = 1, top = 2, bottom = 3 };
 
 // GTK keeps the library's registered types and callbacks for process life.
 var library: ?std.DynLib = null;
@@ -50,10 +52,84 @@ pub fn topmost(self: *const Layer, widget: *W, enabled: bool) void {
     self.gtk_layer_set_layer(widget, if (enabled) 2 else 1); // TOP / BOTTOM
 }
 
-pub fn place(self: *const Layer, widget: *W, monitor: *anyopaque, margin: Point, top: bool) void {
-    self.gtk_layer_set_monitor(widget, monitor);
-    self.gtk_layer_set_anchor(widget, .bottom, @intFromBool(!top));
-    self.gtk_layer_set_anchor(widget, .top, @intFromBool(top));
-    self.gtk_layer_set_margin(widget, .left, margin.x);
-    self.gtk_layer_set_margin(widget, if (top) .top else .bottom, margin.y);
+pub const Placement = struct {
+    monitor: *anyopaque,
+    margin: t.Point,
+    reference: @FieldType(t.Frame, "reference"),
+};
+
+pub fn place(self: *const Layer, widget: *W, pos: Placement) void {
+    const bottom = pos.reference == .bottom;
+    self.gtk_layer_set_monitor(widget, pos.monitor);
+    self.gtk_layer_set_exclusive_zone(widget, if (pos.reference == .output) -1 else 0);
+    self.gtk_layer_set_anchor(widget, .bottom, @intFromBool(bottom));
+    self.gtk_layer_set_anchor(widget, .top, @intFromBool(!bottom));
+    self.gtk_layer_set_margin(widget, .left, pos.margin.x);
+    self.gtk_layer_set_margin(widget, if (bottom) .bottom else .top, pos.margin.y);
 }
+
+// GDK 3 on Wayland exposes output dimensions, not the compositor's usable
+// rectangle. A layer stretched between opposite edges is configured to the
+// usable extent. Measure each axis with a transparent, input-empty 1px strip
+// instead of allocating an output-sized buffer or guessing panel heights.
+pub const WorkArea = struct {
+    monitor: *anyopaque,
+    horizontal: *W,
+    vertical: *W,
+    bounds: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+
+    fn keepUntilRemoval(_: *W, _: *anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+        // The display may close a layer while announcing monitor removal.
+        // The next monitor reconciliation owns both strips' destruction.
+        return 1;
+    }
+
+    fn strip(layer: *const Layer, api: anytype, screen: *anyopaque, monitor: *anyopaque, edge: Edge) *W {
+        const widget = api.gtk_window_new(0);
+        if (api.gdk_screen_get_rgba_visual(screen)) |visual| api.gtk_widget_set_visual(widget, visual);
+        api.gtk_widget_set_opacity(widget, 0);
+        api.gtk_window_set_focus_on_map(widget, 0);
+        api.gtk_window_set_accept_focus(widget, 0);
+        api.gtk_widget_set_size_request(widget, 1, 1);
+        api.gtk_window_resize(widget, 1, 1);
+        const empty = api.cairo_region_create();
+        defer api.cairo_region_destroy(empty);
+        api.gtk_widget_input_shape_combine_region(widget, empty);
+        layer.gtk_layer_init_for_window(widget);
+        layer.gtk_layer_set_namespace(widget, "yassp-workarea");
+        layer.gtk_layer_set_monitor(widget, monitor);
+        layer.gtk_layer_set_layer(widget, 1);
+        layer.gtk_layer_set_anchor(widget, .left, 1);
+        layer.gtk_layer_set_anchor(widget, .top, 1);
+        layer.gtk_layer_set_anchor(widget, edge, 1);
+        gtk.connect(widget, "delete-event", keepUntilRemoval, null);
+        gtk.api.gtk_widget_show(widget);
+        return widget;
+    }
+
+    pub fn init(layer: *const Layer, api: anytype, screen: *anyopaque, monitor: *anyopaque) WorkArea {
+        return .{
+            .monitor = monitor,
+            .horizontal = strip(layer, api, screen, monitor, .right),
+            .vertical = strip(layer, api, screen, monitor, .bottom),
+        };
+    }
+
+    pub fn refresh(self: *WorkArea, api: anytype) bool {
+        var area: Rect = undefined;
+        api.gdk_monitor_get_workarea(self.monitor, &area);
+        const width = api.gtk_widget_get_allocated_width(self.horizontal);
+        const height = api.gtk_widget_get_allocated_height(self.vertical);
+        // Before the first configure, GTK reports the 1px size request.
+        if (width > 1) area.w = @min(area.w, width);
+        if (height > 1) area.h = @min(area.h, height);
+        if (std.meta.eql(self.bounds, area)) return false;
+        self.bounds = area;
+        return true;
+    }
+
+    pub fn deinit(self: WorkArea) void {
+        gtk.api.gtk_widget_destroy(self.horizontal);
+        gtk.api.gtk_widget_destroy(self.vertical);
+    }
+};
