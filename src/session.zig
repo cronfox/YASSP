@@ -518,15 +518,15 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     try s.advance(stage.player.due);
     try std.testing.expect(stage.prompt.active() and stage.player.choices() and s.timeout_at == null);
     try s.timeEvent(a, stage.player.due, "OnSecondChange");
-    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "青" } });
-    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 9 } });
-    try s.gesture(a, enter);
+    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "青" }, .editor_serial = stage.prompt.serial });
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 9 }, .editor_serial = stage.prompt.serial });
+    try s.gesture(a, .{ .input = enter.input, .editor_serial = stage.prompt.serial });
     try s.advance(stage.player.due);
     try std.testing.expect(!stage.prompt.active() and !stage.player.choices());
     try s.timeEvent(a, stage.player.due, "OnSecondChange");
     try s.advance(stage.player.due);
     try std.testing.expectEqual(stage.player.due + 3000, s.timeout_at);
-    try s.gesture(a, type_code);
+    try s.gesture(a, .{ .input = type_code.input, .editor_serial = stage.prompt.serial });
     try stage.publish(&s.properties, null, 0, &.{});
     var view = bridge.take() orelse return error.MissingFrame;
     defer view.memory.deinit();
@@ -546,22 +546,22 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     try s.gesture(a, click);
     try s.advance(stage.player.due);
     try std.testing.expect(stage.prompt.active());
-    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 27 } });
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 27 }, .editor_serial = stage.prompt.serial });
     try s.gesture(a, f2);
     try std.testing.expect(!stage.prompt.active());
     try s.gesture(a, f2);
     try s.advance(stage.player.due);
     try s.timeEvent(a, stage.player.due, "OnSecondChange");
-    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "你好" } });
-    try s.gesture(a, enter);
+    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "你好" }, .editor_serial = stage.prompt.serial });
+    try s.gesture(a, .{ .input = enter.input, .editor_serial = stage.prompt.serial });
     try s.advance(stage.player.due);
     try std.testing.expect(!stage.prompt.active() and stage.player.choices());
     click.generation = stage.generation;
     try s.gesture(a, click);
     try s.advance(stage.player.due);
     stage.info.others = &.{"Listener"};
-    try s.gesture(a, type_code);
-    try s.gesture(a, enter);
+    try s.gesture(a, .{ .input = type_code.input, .editor_serial = stage.prompt.serial });
+    try s.gesture(a, .{ .input = enter.input, .editor_serial = stage.prompt.serial });
     try s.advance(stage.player.due);
     try std.testing.expectEqual(stage.player.due + 25, s.timeout_at);
     try s.expireBalloon(a);
@@ -1610,6 +1610,7 @@ test "appearance shell change honors options, cancellation and installed-only se
     } } });
     var peer = AppearancePeer{ .turns = &.{
         .{ .id = "OnShellChanging", .refs = &.{ "Night", "Day", night }, .reply = "wait\\_w[500]" },
+        .{ .id = "OnBalloonBreak", .refs = &.{ "wait\\_w[500]", "0", "0" } },
         .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
         .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night, "" } },
         .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
@@ -2522,13 +2523,15 @@ test "script link palette freezes visited anchors after a valid release and isol
         "\\f[anchorstyle,square]\\f[anchorcolor,#123]\\f[anchorpencolor,aqua]\\f[anchormethod,copypen]\\f[anchorfontcolor,default.cursor]" ++
         "\\f[anchorvisitedstyle,square]\\f[anchorvisitedcolor,#345]\\f[anchorvisitedpencolor,purple]\\f[anchorvisitedfontcolor,lime]\\f[anchorvisitedmethod,copypen]" ++
         "\\_a[OnRead]HHH\\f[anchornotselectfontcolor,yellow]HHH\\_a\\1\\_a[OnRead]HHH\\_a", false, 0);
-    try session.advance(10000);
+    try session.advance(relay.time(session.io) + 10000);
     try stage.publish(&session.properties, null, 0, &.{});
     var initial = fixture.bridge.take() orelse return error.MissingFrame;
     defer initial.memory.deinit();
     const before = try renderer.draw(std.testing.io, gpa, a, initial.scene);
     const Pixel = @import("surface/model.zig").Pixel;
     const normal = before.frames[1].bitmap.?;
+    const initial_ink = try a.dupe(Pixel, normal.pixels);
+    const partner = try a.dupe(Pixel, before.frames[3].bitmap.?.pixels);
     try std.testing.expectEqual(Pixel{ .r = 0, .g = 128, .b = 0, .a = 255 }, normal.at(14, 14).*);
     try std.testing.expectEqual(Pixel{ .r = 0, .g = 17, .b = 51, .a = 255 }, normal.at(15, 15).*);
     try std.testing.expectEqual(Pixel{ .r = 255, .g = 254, .b = 248, .a = 255 }, before.frames[3].bitmap.?.at(14, 14).*);
@@ -2547,10 +2550,11 @@ test "script link palette freezes visited anchors after a valid release and isol
     defer visited.memory.deinit();
     stage.clear();
     const after = try renderer.draw(std.testing.io, gpa, a, visited.scene);
+    const visited_ink = try a.dupe(Pixel, after.frames[1].bitmap.?.pixels);
     try std.testing.expectEqual(0, after.hit(.{ .part = .balloon }, .{ .x = 15, .y = 15 }).label);
     try std.testing.expectEqual(Pixel{ .r = 128, .g = 0, .b = 128, .a = 255 }, after.frames[1].bitmap.?.at(14, 14).*);
     try std.testing.expectEqual(Pixel{ .r = 51, .g = 68, .b = 85, .a = 255 }, after.frames[1].bitmap.?.at(15, 15).*);
-    try std.testing.expectEqualSlices(Pixel, before.frames[3].bitmap.?.pixels, after.frames[3].bitmap.?.pixels);
+    try std.testing.expectEqualSlices(Pixel, partner, after.frames[3].bitmap.?.pixels);
     var selected = visited.scene;
     const actors = try a.dupe(t.Actor, selected.actors);
     actors[0].selected = hit.label;
@@ -2559,8 +2563,8 @@ test "script link palette freezes visited anchors after a valid release and isol
     try std.testing.expectEqual(Pixel{ .r = 0, .g = 255, .b = 255, .a = 255 }, hover.frames[1].bitmap.?.at(14, 14).*);
     try std.testing.expectEqual(Pixel{ .r = 17, .g = 34, .b = 51, .a = 255 }, hover.frames[1].bitmap.?.at(15, 15).*);
     for ([_]struct { []const Pixel, Pixel }{
-        .{ normal.pixels, .{ .r = 255, .g = 0, .b = 0, .a = 255 } },
-        .{ after.frames[1].bitmap.?.pixels, .{ .r = 0, .g = 255, .b = 0, .a = 255 } },
+        .{ initial_ink, .{ .r = 255, .g = 0, .b = 0, .a = 255 } },
+        .{ visited_ink, .{ .r = 0, .g = 255, .b = 0, .a = 255 } },
         .{ hover.frames[1].bitmap.?.pixels, .{ .r = 255, .g = 254, .b = 248, .a = 255 } },
     }) |case| {
         for (16..38) |y| {
@@ -3718,6 +3722,238 @@ test "dialogue confidential dismissal keeps raised and delayed replies out of ot
     try s.advance(s.stage.player.due);
     try std.testing.expect(peer.delayed);
     try std.testing.expect((try fixture.bridge.poll(a)).len == 0);
+}
+
+test "frozen active link erasure rejects a reused click and delayed hover even when playback fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const Recorder = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const script = "\\__q[OnOld]A\\_w[100]\\![lock,balloonrepaint,manual]\\c[char,1]\\__q\\q[B,OnNew]";
+    const overflow = "\\p[1]\\p[2]\\p[3]\\p[4]\\p[5]\\p[6]\\p[7]\\p[8]\\p[9]\\p[10]\\p[11]\\p[12]\\p[13]\\p[14]\\p[15]\\p[16]";
+    const hide = "\\q[A,OnOld]\\_w[100]\\![lock,balloonrepaint,manual]\\b[-1]\\c\\b[0]\\q[B,OnNew]\\_w[100]";
+    for ([_]Bytes{ script ++ "\\_w[100]", script ++ overflow, hide }) |source| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        var recorder: Recorder = .{};
+        s.client.context = &recorder;
+        s.client.call = Recorder.exchange;
+        try s.stage.start(source, false, 0);
+        try s.advance(0);
+        const page = s.stage.generation;
+        const hit: t.Hit = .{ .part = .balloon, .label = 0 };
+        try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = page });
+        const due = s.hover.?.at.?;
+        const before = recorder.calls;
+        if (std.mem.endsWith(u8, source, overflow)) {
+            try std.testing.expectError(error.ScriptLimit, s.advance(100));
+        } else try s.advance(100);
+        try std.testing.expectEqualStrings("OnNew", s.stage.player.link(0, 0).?.id);
+        try s.fireHover(a, due);
+        try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = page });
+        try std.testing.expectEqual(before, recorder.calls);
+        try std.testing.expect(s.hover == null);
+    }
+}
+
+test "unrelated link edits keep pending hover and hidden edits do not retire the current page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\q[A,OnOld]\\1\\b[-1]\\q[B,OnOther]\\_w[10]\\c\\_w[10]\\b[0]\\q[C,OnThird]\\_w[10]\\c", false, 0);
+    try s.advance(0);
+    const page = s.stage.generation;
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = .{ .part = .balloon, .label = 0 }, .generation = page });
+    const due = s.hover.?.at.?;
+    try s.advance(10);
+    try std.testing.expectEqual(page, s.stage.generation);
+    try s.advance(20);
+    try s.advance(30);
+    try std.testing.expectEqual(due, s.hover.?.at.?);
+}
+
+test "keys queued by a password editor do not become OnKeyPress after a frozen close" {
+    const Recorder = struct {
+        keys: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnKeyPress\r\n") != null) self.keys += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var recorder: Recorder = .{};
+    s.client.context = &recorder;
+    s.client.call = Recorder.exchange;
+    try s.stage.start("\\![open,passwordinput,OnCode,-1]\\_w[10]\\![lock,balloonrepaint,manual]\\![close,inputbox,OnCode]\\_w[10]\\![unlock,balloonrepaint]", false, 0);
+    try s.advance(0);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var displayed = fixture.bridge.take().?;
+    defer displayed.memory.deinit();
+    try std.testing.expect(displayed.input);
+    var key: relay.Gesture = .{ .input = .{ .kind = .key, .vk = 'A' }, .editor_serial = displayed.editor_serial, .generation = displayed.generation };
+    try s.advance(10);
+    try std.testing.expect(!s.stage.prompt.active());
+    try s.gesture(a, key);
+    try s.advance(20);
+    try s.gesture(a, key);
+    try std.testing.expectEqual(0, recorder.keys);
+    key.editor_serial = 0;
+    try s.gesture(a, key);
+    try std.testing.expectEqual(1, recorder.keys);
+}
+
+test "editor input follows its instance across silent script replacements and rejects stale queued text" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var jobs: [8]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    try stage.start("\\![open,passwordinput,OnCode,-1]", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    try std.testing.expect((try Desktop.update(&ui, tick)).text_input);
+
+    try stage.start("\\C\\_w[60000]", false, 10);
+    try s.advance(10);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, .{ .kind = .text, .text = "a" });
+    try drainGestures(a, s);
+    try std.testing.expectEqual(1, stage.prompt.count);
+
+    // A release queued just before repaint was frozen cannot submit a
+    // partially updated draft, even if the editor is still the same one.
+    stage.player.balloon_lock = .manual;
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .editor = .ok, .editor_serial = stage.prompt.serial }, .generation = stage.generation });
+    try std.testing.expect(stage.prompt.active());
+    stage.player.balloon_lock = .unlocked;
+    // Reopening the very same ID is still a different editor. Neither
+    // pending text nor an old Enter may submit to the new question.
+    _ = try Desktop.update(&ui, .{ .kind = .text, .text = "b" });
+    _ = try Desktop.update(&ui, .{ .kind = .key, .vk = 13 });
+    _ = try s.control(a, .{ .kind = .input, .value = "OnCode", .args = &.{ "open", "passwordinput", "OnCode", "-1" } });
+    try drainGestures(a, s);
+    try std.testing.expect(stage.prompt.active());
+    try std.testing.expectEqual(0, stage.prompt.count);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, .{ .kind = .text, .text = "c" });
+    try drainGestures(a, s);
+    try std.testing.expectEqual(1, stage.prompt.count);
+}
+
+test "desktop frozen partner edits leave primary choices live and reject stale presses" {
+    const Desktop = @import("desktop.zig").Desktop;
+    const Recorder = struct {
+        primary: usize = 0,
+        replacement: usize = 0,
+        entered: usize = 0,
+
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnKeep\r\n") != null) self.primary += 1;
+            if (std.mem.find(u8, raw, "ID: OnNew\r\n") != null) self.replacement += 1;
+            if (std.mem.find(u8, raw, "ID: OnChoiceEnter\r\n") != null) self.entered += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var recorder: Recorder = .{};
+    s.client.context = &recorder;
+    s.client.call = Recorder.exchange;
+    var jobs: [8]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    try stage.start("\\q[A,OnKeep]\\1\\q[B,OnOld]\\_w[10]\\![lock,balloonrepaint,manual]\\b[-1]\\_w[10]\\c\\b[0]\\q[C,OnNew]\\_w[10]", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const bounds = ui.view.hits[0].targets[0].bounds;
+    const point: t.Point = .{ .x = bounds.left, .y = bounds.top };
+    const primary: t.WindowId = .{ .part = .balloon };
+    const partner: t.WindowId = .{ .part = .balloon, .scope = 1 };
+    _ = try Desktop.update(&ui, .{ .kind = .down, .window = primary, .point = point });
+    for ([_]u64{ 10, 20 }) |now| {
+        try s.advance(now);
+        try stage.publish(&s.properties, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+    }
+    try std.testing.expect((try Desktop.update(&ui, .{ .kind = .move, .window = partner, .point = point })).pointer);
+    _ = try Desktop.update(&ui, .{ .kind = .up, .window = primary, .point = point });
+    try drainGestures(a, s);
+    try std.testing.expectEqual(0, recorder.entered);
+    try std.testing.expectEqual(1, recorder.primary);
+
+    // Reuse the same label number under a held button. A release cannot
+    // select new pixels, but a fresh press on those pixels can.
+    const now = relay.time(s.io);
+    try stage.start("\\![unlock,balloonrepaint]\\q[A,OnOld]\\_w[10]\\c\\q[B,OnNew]", false, now);
+    try s.advance(now);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const down: t.Input = .{ .kind = .down, .window = primary, .point = point };
+    const up: t.Input = .{ .kind = .up, .window = primary, .point = point };
+    _ = try Desktop.update(&ui, down);
+    try s.advance(now + 10);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, up);
+    try drainGestures(a, s);
+    try std.testing.expectEqual(0, recorder.replacement);
+    _ = try Desktop.update(&ui, down);
+    _ = try Desktop.update(&ui, up);
+    try drainGestures(a, s);
+    try std.testing.expectEqual(1, recorder.replacement);
 }
 
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
@@ -5525,7 +5761,16 @@ const Session = struct {
         const now = relay.time(self.io);
         if (input.kind != .tick) self.idle_from = now;
         if (g.control) |cmd| return self.userControl(a, cmd);
-        if (self.stage.prompt.active() and (input.kind == .key or input.kind == .text)) return self.edit(a, input);
+        if (input.kind == .key or input.kind == .text) {
+            // A prompt can outlive several scripts. Accept only input for
+            // that instance, never an older editor or an ordinary key.
+            const active = self.stage.prompt.active();
+            if (g.editor_serial != (if (active) self.stage.prompt.serial else 0)) return;
+            if (active) {
+                if (self.stage.player.balloon_lock != .unlocked) return;
+                return self.edit(a, input);
+            }
+        }
         const player = &self.stage.player;
         switch (input.kind) {
             .tick => {
@@ -5583,7 +5828,7 @@ const Session = struct {
             .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
                 if (hit.part == .empty) return;
                 if (hit.editor != .none) {
-                    if (!self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
+                    if (player.balloon_lock != .unlocked or !self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
                         input.kind != .up or input.button != 0 or g.moved or g.generation != self.stage.generation) return;
                     switch (hit.editor) {
                         .ok => try self.edit(a, .{ .kind = .key, .vk = 13 }),
@@ -5650,7 +5895,7 @@ const Session = struct {
             leave.confidential = self.confidential_talk;
             _ = try self.send(a, biff.protect(leave, h.biff));
         };
-        if (hit.label) |index| if (g.generation == self.stage.generation) {
+        if (hit.label) |index| if (g.generation == self.stage.generation and hit.link_revision == self.stage.player.linkRevision(hit.scope)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
                     self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff };
@@ -6192,7 +6437,7 @@ const Session = struct {
 
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
-        if (try stage.outfit.motion.tick(self.gpa, now)) stage.dirty = true;
+        if (try stage.outfit.motion.tick(self.gpa, now) and stage.player.shell_lock == .unlocked) stage.dirty = true;
         if (self.scaling_due) |due| if (now >= due) self.tickScaling(now);
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
@@ -6312,6 +6557,7 @@ const Session = struct {
             self.cancelHeadlines();
             self.cancelBiff();
             self.stage.player.stop();
+            self.stage.dirty = true;
             self.stage.waiting = null;
         };
     }

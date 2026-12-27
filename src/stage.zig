@@ -550,7 +550,7 @@ pub const Stage = struct {
             .balloon = self.info.balloon,
             .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.display.shell_scale, .balloon_scale = self.display.balloon_scale },
             .generation = self.generation,
-            .input = self.prompt.active(),
+            .input = self.prompt.active() and self.player.balloon_lock == .unlocked,
             .topmost = self.display.topmost,
             .show_taskbar = self.show_taskbar,
             .reset = self.reset,
@@ -565,16 +565,29 @@ pub const Stage = struct {
         data.balloon = try copyPack(a, self.info.balloon);
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
+        data.scene.shell_locked = self.player.shell_lock != .unlocked;
+        data.scene.balloon_locked = self.player.balloon_lock != .unlocked;
+        data.scene.autoscroll = self.player.autoscroll;
         data.scene.ghost_descriptor = self.g.balloon_descriptor;
         data.scene.master = self.g.master;
         data.scene.moves = try self.moves.snapshot(a);
         const actors = try self.player.actors(a);
         if (data.input) {
+            data.editor_serial = self.prompt.serial;
             try self.prompt.appendEditor(a, &actors[0]);
         }
         for (actors) |*actor| {
-            try self.outfit.wardrobe.apply(a, actor);
-            actor.frames = try self.outfit.motion.frames(a, actor.scope);
+            // The UI owns the last displayed pixels. Do not copy intermediate
+            // animation frames or rich text which cannot be presented.
+            if (data.scene.balloon_locked) {
+                actor.text = "";
+                actor.spans = &.{};
+                actor.links = &.{};
+            }
+            if (!data.scene.shell_locked) {
+                try self.outfit.wardrobe.apply(a, actor);
+                actor.frames = try self.outfit.motion.frames(a, actor.scope);
+            }
         }
         data.scene.actors = actors;
         if (popup) |point| {

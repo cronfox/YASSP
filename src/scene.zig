@@ -16,6 +16,7 @@ pub const Size = struct {
     scope: u32,
     width: u32,
     height: u32,
+    scroll_page: u64 = 0,
     first: u32 = 0,
     lines: u32 = 0,
     visible: u32 = 0,
@@ -100,8 +101,9 @@ const HitMap = struct {
         }
         for (self.targets) |target| {
             const b = target.bounds;
-            if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
+            if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom) {
                 result.label = target.label;
+            }
         }
         return result;
     }
@@ -351,9 +353,30 @@ const Request = struct {
     }
 };
 
+// Only the render thread knows which frame actually reached the display:
+// the snapshot queue can coalesce any number of intermediate poses/pages.
+const Speech = struct {
+    frame: t.Frame,
+    width: u32,
+    height: u32,
+    targets: []const Target,
+    link_revision: u64,
+    buttons: balloon.Buttons,
+    editor_height: u32,
+    editor_serial: u64,
+    lines: u32,
+    visible: u32,
+};
+
 const Slot = struct {
     request: ?Request = null,
     picture: ?Picture = null,
+    shown: bool = false,
+    scale: Axes = .{},
+    alpha: u8 = 255,
+    speech: ?Speech = null,
+    scroll_page: u64 = 0,
+    first: u32 = 0,
     seen: bool = false,
 
     fn deinit(self: *Slot, gpa: Allocator) void {
@@ -363,10 +386,15 @@ const Slot = struct {
 
     fn update(self: *Slot, io: Io, gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !void {
         self.seen = true;
+        if (scene.shell_locked) return;
+        self.shown = actor.surface >= 0;
+        self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
+        self.alpha = actor.alpha;
         if (self.request) |*key| {
             if (key.shell_revision != scene.shell_revision or !std.mem.eql(u8, key.path, scene.shell)) {
                 self.deinit(gpa);
-                self.* = .{ .seen = true };
+                self.request = null;
+                self.picture = null;
             } else if (key.matches(scene, actor)) return;
         }
         if (actor.surface < 0) return;
@@ -390,11 +418,11 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
     return inventory.fallback orelse error.BalloonNotFound;
 }
 
-fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
-    const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing);
-    if (scene.balloon.len == 0) return renderDialogue(io, a, scene, actor, facing);
+fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
+    const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing, scroll);
+    if (scene.balloon.len == 0) return renderDialogue(io, a, scene, actor, facing, scroll);
     const box = balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
-        error.BalloonNotFound => return renderDialogue(io, a, scene, actor, facing),
+        error.BalloonNotFound => return renderDialogue(io, a, scene, actor, facing, scroll),
         else => return err,
     };
     if (editor.dialogue_end == 0) return box;
@@ -403,7 +431,7 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     // editor first so defaultleft/defaulttop are physical editor coordinates.
     var question = actor.*;
     question.text = actor.text[0..editor.dialogue_end];
-    var dialogue = try renderDialogue(io, a, scene, &question, facing);
+    var dialogue = try renderDialogue(io, a, scene, &question, facing, scroll);
     const top = box.canvas.bitmap;
     const bottom = dialogue.canvas.bitmap;
     const canvas = try sm.Bitmap.init(a, @max(top.width, bottom.width), top.height + bottom.height);
@@ -430,7 +458,7 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     return dialogue;
 }
 
-fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
+fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
     const path = scene.balloon;
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
@@ -447,7 +475,7 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
         .pictures = try @import("balloon/inline.zig").load(io, a, scene.master, actor.spans),
         .labels = labels,
         .selected = actor.selected,
-        .scroll = actor.scroll,
+        .scroll = scroll,
         .marker = actor.marker,
         .sender = actor.balloon_sender,
         .number = actor.balloon_number,
@@ -554,8 +582,12 @@ pub const Renderer = struct {
     engine: Engine = .{},
     shell_text: ?ShellText = null,
     bitmap_id: u64 = 0,
+    // Balloon pixels and targets outlive the desktop's per-draw arena.
+    // Reuse the last page directly while locked, without cloning bitmaps.
+    speech_memory: std.heap.ArenaAllocator.State = .{},
 
     pub fn deinit(self: *Renderer, gpa: Allocator) void {
+        self.speech_memory.promote(gpa).deinit();
         self.engine.deinit(gpa);
         if (self.shell_text) |cached| cached.deinit(gpa);
         for (self.slots.values()) |*slot| slot.deinit(gpa);
@@ -584,9 +616,15 @@ pub const Renderer = struct {
         const frames = try arena.alloc(t.Frame, 2 * actors.len);
         const hits = try arena.alloc(HitMap, actors.len);
         var sizes: std.ArrayList(Size) = .initBuffer(try arena.alloc(Size, actors.len));
-        const shell_scale = std.math.clamp(scene.shell_scale, 25, max_display_scale);
         const balloon_scale = std.math.clamp(scene.balloon_scale, 25, max_display_scale);
-        for (self.slots.values()) |*slot| slot.seen = false;
+        var pool = self.speech_memory.promote(gpa);
+        defer self.speech_memory = pool.state;
+        for (self.slots.values()) |*slot| {
+            slot.seen = false;
+            if (!scene.balloon_locked) slot.speech = null;
+        }
+        if (!scene.balloon_locked) _ = pool.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const speech_arena = pool.allocator();
         for (actors, hits, 0..) |actor, *map, index| {
             const entry = try self.slots.getOrPut(gpa, actor.scope);
             const slot = entry.value_ptr;
@@ -601,13 +639,18 @@ pub const Renderer = struct {
             map.* = .{};
             if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
             var bubble: ?balloon.Result = null;
-            if (actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.balloon_sender != null or actor.balloon_number != null)) {
+            if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.balloon_sender != null or actor.balloon_number != null)) {
                 if (descriptor == null) {
                     self.shell_text = try ShellText.load(io, gpa, arena, scene);
                     descriptor = self.shell_text.?.text;
                 }
                 const facing = balloon.Facing.resolve(descriptor.?, scene.ghost_descriptor, actor.scope, actor.balloon_position, actor.balloon_right);
-                bubble = renderSpeech(io, arena, &scene, actor, facing) catch |err| switch (err) {
+                // A wheel request is explicit. Otherwise retain the actual
+                // first visible row, not the bottom of the growing document.
+                const scroll = if (scene.autoscroll or actor.scroll != std.math.maxInt(u32))
+                    actor.scroll
+                else if (slot.scroll_page == actor.scroll_page) slot.first else 0;
+                bubble = renderSpeech(io, speech_arena, &scene, actor, facing, scroll) catch |err| switch (err) {
                     error.BalloonNotFound => null,
                     else => return err,
                 };
@@ -619,14 +662,14 @@ pub const Renderer = struct {
                 desktopAlignment(descriptor orelse "", actor.scope, .shell);
             body.desktop_alignment = actor.desktop_alignment orelse shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
             body.default_position = actor.default_position;
-            const scale = actor.scaling.effective(shell_scale);
+            const scale = slot.scale;
             const collapsed = scale.x == 0 or scale.y == 0;
-            const visible = actor.surface >= 0 and slot.picture != null and !collapsed;
-            if (!visible and bubble == null) continue;
+            const visible = slot.shown and slot.picture != null and !collapsed;
+            if (!visible and bubble == null and slot.speech == null) continue;
 
             // A hidden Shell can still supply the placement geometry of its Balloon.
             const character: sm.Canvas = if (slot.picture) |*picture|
-                try picture.display(gpa, self, if (collapsed) .{} else scale, actor.alpha)
+                try picture.display(gpa, self, if (collapsed) .{} else scale, slot.alpha)
             else
                 .{ .bitmap = .{ .width = 0, .height = 0, .pixels = &.{} } };
             const meta = if (slot.picture) |*picture| picture.metadata else &shell.Metadata{};
@@ -644,11 +687,8 @@ pub const Renderer = struct {
                 .height = if (visible) meta.height else 0,
             };
             if (bubble) |b| {
-                size.first = b.page.first;
-                size.lines = b.page.lines;
-                size.visible = b.page.visible;
                 const percent = displayScale(b.canvas.bitmap, balloon_scale);
-                const bitmap = try transform(&self.engine, gpa, arena, b.canvas.bitmap, Axes.uniform(percent), 255);
+                const bitmap = try transform(&self.engine, gpa, speech_arena, b.canvas.bitmap, Axes.uniform(percent), 255);
                 var geo = b.geometry;
                 geo.offset = try scaledOffset(geo.offset, percent);
                 var anchor = character;
@@ -670,20 +710,41 @@ pub const Renderer = struct {
                     break :blk try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, bitmap, geo);
                 };
                 speech.bitmap = bitmap;
-                if (actor.editor) |editor| {
-                    speech.editor_position = editor.position;
-                    map.editor_serial = editor.serial;
-                }
-                map.buttons = b.buttons;
-                map.editor_height = b.editor_height;
+                if (actor.editor) |editor| speech.editor_position = editor.position;
                 speech.origin = try balloonOrigin(anchor, placement.point);
                 try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, anchor, balloon_scale);
                 speech.locked = placement.locked;
                 speech.right = placement.right;
-                map.balloon_width = b.canvas.bitmap.width;
-                map.balloon_height = b.canvas.bitmap.height;
-                map.targets = try Target.collect(arena, &b);
-                map.link_revision = actor.link_revision;
+                self.bitmap_id += 1;
+                speech.bitmap_id = self.bitmap_id;
+                slot.first = b.page.first;
+                slot.scroll_page = actor.scroll_page;
+                slot.speech = .{
+                    .frame = speech.*,
+                    .width = b.canvas.bitmap.width,
+                    .height = b.canvas.bitmap.height,
+                    .targets = try Target.collect(speech_arena, &b),
+                    .link_revision = actor.link_revision,
+                    .buttons = b.buttons,
+                    .editor_height = b.editor_height,
+                    .editor_serial = if (actor.editor) |editor| editor.serial else 0,
+                    .lines = b.page.lines,
+                    .visible = b.page.visible,
+                };
+            }
+            if (slot.speech) |held| {
+                speech.* = held.frame;
+                map.balloon_width = held.width;
+                map.balloon_height = held.height;
+                map.targets = held.targets;
+                map.link_revision = held.link_revision;
+                map.buttons = held.buttons;
+                map.editor_height = held.editor_height;
+                map.editor_serial = held.editor_serial;
+                size.scroll_page = slot.scroll_page;
+                size.first = slot.first;
+                size.lines = held.lines;
+                size.visible = held.visible;
             }
             sizes.appendAssumeCapacity(size);
         }
@@ -750,16 +811,16 @@ test "resident Balloon captions survive a talk and a frozen frame without becomi
     const cleared = try player.actors(a);
     try testing.expect(!actors[1].marker);
     const expected = try balloon.render(io, a, path, 0, .{ .scope = 1, .text = "same", .sender = "Mail", .number = "file 1/5" });
-    const plain = try renderSpeech(io, a, &data.scene, &actors[0], null);
-    const shown = try renderSpeech(io, a, &data.scene, &actors[1], null);
-    const removed = try renderSpeech(io, a, &data.scene, &cleared[1], null);
+    const plain = try renderSpeech(io, a, &data.scene, &actors[0], null, std.math.maxInt(u32));
+    const shown = try renderSpeech(io, a, &data.scene, &actors[1], null, std.math.maxInt(u32));
+    const removed = try renderSpeech(io, a, &data.scene, &cleared[1], null, std.math.maxInt(u32));
     try testing.expectEqual(red, shown.canvas.bitmap.at(0, 40).*);
     try testing.expectEqualSlices(sm.Pixel, expected.canvas.bitmap.pixels, shown.canvas.bitmap.pixels);
     try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, removed.canvas.bitmap.pixels);
     try testing.expectEqual(plain.page.runs[0].bounds, shown.page.runs[0].bounds);
     data.scene.balloon = "";
-    const builtin = try renderSpeech(io, a, &data.scene, &actors[1], null);
-    const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], null);
+    const builtin = try renderSpeech(io, a, &data.scene, &actors[1], null, std.math.maxInt(u32));
+    const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], null, std.math.maxInt(u32));
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(builtin.canvas.bitmap.pixels), std.mem.sliceAsBytes(builtin_plain.canvas.bitmap.pixels)));
 }
 
@@ -1026,7 +1087,9 @@ test "script link palette keeps inherited brush inversion over text when only th
     const scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = path };
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
-    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    var baseline: Renderer = .{};
+    defer baseline.deinit(testing.allocator);
+    const normal = try baseline.draw(io, testing.allocator, a, scene);
     for ([_]u32{ 4, 30 }, 0..) |y, index| {
         actors[0].selected = normal.hit(.{ .part = .balloon }, .{ .x = 5, .y = @intCast(y + 1) }).label;
         try testing.expectEqual(@as(u32, @intCast(index)), actors[0].selected);
@@ -1092,7 +1155,9 @@ test "script link palette plain hover without a square keeps ink distinct from p
     const scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = "" };
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
-    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    var baseline: Renderer = .{};
+    defer baseline.deinit(testing.allocator);
+    const normal = try baseline.draw(io, testing.allocator, a, scene);
     const paper = normal.frames[1].bitmap.?.at(14, 14).*;
     const id: t.WindowId = .{ .part = .balloon };
     for (0..3) |index| {
@@ -1270,19 +1335,19 @@ test "script typography skips unsafe font files and preserves family priority an
     var p = @import("player.zig").Player.init(testing.allocator, 0, null);
     defer p.deinit();
     const scene: t.Scene = .{ .actors = &.{}, .shell = "", .balloon = path, .master = path };
-    const plain = try renderSpeech(io, a, &scene, &.{ .text = "iiiWWW" }, null);
+    const plain = try renderSpeech(io, a, &scene, &.{ .text = "iiiWWW" }, null, std.math.maxInt(u32));
     try p.start(
         \\\_q\f[name,../bad.otf,broken.ttf,YASSPAbsentFamily]iiiWWW
     , false, 0);
     try testing.expect((try p.step(0)).? == .finished);
     const actor = (try p.actors(a))[0];
-    const fallback = try renderSpeech(io, a, &scene, &actor, null);
+    const fallback = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
     try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, fallback.canvas.bitmap.pixels);
     try p.start(
         \\\_q\f[name,YASSPAbsentFamily,monospace,serif]iiiWWW
     , false, 0);
     try testing.expect((try p.step(0)).? == .finished);
-    const ordered = try renderSpeech(io, a, &scene, &(try p.actors(a))[0], null);
+    const ordered = try renderSpeech(io, a, &scene, &(try p.actors(a))[0], null, std.math.maxInt(u32));
     const mono = try balloon.render(io, a, path, 0, .{ .text = "iiiWWW", .font = "monospace" });
     try testing.expectEqualSlices(sm.Pixel, mono.canvas.bitmap.pixels, ordered.canvas.bitmap.pixels);
 }
@@ -1304,7 +1369,7 @@ test "script typography moves painted choice and hit target together during a wa
         try testing.expect(before != p.revision);
         const actors = try p.actors(a);
         const scene: t.Scene = .{ .actors = actors, .shell = "", .balloon = "" };
-        const result = renderSpeech(testing.io, a, &scene, &actors[0], null) catch |err| switch (@as(anyerror, err)) {
+        const result = renderSpeech(testing.io, a, &scene, &actors[0], null, std.math.maxInt(u32)) catch |err| switch (@as(anyerror, err)) {
             error.FileNotFound => return error.SkipZigTest,
             else => return err,
         };
@@ -1338,13 +1403,13 @@ test "prompt completion fits beside the caret without scrolling the typed draft 
     var actor: t.Actor = .{};
     try prompt.appendEditor(a, &actor);
     const scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = "", .balloon = path };
-    const original = try renderSpeech(io, a, &scene, &actor, null);
+    const original = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
     const sky: [120][3]u8 = @splat("空".*);
     const long = "a" ++ std.mem.asBytes(&sky);
     try prompt.setCompletions(testing.allocator, long);
     actor = .{};
     try prompt.appendEditor(a, &actor);
-    const preview = try renderSpeech(io, a, &scene, &actor, null);
+    const preview = try renderSpeech(io, a, &scene, &actor, null, std.math.maxInt(u32));
     try testing.expectEqualStrings("a|", preview.page.runs[0].text);
     try testing.expectEqual(0, preview.page.first);
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(original.canvas.bitmap.pixels), std.mem.sliceAsBytes(preview.canvas.bitmap.pixels)));
@@ -1383,6 +1448,13 @@ test "prompt skin uses balloonc artwork, button hits, c0 fallback and keeps dial
     const hit = view.hits[0].targets[0].bounds;
     try testing.expect(hit.top >= 60);
     try testing.expectEqual(0, view.hit(.{ .part = .balloon }, .{ .x = hit.left, .y = hit.top }).label);
+    var locked = scene;
+    locked.balloon_locked = true;
+    locked.actors = &.{.{}};
+    const held = try renderer.draw(io, testing.allocator, a, locked);
+    const frozen = held.hit(.{ .part = .balloon }, .{ .x = 108, .y = 34 });
+    try testing.expectEqual(.cancel, frozen.editor);
+    try testing.expectEqual(prompt.serial, frozen.editor_serial);
     actor.editor.?.skin = 3;
     const fallback = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(blue, fallback.frames[1].bitmap.?.at(0, 0).*);

@@ -15,18 +15,9 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     if (Native == void) return error.UnsupportedPlatform;
     const title = try std.fmt.allocPrint(bridge.gpa, "YASSP · {s}", .{g.name});
     defer bridge.gpa.free(title);
-    var ui: Desktop = .{
-        .bridge = bridge,
-        .layout = .{ .bridge = bridge },
-        .pack = .{ .path = g.root, .name = g.name, .sakura = g.sakura, .kero = g.kero },
-        .canvas = .init(bridge.gpa),
-        .renderer = .{ .engine = @import("gpu.zig").Engine.desktop() },
-    };
-    defer ui.canvas.deinit();
-    defer ui.renderer.deinit(bridge.gpa);
-    defer ui.press_name.deinit(bridge.gpa);
-    defer ui.sound_windows.deinit();
-    defer if (ui.current) |*data| data.memory.deinit();
+    var ui = Desktop.init(bridge, .{ .path = g.root, .name = g.name, .sakura = g.sakura, .kero = g.kero });
+    defer ui.deinit();
+    ui.renderer.engine = @import("gpu.zig").Engine.desktop();
     try Native.preview.live(bridge.io, bridge.gpa, .{
         .context = &ui,
         .title = title,
@@ -39,7 +30,6 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
 }
 
 test "first frame shell recovery delivers the script minimize exactly once" {
-    const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -94,7 +84,6 @@ test "first frame shell recovery delivers the script minimize exactly once" {
 }
 
 test "editor button release crossing a same-page replacement is not a click" {
-    const testing = std.testing;
     var jobs: [4]relay.Job = undefined;
     var bridge: relay.Bridge = .{
         .gpa = testing.allocator,
@@ -280,12 +269,14 @@ test "held choice survives partner erasure but not replacement in its own balloo
 
 const empty_view: scene.View = .{ .frames = &.{}, .sizes = &.{}, .hits = &.{} };
 
-const Desktop = struct {
+pub const Desktop = struct {
     bridge: *relay.Bridge,
     pack: t.Pack,
     renderer: scene.Renderer = .{},
     canvas: Arena,
     current: ?relay.Snapshot = null,
+    balloon_generation: u64 = 0,
+    editor_visible: bool = false,
     view: scene.View = empty_view,
     layout: Layout,
     screen: t.Point = .{},
@@ -297,7 +288,19 @@ const Desktop = struct {
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
     hover: ?struct { scope: u32, index: u32, revision: u64 } = null,
-    scroll: ?struct { scope: u32, first: u32 } = null,
+    scroll: ?struct { scope: u32, page: u64, first: u32 } = null,
+
+    pub fn init(bridge: *relay.Bridge, pack: t.Pack) Desktop {
+        return .{ .bridge = bridge, .layout = .{ .bridge = bridge }, .pack = pack, .canvas = .init(bridge.gpa) };
+    }
+
+    pub fn deinit(self: *Desktop) void {
+        if (self.current) |*data| data.memory.deinit();
+        self.sound_windows.deinit();
+        self.press_name.deinit(self.bridge.gpa);
+        self.renderer.deinit(self.bridge.gpa);
+        self.canvas.deinit();
+    }
 
     fn didPresent(context: *anyopaque) void {
         const self: *Desktop = @ptrCast(@alignCast(context));
@@ -348,7 +351,7 @@ const Desktop = struct {
                 if (h.scope == source.scope and h.revision != source.link_revision) self.hover = null;
             }
             const hover = if (self.hover) |h| h.scope == source.scope and h.index < source.links.len else false;
-            const scroll = if (self.scroll) |s| s.scope == source.scope else false;
+            const scroll = if (self.scroll) |s| s.scope == source.scope and s.page == source.scroll_page else false;
             if (!hover and !scroll and side == null) continue;
             if (!adjusted) {
                 @memcpy(actors, state.actors);
@@ -363,7 +366,7 @@ const Desktop = struct {
     }
 
     fn present(self: *Desktop, result: *t.Update) !void {
-        if (self.layout.changedSide(self.view.frames)) {
+        if (!self.current.?.scene.balloon_locked and self.layout.changedSide(self.view.frames)) {
             // The opposite side can have its own text rectangle and links.
             // Only a side transition needs new pixels during a drag or tween.
             try self.paint();
@@ -422,10 +425,10 @@ const Desktop = struct {
         };
         const first = self.current == null;
         if (self.current) |*old| {
-            if (old.generation != data.generation) {
-                self.hover = null;
-                self.scroll = null;
-            }
+            if (old.generation != data.generation) self.hover = null;
+            // With auto-scroll disabled the renderer already remembers the
+            // clamped row per page. Never carry a wheel request across \c.
+            if (old.generation != data.generation or !old.scene.autoscroll or !data.scene.autoscroll) self.scroll = null;
             if (old.topmost != data.topmost) result.topmost = data.topmost;
             if (old.show_taskbar != data.show_taskbar) result.show_taskbar = data.show_taskbar;
             old.memory.deinit();
@@ -437,6 +440,10 @@ const Desktop = struct {
         // A recovery snapshot supplies fresh artwork, not a second copy of
         // the one-shot command already consumed by this display tick.
         result.minimize = result.minimize or data.minimize;
+        if (!data.scene.balloon_locked) {
+            self.balloon_generation = data.generation;
+            self.editor_visible = data.input;
+        }
         self.redraw(result, data.reset, data.reset_balloons) catch |err| {
             // Definitions can be valid even after a partial reinstall left
             // a broken bitmap. Recover once, without booting SHIORI twice.
@@ -455,7 +462,7 @@ const Desktop = struct {
         }
     }
 
-    fn update(context: *anyopaque, input: t.Input) !t.Update {
+    pub fn update(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         const bridge = self.bridge;
         if (bridge.ended.isSet()) return .{ .done = true };
@@ -481,16 +488,22 @@ const Desktop = struct {
             if (input.repeat == 1) try command(context, cmd);
             return result;
         }
+        // A frozen password field can remain visible after the VM closed
+        // it. Neither keyboard events nor text may leave the UI in that gap.
+        const editor_input = self.editor_visible and (input.kind == .key or input.kind == .text);
+        if (editor_input and data.scene.balloon_locked) return result;
         var hit: t.Hit = switch (input.kind) {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
+        // Never resolve a frozen label against a newer page's callbacks.
+        const generation = if (hit.part == .balloon) self.balloon_generation else data.generation;
         // An unpaired release (e.g. after focus loss) cannot accept a draft.
         var moved = input.kind == .up and hit.editor != .none;
         if (input.kind == .down) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
-            self.press = .{ .window = input.window, .hit = hit, .point = input.point, .button = input.button, .generation = data.generation };
+            self.press = .{ .window = input.window, .hit = hit, .point = input.point, .button = input.button, .generation = generation };
             self.press.?.hit.region.name = self.press_name.items;
         } else if (input.kind == .drag_start or input.kind == .drag_end) {
             // A pointer grab can carry the cursor over a transparent hole or
@@ -520,7 +533,7 @@ const Desktop = struct {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
                         hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or
                         hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
-                        (hit.part == .balloon and press.generation != data.generation);
+                        (hit.part == .balloon and press.generation != generation);
                     if (hit.part == .empty and press.hit.region.nodrag and std.meta.eql(press.window, input.window)) {
                         hit = press.hit;
                         hit.point = self.view.local(input.window, input.point) orelse hit.point;
@@ -538,18 +551,18 @@ const Desktop = struct {
             };
         }
         result.pointer = hit.label != null or hit.region.name.len != 0 or hit.editor == .ok or hit.editor == .cancel;
-        try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = data.generation });
-        if (input.kind == .move or input.kind == .leave) {
+        try bridge.post(.{ .input = input, .hit = hit, .moved = moved, .generation = generation, .editor_serial = if (editor_input) data.editor_serial else 0 });
+        if (input.kind == .move or input.kind == .leave or input.kind == .focus_lost) {
             const old = self.hover;
-            self.hover = if (hit.label) |index| .{ .scope = hit.scope, .index = index, .revision = hit.link_revision } else null;
-            if (!std.meta.eql(old, self.hover)) {
+            self.hover = if (generation == data.generation and hit.label != null) .{ .scope = hit.scope, .index = hit.label.?, .revision = hit.link_revision } else null;
+            if (!data.scene.balloon_locked and !std.meta.eql(old, self.hover)) {
                 try self.redraw(&result, false, false);
             }
-        } else if (input.kind == .wheel and hit.part == .balloon) {
+        } else if (input.kind == .wheel and hit.part == .balloon and !data.scene.balloon_locked) {
             for (self.view.sizes) |size| {
                 if (size.scope != hit.scope or size.lines <= size.visible) continue;
                 const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
-                self.scroll = .{ .scope = hit.scope, .first = first };
+                self.scroll = .{ .scope = hit.scope, .page = size.scroll_page, .first = first };
                 try self.redraw(&result, false, false);
                 break;
             }
@@ -557,3 +570,275 @@ const Desktop = struct {
         return result;
     }
 };
+
+const testing = std.testing;
+const Stage = @import("stage.zig").Stage;
+
+// Exercise the interpreter, snapshot handoff, render cache and real pointer
+// handling without opening any native windows.
+fn playTo(stage: *Stage, ui: *Desktop, now: u64) !void {
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    if (try stage.outfit.motion.tick(testing.allocator, now)) stage.dirty = true;
+    while (stage.player.busy) {
+        const result = try stage.player.step(now);
+        stage.updateSpeech(now, if (result) |e| e == .finished else false);
+        switch (result orelse break) {
+            .finished => break,
+            .control => |c| switch (c.kind) {
+                .surface => try stage.pose(a, c.scope, @bitCast(c.number), now),
+                .animation => try stage.animation(c, now),
+                else => return error.UnexpectedControl,
+            },
+            else => return error.UnexpectedEffect,
+        }
+    }
+    try stage.publish(&.{}, null, 0, &.{});
+    _ = try Desktop.update(ui, .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } });
+}
+
+test "repaint locks hold independent pixels and hits across ticks, replacement and explicit unlock" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nuse_self_alpha,1\norigin.x,5\norigin.y,5\nvalidrect.bottom,11\nfont.height,12\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\collision0,0,0,2,2,Head
+        \\animation7.interval,never
+        \\animation7.pattern0,overlay,1,0,0,0
+        \\animation7.pattern1,overlay,1,10,2,0
+        \\}
+        \\surface1
+        \\{
+        \\collision0,0,0,2,2,Hand
+        \\}
+    });
+    const sm = @import("surface/model.zig");
+    const blue = sm.Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const red = sm.Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    inline for (.{ "surface0.png", "surface1.png", "balloons0.png", "balloons2.png" }, 0..) |name, i| {
+        const bitmap = try sm.Bitmap.init(a, if (i < 2) 4 else 96, if (i < 2) 4 else 64);
+        @memset(bitmap.pixels, if (i % 2 == 0) blue else red);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = try @import("surface/image.zig").encode(a, bitmap) });
+    }
+    const g: ghost.Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = "full" };
+    const pack: t.Pack = .{ .name = g.name, .path = path };
+    var jobs: [4]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .settings = .{ .text_speed = 0 },
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = pack, .balloon = pack },
+        },
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var ui = Desktop.init(&bridge, pack);
+    defer ui.deinit();
+
+    const balloon: t.WindowId = .{ .part = .balloon };
+    const point: t.Point = .{ .x = 6, .y = 6 };
+    try stage.start("\\q[old,Old]\\_w[10]\\![lock,repaint]\\s[1]\\b[2]\\_w[10]\\![lock,balloonrepaint,manual]\\c\\b[0]\\q[hidden,Hidden]\\_w[10]\\![unlock,repaint]\\_w[10]\\e", false, 0);
+    try playTo(&stage, &ui, 0);
+    try testing.expectEqual(blue, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try playTo(&stage, &ui, 10);
+    try testing.expectEqual(1, stage.player.surface(0).?);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqualStrings("Head", ui.view.hit(.{}, .{ .x = 1, .y = 1 }).region.name);
+    try testing.expectEqual(red, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    const page = stage.generation;
+    const balloon_id = ui.view.frames[1].bitmap_id;
+    try playTo(&stage, &ui, 20);
+    try testing.expectEqualStrings("hidden", (try stage.player.actors(a))[0].text);
+    try testing.expect(ui.view.hit(balloon, point).link_revision != stage.player.linkRevision(0));
+    try testing.expectEqual(red, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+    try playTo(&stage, &ui, 30);
+    try testing.expectEqualStrings("Hand", ui.view.hit(.{}, .{ .x = 1, .y = 1 }).region.name);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(balloon_id, ui.view.frames[1].bitmap_id);
+    try playTo(&stage, &ui, 40);
+    try stage.start("\\![lock,repaint,manual]\\s[0]\\![lock,balloonrepaint]\\q[new,New]\\e", false, 50);
+    try playTo(&stage, &ui, 50);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(red, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    _ = try Desktop.update(&ui, .{ .kind = .up, .window = balloon, .point = point });
+    var click = (bridge.next() orelse return error.MissingClick).input;
+    defer click.memory.deinit();
+    try testing.expectEqual(0, click.value.hit.label.?);
+    try testing.expectEqual(page, click.value.generation);
+    try testing.expect(click.value.generation != stage.generation);
+
+    try stage.start("\\![unlock,repaint]\\![unlock,balloonrepaint]", true, 60);
+    try playTo(&stage, &ui, 60);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(red, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try stage.start("\\![unlock,balloonrepaint]latest\\_w[10]\\![unlock,repaint]", false, 70);
+    try playTo(&stage, &ui, 70);
+    try testing.expectEqual(null, ui.view.hit(balloon, point).label);
+    try testing.expectEqual(blue, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try playTo(&stage, &ui, 80);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(1, 1).*);
+
+    try stage.start("\\![lock,repaint]\\s[1]\\![lock,balloonrepaint]\\b[2]new\\_w[10]", false, 90);
+    try playTo(&stage, &ui, 90);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(blue, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try stage.start("\\C\\_w[10]", false, 91);
+    try playTo(&stage, &ui, 91);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(red, ui.view.frames[1].bitmap.?.at(0, 0).*);
+    try stage.start("\\![lock,repaint]\\s[0]\\![lock,balloonrepaint]end\\_w[10]", false, 100);
+    try playTo(&stage, &ui, 100);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try playTo(&stage, &ui, 110);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(1, 1).*);
+    try testing.expectEqual(blue, ui.view.frames[1].bitmap.?.at(0, 0).*);
+
+    // Stop at an already scrolled line. Manual scrolling must still route
+    // to layout, and enabling auto-scroll must drop the wheel override.
+    try stage.start("one\\n\\q[two,Two]\\_w[10]\\![set,autoscroll,disable]\\nthree\\_w[10]\\nfour\\_w[10]\\![set,autoscroll,enable]\\_w[10]", false, 120);
+    try playTo(&stage, &ui, 120);
+    try testing.expectEqual(1, ui.view.sizes[0].first);
+    try playTo(&stage, &ui, 130);
+    try testing.expectEqual(1, ui.view.sizes[0].first);
+    try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+    _ = try Desktop.update(&ui, .{ .kind = .wheel, .window = balloon, .point = point, .wheel = 1 });
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+    try testing.expectEqual(null, ui.view.hit(balloon, point).label);
+    try playTo(&stage, &ui, 140);
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+    try playTo(&stage, &ui, 150);
+    try testing.expectEqual(3, ui.view.sizes[0].first);
+
+    try stage.start("\\![set,autoscroll,disable]top\\n[5000]\\q[bottom,Bottom]\\_w[10]\\cfirst\\nsecond", false, 160);
+    try playTo(&stage, &ui, 160);
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+    try testing.expectEqual(null, ui.view.hit(balloon, point).label);
+    _ = try Desktop.update(&ui, .{ .kind = .wheel, .window = balloon, .point = point, .wheel = -1 });
+    try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+    try playTo(&stage, &ui, 170);
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+
+    // SERIKO's clock runs under the lock. The first overlay must never
+    // appear, not even for one tick as drawing resumes.
+    try stage.start("\\![lock,repaint]\\i[7]\\_w[10]still\\_w[10]\\![unlock,repaint]\\_w[10]", false, 180);
+    try playTo(&stage, &ui, 180);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(0, 0).*);
+    try playTo(&stage, &ui, 190);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(2, 0).*);
+    try playTo(&stage, &ui, 200);
+    try testing.expectEqual(blue, ui.view.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(red, ui.view.frames[0].bitmap.?.at(2, 0).*);
+
+    // A wheel override belongs only to the page where it was made. Clearing
+    // the partner must leave A in view; clearing this page must reveal B.
+    try stage.start("\\![set,autoscroll,enable]\\q[A,Old]\\nmore\\_w[10]\\1\\q[C,Other]\\c\\0\\_w[10]\\cfirst\\n\\q[B,New]", false, 210);
+    try playTo(&stage, &ui, 210);
+    try testing.expectEqual(1, ui.view.sizes[0].first);
+    _ = try Desktop.update(&ui, .{ .kind = .wheel, .window = balloon, .point = point, .wheel = 1 });
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+    try playTo(&stage, &ui, 220);
+    try testing.expectEqual(0, ui.view.sizes[0].first);
+    try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+    try playTo(&stage, &ui, 230);
+    try testing.expectEqual(1, ui.view.sizes[0].first);
+    try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+}
+
+test "frozen balloon tracks hover departures without repaint and protects the displayed editor until refresh" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    const g: ghost.Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    const pack: t.Pack = .{ .name = g.name, .path = path };
+    var jobs: [8]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .settings = .{ .text_speed = 0 },
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = pack, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var ui = Desktop.init(&bridge, pack);
+    defer ui.deinit();
+
+    const balloon: t.WindowId = .{ .part = .balloon };
+    try stage.start("\\q[old,Old]\\_w[10]\\![lock,balloonrepaint]\\_w[10]\\![unlock,balloonrepaint]", false, 0);
+    try playTo(&stage, &ui, 0);
+    const normal = try gpa.dupe(@import("surface/model.zig").Pixel, ui.view.frames[1].bitmap.?.pixels);
+    defer gpa.free(normal);
+    const bounds = ui.view.hits[0].targets[0].bounds;
+    const point = t.Point{ .x = bounds.left, .y = bounds.top };
+    const move: t.Input = .{ .kind = .move, .window = balloon, .point = point };
+    try testing.expect((try Desktop.update(&ui, move)).pointer);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(normal), std.mem.sliceAsBytes(ui.view.frames[1].bitmap.?.pixels)));
+    const selected = ui.view.frames[1].bitmap_id;
+    try playTo(&stage, &ui, 10);
+    const left = try Desktop.update(&ui, .{ .kind = .leave, .window = balloon });
+    try testing.expect(!left.repaint);
+    try testing.expectEqual(selected, ui.view.frames[1].bitmap_id);
+    try playTo(&stage, &ui, 20);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(normal), std.mem.sliceAsBytes(ui.view.frames[1].bitmap.?.pixels));
+
+    try stage.prompt.open(gpa, .{ .kind = .input, .value = "OnCode", .args = &.{ "open", "passwordinput", "OnCode", "-1" } }, 30, .{});
+    try stage.start("Code?\\_w[10]\\![lock,balloonrepaint,manual]", false, 30);
+    try playTo(&stage, &ui, 30);
+    const editor_id = ui.view.frames[1].bitmap_id;
+    const key: t.Input = .{ .kind = .key, .vk = 'A' };
+    _ = try Desktop.update(&ui, key);
+    var queued = (bridge.next() orelse return error.MissingMove).input;
+    queued.memory.deinit();
+    queued = (bridge.next() orelse return error.MissingLeave).input;
+    queued.memory.deinit();
+    queued = (bridge.next() orelse return error.MissingKey).input;
+    defer queued.memory.deinit();
+    try testing.expectEqual(stage.prompt.serial, queued.value.editor_serial);
+    try playTo(&stage, &ui, 40);
+    stage.prompt.closeInput(gpa, "OnCode");
+    try stage.start("behind", false, 50);
+    try playTo(&stage, &ui, 50);
+    try testing.expectEqual(editor_id, ui.view.frames[1].bitmap_id);
+    _ = try Desktop.update(&ui, key);
+    _ = try Desktop.update(&ui, .{ .kind = .text, .text = "a" });
+    try testing.expectEqual(0, bridge.jobs.len);
+    try stage.start("\\![unlock,balloonrepaint]new", false, 60);
+    try playTo(&stage, &ui, 60);
+    _ = try Desktop.update(&ui, key);
+    var fresh = (bridge.next() orelse return error.MissingKey).input;
+    defer fresh.memory.deinit();
+    try testing.expectEqual(0, fresh.value.editor_serial);
+}

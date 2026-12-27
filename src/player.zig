@@ -242,6 +242,7 @@ const Scope = struct {
     desktop_alignment: ?t.DesktopAlignment = null,
     default_position: t.DefaultPosition = .{},
     alpha: u8 = 255,
+    scroll_page: u64 = 0,
     marker: bool = false,
     decorations: BalloonCaptions = .{},
     text: std.ArrayList(u8) = .empty,
@@ -284,6 +285,7 @@ const Scope = struct {
     }
 
     fn clear(s: *Scope) void {
+        s.scroll_page +%= 1;
         s.text.clearRetainingCapacity();
         s.spans.clearRetainingCapacity();
         s.links.clearRetainingCapacity();
@@ -634,6 +636,8 @@ const Scope = struct {
     }
 };
 
+const RepaintLock = enum { unlocked, script, manual };
+
 pub const Player = struct {
     gpa: Allocator,
     defaults: [2]i32,
@@ -655,6 +659,9 @@ pub const Player = struct {
     noclear: bool = false,
     external: bool = false,
     biff: bool = false,
+    shell_lock: RepaintLock = .unlocked,
+    balloon_lock: RepaintLock = .unlocked,
+    autoscroll: bool = true,
 
     revision: u64 = 0,
     busy: bool = false,
@@ -758,6 +765,7 @@ pub const Player = struct {
                 .desktop_alignment = s.desktop_alignment,
                 .default_position = s.default_position,
                 .alpha = s.alpha,
+                .scroll_page = s.scroll_page,
                 .marker = s.marker,
                 .balloon_sender = if (visible) s.decorations.sender else null,
                 .balloon_number = if (visible) s.decorations.number else null,
@@ -853,8 +861,17 @@ pub const Player = struct {
         };
     }
 
+    fn releaseScriptLocks(p: *Player) void {
+        for ([_]*RepaintLock{ &p.shell_lock, &p.balloon_lock }) |lock| {
+            if (lock.* != .script) continue;
+            lock.* = .unlocked;
+            p.revision +%= 1;
+        }
+    }
+
     pub fn stop(p: *Player) void {
         p.sync_wait.cancel();
+        p.releaseScriptLocks();
         while (p.depth > 0) p.pop();
         if (p.waiting and p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         for (p.scopes[0..p.count]) |*s| {
@@ -942,6 +959,7 @@ pub const Player = struct {
         const restricted = p.external or external;
         if (restart) {
             p.sync_wait.cancel();
+            p.releaseScriptLocks();
             while (p.depth > 0) p.pop();
             p.gpa.free(p.source);
             p.source = program.source;
@@ -1054,6 +1072,8 @@ pub const Player = struct {
             const img = markup.picture(token) orelse return null;
             try p.write("\u{fffc}", .{ .picture = img });
         } else if (is(name, "c")) {
+            // An emptied active choice remains allocated until its closing
+            // tag, but its visible index is already available for reuse.
             const previous_count = if (s.visible()) s.shownLinks().len else 0;
             if (try s.erase(p.gpa, args)) p.revision +%= 1;
             if (s.shownLinks().len < previous_count) s.link_revision +%= 1;
@@ -1168,7 +1188,22 @@ pub const Player = struct {
             }
             if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear") or is(subject, "offset")))
                 return animation(s.id, args, value);
-            if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
+            if ((is(verb, "lock") or is(verb, "unlock")) and (is(subject, "repaint") or is(subject, "balloonrepaint"))) {
+                const lock = if (is(subject, "repaint")) &p.shell_lock else &p.balloon_lock;
+                // A second ordinary lock must not shorten a manual lock.
+                const next: RepaintLock = if (is(verb, "unlock")) .unlocked else if (is(value, "manual") or lock.* == .manual) .manual else .script;
+                if (lock.* != next) {
+                    lock.* = next;
+                    p.revision +%= 1;
+                }
+            } else if (is(verb, "set") and is(subject, "autoscroll")) {
+                if (!is(value, "enable") and !is(value, "disable")) return null;
+                const enabled = is(value, "enable");
+                if (p.autoscroll != enabled) {
+                    p.autoscroll = enabled;
+                    p.revision +%= 1;
+                }
+            } else if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
                 (is(subject, "balloonmove") and (is(verb, "lock") or is(verb, "unlock"))))
             {
                 p.positionBalloon(args);

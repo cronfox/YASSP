@@ -128,6 +128,7 @@ pub const Gesture = struct {
     hit: t.Hit = .{},
     moved: bool = false,
     generation: u64 = 0,
+    editor_serial: u64 = 0,
     control: ?t.Control = null,
 };
 
@@ -212,6 +213,7 @@ pub const Snapshot = struct {
     balloon: t.Pack,
     generation: u64,
     input: bool = false,
+    editor_serial: u64 = 0,
     topmost: bool = false,
     popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool } = null,
     resources: []const t.Resource = &.{},
