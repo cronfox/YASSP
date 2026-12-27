@@ -559,6 +559,20 @@ pub const Control = struct {
     value: Bytes = "",
     args: []const Bytes = &.{},
     site_serial: u64 = 0,
+    dress_revision: u64 = 0,
+    dress_enabled: ?bool = null,
+
+    /// A displayed part ID is local to one revision of one Shell.
+    pub fn dress(shell: Bytes, revision: u64, scope: u32, id: u32, enabled: bool) Control {
+        return .{
+            .kind = .dress,
+            .scope = scope,
+            .number = id,
+            .value = shell,
+            .dress_revision = revision,
+            .dress_enabled = enabled,
+        };
+    }
 };
 pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, desktop_action: @import("desktop_action.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };

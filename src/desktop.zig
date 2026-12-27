@@ -687,6 +687,7 @@ pub const Desktop = struct {
             .render_policy = data.scene.render_policy,
             .ghost = self.pack,
             .shell = data.shell,
+            .shell_revision = data.scene.shell_descriptor_revision orelse data.scene.shell_revision,
             .balloon = data.balloon,
             .ghosts = data.ghosts,
             .shells = data.shells,

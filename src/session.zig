@@ -353,13 +353,13 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, actor.binds);
 
-    try session.userControl(a, .{ .kind = .dress, .scope = 1, .number = 2 });
+    try session.userControl(a, t.Control.dress(path, stage.shell_revision, 1, 2, true));
     try session.userControl(a, .{ .kind = .shell, .value = "gone" });
     try session.userControl(a, .{ .kind = .balloon, .value = "gone" });
     _ = try session.control(a, .{ .kind = .reset });
     try std.testing.expectEqualStrings("", try bridge.poll(a));
 
-    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .dress, .scope = 1, .number = 1 } });
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = t.Control.dress(path, stage.shell_revision, 1, 1, false) });
     try session.userControl(a, .{ .kind = .shell, .value = "Night" });
     try session.userControl(a, .{ .kind = .balloon, .value = "Night" });
     try session.gesture(a, .{ .input = .{ .kind = .key, .ctrl = true, .shift = true, .vk = 123 } });
@@ -382,7 +382,7 @@ test "only accepted manual choices persist and survive a round trip between Shel
 
     // Clearing an exclusive, optional category must not bring the descriptor
     // default (or its dependent layer) back when the Shell is reloaded.
-    for (0..2) |_| try session.userControl(a, .{ .kind = .dress, .number = 5 });
+    for ([_]bool{ false, true }) |enabled| try session.userControl(a, t.Control.dress(night.path, stage.shell_revision, 0, 5, enabled));
     var pins = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
     try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, pins.next().?)).kind);
     try std.testing.expect((try relay.decode(relay.Notice, a, pins.next().?)).personal.?.dress.selected);
@@ -2912,7 +2912,7 @@ test "Shell render switches keep animated poses and later wardrobe changes acros
     try testing.expectEqualStrings("", try f.bridge.poll(a));
     try testing.expect(stage.outfit.motion.running(0, "2"));
     try s.advance(20);
-    try s.userControl(a, .{ .kind = .dress, .number = 4 });
+    try s.userControl(a, t.Control.dress(stage.info.shell.path, stage.shell_revision, 0, 4, false));
     try stage.publish(&s.properties, null, 0, &.{});
     var second = f.bridge.take().?;
     defer second.memory.deinit();
@@ -3164,7 +3164,7 @@ test "appearance bind reports actual changed parts in order before the complete 
     peer.attach(s);
     try s.stage.start("\\![bind,Hat,Red,1]\\![bind,Hat,Red,1]", false, 0);
     try s.advance(0);
-    try s.userControl(a, .{ .kind = .dress, .number = 2 });
+    try s.userControl(a, t.Control.dress(s.stage.info.shell.path, s.stage.shell_revision, 0, 2, false));
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
@@ -9906,6 +9906,7 @@ test "site menus fetch char2 resources and apply bind ownership to rows and chan
             .io = std.testing.io,
             .ghost = snapshot.shell,
             .shell = snapshot.shell,
+            .shell_revision = snapshot.scene.shell_descriptor_revision orelse snapshot.scene.shell_revision,
             .balloon = snapshot.balloon,
             .ghosts = snapshot.ghosts,
             .shells = snapshot.shells,
@@ -12397,6 +12398,61 @@ test "resident Ghost options pin only selected fields and reset to current and f
     bridge.config.headless = true;
     try session.userControl(a, .{ .kind = .ghost_options });
     try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
+
+test "native wardrobe selections expire on Shell descriptor, path or checkmark changes" {
+    const Desktop = @import("desktop.zig").Desktop;
+    const Popup = struct {
+        fn firstDress(s: *Session, ui: *Desktop) !menu.Row {
+            try s.stage.publish(&s.properties, .{}, 0, &.{});
+            const update = try Desktop.update(ui, .{ .kind = .tick, .area = .{ .w = 1024, .h = 768 } });
+            const popup = update.popup orelse return error.MissingMenu;
+            var rows: menu.Rows = undefined;
+            for (popup.root(&rows).rows) |row| {
+                if (row.action.kind == .dress) return row.submenu.?.at(0);
+            }
+            return error.MissingDress;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+
+    const old = try Popup.firstDress(s, &ui);
+    try std.testing.expectEqualStrings("Red", old.label);
+    try fixture.bridge.post(.{ .input = .{ .kind = .tick }, .control = old.action });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup4.name,Hat,Blue\nchar42.bindgroup4.name,Cap,Green\n" });
+    try s.stage.start("\\![reload,descript,shell]", false, 0);
+    try s.advance(0);
+    _ = try fixture.bridge.poll(a);
+    const current = try Popup.firstDress(s, &ui);
+    try std.testing.expectEqualStrings("Blue", current.label);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    var other = current.action;
+    other.value = "/another/shell";
+    try s.gesture(a, .{ .input = .{ .kind = .tick }, .control = other });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const click = relay.Gesture{ .input = .{ .kind = .tick }, .control = current.action };
+    try s.gesture(a, click);
+    const edit = (try explorerEdit(a, &fixture.bridge)).dress;
+    try std.testing.expectEqualStrings("Blue", edit.name);
+    try std.testing.expect(edit.selected);
+    try s.gesture(a, click);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expect((try Popup.firstDress(s, &ui)).checked);
 }
 
 test "resident Explorer rejects stale dress rows and non-path shell selectors, including after a silent bind" {
@@ -16176,6 +16232,13 @@ const Session = struct {
             return;
         }
         if (cmd.recent) |key| return self.recentControl(a, cmd, key);
+        if (cmd.kind == .dress) {
+            const stage = &self.stage;
+            if (stage.shell_revision != cmd.dress_revision or !is(stage.info.shell.path, cmd.value)) return error.StaleSelection;
+            const scope = stage.outfit.wardrobe.scopes.getPtr(cmd.scope) orelse return error.StaleSelection;
+            const part = scope.parts.getPtr(cmd.number) orelse return error.StaleSelection;
+            if (part.name.len == 0 or part.enabled != cmd.dress_enabled) return error.StaleSelection;
+        }
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
         if (cmd.kind == .request_upgrade) {
             // A native selection neither needs nor consumes the current talk's grant.
@@ -17020,6 +17083,11 @@ const Session = struct {
         if (input.kind != .tick or g.control != null) self.temporary_since = null;
         if (g.control) |cmd| return switch (cmd.kind) {
             .portal, .recommend => self.chooseSite(a, cmd),
+            // Unlike Explorer, a dismissed popup has no row to refresh.
+            .dress => self.userControl(a, cmd) catch |err| switch (err) {
+                error.StaleSelection => {},
+                else => return err,
+            },
             else => self.userControl(a, cmd),
         };
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
@@ -17884,13 +17952,7 @@ const Session = struct {
                 if (!is(pack.path, cmd.path)) return error.StaleSelection;
                 try self.userControl(a, .{ .kind = if (cmd.kind == .shell) .shell else .balloon, .value = pack.path });
             },
-            .dress => {
-                if (stage.shell_revision != cmd.revision or !is(stage.info.shell.path, cmd.shell)) return error.StaleSelection;
-                const scope = stage.outfit.wardrobe.scopes.getPtr(cmd.scope) orelse return error.StaleSelection;
-                const part = scope.parts.getPtr(cmd.id) orelse return error.StaleSelection;
-                if (part.name.len == 0 or part.enabled != cmd.enabled) return error.StaleSelection;
-                try self.userControl(a, .{ .kind = .dress, .scope = cmd.scope, .number = cmd.id });
-            },
+            .dress => try self.userControl(a, t.Control.dress(cmd.shell, cmd.revision, cmd.scope, cmd.id, cmd.enabled)),
             .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path, cmd.plugin_image orelse return error.InvalidWorkerCommand)) |script| {
                 try self.pluginScript(a, script, 1);
             },

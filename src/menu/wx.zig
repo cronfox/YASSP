@@ -18,7 +18,8 @@ const Actions = struct {
         var cmd: t.Control = if (row.enabled) row.action else .{ .kind = .none };
         // As in relay.Input.copy, menu commands have no SakuraScript tail.
         std.debug.assert(cmd.args.len == 0);
-        if (cmd.value.len != 0) cmd.value = try arena.dupe(u8, cmd.value);
+        // Wardrobe previews already own the submenu's shared Shell path.
+        if (cmd.value.len != 0) cmd.value = if (dress) |part| part.path else try arena.dupe(u8, cmd.value);
         if (cmd.recent) |key| cmd.recent = try key.copy(arena);
         const source: thumbnail.Source = switch (cmd.kind) {
             .switch_ghost, .call_ghost, .call_temporary => .{ .path = cmd.value, .ghost = true },

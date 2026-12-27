@@ -64,6 +64,7 @@ pub const Options = struct {
     scope: u32,
     ghost: t.Pack,
     shell: t.Pack,
+    shell_revision: u64 = 0,
     balloon: t.Pack,
     ghosts: []const t.Pack,
     shells: []const t.Pack,
@@ -450,9 +451,8 @@ pub const List = struct {
                 return .{ .action = action, .label = entry.label };
             },
             .dress => {
-                action.scope = self.dress_scope;
                 const dress = o.dress[i];
-                action.number = dress.id;
+                action = t.Control.dress(o.shell.path, o.shell_revision, self.dress_scope, dress.id, dress.enabled);
                 return .{ .action = action, .label = dress.name, .checked = dress.enabled };
             },
             else => {
