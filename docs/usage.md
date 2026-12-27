@@ -367,7 +367,9 @@ packet | ./zig-out/bin/yassp send 9801 -
 packet | curl --noproxy '*' -H 'Content-Type: text/plain' --data-binary @- http://127.0.0.1:9801/api/sstp/v1
 ```
 
-`ReceiverGhostName` 匹配主角名，不指定目标时默认发给第一个。`send PORT [FILE|-]` 也接受完整 HTTP 报文。HTTP 使用 `POST /api/sstp/v1`，正文是一条 SSTP 报文，需有正确的 `Content-Length`；HTTP 200 不代表内层 SSTP 成功。转发给 SHIORI 的外部事件不会因自填请求头取得本地权限。`--limit 2` 按 TCP 连接计数，不按长连接内的请求数计数；只用于无界面测试，省略则持续监听。
+`ReceiverGhostName` 匹配主角名，不指定目标时默认发给第一个。`send PORT [FILE|-]` 也接受完整 HTTP 报文。HTTP 使用 `POST /api/sstp/v1`，正文是一条未压缩的 `text/plain` SSTP 报文，`Content-Length` 按字节填写，不接受分块传输。HTTP 200 不代表内层 SSTP 成功。转发给 SHIORI 的外部事件不会因自填请求头取得本地权限。`--limit 2` 按 TCP 连接计数，不按长连接内的请求数计数；只用于无界面测试，省略则持续监听。
+
+上例的 `curl` 只是发送请求的外部客户端。YASSP 自身的 HTTP 服务和网络下载无需安装 `curl`。
 
 ### Windows：DirectSSTP 和 FMO
 
