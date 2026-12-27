@@ -636,7 +636,7 @@ struct YasspExplorer {
         return saved.c_str();
     }
     bool applicable(unsigned col) const {
-        if (col == Favorite) return kind != Shell;
+        if (col == Favorite) return kind != Kind::Shell;
         if (col == Sakura || col == Kero) return kind == Ghost;
         return true;
     }
@@ -690,7 +690,7 @@ struct YasspExplorer {
             if (developer) add(menu, ActionId + YEX_LOGGING, "ex_logging", wxITEM_CHECK);
         }
         if (kind == Sensor) add(menu, ActionId + YEX_EXPORT, "ex_export");
-        if (kind != Shell) add(menu, ActionId + YEX_FAVORITE, "ex_favorite", wxITEM_CHECK);
+        if (kind != Kind::Shell) add(menu, ActionId + YEX_FAVORITE, "ex_favorite", wxITEM_CHECK);
         if (kind == Dress) return;
         menu.AppendSeparator();
         add(menu, ActionId + YEX_FOLDER, "ex_folder");
@@ -850,7 +850,7 @@ struct YasspExplorer {
         order.reserve(rows.size());
         const auto words = wxStringTokenize(fold(search->GetValue()), " \t\r\n", wxTOKEN_STRTOK);
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (kind != Shell && layout.favorites && !rows[i].favorite) continue;
+            if (kind != Kind::Shell && layout.favorites && !rows[i].favorite) continue;
             if (rows[i].matches(words)) order.push_back(i);
         }
         const unsigned col = layout.sort;
@@ -918,7 +918,7 @@ struct YasspExplorer {
         developer = source->developer;
         frame.SetTitle(utf8(source->title));
         favorites->SetLabel(tr("ex_favorites_only"));
-        favorites->Show(kind != Shell);
+        favorites->Show(kind != Kind::Shell);
         back->SetLabel(tr("ex_back"));
         back->Show(!owner.empty());
         search->SetHint(tr("ex_search"));
