@@ -564,24 +564,63 @@ fn monitorAt(context: *anyopaque, shell: t.Area) ?t.Area {
     return (app.workForRect(rect) catch return null).desktop();
 }
 
-// The HWND holds a pointer into its Part. Never relocate these records when
-// new scopes arrive; sort only the value records published to the driver.
-const Handles = struct {
-    items: [t.max_scopes]t.WindowHandles = undefined,
-    len: usize = 0,
+// Each HWND points into its Part. Move only handles and pointers, keeping
+// active pairs in frame order and reusable storage in the unused tail.
+fn PairTable(comptime Record: type) type {
+    return struct {
+        const Self = @This();
 
-    fn insert(self: *Handles, pair: t.WindowHandles) void {
-        var i = self.len;
-        while (i > 0 and self.items[i - 1].scope > pair.scope) : (i -= 1)
-            self.items[i] = self.items[i - 1];
-        self.items[i] = pair;
-        self.len += 1;
-    }
+        items: [t.max_scopes]t.WindowHandles = undefined,
+        parts: [2 * t.max_scopes]*Record,
+        len: usize = 0,
 
-    fn slice(self: *const Handles) []const t.WindowHandles {
-        return self.items[0..self.len];
-    }
-};
+        fn init(storage: *[2 * t.max_scopes]Record) Self {
+            var result = Self{ .parts = undefined };
+            for (&result.parts, storage) |*ptr, *part| ptr.* = part;
+            return result;
+        }
+
+        fn next(self: *const Self) ![2]*Record {
+            if (self.len == t.max_scopes) return error.TooManyScopes;
+            return self.parts[2 * self.len ..][0..2].*;
+        }
+
+        fn insert(self: *Self, pair: t.WindowHandles) void {
+            var i = self.len;
+            const parts = self.parts[2 * i ..][0..2].*;
+            while (i > 0 and self.items[i - 1].scope > pair.scope) : (i -= 1) {
+                self.items[i] = self.items[i - 1];
+                self.parts[2 * i ..][0..2].* = self.parts[2 * (i - 1) ..][0..2].*;
+            }
+            self.items[i] = pair;
+            self.parts[2 * i ..][0..2].* = parts;
+            self.len += 1;
+        }
+
+        // Both lists are sorted. A hidden pair still has frames, even if
+        // neither has a bitmap. Return absent pairs for teardown before reuse.
+        fn retain(self: *Self, frames: []const t.Frame) []const *Record {
+            var index: usize = 0;
+            var kept: usize = 0;
+            for (self.slice(), 0..) |*pair, i| {
+                while (index < frames.len and frames[index].id.scope < pair.scope) index += 2;
+                if (index == frames.len or frames[index].id.scope != pair.scope) continue;
+                if (kept != i) {
+                    self.items[kept] = pair.*;
+                    std.mem.swap([2]*Record, self.parts[2 * kept ..][0..2], self.parts[2 * i ..][0..2]);
+                }
+                kept += 1;
+            }
+            const retired = self.parts[2 * kept .. 2 * self.len];
+            self.len = kept;
+            return retired;
+        }
+
+        fn slice(self: *const Self) []const t.WindowHandles {
+            return self.items[0..self.len];
+        }
+    };
+}
 
 // Neither mode uses NOACTIVATE: every visible part can still take focus.
 fn taskbarStyle(style: usize, primary: bool, enabled: bool) usize {
@@ -926,12 +965,12 @@ const Part = struct {
             _ = try self.send(input);
             if (self.app.done) return;
             if (input.kind == .restore) {
-                for (self.app.windows()) |*part| part.signals.display_changed = true;
+                for (self.app.windows()) |part| part.signals.display_changed = true;
                 self.app.stack.refresh = true;
             } else {
                 // Shells are independent popups so either one can be in
                 // front. Mirror the primary's minimize on all its helpers.
-                for (self.app.windows()) |*part| {
+                for (self.app.windows()) |part| {
                     if (part.frame.id.scope == 0 or !part.signals.visible) continue;
                     part.signals.visible = false;
                     part.signals.pending_move = null;
@@ -1061,13 +1100,11 @@ const Live = struct {
     class: *const WindowClass,
     arrow: win.HCURSOR,
     hand: win.HCURSOR,
-    parts: [2 * t.max_scopes]Part = undefined,
-    frame_parts: [2 * t.max_scopes]*Part = undefined,
     pending_drag: ?*Part = null,
     ole_ready: bool,
     monitor: ?MonitorInfo = null,
     observations: geometry.Storage = .{},
-    handles: Handles = .{},
+    handles: PairTable(Part),
     stack: groups.Stack = .{},
     primary: ?*Part = null,
     lifecycle: OsSource = .{},
@@ -1080,27 +1117,35 @@ const Live = struct {
     menu_keys: [256]bool = @splat(false),
     done: bool = false,
 
-    fn windows(self: *Live) []Part {
-        return self.parts[0 .. self.handles.len * 2];
+    fn windows(self: *Live) []const *Part {
+        return self.handles.parts[0 .. self.handles.len * 2];
     }
 
-    fn deinit(self: *Live) void {
-        self.lifecycle.deinit();
-        // Owned windows must go before their owners.
-        var i = self.windows().len;
+    fn retireAbsent(self: *Live, frames: []const t.Frame) void {
+        const retired = self.handles.retain(frames);
+        // Destroy each owned Balloon before its Shell.
+        var i = retired.len;
         while (i > 0) {
             i -= 1;
-            self.parts[i].deinit();
+            const part = retired[i];
+            if (self.pending_drag == part) self.pending_drag = null;
+            if (self.primary == part) {
+                self.lifecycle.deinit();
+                self.lifecycle = .{};
+                self.primary = null;
+                self.taskbar_pending = false;
+            }
+            part.deinit();
         }
     }
 
     fn byHandle(self: *Live, hwnd: usize) ?*Part {
-        for (self.windows()) |*part| if (part.hwnd == hwnd) return part;
+        for (self.windows()) |part| if (part.hwnd == hwnd) return part;
         return null;
     }
 
     fn byId(self: *Live, id: t.WindowId) ?*Part {
-        for (self.windows()) |*part| if (std.meta.eql(id, part.frame.id)) return part;
+        for (self.windows()) |part| if (std.meta.eql(id, part.frame.id)) return part;
         return null;
     }
 
@@ -1109,10 +1154,7 @@ const Live = struct {
     }
 
     fn add(self: *Live, scope: u32) !void {
-        if (self.handles.len == t.max_scopes) return error.TooManyScopes;
-        const first = self.windows().len;
-        const shell = &self.parts[first];
-        const balloon = &self.parts[first + 1];
+        const shell, const balloon = try self.handles.next();
         // An owned popup can never be placed behind its owner. Only a
         // Balloon is owned; Shell z-order is independent of scope number.
         try shell.init(self, .{ .scope = scope }, 0);
@@ -1132,7 +1174,7 @@ const Live = struct {
             // sorted frame order once per repaint, not once per pointer sample.
             var moving: [2 * t.max_scopes]*Part = undefined;
             var count: usize = 0;
-            for (frames, self.frame_parts[0..frames.len]) |*frame, part| {
+            for (frames, self.windows()) |*frame, part| {
                 std.debug.assert(std.meta.eql(part.frame.id, frame.id));
                 part.frame.position = frame.position;
                 if (!part.needsMove()) continue;
@@ -1142,20 +1184,13 @@ const Live = struct {
             if (!self.minimized()) try moveWindows(moving[0..count]);
             return;
         }
-        // Keep hidden handles but never retain pixels from a retired frame.
-        for (self.windows()) |*part| {
-            part.frame.bitmap = null;
-            part.frame.input_bitmap = null;
+        self.retireAbsent(frames);
+        for (0..frames.len / 2) |i| {
+            const scope = frames[2 * i].id.scope;
+            if (i == self.handles.len or self.handles.items[i].scope != scope) try self.add(scope);
         }
-        for (frames, 0..) |frame, i| {
-            const part = self.byId(frame.id) orelse blk: {
-                try self.add(frame.id.scope);
-                break :blk self.byId(frame.id).?;
-            };
-            self.frame_parts[i] = part;
-            part.frame = frame;
-        }
-        for (self.windows()) |*part| try part.presentFrame(!self.started and update.speech_order == null);
+        for (frames, self.windows()) |*frame, part| part.frame = frame.*;
+        for (self.windows()) |part| try part.presentFrame(!self.started and update.speech_order == null);
     }
 
     fn restack(self: *Live, plan: *const groups.Plan) !void {
@@ -1203,7 +1238,7 @@ const Live = struct {
 
     fn foreground(self: *Live) ?*Part {
         if (self.primary) |part| if (part.signals.visible or part.signals.minimized) return part;
-        for (self.windows()) |*part| if (part.signals.visible) return part;
+        for (self.windows()) |part| if (part.signals.visible) return part;
         return null;
     }
 
@@ -1247,7 +1282,7 @@ const Live = struct {
         if (self.done) return .click;
         if (update.topmost) |top| {
             self.topmost = top;
-            for (self.windows()) |*part| {
+            for (self.windows()) |part| {
                 if (part.signals.visible) try part.syncTopmost();
             }
         }
@@ -1279,7 +1314,7 @@ const Live = struct {
         if (update.speech_order) |direction| {
             const frames = update.frames.?;
             if (!self.minimized()) for (0..frames.len) |i| {
-                const part = self.frame_parts[self.stack.visible.speechIndex(frames, direction, i)];
+                const part = self.windows()[self.stack.visible.speechIndex(frames, direction, i)];
                 if (!part.signals.visible) continue;
                 // HWND_TOP / HWND_BOTTOM; preserve size, position, focus and
                 // owner order. A declined reorder must not stop playback.
@@ -1289,7 +1324,7 @@ const Live = struct {
         self.driver.didPresent();
         if (update.popup) |popup| self.pending_popup = popup;
         if (self.text_input and !update.text_input) {
-            for (self.windows()) |*part| part.keys.high = null;
+            for (self.windows()) |part| part.keys.high = null;
         }
         self.text_input = update.text_input;
         if (update.clear_pointer) |id| if (self.byId(id)) |part| part.setPointer(.{ .window = id });
@@ -1334,7 +1369,7 @@ const Live = struct {
         self.observations.window_count = 0;
         var offscreen = false;
         if (!self.minimized()) {
-            for (self.windows()) |*part| {
+            for (self.windows()) |part| {
                 if (try part.observe(&self.observations)) offscreen = true;
             }
         }
@@ -1355,7 +1390,7 @@ const Live = struct {
 
     fn stop(context: ?*anyopaque) callconv(.c) c_int {
         const self: *Live = @ptrCast(@alignCast(context.?));
-        for (self.windows()) |*part| {
+        for (self.windows()) |part| {
             if (part.signals.close_requested or part.signals.failed) return 1;
         }
         return @intFromBool(self.driver.stopping());
@@ -1366,11 +1401,11 @@ const Live = struct {
         defer popup.deinit();
         const pulse: wx.Pulse = .{ .context = self, .stop = stop };
         const owner = self.byId(.{ .scope = model_popup.options.scope }) orelse self.foreground() orelse return;
-        for (self.windows()) |*part| {
+        for (self.windows()) |part| {
             part.signals.modal = true;
             if (part.drop_target) |target| target.enable(false);
         }
-        defer for (self.windows()) |*part| {
+        defer for (self.windows()) |part| {
             part.signals.modal = false;
             if (part.drop_target) |target| target.enable(true);
         };
@@ -1383,7 +1418,7 @@ const Live = struct {
             for (&self.menu_keys, 0..) |*key, vk| key.* = GetKeyState(@intCast(vk)) < 0;
         }
         if (stop(self) != 0) return;
-        for (self.windows()) |*part| {
+        for (self.windows()) |part| {
             if (part.mouse.buttons.down != 0) try part.cancelMouse();
             if (self.done) return;
         }
@@ -1399,7 +1434,7 @@ const Live = struct {
         var deadline = user.GetTickCount64() + 16;
         while (!self.done) {
             var closing: ?*Part = null;
-            for (self.windows()) |*part| {
+            for (self.windows()) |part| {
                 if (part.signals.failed) return error.PostMessageFailed;
                 if (part.signals.close_requested) {
                     part.signals.close_requested = false;
@@ -1418,7 +1453,7 @@ const Live = struct {
                 try self.showPopup(popup);
                 continue;
             }
-            for (self.windows()) |*part| {
+            for (self.windows()) |part| {
                 try part.notifications();
                 if (self.done) return;
             }
@@ -1484,7 +1519,9 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     defer _ = UnregisterClassW(class.name, class.instance);
     const ole_ready = ole.OleInitialize(null) >= 0;
     defer if (ole_ready) ole.OleUninitialize();
+    var parts: [2 * t.max_scopes]Part = undefined;
     var state = Live{
+        .handles = .init(&parts),
         .ole_ready = ole_ready,
         .gpa = gpa,
         .driver = driver,
@@ -1492,7 +1529,7 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
         .arrow = arrow,
         .hand = hand,
     };
-    defer state.deinit();
+    defer state.retireAbsent(&.{});
     try state.tick();
     if (state.done) return;
     if (state.handles.len == 0) return error.MissingDesktopFrame;
@@ -1501,7 +1538,7 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     // snapshot owns a menu that must be consumed before another tick.
     if (state.pending_popup == null) try state.tick();
     if (state.done) return;
-    for (state.windows()) |*part| {
+    for (state.windows()) |part| {
         if (part.frame.bitmap) |image| {
             reportWindow(io, "desktop", image);
             break;
@@ -1763,15 +1800,60 @@ test "switcher opt-in lists only the primary Shell and preserves the other windo
 }
 
 test "late lower scopes publish ordered pairs without mixing up previous balloon HWNDs" {
-    var handles: Handles = .{};
+    var parts: [2 * t.max_scopes]u8 = undefined;
+    var handles = PairTable(u8).init(&parts);
+    const first = try handles.next();
     handles.insert(.{ .scope = 0xffffffff, .shell = 12, .balloon = 13 });
     handles.insert(.{ .scope = 0, .shell = 22, .balloon = 23 });
     handles.insert(.{ .scope = 71, .shell = 32, .balloon = 33 });
+    try std.testing.expectEqual(first, handles.parts[4..6].*);
     try std.testing.expectEqualSlices(t.WindowHandles, &.{
         .{ .scope = 0, .shell = 22, .balloon = 23 },
         .{ .scope = 71, .shell = 32, .balloon = 33 },
         .{ .scope = 0xffffffff, .shell = 12, .balloon = 13 },
     }, handles.slice());
+}
+
+test "Win32 reload recycles retired pairs without moving hidden or surviving HWND records" {
+    var parts: [2 * t.max_scopes]u8 = undefined;
+    var handles = PairTable(u8).init(&parts);
+    var frames: [2 * t.max_scopes]t.Frame = undefined;
+    for (0..t.max_scopes) |i| {
+        const scope: u32 = @intCast(i);
+        handles.insert(.{ .scope = scope, .shell = 2 * i + 1, .balloon = 2 * i + 2 });
+        frames[2 * i] = .{ .id = .{ .scope = scope } };
+        frames[2 * i + 1] = .{ .id = .{ .scope = scope, .part = .balloon } };
+    }
+    try std.testing.expectError(error.TooManyScopes, handles.next());
+    const last = handles.parts[30..32].*;
+    const retired = handles.parts[4..6].*;
+    // Replace a middle scope at capacity. Every retained frame is hidden.
+    for (frames[4..30], frames[6..32]) |*dst, src| dst.* = src;
+    frames[30].id.scope = 99;
+    frames[31].id.scope = 99;
+    try std.testing.expectEqualSlices(*u8, &retired, handles.retain(&frames));
+    try std.testing.expectEqual(retired, try handles.next());
+    handles.insert(.{ .scope = 99, .shell = 199, .balloon = 200 });
+    try std.testing.expectEqual(last, handles.parts[28..30].*);
+    try std.testing.expectEqual(t.WindowHandles{ .scope = 15, .shell = 31, .balloon = 32 }, handles.slice()[14]);
+
+    // Reload with the default pair, then switch the third scope repeatedly.
+    const defaults = handles.parts[0..4].*;
+    for (16..64) |i| {
+        const scope: u32 = @intCast(i);
+        frames[4].id.scope = scope;
+        frames[5].id.scope = scope;
+        _ = handles.retain(frames[0..6]);
+        const next = try handles.next();
+        for (next) |ptr| try std.testing.expect(std.mem.findScalar(*u8, &defaults, ptr) == null);
+        handles.insert(.{ .scope = scope, .shell = 2 * i + 1, .balloon = 2 * i + 2 });
+        try std.testing.expectEqual(defaults, handles.parts[0..4].*);
+        try std.testing.expectEqualSlices(t.WindowHandles, &.{
+            .{ .scope = 0, .shell = 1, .balloon = 2 },
+            .{ .scope = 1, .shell = 3, .balloon = 4 },
+            .{ .scope = scope, .shell = 2 * i + 1, .balloon = 2 * i + 2 },
+        }, handles.slice());
+    }
 }
 
 test "native X buttons use the high word for down, double and release, ignoring modifier bits" {
