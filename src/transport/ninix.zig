@@ -190,9 +190,37 @@ const Server = struct {
     }
 };
 
+/// The immutable GetFMO response already belongs to this roster. Restore its
+/// rendezvous in place, without cancelling clients or reopening any sockets.
+pub const Publisher = struct {
+    object: [:0]const u8 = locator.name,
+    mutex: Io.Mutex = .init,
+    active: ?struct { owner: locator.Owner, directory: Bytes } = null,
+
+    fn start(self: *Publisher, io: Io, layout: Layout, directory: Bytes) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.active = .{ .owner = try locator.Owner.publish(self.object, layout, directory), .directory = directory };
+    }
+
+    fn close(self: *Publisher, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.active.?.owner.close();
+        self.active = null;
+    }
+
+    pub fn republish(self: *Publisher, io: Io) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const current = if (self.active) |*value| value else return error.NotPublished;
+        try current.owner.republish(current.directory);
+    }
+};
+
 /// Publish only after every endpoint is listening. Withdrawing the locator and
 /// draining the clients precedes any release of the borrowed roster contexts.
-pub fn serveUntil(io: Io, gpa: Allocator, layout: Layout, ghosts: []const Ghost, remaining: *?usize, context: *anyopaque, dispatch: Dispatch, stop: *const Stop) !void {
+pub fn serveUntil(io: Io, gpa: Allocator, layout: Layout, ghosts: []const Ghost, remaining: *?usize, context: *anyopaque, dispatch: Dispatch, stop: *const Stop, publisher: *Publisher) !void {
     if (ghosts.len == 0 or ghosts.len > max_ghosts) return error.InvalidRoster;
     if (remaining.* == 0 or stop.load(.acquire)) return;
     const records = try fmo.encode(gpa, ghosts);
@@ -207,8 +235,8 @@ pub fn serveUntil(io: Io, gpa: Allocator, layout: Layout, ghosts: []const Ghost,
         try listener.open(io, directory, if (i == 0) "ninix" else &ghosts[i - 1].id);
         opened += 1;
     }
-    var owner = try locator.Owner.publish(locator.name, layout, directory);
-    defer owner.close();
+    try publisher.start(io, layout, directory);
+    defer publisher.close(io);
     var server: Server = .{
         .io = io,
         .gpa = gpa,

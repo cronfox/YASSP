@@ -1228,6 +1228,7 @@ const App = struct {
         if (bin_now >= self.bin.next) _ = self.bin.refresh(self.io, bin_now);
         config.bin_snapshot = self.bin.current;
         inst.bin_history = .{ .previous = config.bin_snapshot };
+        config.direct_enabled = !self.opts.headless and self.opts.direct != .off;
         self.inventory.apply(&config.identity);
         self.status_source.opening(self.io, self.gpa, self.exe);
         const started = relay.time(self.io);
@@ -2249,7 +2250,7 @@ const App = struct {
                     inst.closing = true;
             },
             .install => if (!self.quitting and !inst.closing and !inst.disconnected) self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
-            .open_address_bar, .purge_ghost_cache, .reload_info => {
+            .open_address_bar, .purge_ghost_cache, .reload_info, .update_fmo => {
                 if (self.opts.headless or self.quitting or inst.closing or inst.disconnected) return false;
                 // A notice can arrive in another dialog's modal pulse. Defer
                 // native entry and the Explorer snapshot to the outer loop.
@@ -2257,6 +2258,10 @@ const App = struct {
                     .open_address_bar => inst.address_bar = msg.address,
                     .purge_ghost_cache => self.purgeCache(),
                     .reload_info => self.manager.rescan = true,
+                    .update_fmo => {
+                        if (!is(msg.target, &inst.id) or net.mode == .off) return false;
+                        net.republish(inst.id) catch |err| std.log.warn("FMO refresh: {t}", .{err});
+                    },
                     else => unreachable,
                 }
             },
@@ -2727,7 +2732,7 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 switch (msg.kind) {
-                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger => if (relay.endedReport(report)) continue,
+                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -3827,6 +3832,112 @@ test "package menu discards cancelled and invalid addresses and never delivers t
     try app.addressResult(a, inst.id, scope, url);
     try app.pumpAddressBar(&net, a, @import("ui/files.zig").addressBar);
     try std.testing.expect(inst.address_bar == null and app.download == null);
+}
+
+test "FMO refresh restores private Ninix discovery for live instances without restarting sockets or quotas" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const locator = @import("transport/ninix_locator.zig");
+    const socket = @import("socket.zig");
+    const Unix = socket.Unix;
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const id = "0123456789ab4cde80123456789abcde";
+    const uuid = "01234567-89ab-4cde-8012-3456789abcde";
+    var app: App = undefined;
+    app.opts = .{ .direct = .ninixw };
+    app.quitting = false;
+    app.manager.store.data = .{};
+    var inst: Instance = undefined;
+    inst.id = id.*;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.g = .{ .root = "/one", .master = "", .name = "Live", .sakura = "A", .kero = "", .dll = "", .shell = "", .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    app.instances[0] = &inst;
+    var second: Instance = undefined;
+    second.id = "abcdef01234546789abcdef012345678".*;
+    second.g = inst.g;
+    second.g.name = "Other";
+    second.g.sakura = "B";
+    second.g.root = "/two";
+    app.instances[1] = &second;
+    app.count = 2;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var reserved = try address.listen(io, .{});
+    const port = reserved.socket.address.getPort();
+    reserved.deinit(io);
+    var net = Network.init(io, testing.allocator, port, false, .ninixw, 3);
+    defer net.shutdown();
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const object = try a.printSentinel("/yassp-test-{x}", .{&nonce}, 0);
+    net.ninix.object = object;
+    try app.publish(&net, null);
+    const directory = for (0..200) |_| {
+        break locator.discover(a, object) catch |err| switch (err) {
+            error.FileNotFound => {
+                try io.sleep(.fromMilliseconds(5), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    } else return error.ListenerNotReady;
+    const probe = "EXECUTE SSTP/1.4\r\nCharset: UTF-8\r\nCommand: GetGhostName\r\n\r\n";
+    const initial = for (0..200) |_| {
+        break socket.exchange(io, a, port, probe) catch |err| switch (err) {
+            error.ConnectionRefused => {
+                try io.sleep(.fromMilliseconds(5), .awake);
+                continue;
+            },
+            else => return err,
+        };
+    } else return error.ListenerNotReady;
+    try testing.expect(std.mem.endsWith(u8, initial, "\r\nLive\r\n\r\n"));
+    const socket_path = try a.print("{s}/" ++ uuid, .{directory});
+    const before = try Unix.connect(io, socket_path);
+    defer before.close(io);
+    try testing.expect(std.mem.endsWith(u8, try Unix.exchange(io, a, before, probe), "\r\nLive\r\n\r\n"));
+    try testing.expectEqual(0, std.c.shm_unlink(object.ptr));
+    const refresh = relay.Notice{ .kind = .update_fmo, .target = id };
+    inst.closing = true;
+    _ = try app.message(&net, a, 0, refresh);
+    inst.closing = false;
+    inst.disconnected = true;
+    _ = try app.message(&net, a, 0, refresh);
+    inst.disconnected = false;
+    _ = try app.message(&net, a, 0, .{ .kind = .update_fmo, .target = "stale" });
+    app.quitting = true;
+    _ = try app.message(&net, a, 0, refresh);
+    app.quitting = false;
+    try testing.expectError(error.GhostStopped, net.republish(@splat('a')));
+    try testing.expectError(error.FileNotFound, locator.discover(a, object));
+    {
+        var other = try locator.Owner.publish(object, .kagari, directory);
+        defer other.close();
+        try testing.expectError(error.AddressInUse, net.republish(id.*));
+        try testing.expectEqualStrings(directory, try locator.discover(a, object));
+    }
+    for (0..2) |_| _ = try app.message(&net, a, 0, refresh);
+    try testing.expectEqualStrings(directory, try locator.discover(a, object));
+    const control = try Unix.connect(io, try a.print("{s}/ninix", .{directory}));
+    defer control.close(io);
+    try Unix.send(io, control, "GetFMO\r\n");
+    var header: [4]u8 = undefined;
+    try Unix.readExact(io, control, &header);
+    const records = try a.alloc(u8, std.mem.readInt(u32, &header, .little));
+    try Unix.readExact(io, control, records);
+    try testing.expectEqual(uuid.*, try @import("transport/ninix_fmo.zig").resolve(records, "Live"));
+    try testing.expectEqual("abcdef01-2345-4678-9abc-def012345678".*, try @import("transport/ninix_fmo.zig").resolve(records, "Other"));
+    try testing.expect(std.mem.endsWith(u8, try socket.exchange(io, a, port, probe), "\r\nLive\r\n\r\n"));
+    const after = try Unix.connect(io, socket_path);
+    defer after.close(io);
+    try testing.expect(std.mem.endsWith(u8, try Unix.exchange(io, a, after, probe), "\r\nLive\r\n\r\n"));
+    net.shutdown();
+    try testing.expectEqual(1, net.local_remaining.?);
+    try testing.expectError(error.NetworkClosed, net.republish(id.*));
+    try testing.expectError(error.FileNotFound, locator.discover(a, object));
 }
 
 test "package menu releases only a parked resident and tolerates an empty cache" {

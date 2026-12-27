@@ -56,6 +56,7 @@ pub const Network = struct {
     local: ?std.Thread = null,
     local_error: ?anyerror = null,
     local_remaining: ?usize,
+    ninix: if (builtin.os.tag == .linux) @import("transport/ninix.zig").Publisher else void = if (builtin.os.tag == .linux) .{} else {},
     pump_id: std.Thread.Id = undefined,
 
     pub fn init(io: Io, gpa: Allocator, port: ?u16, headless: bool, mode: Direct, limit: ?usize) Network {
@@ -98,6 +99,19 @@ pub const Network = struct {
             self.local_error = null;
             self.local = try std.Thread.spawn(.{}, serveDirect, .{self});
         }
+    }
+
+    /// A refresh is not a roster change. Keep the current Direct endpoints,
+    /// their IDs and quotas, and the TCP listener pinned throughout.
+    pub fn republish(self: *Network, owner: [32]u8) !void {
+        if (self.stop.load(.acquire) or self.done.isSet()) return error.NetworkClosed;
+        if (self.mode == .off) return error.DirectDisabled;
+        const roster = &self.rosters[self.current];
+        for (roster.targets[0..roster.count]) |*target| {
+            if (target.id) |id| if (std.mem.eql(u8, &id, &owner)) break;
+        } else return error.GhostStopped;
+        if (builtin.os.tag == .linux) return self.ninix.republish(self.io);
+        return direct.republish(self.gpa, self);
     }
 
     fn route(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
@@ -152,7 +166,7 @@ pub const Network = struct {
                 };
             }
             const layout: ninix.Layout = if (self.mode == .ninixw) .ninixw else .kagari;
-            return ninix.serveUntil(self.io, self.gpa, layout, ghosts[0..roster.count], &self.local_remaining, self, addressed, &self.local_stop);
+            return ninix.serveUntil(self.io, self.gpa, layout, ghosts[0..roster.count], &self.local_remaining, self, addressed, &self.local_stop, &self.ninix);
         }
         self.pump_id = std.Thread.getCurrentId();
         var names: [32]Bytes = undefined;
@@ -280,6 +294,7 @@ test "roster changes retain the TCP endpoint and cumulative connection limit" {
         };
     } else return error.ListenerNotReady;
     try testing.expect(std.mem.endsWith(u8, initial, "\r\nFirst\r\n\r\n"));
+    try testing.expectError(error.DirectDisabled, net.republish(@splat('a')));
     try net.publish(&.{});
     try testing.expect(std.mem.startsWith(u8, try socket.exchange(io, a, port, get_name), "SSTP/1.4 404 "));
     try net.publish(&.{ghost.target("Last")});

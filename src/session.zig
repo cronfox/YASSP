@@ -10182,6 +10182,36 @@ test "package menu address bar requests screen coordinates and sends only a scop
     try std.testing.expectEqual(1, wire.queries);
 }
 
+test "FMO refresh is a native menu gesture scoped to an active desktop instance" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const cmd: t.Control = .{ .kind = .update_fmo };
+    try s.userControl(a, cmd);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    fixture.bridge.config.direct_enabled = true;
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, cmd));
+    try s.userControl(a, cmd);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.update_fmo, msg.kind);
+    try std.testing.expectEqualStrings("test", msg.target);
+    s.stage.player.dialogue_mode = .passive;
+    try s.userControl(a, cmd);
+    s.stage.player.dialogue_mode = .normal;
+    fixture.bridge.config.headless = true;
+    try s.userControl(a, cmd);
+    fixture.bridge.config.headless = false;
+    s.close_by = 1;
+    try s.userControl(a, cmd);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
 test "package menu rescan refreshes installed categories without replacing the running shell" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -14819,8 +14849,12 @@ const Session = struct {
                     else => unreachable,
                 });
             },
-            .address_bar, .purge_ghost_cache, .reload_info => {
+            .address_bar, .purge_ghost_cache, .reload_info, .update_fmo => {
                 if (self.bridge.config.headless or self.close_by != null or self.done) return;
+                if (cmd.kind == .update_fmo) {
+                    if (!self.bridge.config.direct_enabled) return;
+                    return self.bridge.signal(a, .{ .kind = .update_fmo, .target = self.bridge.config.identity.id });
+                }
                 if (cmd.kind != .address_bar)
                     return self.bridge.signal(a, .{ .kind = if (cmd.kind == .reload_info) .reload_info else .purge_ghost_cache });
                 var address = relay.AddressBar{ .scope = cmd.scope };
@@ -14975,7 +15009,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
             .package_update => {
                 // Neither an inline frame nor a root installed by a nested
                 // raise/restart, peer, timer or ValueNotify can ask for consent.

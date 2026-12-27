@@ -80,6 +80,7 @@ pub const Options = struct {
     popup_serial: u64 = 0,
     diagnostics_available: bool = false,
     script_log_available: bool = false,
+    direct_enabled: bool = false,
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
@@ -137,6 +138,7 @@ const items = [_]Item{
         .{ .kind = .voice_synthesis, .id = button("texttospeechbutton"), .label = .menu_voice_synthesis },
         .{ .kind = .voice_recognition, .id = button("dictationbutton"), .label = .menu_voice_recognition },
         .{ .kind = .messenger, .id = button("messengerbutton"), .label = .menu_messenger },
+        .{ .kind = .update_fmo, .id = button("updatefmobutton"), .label = .menu_update_fmo },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
         .{ .kind = .reset, .value = "balloon", .id = button("resetballoonpositionbutton"), .label = .menu_reset_balloon, .opt_in = true },
@@ -571,6 +573,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .enabled = if (submenu) |sub| sub.available() else switch (item.kind) {
                 .none => false,
                 .window_state => o.can_minimize,
+                .update_fmo => o.direct_enabled,
                 else => true,
             },
             .checked = checked,
@@ -1055,6 +1058,38 @@ test "Functions opens Explorer and Calendar for the invoking character even with
     try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 4, .value = "calendar" }, calendar.action);
 }
 
+test "FMO refresh reads Ghost labels and visibility without enabling a disabled transport" {
+    const Wire = struct {
+        visible: bool = true,
+
+        fn answer(ctx: *anyopaque, _: std.mem.Allocator, event: t.Event) !t.Answer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (eq(u8, event.id, "updatefmobutton.caption")) return .{ .value = "Repair &FMO" };
+            if (eq(u8, event.id, "updatefmobutton.visible")) return .{ .value = if (self.visible) "1" else "0" };
+            return .{};
+        }
+    };
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var wire: Wire = .{};
+    const dispatcher: t.Dispatcher = .{ .context = &wire, .call = Wire.answer };
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = try query(pool.allocator(), std.testing.allocator, dispatcher, o.scope);
+    const disabled = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    const row = byLabel(disabled, "Repair &FMO") orelse return error.MissingFmoMenu;
+    try std.testing.expect(!row.enabled);
+    o.direct_enabled = true;
+    const enabled = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    const action = byLabel(enabled, "Repair &FMO").?;
+    try std.testing.expect(action.enabled and action.mnemonic);
+    try std.testing.expectEqual(.update_fmo, action.action.kind);
+    wire.visible = false;
+    o.resources = try query(pool.allocator(), std.testing.allocator, dispatcher, o.scope);
+    const hidden = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    try std.testing.expect(byLabel(hidden, "Repair &FMO") == null);
+}
+
 test "package menu honors custom address, purge and reload buttons on the invoking scope" {
     var rows: Rows = undefined;
     var o = test_options;
@@ -1194,6 +1229,7 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "addressbarbutton.visible", .value = "0" },
         .{ .id = "purgeghostcachebutton.visible", .value = "0" },
         .{ .id = "reloadinfobutton.visible", .value = "0" },
+        .{ .id = "updatefmobutton.visible", .value = "0" },
     };
     const partial = rootList(&rows, &o);
     try std.testing.expect(byLabel(partial, lang.text(.menu_functions)) == null);

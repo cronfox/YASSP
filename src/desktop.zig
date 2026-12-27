@@ -648,6 +648,7 @@ pub const Desktop = struct {
             .scope = opening.scope,
             .dialogue_mode = opening.dialogue_mode,
             .popup_serial = opening.serial,
+            .direct_enabled = self.bridge.config.direct_enabled,
             .io = self.bridge.io,
             .language = opening.language,
             .languages = opening.languages,

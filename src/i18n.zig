@@ -71,6 +71,7 @@ pub const Key = enum {
     menu_address_bar,
     menu_purge_ghost_cache,
     menu_reload_info,
+    menu_update_fmo,
     address_prompt,
     address_invalid,
     menu_biff,

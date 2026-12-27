@@ -62,6 +62,7 @@ menu_reload=ゴースト再読み込み
 menu_address_bar=アドレスバー(&A)…
 menu_purge_ghost_cache=ゴーストキャッシュ開放(&G)
 menu_reload_info=動作情報再読み込み(&P)
+menu_update_fmo=FMOの整理／更新(&F)
 address_prompt=インストールするパッケージの HTTP または HTTPS アドレスを入力してください。
 address_invalid=ユーザー名やパスワードを含まない有効な HTTP または HTTPS アドレスを入力してください。
 menu_biff=メールチェック(&M)

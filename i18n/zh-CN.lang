@@ -62,6 +62,7 @@ menu_reload=重新加载 Ghost
 menu_address_bar=地址栏(&A)…
 menu_purge_ghost_cache=释放 Ghost 缓存(&G)
 menu_reload_info=重新扫描已安装的包(&P)
+menu_update_fmo=更新本体信息（FMO）(&F)
 address_prompt=请输入要安装的包的 HTTP 或 HTTPS 地址。
 address_invalid=请输入有效的 HTTP 或 HTTPS 地址，不要包含用户名或密码。
 menu_biff=检查邮件(&M)

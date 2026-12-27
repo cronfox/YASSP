@@ -62,6 +62,7 @@ menu_reload=Reload Ghost
 menu_address_bar=&Address bar…
 menu_purge_ghost_cache=Clear &Ghost cache
 menu_reload_info=Rescan installed &packages
+menu_update_fmo=Refresh &FMO
 address_prompt=Enter the HTTP or HTTPS address of the package to install.
 address_invalid=Enter a valid HTTP or HTTPS address without a username or password.
 menu_biff=Check &mail

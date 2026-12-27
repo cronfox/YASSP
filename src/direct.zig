@@ -18,7 +18,13 @@ const poll_ms = 100;
 pub const Published = struct { id: [32]u8, hwnd: usize, name: Bytes };
 
 var registry_lock: usize = 0;
-var registry: []const Published = &.{};
+const Registration = struct {
+    entries: []const Published,
+    context: *anyopaque,
+    unicode: Table,
+    legacy: Table,
+};
+var registry: ?Registration = null;
 
 /// Owned snapshot for the local socket router. Never include other basewares'
 /// entries from the shared FMO; readers can outlive the Direct server thread.
@@ -26,16 +32,31 @@ pub fn published(arena: Allocator) ![]const Published {
     if (builtin.os.tag != .windows) return &.{};
     api.AcquireSRWLockExclusive(&registry_lock);
     defer api.ReleaseSRWLockExclusive(&registry_lock);
-    const entries = try arena.dupe(Published, registry);
+    const live = registry orelse return &.{};
+    const entries = try arena.dupe(Published, live.entries);
     for (entries) |*entry| entry.name = try arena.dupe(u8, entry.name);
     return entries;
 }
 
-fn setRegistry(entries: []const Published) !void {
+fn setRegistry(registration: ?Registration) !void {
     api.AcquireSRWLockExclusive(&registry_lock);
     defer api.ReleaseSRWLockExclusive(&registry_lock);
-    if (entries.len != 0 and registry.len != 0) return error.AlreadyServing;
-    registry = entries;
+    if (registration != null and registry != null) return error.AlreadyServing;
+    registry = registration;
+}
+
+/// Pin the message windows and both views until the refresh is committed.
+pub fn republish(gpa: Allocator, context: *anyopaque) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    api.AcquireSRWLockExclusive(&registry_lock);
+    defer api.ReleaseSRWLockExclusive(&registry_lock);
+    const live = registry orelse return error.NotPublished;
+    if (live.context != context) return error.NotPublished;
+    try lock(live.unicode.mutex);
+    defer _ = api.ReleaseMutex(live.unicode.mutex);
+    try lock(live.legacy.mutex);
+    defer _ = api.ReleaseMutex(live.legacy.mutex);
+    try refreshMappings(gpa, live.entries, live.unicode.view, live.legacy.view);
 }
 
 /// Keep the existing compact identity inside the supervisor. Ninix inserts
@@ -67,7 +88,8 @@ pub fn serveUntil(io: Io, gpa: Allocator, names: []const Bytes, limit: ?usize, c
             ghost.* = .{ .id = @import("transport/ninix_fmo.zig").uuid(instanceId(io)), .name = name, .fullname = name };
         }
         var remaining = limit;
-        return ninix.serveUntil(io, gpa, .kagari, ghosts[0..names.len], &remaining, context, handle, stop);
+        var publisher: ninix.Publisher = .{};
+        return ninix.serveUntil(io, gpa, .kagari, ghosts[0..names.len], &remaining, context, handle, stop, &publisher);
     }
 
     var server = Server{ .io = io, .allocator = gpa, .context = context, .handle = handle, .remaining = limit, .stop = stop };
@@ -93,8 +115,8 @@ pub fn serveUntil(io: Io, gpa: Allocator, names: []const Bytes, limit: ?usize, c
     defer unicode.close(entries);
     const legacy = try Table.publish(gpa, entries, .ansi);
     defer legacy.close(entries);
-    try setRegistry(entries);
-    defer setRegistry(&.{}) catch unreachable;
+    try setRegistry(.{ .entries = entries, .context = context, .unicode = unicode, .legacy = legacy });
+    defer setRegistry(null) catch unreachable;
 
     try server.pump();
 }
@@ -427,6 +449,24 @@ fn removeEntries(mapping: *Mapping, entries: []const Published) !void {
     mapping[write] = 0;
 }
 
+// Prepare both encodings before writing either shared view. A full or
+// malformed peer table must not cost us the last good registration.
+fn refreshMappings(gpa: Allocator, entries: []const Published, unicode: *Mapping, legacy: *Mapping) !void {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const views = [_]*Mapping{ unicode, legacy };
+    var replacements: [2]Bytes = undefined;
+    for (views, [_]Encoding{ .utf8, .ansi }, &replacements) |view, encoding, *replacement| {
+        const copy = try a.create(Mapping);
+        @memcpy(copy, view);
+        try removeEntries(copy, entries);
+        try appendGroup(copy, try serialize(a, entries, encoding));
+        replacement.* = copy[4 .. try bodyEnd(copy) + 1];
+    }
+    for (views, replacements) |view, body| @memcpy(view[4..][0..body.len], body);
+}
+
 fn lock(mutex: win.HANDLE) !void {
     switch (api.WaitForSingleObject(mutex, 1000)) {
         0, api.wait_abandoned => {},
@@ -595,6 +635,30 @@ test "Direct: coexistence keeps foreign records before and after multiple ghost 
     try removeEntries(&mapping, &ours);
     try std.testing.expectEqualStrings(before ++ after, std.mem.sliceTo(mapping[4..], 0));
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 1, 0 }, mapping[0..4]);
+}
+
+test "FMO refresh restores only owned Windows entries and leaves both tables intact on failure" {
+    const peer = "ssp_fmo_header_00004468_000f0dea.name\x01Emily\r\n";
+    const id = "yassp_01234567__0000000000001234";
+    const ours = [_]Published{.{ .id = id.*, .hwnd = 4660, .name = "Live" }};
+    const wanted = peer ++ id ++ ".hwnd\x014660\r\n" ++ id ++ ".name\x01Live\r\n";
+    var unicode: Mapping = @splat(0);
+    unicode[2] = 1;
+    var legacy = unicode;
+    try appendGroup(&unicode, id ++ ".name\x01old\r\n" ++ peer ++ id ++ ".hwnd\x011\r\n");
+    try appendGroup(&legacy, peer);
+    for (0..2) |_| try refreshMappings(std.testing.allocator, &ours, &unicode, &legacy);
+    try std.testing.expectEqualStrings(wanted, std.mem.sliceTo(unicode[4..], 0));
+    try std.testing.expectEqualStrings(wanted, std.mem.sliceTo(legacy[4..], 0));
+    try removeEntries(&unicode, &ours);
+    @memset(legacy[4..], 'x');
+    legacy[legacy.len - 3 ..].* = .{ '\r', '\n', 0 };
+    try std.testing.expectError(error.MappingFull, refreshMappings(std.testing.allocator, &ours, &unicode, &legacy));
+    try std.testing.expectEqualStrings(peer, std.mem.sliceTo(unicode[4..], 0));
+    try std.testing.expectEqual(legacy.len - 1, try bodyEnd(&legacy));
+    legacy[2] = 0;
+    try std.testing.expectError(error.InvalidFmoSize, refreshMappings(std.testing.allocator, &ours, &unicode, &legacy));
+    try std.testing.expectEqualStrings(peer, std.mem.sliceTo(unicode[4..], 0));
 }
 
 test "Direct: overflow and malformed names cannot publish partial groups or inject another record" {

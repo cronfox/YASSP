@@ -59,6 +59,10 @@ fn metadata(fd: c.fd_t) !linux.Statx {
     return stat;
 }
 
+fn requirePrivate(stat: *const linux.Statx) !void {
+    if (stat.uid != c.geteuid() or stat.mode & 0o7777 != 0o600) return error.AccessDenied;
+}
+
 const Mapping = []align(std.heap.page_size_min) u8;
 fn map(fd: c.fd_t, size: usize) !Mapping {
     return std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
@@ -78,6 +82,14 @@ fn validateDirectory(directory: []const u8) !void {
 pub const Owner = struct {
     object: [:0]const u8,
     fd: c.fd_t,
+    layout: Layout,
+
+    fn writePath(record: anytype, dir: []const u8, suffix: []const u8) void {
+        @memcpy(record.path[0..dir.len], dir);
+        @memcpy(record.path[dir.len..][0..suffix.len], suffix);
+        record.path[dir.len + suffix.len] = 0;
+        @atomicStore(u32, &record.size, @intCast(dir.len + suffix.len), .release);
+    }
 
     /// The object name must remain valid until close. Only a newly created
     /// object may be sized or initialized, even if the old one appears stale.
@@ -107,16 +119,54 @@ pub const Owner = struct {
                 defer std.posix.munmap(data);
                 const record: *Record(abi) = @ptrCast(data.ptr);
                 if (semaphore.sem_init(&record.sem, 1, 1) != 0) return error.SemaphoreFailed;
-                @memcpy(record.path[0..dir.len], dir);
-                @memcpy(record.path[dir.len..][0..suffix.len], suffix);
-                @atomicStore(u32, &record.size, @intCast(dir.len + suffix.len), .release);
+                writePath(record, dir, suffix);
             },
         }
         // linkat is atomic and cannot replace an existing destination.
         var source_buf: [32]u8 = undefined;
         const source = std.fmt.bufPrintSentinel(&source_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
         _ = try check(c.linkat(linux.AT.FDCWD, source.ptr, linux.AT.FDCWD, path.ptr, linux.AT.SYMLINK_FOLLOW));
-        return .{ .object = object, .fd = fd };
+        return .{ .object = object, .fd = fd, .layout = layout };
+    }
+
+    fn ownedFile(self: *const Owner, path: [:0]const u8) !?linux.Statx {
+        const own = try metadata(self.fd);
+        var now: linux.Statx = undefined;
+        switch (linux.errno(linux.statx(linux.AT.FDCWD, path.ptr, linux.AT.SYMLINK_NOFOLLOW, .BASIC_STATS, &now))) {
+            .NOENT => return null,
+            .SUCCESS => {},
+            else => return error.StatFailed,
+        }
+        if (own.ino != now.ino or own.dev_major != now.dev_major or own.dev_minor != now.dev_minor) return error.AddressInUse;
+        return own;
+    }
+
+    pub fn republish(self: *Owner, directory: []const u8) !void {
+        var path_buf: ObjectPath = undefined;
+        const own = try self.ownedFile(try objectPath(&path_buf, self.object)) orelse {
+            // Exclusive link, never unlink a competing publisher to retry.
+            const replacement = try publish(self.object, self.layout, directory);
+            _ = c.close(self.fd);
+            self.* = replacement;
+            return;
+        };
+        try requirePrivate(&own);
+        const dir = std.mem.trimEnd(u8, directory, "/");
+        try validateDirectory(dir);
+        const suffix: []const u8 = if (self.layout == .kagari) "/" else "/ninix";
+        if (dir.len + suffix.len >= c.PATH_MAX) return error.NameTooLong;
+        switch (self.layout) {
+            inline else => |abi| {
+                const size = @sizeOf(Record(abi));
+                if (own.size != size) return error.InvalidLocator;
+                const data = try map(self.fd, size);
+                defer std.posix.munmap(data);
+                const record: *Record(abi) = @ptrCast(data.ptr);
+                try acquire(&record.sem);
+                defer _ = semaphore.sem_post(&record.sem);
+                writePath(record, dir, suffix);
+            },
+        }
     }
 
     pub fn close(self: *Owner) void {
@@ -124,10 +174,7 @@ pub const Owner = struct {
         // Cleanup must also work after hitting the descriptor limit.
         var path_buf: ObjectPath = undefined;
         const path = objectPath(&path_buf, self.object) catch return;
-        const own = metadata(self.fd) catch return;
-        var now: linux.Statx = undefined;
-        if (linux.statx(linux.AT.FDCWD, path.ptr, linux.AT.SYMLINK_NOFOLLOW, .BASIC_STATS, &now) != 0) return;
-        if (own.ino != now.ino or own.dev_major != now.dev_major or own.dev_minor != now.dev_minor) return;
+        _ = (self.ownedFile(path) catch return) orelse return;
         // Existing readers can still have the object mapped. Do not destroy
         // their semaphore; Linux reclaims it with the last mapping.
         _ = c.unlink(path.ptr);
@@ -182,7 +229,7 @@ pub fn discover(arena: std.mem.Allocator, object: [:0]const u8) ![]const u8 {
     const fd = try check(c.shm_open(object.ptr, @bitCast(flags), 0));
     defer _ = c.close(fd);
     const stat = try metadata(fd);
-    if (stat.uid != c.geteuid() or stat.mode & 0o7777 != 0o600) return error.AccessDenied;
+    try requirePrivate(&stat);
     if (!linux.S.ISREG(stat.mode) or
         (stat.size != @sizeOf(Record(.kagari)) and stat.size != @sizeOf(Record(.ninixw))))
         return error.InvalidLocator;
@@ -300,6 +347,28 @@ test "a real directory named ninix without trailing slash is not the control soc
     try expectDirectory(object, dir);
 }
 
+test "FMO refresh repairs an owned locator without replacing another publisher" {
+    var buffer: [48]u8 = undefined;
+    const object = testName(&buffer);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const live = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(live);
+    const old = try std.fs.path.join(testing.allocator, &.{ live, "old" });
+    defer testing.allocator.free(old);
+    inline for (.{ Layout.kagari, Layout.ninixw }) |layout| {
+        var owner = try Owner.publish(object, layout, old);
+        defer owner.close();
+        try owner.republish(live);
+        try expectDirectory(object, live);
+        try testing.expectEqual(0, c.shm_unlink(object.ptr));
+        var foreign = try Owner.publish(object, layout, old);
+        defer foreign.close();
+        try testing.expectError(error.AddressInUse, owner.republish(live));
+        try expectDirectory(object, old);
+    }
+}
+
 test "closing an unlinked owner does not remove its replacement" {
     var buffer: [48]u8 = undefined;
     const object = testName(&buffer);
@@ -345,6 +414,8 @@ test "reject unsafe permissions, malformed lengths, invalid paths and truncated 
     defer owner.close();
     try testing.expectEqual(0, c.fchmod(owner.fd, 0o666));
     try testing.expectError(error.AccessDenied, discover(testing.allocator, object));
+    try testing.expectError(error.AccessDenied, owner.republish("/tmp/changed"));
+    try testing.expectEqual(0o666, (try metadata(owner.fd)).mode & 0o7777);
     try testing.expectEqual(0, c.fchmod(owner.fd, 0o600));
     const size = (try metadata(owner.fd)).size;
     {
@@ -352,6 +423,7 @@ test "reject unsafe permissions, malformed lengths, invalid paths and truncated 
         defer std.posix.munmap(data);
         const len: *u32 = @ptrCast(&data[@sizeOf(c.sem_t)]);
         const path = data[@sizeOf(c.sem_t) + 4 ..];
+        try testing.expectEqualStrings("/tmp/ok/ninix", path[0..len.*]);
         for ([_][]const u8{ "", "/", "relative", "/tmp/../other", "/tmp/\x00suffix", "/tmp/\xff" }) |bad| {
             @memcpy(path[0..bad.len], bad);
             len.* = @intCast(bad.len);
