@@ -182,6 +182,62 @@ pub const Provider = struct {
     }
 };
 
+/// Only display aliases cross the UI boundary. Keep the original grants on
+/// the resident thread: a delayed click must not select a replacement account.
+pub const Aliases = struct {
+    names: []const Bytes = &.{},
+    serial: u32 = 0,
+};
+
+pub const Menu = struct {
+    const Selection = struct { memory: std.heap.ArenaAllocator, checks: Pending };
+
+    serial: u32 = 0,
+    scope: u32 = 0,
+    active: ?Selection = null,
+
+    pub fn deinit(self: *Menu) void {
+        if (self.active) |*entry| entry.memory.deinit();
+        self.active = null;
+    }
+
+    pub fn open(self: *Menu, gpa: Allocator, frame: Allocator, provider: Provider, scope: u32) !Aliases {
+        self.deinit();
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const config = try provider.grants(scratch.allocator()) orelse return .{};
+        if (config.accounts.len == 0) return .{};
+        const names = try frame.alloc(Bytes, config.accounts.len);
+        for (names, config.accounts) |*name, account| name.* = try frame.dupe(u8, account.name);
+
+        var memory = std.heap.ArenaAllocator.init(gpa);
+        errdefer memory.deinit();
+        const pending = Pending{ .provider = config.provider, .remaining = config.accounts };
+        const checks = try pending.own(memory.allocator());
+        self.serial +%= 1;
+        self.scope = scope;
+        self.active = .{ .memory = memory, .checks = checks };
+        return .{ .names = names, .serial = self.serial };
+    }
+
+    /// Transfer ownership once. Provider.resumeCheck intersects this selection
+    /// with current grants before sending any event, including OnBIFFBegin.
+    pub fn take(self: *Menu, cmd: t.Control) ?Selection {
+        if (cmd.number != self.serial or cmd.scope != self.scope) return null;
+        var entry = self.active orelse return null;
+        if (cmd.value.len != 0) {
+            const accounts = entry.checks.remaining;
+            for (accounts, 0..) |account, i| {
+                if (!std.mem.eql(u8, account.name, cmd.value)) continue;
+                entry.checks.remaining = accounts[i..][0..1];
+                break;
+            } else return null;
+        }
+        self.active = null;
+        return entry;
+    }
+};
+
 const Log = struct {
     events: std.ArrayList(t.Event) = .empty,
     reply: ?Bytes = null,
@@ -208,6 +264,30 @@ fn fixture(dir: Io.Dir, a: Allocator) !Provider {
     try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.in.json", .data = "{\"count\":4,\"bytes\":202,\"new\":2}" });
     try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.out.json", .data = "{\"count\":0,\"bytes\":0,\"new\":0}" });
     return .{ .io = testing.io, .base = base, .ghost = root, .encoding = "UTF-8" };
+}
+
+test "BIFF menu drops empty, duplicate and replaced alias lists" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    var menu: Menu = .{};
+    defer menu.deinit();
+    const old = try menu.open(testing.allocator, a, provider, 0);
+    const latest = try menu.open(testing.allocator, a, provider, 0);
+    try testing.expect(menu.take(.{ .kind = .check_biff, .number = old.serial }) == null);
+    try testing.expectEqualDeep(@as([]const Bytes, &.{ "Main", "Empty" }), latest.names);
+    const quoted = try std.json.Stringify.valueAlloc(a, provider.ghost, .{});
+    const duplicates = try std.mem.concat(a, u8, &.{
+        "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"in\"},{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"out\"}]}",
+    });
+    for ([_]Bytes{ duplicates, "{\"provider\":\"desktop\",\"accounts\":[]}" }) |config| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
+        try testing.expectEqual(0, (try menu.open(testing.allocator, a, provider, 0)).names.len);
+        try testing.expect(menu.take(.{ .kind = .check_biff, .number = latest.serial }) == null);
+    }
 }
 
 test "BIFF lists only authorized aliases and sends counts without headers, identifiers or message content" {

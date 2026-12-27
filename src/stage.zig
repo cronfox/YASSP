@@ -4,6 +4,7 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const Menu = @import("menu.zig");
+const biff = @import("biff.zig");
 const Player = @import("player.zig").Player;
 const Wardrobe = @import("wardrobe.zig").Wardrobe;
 const Characters = @import("property_metadata.zig").Characters;
@@ -225,6 +226,7 @@ pub const Stage = struct {
     balloon_metrics: @import("balloon/metrics.zig").Cache = .{},
     prompt: Prompt = .{},
     ghost_menu: bool,
+    mail_menu: biff.Menu = .{},
     show_taskbar: bool,
     display: relay.Display,
     pinned: preferences.Pins,
@@ -351,6 +353,7 @@ pub const Stage = struct {
     }
 
     pub fn deinit(self: *Stage) void {
+        self.mail_menu.deinit();
         self.shell_modes.deinit(self.bridge.gpa);
         self.moves.discard(self.bridge.gpa);
         self.prompt.deinit(self.bridge.gpa);
@@ -728,6 +731,10 @@ pub const Stage = struct {
         if (finished) self.outfit.motion.yenE(now);
     }
 
+    pub fn mailProvider(self: *const Stage, encoding: Bytes) biff.Provider {
+        return .{ .io = self.bridge.io, .base = self.bridge.config.base, .ghost = self.g.root, .encoding = encoding };
+    }
+
     pub fn publish(self: *Stage, properties: *const @import("runtime_properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
         if (self.bridge.config.headless or (!self.dirty and popup == null)) return;
         var data = relay.Snapshot{
@@ -800,6 +807,7 @@ pub const Stage = struct {
         if (popup) |point| {
             data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu, .dialogue_mode = self.player.dialogue_mode };
             if (self.player.dialogue_mode == .normal) {
+                data.mail = try self.mail_menu.open(self.bridge.gpa, a, self.mailProvider(self.g.charset), scope);
                 var shells: std.ArrayList(t.Pack) = .empty;
                 for (self.info.shells) |pack| {
                     if (self.ghost_menu and !properties.shellVisible(pack)) continue;
@@ -821,7 +829,7 @@ pub const Stage = struct {
                     });
                 }
                 data.dress = dress.items;
-            }
+            } else self.mail_menu.deinit();
             const theme = try a.alloc(t.Resource, resources.len);
             for (resources, theme) |item, *dest| dest.* = .{ .id = try a.dupe(u8, item.id), .value = try a.dupe(u8, item.value) };
             data.resources = theme;

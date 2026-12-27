@@ -263,6 +263,7 @@ pub const Snapshot = struct {
     ghosts: []const t.Pack = &.{},
     balloons: []const t.Pack = &.{},
     dress: []const Menu.Dress = &.{},
+    mail: @import("biff.zig").Aliases = .{},
     show_taskbar: bool = false,
     reset: bool = false,
     reset_balloons: bool = false,

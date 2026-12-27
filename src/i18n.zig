@@ -33,6 +33,8 @@ pub const Key = enum {
     menu_reload_info,
     address_prompt,
     address_invalid,
+    menu_biff,
+    menu_biff_all,
     menu_switch,
     menu_call,
     menu_shell,

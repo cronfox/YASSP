@@ -31,6 +31,83 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     });
 }
 
+test "BIFF menu exposes only local aliases, respects both visibility switches and keeps All distinct" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    const quoted = try std.json.Stringify.valueAlloc(a, path, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
+        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":\"other\",\"name\":\"Private\",\"id\":\"hidden\"},{\"ghost\":",
+        quoted,
+        ",\"name\":\"A&B\",\"id\":\"box\"}]}",
+    }) });
+    const pack: t.Pack = .{ .name = "Test", .path = path };
+    const g: ghost.Ghost = .{ .root = path, .name = pack.name, .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .empty,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = pack.name, .sakura = g.sakura, .id = "test", .shell = pack, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    var ui = Desktop.init(&bridge, pack);
+    defer ui.deinit();
+    const resources = [_]t.Resource{
+        .{ .id = "char4.popupmenu.type", .value = "0" },
+        .{ .id = "biffbutton.caption", .value = "&Inbox" },
+        .{ .id = "biffallbutton.caption", .value = "A&B" },
+        .{ .id = "biffallbutton.visible", .value = "0" },
+        .{ .id = "biffbutton.visible", .value = "0" },
+    };
+    try stage.publish(&.{}, .{}, 4, resources[0..3]);
+    ui.current = bridge.take() orelse return error.MissingSnapshot;
+    var options = ui.options();
+    for ([_]usize{ 3, 4, 5, 0 }) |count| {
+        if (count != 3) options.resources = resources[0..count];
+        const popup: menu.Popup = .{ .point = .{}, .options = options };
+        var rows: menu.Rows = undefined;
+        const root = popup.root(&rows);
+        const mail = for (root.rows) |row| {
+            if (row.action.kind == .check_biff) break row;
+        } else null;
+        if (count == 5 or count == 0) {
+            try testing.expect(mail == null);
+            continue;
+        }
+        const parent = mail orelse return error.MissingMailMenu;
+        try testing.expectEqualStrings("&Inbox", parent.label);
+        const list = parent.submenu.?;
+        try testing.expectEqual(if (count == 3) @as(usize, 2) else 1, list.len);
+        const alias = list.at(list.len - 1);
+        try testing.expect(!alias.mnemonic);
+        try testing.expectEqualStrings("A&B", alias.label);
+        try testing.expectEqualStrings("A&B", alias.action.value);
+        try testing.expectEqual(4, alias.action.scope);
+        try testing.expectEqual(ui.current.?.mail.serial, alias.action.number);
+        if (count == 3) {
+            const all = list.at(0);
+            try testing.expect(all.mnemonic);
+            try testing.expectEqualStrings("A&B", all.label);
+            try testing.expectEqualStrings("", all.action.value);
+            try testing.expectEqual(4, all.action.scope);
+            try testing.expectEqual(ui.current.?.mail.serial, all.action.number);
+        }
+    }
+}
+
 test "pointer held choice survives ordinary and partner edits, not hidden reuse or label edits" {
     try heldChoice("\\1\\q[Stay,OnStay]\\0\\q[Go,OnGo]X\\_w[2000]\\c[char,1]\\_w[2000]\\1\\c\\0\\_w[2000]\\b[-1]\\c\\b[0]\\q[Got,OnOther]\\_w[2000]\\c[char,1]", 0, &.{ false, false, true, true });
 }
@@ -577,6 +654,7 @@ pub const Desktop = struct {
             .shells = data.shells,
             .balloons = data.balloons,
             .dress = data.dress,
+            .mail = data.mail,
             .resources = data.resources,
             .shell_scale = data.scene.shell_scale,
             .balloon_scale = data.scene.balloon_scale,

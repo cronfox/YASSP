@@ -3602,6 +3602,132 @@ test "resident Balloon num follows the active editor without un-hiding other sco
     try std.testing.expectEqualStrings("2:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
 }
 
+test "BIFF menu rechecks the selected grant and keeps delayed All replies confidential" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const io = std.testing.io;
+    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
+    const config = try std.mem.concat(a, u8, &.{
+        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"},{\"ghost\":", root, ",\"name\":\"B\",\"id\":\"two\"}]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":0}" });
+    const Receiver = struct {
+        calls: usize = 0,
+
+        fn exchange(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const sequence = [_]struct { Bytes, Bytes, ?Bytes }{
+                .{ "OnBIFFBegin", "B", null },
+                .{ "OnBIFFFailure", "B", "unavailable" },
+                .{ "OnBIFFBegin", "A", null },
+                .{ "OnBIFFComplete", "A", "3" },
+                .{ "OnBIFFBegin", "B", null },
+                .{ "OnBIFFFailure", "B", "unavailable" },
+            };
+            try std.testing.expect(self.calls < sequence.len);
+            const id, const name, const count = sequence[self.calls];
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            try std.testing.expectEqualStrings(id, msg.get("ID").?);
+            try std.testing.expectEqualStrings("external", msg.get("SecurityLevel").?);
+            try std.testing.expectEqualStrings(name, msg.get("Reference2").?);
+            try std.testing.expectEqualDeep(count, msg.get("Reference0"));
+            try std.testing.expect(msg.get("Reference4") == null);
+            self.calls += 1;
+            if (self.calls == 3) return "SHIORI/3.0 200 OK\r\nValue: private\\![biff]\\![raiseother,Peer,OnSecret,A]\r\nReference0: Peer\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const lifecycle_client = s.client;
+    var receiver: Receiver = .{};
+    s.client = .{ .charset = "UTF-8", .context = &receiver, .call = Receiver.exchange };
+    s.stage.info.others = &.{"Peer"};
+    s.stage.ghost_menu = false;
+    s.placed_scopes = s.stage.player.count;
+    for (0..6) |step| {
+        try s.openMenu(a, .{}, 0);
+        var frame = fixture.bridge.take() orelse return error.MissingSnapshot;
+        defer frame.memory.deinit();
+        try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "A", "B" }), frame.mail.names);
+        var cmd = t.Control{ .kind = .check_biff, .number = frame.mail.serial, .value = "B" };
+        switch (step) {
+            0 => {
+                try tmp.dir.deleteFile(io, ".yassp-biff.json");
+                try s.userControl(a, cmd);
+                try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
+            },
+            1 => {
+                const rebound = try std.mem.replaceOwned(u8, a, config, "two", "one");
+                try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = rebound });
+                try s.userControl(a, cmd);
+                try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
+            },
+            2 => {
+                cmd.scope = 1;
+                try s.userControl(a, cmd);
+                cmd.scope = 0;
+                try std.testing.expectEqual(0, receiver.calls);
+                try s.userControl(a, cmd);
+                try s.userControl(a, cmd);
+                try std.testing.expectEqual(2, receiver.calls);
+            },
+            3 => {
+                cmd.value = "";
+                try s.stage.start("unrelated", true, 0);
+                try s.gesture(a, .{ .input = .{ .kind = .tick }, .control = cmd });
+                try s.advance(s.stage.player.due);
+                try std.testing.expectEqualStrings("private", (try s.stage.player.actors(a))[0].text);
+                try std.testing.expectEqual(3, receiver.calls);
+                try s.resumeBiff(a, s.stage.player.due + 1000);
+                try std.testing.expectEqual(6, receiver.calls);
+                try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+            },
+            4 => {
+                const receiver_client = s.client;
+                s.client = lifecycle_client;
+                try s.close(a, .{ .kind = .switch_ghost, .cache_enabled = true, .destination = .{ .name = "Other", .sakura = "B", .path = "/other" } });
+                try s.park(a);
+                try s.notice(a, .{ .kind = .cache_restore });
+                s.client = receiver_client;
+                try s.userControl(a, cmd);
+                try std.testing.expectEqual(6, receiver.calls);
+            },
+            5 => {
+                s.setDialogueMode(.passive, 0);
+                s.setDialogueMode(.normal, 1);
+                try s.userControl(a, cmd);
+                try std.testing.expectEqual(6, receiver.calls);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+test "BIFF menu rejects an unbound native action without notifying an unauthorized Ghost" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    session.client.call = struct {
+        fn unexpected(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            return error.UnexpectedMailDisclosure;
+        }
+    }.unexpected;
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .check_biff, .value = "Private" } });
+}
+
 test "resident feed commands reject external playback and keep BIFF replies inside the requesting Ghost" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9478,7 +9604,7 @@ const Session = struct {
     }
 
     fn mailProvider(self: *Session) biff.Provider {
-        return .{ .io = self.io, .base = self.bridge.config.base, .ghost = self.stage.g.root, .encoding = self.client.charset };
+        return self.stage.mailProvider(self.client.charset);
     }
 
     fn startup(self: *Session) !void {
@@ -9598,7 +9724,7 @@ const Session = struct {
             self.timeout_at = null;
             self.restore_at = null;
             self.hover = null;
-            self.bridge.revokeSites();
+            self.revokeMenuActions();
             self.abortVanish(a);
             self.web.deinit();
             self.web_root = null;
@@ -10286,7 +10412,7 @@ const Session = struct {
         if (old == next) return;
         player.dialogue_mode = next;
         if (next != .normal) {
-            self.bridge.revokeSites();
+            self.revokeMenuActions();
             self.restore_at = null;
             self.cancelHeadlines();
         }
@@ -10305,6 +10431,18 @@ const Session = struct {
         // A native menu can outlive both the page and the mode it opened in.
         if (!self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
+        if (cmd.kind == .check_biff) {
+            // A native selection is independent of the currently playing
+            // script. Script effects still go through control's external gate.
+            if (self.bridge.config.headless or self.close_by != null or self.done) return;
+            var entry = self.stage.mail_menu.take(cmd) orelse return;
+            errdefer entry.memory.deinit();
+            self.cancelBiff();
+            if (try self.mailProvider().resumeCheck(a, self.dispatcher(), entry.checks)) |remaining| {
+                self.pending_biff = .{ .memory = entry.memory, .checks = remaining, .depth = self.cause };
+            } else entry.memory.deinit();
+            return;
+        }
         if (cmd.kind == .reload) {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
@@ -10617,6 +10755,11 @@ const Session = struct {
     fn menuResource(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
         const self: *Session = @ptrCast(@alignCast(ctx));
         return self.fire(a, event, .menu_resource, self.cause);
+    }
+
+    fn revokeMenuActions(self: *Session) void {
+        self.bridge.revokeSites();
+        self.stage.mail_menu.deinit();
     }
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
@@ -11406,7 +11549,7 @@ const Session = struct {
         self.switching = false;
         self.parking = false;
         self.awaiting_peer = false;
-        self.bridge.revokeSites();
+        self.revokeMenuActions();
         self.abortVanish(a);
         self.close_by = relay.time(self.io) +| 10000;
         self.cancelInstallation();

@@ -18,6 +18,7 @@ pub const Options = struct {
     shells: []const t.Pack,
     balloons: []const t.Pack,
     dress: []const Dress,
+    mail: @import("biff.zig").Aliases = .{},
     resources: []const t.Resource,
     io: std.Io,
     skin_master: ?t.Bytes = null,
@@ -52,6 +53,9 @@ const items = [_]Item{
     .{ .kind = .explorer, .value = "readme", .id = button("readmebutton"), .legacy_caption = "readmebuttoncaption", .label = .menu_readme, .group = .install, .opt_in = true },
     .{ .kind = .portal, .id = button("portalrootbutton"), .legacy_caption = "sakura.portalbuttoncaption", .label = .menu_portal, .group = .sites, .brief = true },
     .{ .kind = .recommend, .id = button("recommendrootbutton"), .label = .menu_recommend, .group = .sites, .brief = true },
+    .{ .kind = .check_biff, .id = button("biffbutton"), .label = .menu_biff, .children = &.{
+        .{ .kind = .check_biff, .id = button("biffallbutton"), .label = .menu_biff_all },
+    } },
     .{ .kind = .shell_scale, .id = button("shellscalerootbutton"), .label = .menu_shell_size },
     .{ .kind = .balloon_scale, .id = button("balloonscalerootbutton"), .label = .menu_balloon_size },
     .{ .id = button("utilityrootbutton"), .label = .menu_functions, .children = &.{
@@ -237,10 +241,15 @@ pub const List = struct {
     }
 
     pub fn at(self: List, i: usize) Row {
-        if (self.kind == .none) return self.rows[i];
+        if (i < self.rows.len) return self.rows[i];
         const o = self.o;
         var action = t.Control{ .kind = self.kind, .scope = o.scope };
         switch (self.kind) {
+            .check_biff => {
+                action.number = o.mail.serial;
+                action.value = o.mail.names[i - self.rows.len];
+                return .{ .action = action, .label = action.value, .divider = i != 0 and i == self.rows.len };
+            },
             .shell_scale, .balloon_scale => {
                 action.number = scales[i];
                 const current = if (self.kind == .shell_scale) o.shell_scale else o.balloon_scale;
@@ -358,14 +367,19 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
                 if (@import("library.zig").samePath(pack.path, o.ghost.path)) break;
             } else continue;
         }
-        const submenu = if (item.children.len != 0)
-            commandList(storage, space, o, item.children, false)
-        else
-            List.choices(o, item.kind, storage);
+        if (item.kind == .check_biff and o.mail.names.len == 0) continue;
+        const submenu = if (item.children.len != 0) blk: {
+            var sub = commandList(storage, space, o, item.children, false);
+            if (item.kind == .check_biff) {
+                sub.kind = .check_biff;
+                sub.len += o.mail.names.len;
+            }
+            break :blk sub;
+        } else List.choices(o, item.kind, storage);
         if (submenu) |sub| if (sub.len == 0) continue;
         buffer[len] = .{
             .label = label,
-            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
+            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .number = if (item.kind == .check_biff) o.mail.serial else 0, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
             .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
             .checked = item.kind == .topmost and o.topmost,
             .submenu = submenu,
