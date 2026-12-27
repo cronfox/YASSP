@@ -281,6 +281,7 @@ pub const Snapshot = struct {
         for (actors) |*actor| {
             // An active editor has already composed scope 0 in this arena.
             if (!self.input or actor.scope != 0) actor.text = try a.dupe(u8, actor.text);
+            actor.balloon_fallbacks = try a.dupe(u32, actor.balloon_fallbacks);
             if (actor.balloon_sender) |text| actor.balloon_sender = try a.dupe(u8, text);
             if (actor.balloon_number) |text| actor.balloon_number = try a.dupe(u8, text);
             const spans = try a.dupe(t.Span, actor.spans);

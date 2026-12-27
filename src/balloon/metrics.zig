@@ -35,11 +35,11 @@ const Entry = struct {
     measured: bool,
     char_width: ?u32,
 
-    fn probe(stage: *Stage, scope: u32, requested: u32, facing: ?balloon.Facing, measure: bool) !Entry {
+    fn probe(stage: *Stage, scope: u32, requested: u32, fallbacks: []const u32, facing: ?balloon.Facing, measure: bool) !Entry {
         var scratch = std.heap.ArenaAllocator.init(stage.bridge.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const body = try balloon.describeBody(stage.bridge.io, a, stage.info.balloon.path, scope, requested, facing);
+        const body = try balloon.describeBody(stage.bridge.io, a, stage.info.balloon.path, scope, requested, fallbacks, facing);
         return .{
             .count = body.count,
             .id = body.id,
@@ -92,6 +92,7 @@ fn charWidth(a: std.mem.Allocator, spec: balloon.model.Font) !u32 {
 
 const Slot = struct {
     requested: u32,
+    fallback_revision: u64,
     alignment: @FieldType(t.BalloonPosition, "alignment"),
     right: ?bool,
     entry: ?Entry,
@@ -115,18 +116,20 @@ pub const Cache = struct {
             };
             const policy = actor.balloon_position;
             if (self.slots[i]) |*slot| {
-                if (slot.requested == requested and slot.alignment == policy.alignment and slot.right == right) {
+                if (slot.requested == requested and slot.fallback_revision == actor.fallback_revision and
+                    slot.alignment == policy.alignment and slot.right == right)
+                {
                     if (slot.entry) |*entry| {
                         if (field != .char_width or entry.measured) return entry.value(field, stage.display.balloon_scale);
                     } else return if (field == .count) 0 else null;
                 }
             }
             const facing = balloon.Facing.resolve(stage.outfit.descriptor, stage.g.balloon_descriptor, scope, policy, right);
-            const entry = Entry.probe(stage, scope, requested, facing, field == .char_width) catch |err| switch (err) {
+            const entry = Entry.probe(stage, scope, requested, actor.balloon_fallbacks.items, facing, field == .char_width) catch |err| switch (err) {
                 error.BalloonNotFound => null,
                 else => return null,
             };
-            self.slots[i] = .{ .requested = requested, .alignment = policy.alignment, .right = right, .entry = entry };
+            self.slots[i] = .{ .requested = requested, .fallback_revision = actor.fallback_revision, .alignment = policy.alignment, .right = right, .entry = entry };
             return if (entry) |*e| e.value(field, stage.display.balloon_scale) else if (field == .count) 0 else null;
         }
         return null;

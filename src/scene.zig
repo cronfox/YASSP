@@ -570,15 +570,6 @@ pub const SelectionSource = struct {
     }
 };
 
-// Use the same scope fallback stems as the Balloon loader. A pack may
-// contain only selected body IDs; input boxes are never dialogue images.
-fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: u32) !u32 {
-    var loader = try shell.Loader.open(io, a, path);
-    defer loader.close();
-    const inventory = try balloon.names.inventory(&loader, scope, requested, false);
-    return inventory.fallback orelse error.BalloonNotFound;
-}
-
 fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
     const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing, scroll);
     const box: ?balloon.Result = if (scene.balloon.len == 0) null else balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
@@ -656,19 +647,14 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
         .wait = actor.wait,
         .optional_wait = true,
     };
-    var id: u32 = @intCast(actor.balloon);
+    const id: u32 = @intCast(actor.balloon);
     if (path.len == 0) return try balloon.plain(a, id, options);
     while (true) {
-        return balloon.renderFacing(io, a, path, id, options, facing) catch |err| switch (err) {
+        return balloon.renderFacing(io, a, path, id, actor.balloon_fallbacks, options, facing) catch |err| switch (err) {
             error.BalloonNotFound => {
-                if (id != actor.balloon) return err;
-                id = alternateBalloon(io, a, path, actor.scope, id) catch |fallback_err| {
-                    // An invisible editor would still capture keystrokes.
-                    if (fallback_err == error.BalloonNotFound and actor.editor != null)
-                        return balloon.plain(a, id, options);
-                    return fallback_err;
-                };
-                continue;
+                // An invisible editor would still capture keystrokes.
+                if (actor.editor != null) return balloon.plain(a, id, options);
+                return err;
             },
             error.BalloonPartNotFound => {
                 if (!options.marker) return err;
@@ -2410,6 +2396,47 @@ test "scene keeps full zoom for sixteen sparse scopes and a distant balloon with
         try testing.expectEqual(.shell, hit.part);
         try testing.expectEqual(scope, hit.scope);
     }
+}
+
+test "scene Balloon fallback keeps a lone opposite image ahead of later pairs and the default" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 100, 96, red);
+    try swatch(a, tmp.dir, "balloons2.png", 102, 96, red);
+    try swatch(a, tmp.dir, "BALLOONK7.PNG", 107, 96, blue);
+    var player = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer player.deinit();
+    try player.start("\\_q\\1\\b[14,--fallback=bad,--fallback=-1,--fallback=6,--fallback=2]Hi", false, 0);
+    _ = try player.step(0);
+    const actors = try player.actors(a);
+    var scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = path };
+    const shown = try renderSpeech(io, a, &scene, &actors[1], .{ .right = false }, 0);
+    try testing.expectEqual(7, shown.id);
+    try testing.expectEqual(blue, shown.canvas.bitmap.at(0, 0).*);
+    scene.balloon = "";
+    const builtin = try renderSpeech(io, a, &scene, &actors[1], null, 0);
+    try testing.expectEqual(14, builtin.id);
+    try testing.expectEqual(320, builtin.canvas.bitmap.width);
+    scene.balloon = path;
+    try player.start("\\C\\1\\b[6,--fallback=2]", false, 1);
+    _ = try player.step(1);
+    const primary = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    try testing.expectEqual(7, primary.id);
+    try player.start("\\C\\1\\b[14,--fallback=18]", false, 2);
+    _ = try player.step(2);
+    const exhausted = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    try testing.expectEqual(0, exhausted.id);
+    try tmp.dir.deleteFile(io, "balloons0.png");
+    try player.start("\\C\\1\\b[14,--fallback=0]", false, 3);
+    _ = try player.step(3);
+    const nearest = try renderSpeech(io, a, &scene, &(try player.actors(a))[1], null, 0);
+    try testing.expectEqual(7, nearest.id);
 }
 
 test "scene uses nearest installed buddy balloon when even the default image is missing" {

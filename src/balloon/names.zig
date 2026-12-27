@@ -44,11 +44,11 @@ pub fn backgrounds(arena: Allocator, scope: u32, id: u32, input: bool) ![]const 
     return names;
 }
 
-const Inventory = struct { count: u32, fallback: ?u32 };
+const Inventory = struct { count: u32, selected: ?u32 };
 
 /// Count addressable IDs, not filenames: a kero or pNdef override shadows
 /// the same ID from a fallback actor. Input boxes and sidecars never count.
-pub fn inventory(loader: *@import("../surface.zig").Loader, scope: u32, requested: u32, comptime count: bool) !Inventory {
+pub fn inventory(loader: *@import("../surface.zig").Loader, scope: u32, requested: u32, fallbacks: []const u32) !Inventory {
     const defaults = try backgrounds(loader.arena, scope, 0, false);
     var ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var best: ?u32 = null;
@@ -61,18 +61,26 @@ pub fn inventory(loader: *@import("../surface.zig").Loader, scope: u32, requeste
             const prefix = name[0 .. name.len - "0.png".len];
             if (!std.ascii.startsWithIgnoreCase(stem, prefix)) continue;
             const id = bodyNumber(stem[prefix.len..]) orelse continue;
-            if (count) try ids.put(loader.arena, id, {});
-            if (id == requested or best == 0) break;
+            try ids.put(loader.arena, id, {});
+            if (best == 0) break;
             const delta = @abs(@as(i64, id) - requested);
             if (id == 0 or delta < distance or (delta == distance and id < best.?)) {
                 best = id;
                 distance = delta;
             }
-            if (!count and best == 0) return .{ .count = 0, .fallback = best };
             break;
         }
     }
-    return .{ .count = ids.count(), .fallback = best };
+    // Resolve a whole pair before trying the next ID. Directional layout can
+    // still flip a complete pair; a lone reverse image is usable on either side.
+    const selected = if (ids.contains(requested)) requested else if (ids.contains(requested ^ 1)) requested ^ 1 else candidate: {
+        for (fallbacks) |id| {
+            if (ids.contains(id)) break :candidate id;
+            if (ids.contains(id ^ 1)) break :candidate id ^ 1;
+        }
+        break :candidate best;
+    };
+    return .{ .count = ids.count(), .selected = selected };
 }
 
 fn checkedStem(raw: Bytes, suffix_len: usize) !Bytes {

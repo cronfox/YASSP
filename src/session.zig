@@ -3252,6 +3252,107 @@ test "SERIKO talk gates only lip-sync glyphs across quick text, page waits, inte
     try testing.expectEqual(1, (try motion.frames(a, 0))[0].animation);
 }
 
+test "resident Balloon fallback never advertises a replacement for an unsafe primary" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try tmp.dir.createDirPath(io, "paper/balloons6.png");
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data = "use_self_alpha,1\n" });
+    const bg = try @import("surface/model.zig").Bitmap.init(a, 96, 96);
+    @memset(bg.pixels, .{ .r = 42, .g = 0, .b = 0, .a = 255 });
+    const png = try @import("surface/image.zig").encode(a, bg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/balloons2.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/balloons9.png", .data = png });
+    try stage.changeBalloon(.{ .name = "Paper", .path = try tmp.dir.realPathFileAlloc(io, "paper", a) });
+    try stage.start("\\b[6,--fallback=2]A\\1\\b[10,--fallback=8,--fallback=2]B", false, 0);
+    try session.advance(0);
+    try std.testing.expectEqual(null, stage.balloon_metrics.read(stage, 0, "num"));
+    try std.testing.expectEqual(9, stage.balloon_metrics.read(stage, 1, "num").?);
+    try std.testing.expectEqualStrings("balloon(1=8)", try session.status(a));
+}
+
+test "resident Balloon fallback resolves each pair in order and reports the artwork on screen" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try tmp.dir.createDirPath(io, "paper");
+    try tmp.dir.createDirPath(io, "night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "night/descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/balloonp42def5s.txt", .data = "origin.x,31\n" });
+    for ([_]Bytes{
+        "paper/balloons0.png", "paper/balloons2.png",      "paper/balloonk4.png", "paper/balloonp42def5.png",
+        "paper/balloonc6.png", "paper/balloonp42def9.png", "night/balloons8.png", "night/balloons10.png",
+    }, [_]u32{ 100, 102, 104, 105, 106, 109, 208, 210 }) |name, width| {
+        const bg = try @import("surface/model.zig").Bitmap.init(a, width, 96);
+        @memset(bg.pixels, .{ .r = @intCast(width), .g = 0, .b = 0, .a = 255 });
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = try @import("surface/image.zig").encode(a, bg) });
+    }
+    const paper = t.Pack{ .name = "Paper", .path = try tmp.dir.realPathFileAlloc(io, "paper", a) };
+    const night = t.Pack{ .name = "Night", .path = try tmp.dir.realPathFileAlloc(io, "night", a) };
+    stage.info.balloons = &.{ paper, night };
+    try stage.changeBalloon(paper);
+    const request = "\\b[10,--fallback=6,--fallback=4,--fallback=2]";
+    try stage.start(request ++ "A\\p[42]\\![set,balloonalign,right]" ++ request ++ "B\\_w[10]\\b[10,--fallback=8,--fallback=2]\\_w[10]\\b[10]\\_w[10]\\b[-1,--fallback=4]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var first = fixture.bridge.take() orelse return error.MissingFrame;
+    defer first.memory.deinit();
+    const probe = "%property[currentghost.balloon.scope(0).num]:%property[currentghost.balloon.scope(42).num]";
+    try std.testing.expectEqualStrings("2:5", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try std.testing.expectEqualStrings("31", try translate.expand(a, "%property[currentghost.balloon.scope(42).basepos.x]", try session.variables(a, false, null)));
+    try std.testing.expectEqualStrings("talking,balloon(0=2/42=4)", try session.status(a));
+
+    // Same primary, no new glyph: a new list must repaint and invalidate metrics.
+    try session.advance(10);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var second = fixture.bridge.take() orelse return error.MissingFrame;
+    defer second.memory.deinit();
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(gpa);
+    const old = try renderer.draw(io, gpa, a, first.scene);
+    try std.testing.expectEqual(102, old.frames[1].bitmap.?.width);
+    try std.testing.expectEqual(105, old.frames[3].bitmap.?.at(0, 0).r);
+    const current = try renderer.draw(io, gpa, a, second.scene);
+    try std.testing.expectEqual(109, current.frames[3].bitmap.?.width);
+    try std.testing.expectEqualStrings("2:9", try translate.expand(a, probe, try session.variables(a, false, null)));
+
+    _ = try session.control(a, .{ .kind = .balloon, .value = "Night" });
+    try std.testing.expectEqualStrings("10:10", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try stage.publish(&session.properties, null, 0, &.{});
+    var switched = fixture.bridge.take() orelse return error.MissingFrame;
+    defer switched.memory.deinit();
+    try std.testing.expectEqual(210, (try renderer.draw(io, gpa, a, switched.scene)).frames[3].bitmap.?.width);
+    try stage.changeBalloon(paper);
+    try session.advance(20);
+    try std.testing.expectEqualStrings("2:0", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try session.advance(30);
+    try std.testing.expectEqualStrings("2:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try stage.publish(&session.properties, null, 0, &.{});
+    var hidden = fixture.bridge.take() orelse return error.MissingFrame;
+    defer hidden.memory.deinit();
+    try std.testing.expect((try renderer.draw(io, gpa, a, hidden.scene)).frames[3].bitmap == null);
+    try session.property(a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.balloon.scope(0).num", "10" } }, 0);
+    try std.testing.expectEqualStrings("0:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
+}
+
 test "resident Balloon metrics follow sparse actors, directional artwork, independent zoom and resource changes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9383,7 +9484,13 @@ const Session = struct {
     }
 
     fn status(self: *Session, a: Allocator) !Bytes {
-        const flags = try self.stage.player.status(a);
+        const stage = &self.stage;
+        var displayed: [t.max_scopes]?u32 = @splat(null);
+        const installed = stage.info.balloon.path.len != 0;
+        if (installed) for (stage.player.scopes[0..stage.player.count], 0..) |*actor, i| {
+            if (stage.player.balloonVisible(i)) displayed[i] = stage.balloon_metrics.read(stage, actor.id, "num");
+        };
+        const flags = try stage.player.status(a, if (installed) &displayed else null);
         const opening: Bytes = switch (self.stage.prompt.mode) {
             .input => "opening(input)",
             .communicate => "opening(communicate)",

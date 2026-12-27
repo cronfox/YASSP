@@ -248,6 +248,7 @@ pub const Actor = struct {
     scope: u32 = 0,
     surface: i32 = 0,
     balloon: i32 = 0,
+    balloon_fallbacks: []const u32 = &.{},
     text: Bytes = "",
     spans: []const Span = &.{},
     links: []const Link = &.{},

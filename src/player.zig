@@ -237,6 +237,8 @@ const Scope = struct {
     id: u32,
     pose: i32,
     balloon: i32 = 0,
+    balloon_fallbacks: std.ArrayList(u32) = .empty,
+    fallback_revision: u64 = 0,
     balloon_position: t.BalloonPosition = .{},
     scaling: @import("scaling.zig").Transition = .{},
     desktop_alignment: ?t.DesktopAlignment = null,
@@ -267,12 +269,25 @@ const Scope = struct {
 
     fn deinit(s: *Scope, gpa: Allocator) void {
         s.decorations.deinit(gpa);
+        s.balloon_fallbacks.deinit(gpa);
         s.metadata.deinit();
         s.text.deinit(gpa);
         s.spans.deinit(gpa);
         s.links.deinit(gpa);
         s.captions.deinit(gpa);
         s.joined.deinit(gpa);
+    }
+
+    fn replaceFallbacks(s: *Scope, gpa: Allocator, next: std.ArrayList(u32)) bool {
+        if (std.mem.eql(u32, s.balloon_fallbacks.items, next.items)) {
+            var unused = next;
+            unused.deinit(gpa);
+            return false;
+        }
+        s.balloon_fallbacks.deinit(gpa);
+        s.balloon_fallbacks = next;
+        s.fallback_revision +%= 1;
+        return true;
     }
 
     fn noteSpeech(s: *Scope, bytes: Bytes, lip_sync: bool) void {
@@ -758,10 +773,24 @@ pub const Player = struct {
     }
 
     pub fn setBalloon(p: *Player, scope: u32, id: i32) !void {
+        try p.selectBalloon(scope, id, .{ .remaining = &.{} });
+    }
+
+    fn selectBalloon(p: *Player, scope: u32, id: i32, options: sakura.Options) !void {
         if (id < -1) return;
         const i = try p.slot(scope);
         const s = &p.scopes[i];
-        if (s.balloon == id) return;
+        var next: std.ArrayList(u32) = .empty;
+        errdefer next.deinit(p.gpa);
+        var it = options;
+        if (id >= 0) while (it.next()) |opt| {
+            if (!is(opt.name, "fallback")) continue;
+            const digits = opt.value orelse continue;
+            if (std.mem.findNone(u8, digits, "0123456789") != null) continue;
+            const candidate = std.fmt.parseUnsigned(u32, digits, 10) catch continue;
+            if (candidate % 2 == 0) try next.append(p.gpa, candidate);
+        };
+        if (!s.replaceFallbacks(p.gpa, next) and s.balloon == id) return;
         if (id < 0 and s.shownLinks().len != 0) s.link_revision +%= 1;
         if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current) or
             (i == 0 and p.online_mode)) p.revision +%= 1;
@@ -798,6 +827,7 @@ pub const Player = struct {
                 .scope = s.id,
                 .surface = s.pose,
                 .balloon = s.balloon,
+                .balloon_fallbacks = s.balloon_fallbacks.items,
                 .balloon_position = s.balloon_position,
                 .scaling = s.scaling.current,
                 .desktop_alignment = s.desktop_alignment,
@@ -869,7 +899,7 @@ pub const Player = struct {
         return false;
     }
 
-    pub fn status(p: *const Player, arena: Allocator) !Bytes {
+    pub fn status(p: *const Player, arena: Allocator, displayed: ?[]const ?u32) !Bytes {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(arena);
         if (p.busy) try out.appendSlice(arena, "talking,");
@@ -880,8 +910,9 @@ pub const Player = struct {
         var first = true;
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.balloonVisible(i)) continue;
+            const id: u32 = if (displayed) |ids| ids[i] orelse continue else @intCast(s.balloon);
             try out.appendSlice(arena, if (first) "balloon(" else "/");
-            try out.print(arena, "{d}={d}", .{ s.id, s.balloon & ~@as(i32, 1) });
+            try out.print(arena, "{d}={d}", .{ s.id, id & ~@as(u32, 1) });
             first = false;
         }
         if (!first) try out.append(arena, ')') else _ = out.pop();
@@ -971,7 +1002,10 @@ pub const Player = struct {
         p.gpa.free(p.source);
         if (program.tokens.len == 0 or !is(program.tokens[0].name, "C")) {
             p.resetPage();
-            for (p.scopes[0..p.count]) |*s| s.balloon = 0;
+            for (p.scopes[0..p.count]) |*s| {
+                s.balloon = 0;
+                _ = s.replaceFallbacks(p.gpa, .empty);
+            }
         }
         for (p.scopes[0..p.count]) |*s| s.spoken = null;
         p.programs[0] = program;
@@ -1123,7 +1157,7 @@ pub const Player = struct {
             return .{ .control = .{ .kind = .surface, .scope = s.id, .number = @bitCast(id), .args = args } };
         } else if (is(name, "b")) {
             const id = if (is(first, "default") or is(first, "reset")) 0 else std.fmt.parseInt(i32, first, 10) catch return null;
-            try p.setBalloon(s.id, id);
+            try p.selectBalloon(s.id, id, token.options());
         } else if (is(name, "n")) {
             try p.write("\n", markup.newline(first));
         } else if (is(name, "_l")) {
@@ -1549,7 +1583,7 @@ test "online mode follows live content across talks, never the selected speaker 
     const partner = try actor(&p, 1);
     try testing.expect(main.online and !main.marker and main.text.len == 0);
     try testing.expect(partner.marker and !partner.online);
-    const flags = try p.status(testing.allocator);
+    const flags = try p.status(testing.allocator, null);
     defer testing.allocator.free(flags);
     try testing.expect(std.mem.find(u8, flags, "balloon(0=0/1=0)") != null);
 
@@ -1687,7 +1721,7 @@ test "player keeps styled choices, anchor targets and legacy ordering across pag
     , false, 0);
     try testing.expect(try p.step(0) == null);
     try testing.expect(p.critical and p.no_break and p.busy and p.waiting and p.choices());
-    const status = try p.status(testing.allocator);
+    const status = try p.status(testing.allocator, null);
     defer testing.allocator.free(status);
     for ([_]Bytes{ "talking", "timecritical", "nouserbreak", "choosing", "balloon(1=2)" }) |field| {
         try testing.expect(std.mem.find(u8, status, field) != null);

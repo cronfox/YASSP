@@ -324,7 +324,7 @@ fn caption(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, spec: model.Fo
 /// Data and output pixels borrow the caller's arena. No window, Ghost or DLL
 /// is opened. Blank and image-only Balloons do not initialize a font backend.
 pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Result {
-    return renderFacing(io, arena, dir, id, opt, null);
+    return renderPack(io, arena, dir, id, opt, .snapshot);
 }
 
 pub const Facing = struct {
@@ -374,6 +374,18 @@ const Background = struct {
         return background;
     }
 
+    // Inventory excludes non-regular entries, but an unsafe primary is not
+    // missing. Both pixels and metrics must let the loader reject that path.
+    fn dialogue(loader: *surface.Loader, fields: *model.Fields, scope: u32, requested: u32, fallbacks: []const u32, facing: ?Facing, count: ?*u32) !Background {
+        const primary = try select(loader, fields, scope, requested, false, facing);
+        const present = try loader.firstRootName(primary.candidates) != null;
+        if (present and count == null) return primary;
+        const inventory = try names.inventory(loader, scope, requested, fallbacks);
+        if (count) |out| out.* = inventory.count;
+        if (present) return primary;
+        return select(loader, fields, scope, inventory.selected orelse return error.BalloonNotFound, false, facing);
+    }
+
     // An automatic preference applies only to a left/right pair. Check the
     // image-specific geometry before decoding or laying out either bitmap.
     fn face(self: *Background, loader: *surface.Loader, fields: *model.Fields, scope: u32, facing: Facing) !void {
@@ -416,7 +428,7 @@ pub const Body = struct {
 /// The VM can query layout before the first UI frame, including headless.
 /// Follow the renderer's directional and missing-ID choices, reading only
 /// PNG headers and the selected descriptor, never decoding a second bitmap.
-pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested: u32, facing: ?Facing) !Body {
+pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested: u32, fallbacks: []const u32, facing: ?Facing) !Body {
     if (dir.len == 0) return .{
         .count = 1,
         .id = requested,
@@ -429,17 +441,13 @@ pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested:
     defer loader.close();
     const base = try loader.textFile("descript.txt") orelse return error.MissingBalloonDescriptor;
     var fields = try descriptor.parse(arena, base, "");
-    const inventory = try names.inventory(&loader, scope, requested, true);
-    var bg = try Background.select(&loader, &fields, scope, requested, false, facing);
-    const name = try loader.firstRootName(bg.candidates) orelse blk: {
-        fields.local = .empty;
-        bg = try Background.select(&loader, &fields, scope, inventory.fallback orelse return error.BalloonNotFound, false, facing);
-        break :blk try loader.firstRootName(bg.candidates) orelse return error.BalloonNotFound;
-    };
+    var count: u32 = undefined;
+    const bg = try Background.dialogue(&loader, &fields, scope, requested, fallbacks, facing, &count);
+    const name = try loader.firstRootName(bg.candidates) orelse return error.BalloonNotFound;
     if (!bg.sidecar_loaded) try readSidecar(&loader, &fields, name);
     const size = try loader.imageSize(name);
     return .{
-        .count = inventory.count,
+        .count = count,
         .id = bg.id,
         .width = size.width,
         .height = size.height,
@@ -448,8 +456,8 @@ pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested:
     };
 }
 
-pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing) !Result {
-    return renderPack(io, arena, dir, requested, opt, facing, null, "");
+pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, fallbacks: []const u32, opt: Options, facing: ?Facing) !Result {
+    return renderPack(io, arena, dir, requested, opt, .{ .dialogue = .{ .facing = facing, .fallbacks = fallbacks } });
 }
 
 /// A live single-line editor can request arbitrary balloonc IDs. This is a
@@ -462,10 +470,16 @@ pub fn renderEditor(io: Io, arena: Allocator, dir: Bytes, actor: *const t.Actor)
         .text = actor.text[editor.field_start..],
         .placeholder = editor.placeholder,
         .scroll = std.math.maxInt(u32),
-    }, null, editor.skin, completion);
+    }, .{ .editor = .{ .skin = editor.skin, .completion = completion } });
 }
 
-fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing, skin: ?u32, completion: Bytes) !Result {
+const RenderMode = union(enum) {
+    snapshot,
+    dialogue: struct { facing: ?Facing, fallbacks: []const u32 },
+    editor: struct { skin: u32, completion: Bytes },
+};
+
+fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, mode: RenderMode) !Result {
     try validate(requested, opt);
     var loader = try surface.Loader.open(io, arena, dir);
     defer loader.close();
@@ -474,11 +488,14 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
     loader.alpha = surface.alphaMode(fields.get("use_self_alpha") orelse "0");
     loader.paint_black = descriptor.boolean(fields.get("paint_transparent_region_black"), loader.alpha == .key);
     var editor_names: [2]Bytes = undefined;
-    if (skin) |id| editor_names = .{ try arena.print("balloonc{d}.png", .{id}), "balloonc0.png" };
-    const background: Background = if (skin != null)
-        .{ .id = requested, .candidates = &editor_names }
-    else
-        try Background.select(&loader, &fields, opt.scope, requested, opt.input, facing);
+    const background: Background = switch (mode) {
+        .snapshot => try Background.select(&loader, &fields, opt.scope, requested, opt.input, null),
+        .dialogue => |live| try Background.dialogue(&loader, &fields, opt.scope, requested, live.fallbacks, live.facing, null),
+        .editor => |editor| blk: {
+            editor_names = .{ try arena.print("balloonc{d}.png", .{editor.skin}), "balloonc0.png" };
+            break :blk .{ .id = requested, .candidates = &editor_names };
+        },
+    };
     const id = background.id;
     const bg = try loader.firstImage(background.candidates) orelse return error.BalloonNotFound;
     if (!background.sidecar_loaded) try readSidecar(&loader, &fields, bg.name);
@@ -512,7 +529,7 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
     }
     const marker = if (opt.marker) try parts.get(.marker, 0, true) else null;
     const indent = if (marker) |icon| (if (geo.vertical) icon.height else icon.width) + 2 else 0;
-    const page = try drawBody(arena, dst, geo, opt, &theme, indent, completion);
+    const page = try drawBody(arena, dst, geo, opt, &theme, indent, if (mode == .editor) mode.editor.completion else "");
     if (marker) |icon| {
         var pos = geo.origin;
         if (geo.vertical) pos.x -= @intCast(icon.width);
@@ -540,7 +557,7 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
         .geometry = geo,
         .page = page,
         .buttons = buttons,
-        .editor_height = if (skin != null) dst.height else 0,
+        .editor_height = if (mode == .editor) dst.height else 0,
         .alternate = background.alternate,
     };
 }
@@ -812,6 +829,42 @@ test "inline plain balloon highlights the selected anchor without moving surroun
     const x: u32 = @intCast(rect.left);
     const y: u32 = @intCast(rect.top);
     try std.testing.expect(!std.meta.eql(normal.canvas.bitmap.at(x, y).*, hovered.canvas.bitmap.at(x, y).*));
+}
+
+test "Balloon fallback preserves unsafe primary errors for metrics and pixels on either side" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    const bitmap = try sm.Bitmap.init(a, 88, 60);
+    const ink = sm.Pixel{ .r = 16, .g = 32, .b = 64, .a = 255 };
+    @memset(bitmap.pixels, ink);
+    const data = try @import("surface/png.zig").encode(a, bitmap);
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons2.png", .data = data });
+    try tmp.dir.createDirPath(io, "balloons6.png");
+    try tmp.dir.createDirPath(io, "balloons9.png");
+    for ([_][]const u32{ &.{}, &.{2} }) |fallbacks| {
+        for ([_]u32{ 6, 8 }, [_]Facing{ .{ .right = false }, .{ .right = true } }) |requested, facing| {
+            try std.testing.expectError(error.UnsafeShellPath, renderFacing(io, a, path, requested, fallbacks, .{}, facing));
+            try std.testing.expectError(error.UnsafeShellPath, describeBody(io, a, path, 0, requested, fallbacks, facing));
+        }
+    }
+
+    // Missing is distinct from unsafe: a lone reverse image still wins the
+    // requested pair or the first fallback pair before image 2.
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloons5.png", .data = data });
+    for ([_]u32{ 4, 10 }) |requested| {
+        const painted = try renderFacing(io, a, path, requested, &.{ 4, 2 }, .{}, null);
+        const measured = try describeBody(io, a, path, 0, requested, &.{ 4, 2 }, null);
+        try std.testing.expectEqual(5, painted.id);
+        try std.testing.expectEqual(ink, painted.canvas.bitmap.at(0, 0).*);
+        try std.testing.expectEqual(5, measured.id);
+        try std.testing.expectEqual(2, measured.count);
+    }
 }
 
 test "inline wait permits a missing icon only for live playback" {
