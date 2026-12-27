@@ -2555,6 +2555,39 @@ test "appearance menu reset delegates once while script reset is direct and sile
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+test "appearance menu Balloon reset forgets all actor offsets on restart but preserves Shell anchors" {
+    const personal = @import("settings/personal.zig");
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const root = f.ghost.root;
+    const saved = [_]personal.Position{
+        .{ .scope = 0, .anchor = .{ .x = -200, .y = 50 }, .drag = .{ .x = 9 } },
+        .{ .scope = 1, .anchor = .{ .x = 85, .y = 72 } },
+        .{ .scope = 42, .drag = .{ .y = -17 } },
+    };
+    for (saved) |position| try personal.remember(testing.io, a, root, root, .{ .position = position }, .{});
+    try personal.remember(testing.io, a, root, "other", .{ .position = saved[2] }, .{});
+
+    const reset: t.Control = .{ .kind = .reset, .scope = 42, .value = "balloon" };
+    _ = try f.session.control(a, reset);
+    try testing.expectEqualSlices(personal.Position, &saved, (try saveDisplayEdits(a, &f, .{})).positions);
+
+    try f.session.gesture(a, .{ .input = .{ .kind = .tick }, .control = reset });
+    const restarted = try saveDisplayEdits(a, &f, .{});
+    try testing.expectEqualSlices(personal.Position, &.{
+        .{ .scope = 0, .anchor = .{ .x = -200, .y = 50 } },
+        saved[1],
+    }, restarted.positions);
+    try testing.expectEqualSlices(personal.Position, saved[2..], (try personal.load(testing.io, a, root, "other", .{})).positions);
+}
+
 test "locale menu bounds malformed reply storage and preserves the next valid caption" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15423,7 +15456,12 @@ const Session = struct {
                 try stage.rememberDress(choice.dress);
                 break :blk choice;
             },
-            .reset => if (is(cmd.value, "all")) .reset_positions else return,
+            .reset => if (is(cmd.value, "all"))
+                .reset_positions
+            else if (is(cmd.value, "balloon"))
+                .reset_balloon_positions
+            else
+                return,
             else => return,
         };
         try self.persist(a, change);

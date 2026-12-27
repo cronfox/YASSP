@@ -169,6 +169,7 @@ pub const Change = union(enum) {
     balloon_correction: bool,
     reset_positions,
     reset_shell_positions,
+    reset_balloon_positions,
     dress: Dress, // explicit user choice, not dependencies
     talk: t.TalkOptions,
     shell_render: ShellRender,
@@ -589,10 +590,14 @@ fn update(a: Allocator, choices: *Personal, change: Change) !void {
             choices.movements = list.items;
         },
         .reset_positions => choices.positions = &.{},
-        .reset_shell_positions => {
+        .reset_shell_positions, .reset_balloon_positions => {
             var kept: std.ArrayList(Position) = .empty;
             for (choices.positions) |position| {
-                if (position.drag) |drag| try kept.append(a, .{ .scope = position.scope, .drag = drag });
+                const remaining: Position = if (change == .reset_shell_positions)
+                    .{ .scope = position.scope, .drag = position.drag orelse continue }
+                else
+                    .{ .scope = position.scope, .anchor = position.anchor orelse continue };
+                try kept.append(a, remaining);
             }
             choices.positions = kept.items;
         },
