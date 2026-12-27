@@ -384,6 +384,8 @@ pub const Key = enum {
     ex_choose_group,
     ex_confirm_trash,
     ex_confirm_network,
+    sntp_query,
+    sntp_correct,
     ex_confirm_update,
     ex_confirm_update_test,
     ex_confirm_script_update,

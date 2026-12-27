@@ -2173,17 +2173,22 @@ const App = struct {
             .request_install => self.requestInstall(a, inst, msg) catch |err| std.log.warn("install request: {t}", .{err}),
             .ukagaka_link => if (!self.quitting and !inst.closing) self.openEventLink(a, msg.target) catch |err| std.log.warn("event link: {t}", .{err}),
             .empty_recycle_bin => try self.emptyRecycleBin(a, inst, msg.bin_generation orelse return false),
-            .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
+            .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
                     if (self.settings_window) |*window| window.suspendDialog();
                     defer if (self.settings_window) |*window| window.resumeDialog();
-                    break :consent ui.dialogs.confirmWeb(msg.target) catch false;
+                    if (msg.kind == .web_permission) break :consent ui.dialogs.confirmWeb(msg.target) catch false;
+                    break :consent ui.dialogs.confirmSntp(msg.target, msg.kind == .sntp_correct) catch false;
                 };
                 // The resident can exit while the modal is open. Never retry
                 // a one-shot grant, or take other residents down with it.
-                inst.send(a, .{ .kind = .web_decision, .scope = msg.scope, .web_allowed = allowed }) catch |err| switch (err) {
+                const decision: relay.Notice = if (msg.kind == .web_permission)
+                    .{ .kind = .web_decision, .scope = msg.scope, .web_allowed = allowed }
+                else
+                    .{ .kind = .sntp_decision, .scope = msg.scope, .sntp_allowed = allowed };
+                inst.send(a, decision) catch |err| switch (err) {
                     error.ChildDisconnected, error.ChildRequestFailed => {},
-                    else => std.log.warn("HTTP consent delivery: {t}", .{err}),
+                    else => std.log.warn("consent delivery: {t}", .{err}),
                 };
             },
             .asset_request => if (!inst.closing and !self.quitting) {
@@ -2596,7 +2601,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;

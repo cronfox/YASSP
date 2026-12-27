@@ -10,6 +10,7 @@ const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
 const assets = @import("assets.zig");
 const messenger = @import("messenger.zig");
+const sntp = @import("sntp.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
 const profile_data = @import("settings/user_info.zig");
@@ -46,7 +47,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const Mode = enum { replace, embed, restart, web_reply, menu_resource };
+const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply };
 const DialogueMode = @import("dialogue_mode.zig").Mode;
 const max_depth = 64;
 
@@ -5356,6 +5357,220 @@ test "resident BIFF retained links keep script selections, fallback and hover pr
         try std.testing.expectEqualStrings("private", (try session.stage.player.actors(a))[0].text);
         try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     }
+}
+
+test "resident SNTP loopback delivers Ex then silent fallback, confines compare and requires separate correction consent" {
+    const io = std.testing.io;
+    const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const server = try local.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer server.close(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+    const Scenario = enum { page_turn, legacy_fallback, expired };
+    for ([_]Scenario{ .page_turn, .legacy_fallback, .expired }) |scenario| {
+        const legacy = scenario == .legacy_fallback;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pool = Arena.init(std.testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "127.0.0.1", .port = server.address.getPort(), .allow_correction = true }, .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+        const Replies = struct {
+            legacy: bool,
+            expired: bool,
+            n: usize = 0,
+            fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const frame = try @import("protocol.zig").parse(arena, raw);
+                const id = frame.get(if (self.legacy) "Event" else "ID").?;
+                const sequence = [_]Bytes{ "OnSNTPBegin", "OnSNTPCompareEx", "OnSNTPCompare", "OnSNTPFailure" };
+                const index = if (self.n == 2 and !self.legacy) 3 else self.n;
+                try std.testing.expectEqualStrings(sequence[index], id);
+                try std.testing.expectEqualStrings("127.0.0.1", frame.get("Reference0").?);
+                self.n += 1;
+                if (index == 1 or index == 2) {
+                    try std.testing.expect((try std.fmt.parseInt(i64, frame.get("Reference4").?, 10)) > 0);
+                    if (self.expired) return "SHIORI/3.0 200 OK\r\nValue: \\_w[31000]\\6\\e\r\n\r\n";
+                    if (!self.legacy) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![raise,OnEscape]\\x\\6\\e\r\nValueNotify: \\![raise,OnEscape]\r\nReference0: Other\r\n\r\n";
+                    if (index == 2) return "SHIORI/2.5 200 OK\r\nSentence: \\6\\e\r\n\r\n";
+                }
+                return if (self.legacy) "SHIORI/2.5 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+            }
+        };
+        var replies: Replies = .{ .legacy = legacy, .expired = scenario == .expired };
+        s.client.context = &replies;
+        s.client.call = Replies.exchange;
+        if (legacy) s.client.legacy = "2.5";
+        try s.play(a, .{ .id = "OnBoot", .notranslate = true }, if (legacy) "\\7" else "\\![executesntp]", .replace, 0);
+        try s.advance(relay.time(io));
+        const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try std.testing.expectEqual(.sntp_query, prompt.kind);
+        try std.testing.expectEqual(1, replies.n);
+        try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
+        const Datagram = struct {
+            fn receive(sock: Io.net.Socket, buf: []u8, ready: *Io.Event) !Io.net.IncomingMessage {
+                defer ready.set(std.testing.io);
+                return sock.receive(std.testing.io, buf);
+            }
+        };
+        var buf: [64]u8 = undefined;
+        var ready: Io.Event = .unset;
+        var task = try io.concurrent(Datagram.receive, .{ server, &buf, &ready });
+        defer _ = task.cancel(io) catch {};
+        try ready.waitTimeout(io, timeout);
+        const request = try task.await(io);
+        try std.testing.expectEqual(48, request.data.len);
+        try std.testing.expectEqual(0x23, request.data[0]);
+        var reply: [48]u8 = @splat(0);
+        reply[0] = 0x24;
+        reply[1] = 1;
+        @memcpy(reply[24..32], request.data[40..48]);
+        const seconds: u32 = @truncate(@as(u64, @intCast(Io.Clock.real.now(io).toSeconds() + 2_208_988_804)));
+        std.mem.writeInt(u32, reply[32..36], seconds, .big);
+        std.mem.writeInt(u32, reply[40..44], seconds, .big);
+        try server.send(io, &request.from, &reply);
+        try s.sntp.done.waitTimeout(io, timeout);
+        try s.sntp.poll(a, s.clockHost(), relay.time(io));
+        try s.advance(relay.time(io));
+        if (scenario == .expired) {
+            const due = s.stage.player.due;
+            try s.sntp.poll(a, s.clockHost(), due);
+            try std.testing.expectEqual(2, replies.n);
+            try s.advance(due);
+            try std.testing.expectEqual(3, replies.n);
+            try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+            continue;
+        }
+        if (scenario == .page_turn) {
+            try std.testing.expect(s.stage.player.waiting);
+            try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 13 }, .generation = s.stage.generation });
+            try s.sntp.poll(a, s.clockHost(), relay.time(io));
+            try s.advance(relay.time(io));
+        }
+        const correction = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try std.testing.expectEqual(.sntp_correct, correction.kind);
+        try std.testing.expect(correction.scope != prompt.scope);
+        // An ordinary balloon expiry is not a refusal in the modal dialog.
+        const instant = relay.time(io);
+        s.timeout_at = instant;
+        try std.testing.expect(s.balloonDeadline() == null);
+        try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
+        try std.testing.expectEqual(if (legacy) @as(usize, 3) else 2, replies.n);
+        try s.notice(a, .{ .kind = .sntp_decision, .scope = correction.scope, .sntp_allowed = false });
+        try std.testing.expectEqual(if (legacy) @as(usize, 4) else 3, replies.n);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+}
+
+test "resident SNTP resumes the local root after embed without authorizing nested or restarted scripts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    const Replies = struct {
+        begins: usize = 0,
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = try @import("protocol.zig").parse(arena, raw);
+            const id = frame.get("ID").?;
+            if (is(id, "OnIntro")) return "SHIORI/3.0 200 OK\r\nValue: intro\r\n\r\n";
+            if (is(id, "OnNested")) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![executesntp]\\6\r\n\r\n";
+            if (is(id, "OnSNTPBegin")) self.begins += 1 else try std.testing.expectEqualStrings("OnTranslate", id);
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var replies: Replies = .{};
+    s.client.context = &replies;
+    s.client.call = Replies.exchange;
+    const root: t.Event = .{ .id = "OnBoot", .notranslate = true };
+    for ([_]Bytes{ "\\![embed,OnNested]", "\\![embedrestart,OnNested]\\7" }) |script| {
+        try s.play(a, root, script, .replace, 0);
+        try s.advance(relay.time(s.io) + 1000);
+        try std.testing.expectEqual(0, replies.begins);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+    try s.play(a, root, "\\![embed,OnIntro]\\7", .replace, 0);
+    try s.advance(relay.time(s.io) + 1000);
+    try std.testing.expectEqual(1, replies.begins);
+    const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.sntp_query, prompt.kind);
+    try s.play(a, root, "\\7\\![embedrestart,OnNested]", .replace, 0);
+    try s.advance(relay.time(s.io) + 1000);
+    const abandoned = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try s.notice(a, .{ .kind = .sntp_decision, .scope = abandoned.scope, .sntp_allowed = false });
+    try std.testing.expectEqual(2, replies.begins);
+}
+
+test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions and detached corrections" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Replies = struct {
+        owner: Allocator,
+        ids: std.ArrayList(Bytes) = .empty,
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = try @import("protocol.zig").parse(arena, raw);
+            try self.ids.append(self.owner, try self.owner.dupe(u8, frame.get("ID").?));
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var replies: Replies = .{ .owner = a };
+    s.client.context = &replies;
+    s.client.call = Replies.exchange;
+    for ([_]t.Event{
+        .{ .id = "OnSNTPCompareEx", .external = true },
+        .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
+        .{ .id = "OnTimer", .sender_type = "internal,raise" },
+    }) |source| {
+        var event = source;
+        event.notranslate = true;
+        try s.play(a, event, "\\7\\![executesntp]\\6", .replace, 0);
+        try s.advance(relay.time(s.io));
+    }
+    const local: t.Event = .{ .id = "OnBoot", .notranslate = true };
+    try s.play(a, local, "\\7", .replace, 1);
+    try s.advance(relay.time(s.io));
+    try s.play(a, local, "\\![executesntp,other]\\6\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "OnSNTPFailure", "OnSNTPBegin", "OnSNTPFailure" }), @as([]const Bytes, replies.ids.items));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    try s.play(a, local, "\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try tmp.dir.deleteFile(s.io, ".yassp-sntp.json");
+    try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
+    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[4]);
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    try s.play(a, local, "\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    const interrupted = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try s.interrupt(a);
+    try s.notice(a, .{ .kind = .sntp_decision, .scope = interrupted.scope, .sntp_allowed = false });
+    try std.testing.expectEqual(6, replies.ids.items.len);
+    try s.play(a, local, "\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try s.sntp.poll(a, s.clockHost(), relay.time(s.io) + 120_001);
+    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[7]);
 }
 
 test "resident web consent pauses only sync playback, rejects stale answers and preserves external authority" {
@@ -12763,6 +12978,7 @@ const Session = struct {
     timers: directives.Timers = .{},
     archives: @import("script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
+    sntp: sntp.Manager = .{},
     web_root: ?u64 = null,
     bin_allowed: ?u64 = null,
     bin_pending: ?struct { generation: u64, at: u64 } = null,
@@ -12870,6 +13086,7 @@ const Session = struct {
         self.vanish.reset(self.gpa);
         if (self.synthesis) |provider| provider.deinit();
         self.cancelVoiceReply();
+        self.sntp.cancel(self.io);
         self.cancelHeadlines();
         self.cancelBiff();
         drops.cancel(&self.pending_drop);
@@ -12923,6 +13140,20 @@ const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const input = if (event.base != null and is(event.base.?, "OnBoot")) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
         return self.fire(a, input, .replace, self.cause);
+    }
+
+    fn clockHost(self: *Session) sntp.Host {
+        return .{
+            .bridge = self.bridge,
+            .ghost = self.stage.g.root,
+            .generation = &self.stage.generation,
+            .dispatcher = .{ .context = self, .call = clockDispatch },
+        };
+    }
+
+    fn clockDispatch(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.fire(a, event, .sntp_reply, 1);
     }
 
     fn mailProvider(self: *Session) biff.Provider {
@@ -13366,13 +13597,13 @@ const Session = struct {
         if (ev.confidential and (is(ev.id, "OnNotifyUserInfo") or is(ev.id, "username"))) return answer;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
         ev.external = ev.external or answer.external or private_input;
-        // A BIFF grant names one Ghost. Keep its response local even when
-        // the SHIORI supplies a communication target or a ValueNotify.
-        const private_mail = biff.privateEvent(ev);
-        if (!private_mail) for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
+        // Provider grants name one Ghost, never a communication target
+        // or a second script submitted through ValueNotify.
+        const confined = biff.privateEvent(ev) or mode == .sntp_reply;
+        if (!confined) for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
         if (mode != .menu_resource and speaks(answer) and !self.done) {
             const script = answer.script.?;
-            if (answer.target) |target| if (!private_mail and target.len != 0 and !ev.confidential and !privateScript(script) and
+            if (answer.target) |target| if (!confined and target.len != 0 and !ev.confidential and !privateScript(script) and
                 !privateScript(target) and !privateReferences(answer.extras))
             {
                 const args = try a.alloc(?Bytes, 2 + answer.extras.len);
@@ -13446,7 +13677,7 @@ const Session = struct {
         // variables, references, inspector input, or a remote script.
         if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
             try self.inspector.record(self.gpa, text);
-        if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
+        if (mode == .replace or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
             var event = ev;
@@ -13457,7 +13688,18 @@ const Session = struct {
                 if (pending.collecting) return pending.enqueue(event, script, state.external, depth);
                 if (self.voice_origin != pending.generation) self.cancelVoiceReply();
             }
-            return self.replaceTalk(a, .{ .event = event, .script = script, .external = state.external, .depth = depth, .voice_generation = self.voice_origin, .web_reply = mode == .web_reply });
+            return self.replaceTalk(a, .{
+                .event = event,
+                .script = script,
+                .external = state.external,
+                .depth = depth,
+                .voice_generation = self.voice_origin,
+                .kind = switch (mode) {
+                    .sntp_reply => .sntp,
+                    .web_reply => .web,
+                    else => .dialogue,
+                },
+            });
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
@@ -13477,6 +13719,7 @@ const Session = struct {
             self.bin_allowed = null;
             self.bin_pending = null;
             self.upgrade_generation = null;
+            self.sntp.cancel(self.io);
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
@@ -13490,7 +13733,7 @@ const Session = struct {
         external: bool,
         depth: u8 = 0,
         voice_generation: ?u64 = null,
-        web_reply: bool = false,
+        kind: enum { dialogue, web, sntp } = .dialogue,
     };
 
     fn replaceTalk(self: *Session, a: Allocator, talk: Playback) !void {
@@ -13508,18 +13751,22 @@ const Session = struct {
         const confidential = if (talk.event) |ev| ev.confidential else false;
         try self.finishTalk(a, true);
         if (talk.external or confidential) try self.savePublic();
-        try self.stage.start(talk.script, talk.external, relay.time(self.io));
+        try self.stage.start(talk.script, talk.external or talk.kind == .sntp, relay.time(self.io));
         self.stage.player.programs[0].event_depth = talk.depth;
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
         // A locally trusted peer response is not this Ghost's own request.
-        const direct_local = !talk.web_reply and !confidential and !talk.external and talk.depth == 0 and
+        const direct_local = talk.kind == .dialogue and !confidential and !talk.external and talk.depth == 0 and
             talk.event != null and is(talk.event.?.sender_type, "internal") and !biff.privateEvent(talk.event.?);
         self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
         self.upgrade_generation = if (direct_local) self.stage.generation else null;
         self.bin_pending = null;
-        self.web_root = if (talk.web_reply) self.stage.generation else null;
+        if (talk.kind == .sntp) {
+            // A trusted comparison can request correction, never other local actions.
+            self.stage.player.clock_access = if (talk.external) .restricted else .compare;
+        } else if (direct_local) self.stage.player.clock_access = .query;
+        self.web_root = if (talk.kind == .web) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
         self.timeout_at = null;
@@ -13547,6 +13794,7 @@ const Session = struct {
 
     fn finishTalk(self: *Session, a: Allocator, interrupted: bool) !void {
         if (interrupted) {
+            self.sntp.cancel(self.io);
             self.cancelHeadlines();
             self.cancelShell();
             drops.cancel(&self.pending_drop);
@@ -14368,6 +14616,19 @@ const Session = struct {
                 try self.bridge.signal(a, .{ .kind = .request_upgrade, .scope = c.scope });
                 return true;
             },
+            .query_sntp, .correct_sntp => {
+                if (self.close_by != null or self.bridge.stop.isSet() or stage.player.depth != 1) return false;
+                const access = stage.player.clock_access;
+                // Session.depth tracks event causality, not the active program
+                // after an embed returns. Only a local root was granted .query.
+                if (access == .query and !stage.player.external) {
+                    if (c.kind == .query_sntp) try self.sntp.begin(a, self.clockHost()) else try self.sntp.correct(a, self.clockHost());
+                } else if (access == .compare and c.kind == .correct_sntp) {
+                    stage.player.clock_access = .restricted;
+                    try self.sntp.correct(a, self.clockHost());
+                } else return false;
+                return true;
+            },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
                 if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..])) |failure| {
@@ -14689,6 +14950,7 @@ const Session = struct {
         self.stage.generation +%= 1;
         if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
         if (self.upgrade_generation == previous) self.upgrade_generation = self.stage.generation;
+        self.sntp.turnPage(previous, self.stage.generation);
         if (self.pending_shell) |*pending| {
             if (pending.generation == previous) pending.generation = self.stage.generation;
         }
@@ -15266,6 +15528,7 @@ const Session = struct {
                 if (pending.generation == self.stage.generation) self.stage.player.due = @max(self.stage.player.due, relay.time(self.io));
                 if (pending.callback.len != 0) try self.dumpComplete(a, pending.callback, msg.target, pending.depth);
             },
+            .sntp_decision => if (self.close_by == null) try self.sntp.decide(a, self.clockHost(), msg.scope, msg.sntp_allowed orelse false),
             .recover_shell => {
                 const stage = &self.stage;
                 if (stage.shell_revision != 0 or !library.samePath(stage.info.shell.path, self.bridge.config.personal.shell) or
@@ -15833,7 +16096,7 @@ const Session = struct {
 
     fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        return self.vanish.phase == .idle and !player.busy and self.headlines == null and self.pending_biff == null and self.pending_drop == null and self.install_feedback.len == 0 and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
+        return self.vanish.phase == .idle and !player.busy and self.sntp.active == null and self.headlines == null and self.pending_biff == null and self.pending_drop == null and self.install_feedback.len == 0 and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
     }
 
     fn unanswered(answer: t.Answer) bool {
@@ -15875,7 +16138,7 @@ const Session = struct {
     }
 
     fn balloonDeadline(self: *const Session) ?u64 {
-        return if (self.pending_drop == null) self.timeout_at else null;
+        return if (self.pending_drop == null and self.sntp.active == null) self.timeout_at else null;
     }
 
     fn expiredBeforeInput(self: *Session, a: Allocator, now: u64) !bool {
@@ -15941,7 +16204,7 @@ const Session = struct {
         }
         if (self.stage.player.dialogue_mode != .normal or self.bridge.calendar.pending.load(.acquire) == null) return;
         const player = &self.stage.player;
-        if (player.busy or player.choices() or self.headlines != null or self.pending_biff != null or self.pending_drop != null or self.install_feedback.len != 0 or self.stage.prompt.active()) return;
+        if (player.busy or player.choices() or self.sntp.active != null or self.headlines != null or self.pending_biff != null or self.pending_drop != null or self.install_feedback.len != 0 or self.stage.prompt.active()) return;
         const item = self.bridge.calendar.take() orelse return;
         defer item.destroy();
         if (item.expires) |expires| if (Io.Clock.real.now(self.io).toSeconds() >= expires) return;
@@ -15965,6 +16228,7 @@ const Session = struct {
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         if (self.vanish.turn_due) |due| if (now >= due) self.turnPage(now);
+        try self.sntp.poll(a, self.clockHost(), now);
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
             defer delivery.finish();
             if (delivery.sync) self.stage.player.due = @max(now, self.stage.player.due);
@@ -16082,6 +16346,7 @@ const Session = struct {
             if (resumed) continue;
             if (effect) |e| switch (e) {
                 .finished => {
+                    self.sntp.finishComparison();
                     try self.finishTalk(a, false);
                     try self.finishShell(a);
                     if (stage.player.busy) continue;
@@ -16118,7 +16383,7 @@ const Session = struct {
                 .sound => |token| {
                     if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
                 },
-                .directive => |d| if (!stage.player.biff) {
+                .directive => |d| if (!stage.player.biff and stage.player.clock_access != .compare and stage.player.clock_access != .restricted) {
                     self.voice_origin = stage.player.voice_generation;
                     defer self.voice_origin = null;
                     try self.issue(a, d, stage.player.confidential, self.depth);
@@ -16169,6 +16434,7 @@ const Session = struct {
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
         if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
+        if (self.sntp.active) |ticket| next = @min(next, ticket.expires);
         if (player.busy and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
@@ -16200,6 +16466,7 @@ const Session = struct {
             self.boot_pending = false;
             self.abortVanish(a);
             if (self.synthesis) |provider| provider.cancel();
+            self.sntp.cancel(self.io);
             self.cancelHeadlines();
             self.cancelBiff();
             drops.cancel(&self.pending_drop);

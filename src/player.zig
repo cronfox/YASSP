@@ -724,6 +724,7 @@ pub const Player = struct {
     autoscroll: bool = true,
     // Links may outlive the talk that created them through a \C continuation.
     confidential: bool = false,
+    clock_access: enum { none, query, compare, restricted } = .none,
 
     speech: t.Speech = .{},
     revision: u64 = 0,
@@ -998,6 +999,7 @@ pub const Player = struct {
         p.sync_wait.cancel();
         p.releaseScriptLocks();
         p.reading.muted = false;
+        p.clock_access = .none;
         while (p.depth > 0) p.pop();
         if (p.waiting and p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         for (p.scopes[0..p.count]) |*s| {
@@ -1097,6 +1099,7 @@ pub const Player = struct {
             p.releaseScriptLocks();
             p.reading.discard();
             p.reading.muted = false;
+            p.clock_access = .none;
             while (p.depth > 0) p.pop();
             p.gpa.free(p.source);
             p.source = program.source;
@@ -1271,6 +1274,10 @@ pub const Player = struct {
             return p.bang(args);
         } else if (is(name, "a")) {
             return .{ .directive = .{ .kind = .raise, .id = "OnAITalk", .external = p.external } };
+        } else if (is(name, "6") and (!p.external or p.clock_access == .compare)) {
+            return .{ .control = .{ .kind = .correct_sntp } };
+        } else if (is(name, "7") and !p.external) {
+            return .{ .control = .{ .kind = .query_sntp } };
         } else if (!p.external) {
             if (is(name, "-")) {
                 p.stop();
@@ -1550,6 +1557,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .request_upgrade;
     } else if (is(verb, "updatebymyself") or is(verb, "updateother") or (is(verb, "update") and !is(subject, "platform"))) {
         c.kind = .package_update;
+    } else if (is(verb, "executesntp") and args.len == 1) {
+        c.kind = .query_sntp;
     } else if (is(verb, "biff") and (args.len == 1 or (args.len == 2 and subject.len != 0))) {
         c.kind = .check_biff;
         c.value = subject;
