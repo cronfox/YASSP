@@ -1129,6 +1129,7 @@ const Live = struct {
             i -= 1;
             const part = retired[i];
             if (self.pending_drag == part) self.pending_drag = null;
+            if (part.mouse.buttons.down != 0 and GetCapture() == part.hwnd) _ = ReleaseCapture();
             if (self.primary == part) {
                 self.lifecycle.deinit();
                 self.lifecycle = .{};

@@ -550,6 +550,23 @@ test "selectmode captures outside motion, ignores an orphaned release and restor
     defer normal.memory.deinit();
     try std.testing.expectEqual(.down, normal.value.input.kind);
     try std.testing.expectEqual(null, normal.value.hit.selection);
+
+    // A Ghost reload can retire a captured HWND before the native system
+    // reports button-up or loss of capture. Idle expiry must not stay held.
+    try testing.expect(bridge.pointer_held.load(.acquire));
+    bridge.publish(.{
+        .memory = .init(gpa),
+        .scene = .{ .actors = &.{.{ .scope = 7 }}, .shell = path, .balloon = "", .alpha = "full" },
+        .shell = pack,
+        .balloon = pack,
+        .generation = 1,
+    });
+    _ = try Desktop.update(&ui, .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } });
+    try testing.expect(!bridge.pointer_held.load(.acquire));
+    var lost = (bridge.next() orelse return error.MissingCancellation).input;
+    defer lost.memory.deinit();
+    try testing.expectEqual(.focus_lost, lost.value.input.kind);
+    try testing.expectEqual(press.window, lost.value.input.window);
 }
 
 test "desktop lifecycle restores the current z-order without waiting for a new script frame" {
@@ -821,6 +838,19 @@ pub const Desktop = struct {
             if (data.show_taskbar) result.show_taskbar = true;
         }
         self.current = data;
+        // A removed scope cannot deliver another native capture event.
+        // Cancel before the adapter reuses its window records, without
+        // committing a partial drag against the new Ghost layout.
+        if (self.press) |press| {
+            for (data.scene.actors) |actor| {
+                if (actor.scope == press.window.scope) break;
+            } else {
+                self.press = null;
+                self.balloon_click = null;
+                self.layout.dragging = null;
+                try self.bridge.post(.{ .input = .{ .kind = .focus_lost, .window = press.window } });
+            }
+        }
         // A recovery snapshot supplies fresh artwork, not a second copy of
         // the one-shot command already consumed by this display tick.
         result.minimize = result.minimize or data.minimize;
@@ -908,9 +938,9 @@ pub const Desktop = struct {
     pub fn update(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
+        const was_held = self.press != null or self.slider_press != null;
         var result = try updateScene(context, input);
         if (result.done) return result;
-        if (input.kind != .tick) self.bridge.pointer_held.store(self.press != null or self.slider_press != null, .release);
         // Hide every Shell and Balloon without taking focus, destroying HWNDs
         // or reviving a script-hidden actor. On return use the latest frame.
         const hidden = self.os_history.hidden();
@@ -920,6 +950,8 @@ pub const Desktop = struct {
                 !data.input or data.editor_serial != press.serial or data.generation != press.generation)
                 self.retireSlider();
         }
+        const held = self.press != null or self.slider_press != null;
+        if (held != was_held) self.bridge.pointer_held.store(held, .release);
         if (hidden != self.suppressed) {
             self.suppressed = hidden;
             result.zorder = &self.current.?.groups.zorder;
