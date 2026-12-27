@@ -1,0 +1,190 @@
+#include "explorer.h"
+#include "private.hpp"
+
+#include <wx/calctrl.h>
+#include <wx/generic/calctrlg.h>
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace yassp {
+namespace {
+uint32_t monthKey(const wxDateTime& date) {
+    return date.GetYear() * 10000 + (date.GetMonth() + 1) * 100;
+}
+
+// The provider groups events by YYYYMMDD, in date order. Nothing from its
+// arena (including translated text) may be borrowed by a modeless window.
+class Schedule {
+    struct Day {
+        uint32_t key;
+        wxString text;
+    };
+    std::vector<Day> days;
+    wxString empty;
+
+    auto from(uint32_t key) const {
+        return std::lower_bound(days.begin(), days.end(), key,
+                                [](const Day& day, uint32_t value) { return day.key < value; });
+    }
+
+public:
+    explicit Schedule(const YasspCalendar& data) : empty(wxString::FromUTF8(data.label("ex_no_schedule"))) {
+        days.reserve(data.count);
+        for (size_t i = 0; i < data.count; ++i)
+            days.push_back({data.days[i].date, wxString::FromUTF8(data.days[i].text)});
+    }
+
+    const wxString& text(const wxDateTime& date) const {
+        const uint32_t key = monthKey(date) + date.GetDay();
+        const auto day = from(key);
+        return day != days.end() && day->key == key ? day->text : empty;
+    }
+
+    uint32_t marks(const wxDateTime& date) const {
+        const uint32_t month = monthKey(date);
+        uint32_t mask = 0;
+        for (auto it = from(month + 1); it != days.end() && it->key <= month + 31; ++it)
+            mask |= 1u << (it->key - month);
+        return mask;
+    }
+};
+
+wxColour colour(int rgb) {
+    return wxColour((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+}
+
+using Skin = std::array<int, 4>;
+struct CalendarWindow {
+    Skin skin;
+    Schedule schedule;
+    wxDialog dialog;
+    wxCalendarCtrlBase *picker;
+    wxStaticText *heading;
+    wxTextCtrl *details;
+    wxButton *close;
+
+    CalendarWindow(Skin skin, Schedule&& schedule) : skin(skin), schedule(std::move(schedule)) {}
+
+    void select(const wxDateTime& date, bool page) {
+        if (page) {
+            const uint32_t marks = schedule.marks(date);
+            for (unsigned i = 1; i <= 31; ++i) picker->Mark(i, (marks & (1u << i)) != 0);
+            picker->Refresh();
+        }
+        heading->SetLabelText(date.FormatDate());
+        details->ChangeValue(schedule.text(date));
+        details->ShowPosition(0);
+    }
+
+    void changed(wxCalendarEvent& event) {
+        try {
+            select(event.GetDate(), event.GetEventType() == wxEVT_CALENDAR_PAGE_CHANGED);
+        } catch (...) {
+            dialog.Hide();
+        }
+    }
+
+    void update(const YasspCalendar& data) {
+        dialog.SetTitle(wxString::FromUTF8(data.title));
+        close->SetLabel(wxString::FromUTF8(data.label("ex_close")));
+        select(picker->GetDate(), true);
+        dialog.Layout();
+    }
+
+    bool create(const YasspCalendar& data, const wxDateTime& date) {
+        if (!dialog.Create(nullptr, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
+                           wxDEFAULT_DIALOG_STYLE | wxDIALOG_NO_PARENT | wxRESIZE_BORDER | wxMINIMIZE_BOX))
+            return false;
+        // GTK fixes the week start to the locale, and native controls don't
+        // support arbitrary highlight colours. Use wx's stock generic calendar
+        // for an explicit skin, retaining the platform control otherwise.
+        if (skin == Skin{-1, -1, -1, -1}) {
+            picker = new wxCalendarCtrl(&dialog, wxID_ANY, date, wxDefaultPosition, wxDefaultSize, 0);
+        } else {
+            const long style = data.first_weekday == 0 ? wxCAL_SUNDAY_FIRST :
+                               data.first_weekday == 1 ? wxCAL_MONDAY_FIRST : 0;
+            picker = new wxGenericCalendarCtrl(&dialog, wxID_ANY, date, wxDefaultPosition, wxDefaultSize, style);
+        }
+        heading = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
+        heading->SetFont(heading->GetFont().Bold());
+        details = new wxTextCtrl(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                 dialog.FromDIP(wxSize(260, 140)), wxTE_MULTILINE | wxTE_READONLY | wxTE_WORDWRAP);
+        close = new wxButton(&dialog, wxID_ANY);
+        for (wxWindow *control : std::array<wxWindow *, 3>{picker, heading, details}) {
+            if (data.foreground >= 0) control->SetForegroundColour(colour(data.foreground));
+            if (data.background >= 0) control->SetBackgroundColour(colour(data.background));
+        }
+        if (data.background >= 0) dialog.SetBackgroundColour(colour(data.background));
+        if (data.highlight >= 0) {
+            const wxColour bg = colour(data.highlight);
+            picker->SetHighlightColours(bg.GetLuminance() > 0.5 ? *wxBLACK : *wxWHITE, bg);
+        }
+
+        const int gap = dialog.FromDIP(10);
+        auto *outer = new wxBoxSizer(wxVERTICAL);
+        dialog.SetSizer(outer);
+        auto *row = new wxBoxSizer(wxHORIZONTAL);
+        outer->Add(row, 1, wxEXPAND | wxALL, gap);
+        row->Add(picker, 0, wxRIGHT, gap);
+        auto *day = new wxBoxSizer(wxVERTICAL);
+        row->Add(day, 1, wxEXPAND);
+        day->Add(heading, 0, wxBOTTOM, gap / 2);
+        day->Add(details, 1, wxEXPAND);
+        outer->Add(close, 0, wxALIGN_RIGHT | wxRIGHT | wxBOTTOM, gap);
+        update(data);
+        outer->SetSizeHints(&dialog);
+        dialog.Centre();
+
+        picker->Bind(wxEVT_CALENDAR_SEL_CHANGED, &CalendarWindow::changed, this);
+        picker->Bind(wxEVT_CALENDAR_PAGE_CHANGED, &CalendarWindow::changed, this);
+        // The host pumps native messages without running wx's main loop.
+        // Hide on dispatch; only the controller releases the window, outside
+        // the callback, without relying on idle-time deferred destruction.
+        dialog.SetEscapeId(close->GetId());
+        close->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { dialog.Hide(); });
+        dialog.Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent&) { dialog.Hide(); });
+        return true;
+    }
+};
+
+CalendarWindow *current = nullptr;
+} // namespace
+
+int calendar(const YasspCalendar *data) noexcept {
+    try {
+        if (!data) return current && current->dialog.IsShown();
+#ifdef __WXMSW__
+        DialogDpi dpi;
+#endif
+        const Skin skin{data->foreground, data->background, data->highlight, data->first_weekday};
+        Schedule schedule(*data);
+        if (current && current->skin == skin) {
+            current->schedule = std::move(schedule);
+            current->update(*data);
+        } else {
+            auto window = std::make_unique<CalendarWindow>(skin, std::move(schedule));
+            const auto date = current ? current->picker->GetDate() : wxDateTime::Today();
+            if (!window->create(*data, date)) return 0;
+            if (current) window->dialog.SetSize(current->dialog.GetRect());
+            delete std::exchange(current, window.release());
+        }
+        if (current->dialog.IsIconized()) current->dialog.Iconize(false);
+        current->dialog.Show();
+        current->dialog.Raise();
+        current->picker->SetFocus();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void closeCalendar() noexcept {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    delete std::exchange(current, nullptr);
+}
+} // namespace yassp

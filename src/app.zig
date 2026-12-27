@@ -15,6 +15,11 @@ const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
+const explorer = @import("explorer.zig");
+const model = @import("explorer/model.zig");
+const management = @import("explorer/live.zig");
+const jobs = @import("explorer/jobs.zig");
+const headline = @import("explorer/headline.zig");
 const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
 const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
@@ -41,10 +46,18 @@ test "unattended transport limits are explicit and ghost lists stop at flags" {
     try std.testing.expectError(error.InvalidLimit, Options.parse(a, &.{ "--headless", "--limit", "2", "--sstp-listen", "none" }));
     try std.testing.expectError(error.DuplicateOption, Options.parse(a, &.{ "--media", "--no-media" }));
     try std.testing.expectError(error.MissingArgument, Options.parse(a, &.{ "--ghost", "--trace" }));
+    try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--explorer", "--headless" }));
+    try std.testing.expectError(error.InvalidDataRoot, Options.parse(a, &.{ "--profile", "relative", "--explorer" }));
+    const profile = if (windows) "C:\\YASSP profile" else "/test/YASSP profile";
+    const shortcut = try Options.parse(a, &.{ "--profile", profile, "--ghost", "a", "b" });
+    try std.testing.expectEqualStrings(profile, shortcut.profile.?);
+    try std.testing.expectEqualStrings("b", shortcut.roots[1]);
 }
 
 const Options = struct {
     roots: []const Bytes = &.{},
+    profile: ?Bytes = null,
+    explorer: bool = false,
     balloon: ?Bytes = null,
     headless: bool = false,
     trace: bool = false,
@@ -61,7 +74,15 @@ const Options = struct {
         while (it < args.len) {
             const key = args[it];
             it += 1;
-            if (is(key, "--headless")) {
+            if (is(key, "--explorer")) {
+                opt.explorer = true;
+            } else if (is(key, "--profile")) {
+                if (opt.profile != null) return error.DuplicateOption;
+                if (it == args.len) return error.MissingArgument;
+                if (!std.fs.path.isAbsolute(args[it])) return error.InvalidDataRoot;
+                opt.profile = args[it];
+                it += 1;
+            } else if (is(key, "--headless")) {
                 opt.headless = true;
             } else if (is(key, "--media") or is(key, "--no-media")) {
                 if (opt.share_media != null) return error.DuplicateOption;
@@ -94,6 +115,7 @@ const Options = struct {
                 }
             } else return error.UnknownOption;
         }
+        if (opt.headless and opt.explorer) return error.ConflictingTransports;
         if (opt.only_direct) {
             if (!windows) return error.UnsupportedPlatform;
             if (listen or !opt.headless) return error.ConflictingTransports;
@@ -138,6 +160,12 @@ const Instance = struct {
         _ = try self.call(a, .signal, try relay.encode(a, msg));
     }
 
+    fn manage(self: *Instance, a: Allocator, cmd: management.Command) !Bytes {
+        if (self.closing or self.disconnected) return error.GhostStopped;
+        const msg = relay.Notice{ .kind = .explorer, .explorer = cmd };
+        return self.call(a, .signal, try relay.encode(a, msg));
+    }
+
     fn request(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
         return incoming(ctx, a, raw, false);
     }
@@ -176,6 +204,8 @@ const App = struct {
     unsaved: bool = false,
     lifetime: Allocator,
     settings_window: ?SettingsWindow = null,
+    manager: explorer.Manager,
+    reserved_packages: []const Bytes = &.{},
     monitor: media.Monitor = .{},
     instances: [max_ghosts]*Instance = undefined,
     count: usize = 0,
@@ -196,6 +226,7 @@ const App = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         for (self.instances[0..self.count]) |live| if (is(live.g.root, pack.path)) return live.send(a, .{ .kind = .activate });
+        if (self.manager.reserved(pack.path)) return error.PackageBusy;
         if (self.count == max_ghosts) return error.TooManyGhosts;
         const inst = try self.gpa.create(Instance);
         errdefer self.gpa.destroy(inst);
@@ -223,12 +254,16 @@ const App = struct {
         const first = try library.first(self.io, a, self.base, g.root);
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
         const preferred = if (declared) |name| library.match(self.balloons, name) else null;
-        const balloon = self.selected orelse remembered(self.balloons, choices.balloon) orelse preferred orelse if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        const balloon = self.selected orelse remembered(self.balloons, choices.balloon) orelse preferred orelse
+            remembered(self.balloons, self.manager.store.data.balloon) orelse
+            if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        if (self.manager.reserved(balloon.path)) return error.PackageBusy;
         if (builtin.os.tag == .linux and self.wine_prefix == null and g.transport == .dll and
             try @import("wrapper.zig").needsWine(self.io, g.dll))
         {
-            const prefix = try @import("wine.zig").select(self.io, a, self.exe, self.env, !self.opts.headless);
+            const prefix = try @import("wine.zig").select(self.io, a, .{ .profile = self.base }, self.env, !self.opts.headless);
             self.wine_prefix = try self.gpa.dupe(u8, prefix);
+            self.manager.wine_prefix = self.wine_prefix;
             if (self.opts.trace) std.debug.print("Wine prefix: {s}\n", .{prefix});
             // A native Ghost already on the desktop may later invoke a PE
             // plugin. Reuse the user's choice without prompting on its worker.
@@ -237,7 +272,7 @@ const App = struct {
                     peer.send(a, .{ .kind = .wine_prefix, .target = prefix }) catch |err| std.log.warn("Wine selection: {t}", .{err});
             }
         }
-        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .wine_prefix = self.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = self.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
@@ -261,6 +296,7 @@ const App = struct {
         _ = try inst.call(a, .configure, try relay.encode(a, config));
         self.instances[self.count] = inst;
         self.count += 1;
+        self.manager.dirty = true;
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
     }
 
@@ -271,6 +307,7 @@ const App = struct {
     }
 
     fn remove(self: *App, i: usize) void {
+        self.manager.dirty = true;
         self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
@@ -327,6 +364,10 @@ const App = struct {
             if (inst == except) continue;
             targets[count] = inst.target();
             count += 1;
+            // Undirected SSTP uses slot zero. Preserve relative order for the
+            // rest, and publish the identical order for DirectSSTP and FMO.
+            if (count > 1 and library.samePath(inst.g.root, self.manager.store.data.priority))
+                std.mem.rotate(router.Target, targets[0..count], count - 1);
         }
         try net.publish(targets[0..count]);
     }
@@ -340,6 +381,11 @@ const App = struct {
         self.catalog = fresh;
         self.ghosts = ghosts;
         self.balloons = balloons;
+        self.manager.dirty = true;
+        for (result.items) |item| if (item.kind == .language) {
+            lang.rescan(self.io, self.lifetime, self.exe, self.base) catch |err| std.log.warn("language catalog: {t}", .{err});
+            break;
+        };
         for (self.instances[0..self.count]) |inst| {
             if (!inst.closing and !inst.disconnected) inst.send(a, .{ .kind = .refresh, .result = result }) catch |err| std.log.warn("refresh {s}: {t}", .{ inst.g.name, err });
         }
@@ -359,7 +405,18 @@ const App = struct {
         }
     };
 
-    fn installOne(self: *App, a: Allocator, receiver: *Instance, req: mail.Request, from_drop: bool, feedback: *nar.Feedback) !n.Result {
+    fn installOne(self: *App, a: Allocator, source: ?*Instance, req: mail.Request, from_drop: bool, feedback: *nar.Feedback) !n.Result {
+        if (self.manager.job != null) return error.PackageBusy;
+        // Startup Explorer can receive an archive before any SHIORI exists.
+        const receiver = source orelse {
+            const result = try nar.install(self.io, self.gpa, a, self.base, req.path, .{
+                .preferred = req.preferred,
+                .accepted = req.accepted,
+                .confirm = if (from_drop) confirmTerms else null,
+            }, feedback);
+            try self.refresh(a, result);
+            return result;
+        };
         var running: [max_ghosts]Bytes = undefined;
         for (self.instances[0..self.count], 0..) |inst, i| running[i] = inst.g.root;
         var start = InstallStart{ .receiver = receiver };
@@ -400,7 +457,7 @@ const App = struct {
         return result;
     }
 
-    fn dropped(self: *App, a: Allocator, source: *Instance, files: []const Bytes) !void {
+    fn dropped(self: *App, a: Allocator, source: ?*Instance, files: []const Bytes) !void {
         var all: std.ArrayList(n.Installed) = .empty;
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
@@ -412,6 +469,8 @@ const App = struct {
             const result = self.installOne(scratch.allocator(), source, .{ .path = file }, true, &feedback) catch |err| {
                 success = false;
                 std.log.warn("install {s}: {t}", .{ file, err });
+                if ((source == null or err == error.PackageBusy) and err != error.TermsDeclined)
+                    alert(try std.fmt.allocPrint(a, "{s}: {s} ({t})", .{ lang.text(.install_failed), file, err }));
                 continue;
             };
             if (files.len > 1 and success) for (result.items) |item| {
@@ -421,11 +480,15 @@ const App = struct {
                 try all.append(a, copy);
             };
         }
-        if (success and files.len > 1) try source.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } });
+        if (success and files.len > 1 and source != null) try source.?.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } });
     }
 
     fn activated(self: *App, a: Allocator) !void {
         const req = try self.inbox.receive(self.io, a) orelse {
+            if (!self.opts.headless and (self.guard.wantsExplorer() or self.count == 0)) {
+                if (self.manager.view) |view| view.present() else try self.manager.request(a, null, "", self.count == 0);
+                return;
+            }
             for (self.instances[0..self.count]) |inst| if (!inst.closing and !inst.disconnected) {
                 try inst.send(a, .{ .kind = .activate });
                 break;
@@ -435,7 +498,7 @@ const App = struct {
         var normalized = req;
         normalized.preferred = nar.owner(self.io, a, self.base, req.preferred) catch |err|
             return self.inbox.respond(self.io, a, .{ .ok = false, .text = @errorName(err) });
-        var recipient = self.instances[0];
+        var recipient: ?*Instance = if (self.count == 0) null else self.instances[0];
         if (normalized.preferred) |root| {
             for (self.instances[0..self.count]) |inst| if (library.samePath(root, inst.g.root)) {
                 recipient = inst;
@@ -477,6 +540,7 @@ const App = struct {
         app: *App,
         net: *Network,
         failure: ?anyerror = null,
+        owner: ?model.Id = null,
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
@@ -489,6 +553,7 @@ const App = struct {
                 return 1;
             };
             if (self.app.quitting or self.app.count == 0) return 1;
+            if (self.owner != null and (self.app.manager.raise or self.app.residentIndex(self.owner) == null)) return 1;
             self.app.playback(a) catch |err| {
                 self.failure = err;
                 return 1;
@@ -499,7 +564,10 @@ const App = struct {
 
     fn pumpSettings(self: *App, net: *Network, a: Allocator) !void {
         if (SettingsWindow == void) return;
-        const window = if (self.settings_window) |*value| value else return ui.wx.idle();
+        const window = if (self.settings_window) |*value| value else {
+            if (!self.manager.visible()) ui.wx.idle();
+            return;
+        };
         const next = window.poll() catch |err| {
             self.closeSettings();
             std.log.warn("settings window: {t}", .{err});
@@ -540,7 +608,9 @@ const App = struct {
             self.configureMedia();
         }
         if (self.unsaved or !std.meta.eql(saved_before, self.saved)) self.saveSettings(a);
-        const tracing_changed = before.trace_shiori != next.trace_shiori;
+        const tracing_changed = before.trace_shiori != next.trace_shiori or before.developer != next.developer;
+        if (switching or before.developer != next.developer) self.manager.dirty = true;
+        if (switching and self.manager.calendar_open) self.manager.showCalendar(a) catch |err| std.log.warn("calendar: {t}", .{err});
         const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
             // Closing Ghosts can still raise events during their farewell.
@@ -613,6 +683,13 @@ const App = struct {
                     if (!self.opts.headless) alert(lang.text(.settings_failed));
                 };
             },
+            .explorer_changed => self.manager.dirty = true,
+            .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
+            },
+            .open_calendar => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                self.manager.showCalendar(a) catch |err| self.explorerError(a, err);
+            },
             .open_settings => if (!inst.closing) {
                 self.openSettings() catch |err| {
                     std.log.warn("settings window: {t}", .{err});
@@ -641,6 +718,7 @@ const App = struct {
                     t.Pack{ .path = inst.g.root, .name = inst.g.name }
                 else
                     library.match(self.ghosts, msg.target) orelse return false;
+                if (self.manager.reserved(next.path)) return false;
                 if (msg.kind == .call_ghost) {
                     const before = self.count;
                     self.open(next, inst.g.sakura, null, false) catch |err| {
@@ -679,6 +757,7 @@ const App = struct {
                     path = try a.dupe(u8, replacement.path);
                 }
                 const old_path = if (next != null and !reload) try a.dupe(u8, inst.g.root) else null;
+                const attached = self.manager.owner != null and is(&self.manager.owner.?, &inst.id);
                 self.remove(i);
                 if (next != null) {
                     self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
@@ -686,6 +765,12 @@ const App = struct {
                         if (old_path) |old| self.open(.{ .name = "", .path = old }, null, null, true) catch {
                             self.failed = true;
                         } else self.failed = true;
+                    };
+                    if (attached) for (self.instances[0..self.count]) |peer| {
+                        if (library.samePath(path, peer.g.root)) {
+                            self.manager.owner = peer.id;
+                            break;
+                        }
                     };
                     if (!self.quitting) try self.publish(net, null);
                 }
@@ -732,6 +817,265 @@ const App = struct {
         return active;
     }
 
+    fn residentIndex(self: *App, id: ?model.Id) ?usize {
+        const expected = id orelse return null;
+        for (self.instances[0..self.count], 0..) |inst, i| {
+            if (!inst.closing and !inst.disconnected and is(&inst.id, &expected)) return i;
+        }
+        return null;
+    }
+
+    fn currentResidents(self: *App, a: Allocator) ![]const model.Active {
+        const result = try a.alloc(model.Active, self.count);
+        for (self.instances[0..self.count], result) |inst, *current| {
+            current.* = .{
+                .id = inst.id,
+                .root = inst.g.root,
+                .name = inst.g.name,
+                .state = null,
+                .replacement = if (inst.replacement) |pack| pack.path else "",
+            };
+            if (inst.closing or inst.disconnected) continue;
+            const reply = inst.manage(a, .{ .kind = .query }) catch |err| {
+                std.log.warn("Explorer state {s}: {t}", .{ inst.g.name, err });
+                continue;
+            };
+            current.state = try relay.decode(management.State, a, reply);
+        }
+        return result;
+    }
+
+    fn checkSelection(ctx: *anyopaque, a: Allocator, selected: []const *const model.Row) !void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const active = try self.currentResidents(a);
+        for (selected) |row| {
+            try row.verify(self.io, a);
+            const path = row.entry.pack.path;
+            if (model.protected(active, path)) return error.PackageInUse;
+            switch (self.manager.kind) {
+                .plugin => {
+                    if ((try management.pluginSettings(self.io, a, self.base, path)).enabled) return error.PackageInUse;
+                    try self.unloadPlugin(a, path);
+                },
+                .language => if (model.contains(path, lang.currentDirectory())) return error.PackageInUse,
+                .calendar_skin => if (library.samePath(self.manager.store.data.skin, path)) return error.PackageInUse,
+                else => {},
+            }
+        }
+    }
+
+    // An update can outlive a page and span several Ghost launches. Each
+    // interpreter checks its current selection and installs the hold in one
+    // serialized command, before the worker is allowed to touch any files.
+    fn reserve(ctx: *anyopaque, a: Allocator, roots: []const Bytes) !void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        if (roots.len == 0) return self.releasePackages(a);
+        errdefer self.releasePackages(a);
+        for (self.instances[0..self.count]) |inst| {
+            _ = try inst.manage(a, .{ .kind = .reserve, .paths = roots });
+        }
+        self.reserved_packages = roots;
+    }
+
+    fn releasePackages(self: *App, a: Allocator) void {
+        self.reserved_packages = &.{};
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            _ = inst.manage(a, .{ .kind = .reserve }) catch |err| std.log.warn("release {s}: {t}", .{ inst.g.name, err });
+        }
+    }
+
+    fn unloadPlugin(self: *App, a: Allocator, path: Bytes) !void {
+        for (self.instances[0..self.count]) |inst| {
+            if (!inst.closing and !inst.disconnected) _ = try inst.manage(a, .{ .kind = .unload_plugin, .path = path });
+        }
+    }
+
+    fn explorerError(self: *App, a: Allocator, err: anyerror) void {
+        if (err == error.WinePrefixCancelled or err == error.TermsDeclined) return;
+        const key: lang.Key = switch (err) {
+            error.StaleSelection, error.GhostStopped, error.InstallConflict => .ex_stale,
+            error.PackageInUse => .ex_protected,
+            error.PackageBusy => .ex_busy,
+            error.SettingsOpen => .ex_refresh_required,
+            else => .ex_failed,
+        };
+        std.log.warn("Explorer: {t}", .{err});
+        if (!self.opts.headless) alert(std.fmt.allocPrint(a, "{s} ({t})", .{ lang.text(key), err }) catch lang.text(key));
+    }
+
+    fn chooseGhosts(self: *App) !void {
+        var pool = Arena.init(self.gpa);
+        defer pool.deinit();
+        // The startup picker owns the profile lock and inbox, but must never
+        // start SSTP, media monitoring or SHIORI until the user chooses Run.
+        var net = Network.init(self.io, self.gpa, null, false, false, null);
+        defer net.shutdown();
+        try self.manager.request(pool.allocator(), null, "ghost", true);
+        while (self.manager.view != null and self.count == 0) {
+            _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
+            const a = pool.allocator();
+            if (try self.guard.activated(self.io)) self.activated(a) catch |err| self.explorerError(a, err);
+            try self.pumpExplorer(&net, a);
+            if (self.manager.view != null and self.count == 0) try self.io.sleep(.fromMilliseconds(16), .awake);
+        }
+        self.manager.close();
+        self.manager.startup = false;
+    }
+
+    fn selectFiles(self: *App, net: *Network, a: Allocator, language: bool, drop: Bytes) !void {
+        const owner = self.manager.owner;
+        if (language and self.settings_window != null) return error.SettingsOpen;
+        var modal = Modal{ .app = self, .net = net };
+        const suspended = self.settings_window != null;
+        if (suspended) self.settings_window.?.suspendDialog();
+        defer if (suspended) self.settings_window.?.resumeDialog();
+        const selected = if (drop.len > 0) drop else blk: {
+            const picked = try @import("ui/files.zig").choose(a, if (language) .language else .archive, 0, if (self.count == 0)
+                .{ .context = null, .stop = null }
+            else
+                .{ .context = &modal, .stop = Modal.stop });
+            if (modal.failure) |err| return err;
+            break :blk picked orelse return;
+        };
+        if (self.quitting) return;
+        if (language) {
+            const result = lang.importFile(self.io, self.lifetime, self.base, selected);
+            const code = switch (result) {
+                .success => |code| code,
+                .exists => return error.PathAlreadyExists,
+                .invalid => return error.InvalidLanguage,
+                else => return error.ImportFailed,
+            };
+            self.manager.kind = .language;
+            self.manager.dirty = true;
+            self.selectLanguage(a, code);
+            return;
+        }
+        var archives: std.ArrayList(Bytes) = .empty;
+        var it = std.mem.tokenizeScalar(u8, selected, 1);
+        while (it.next()) |path| try archives.append(a, path);
+        const receiver = if (owner == null and self.count == 0) null else self.instances[self.residentIndex(owner) orelse return error.GhostStopped];
+        try self.dropped(a, receiver, archives.items);
+    }
+
+    fn selectLanguage(self: *App, a: Allocator, code: lang.Code) void {
+        var draft = self.settings;
+        draft.language = code;
+        self.applySettings(a, .{ .apply = draft });
+    }
+
+    fn applyExplorer(self: *App, net: *Network, a: Allocator, effect: explorer.Effect) !void {
+        const index = self.residentIndex(self.manager.owner);
+        switch (effect) {
+            .none => {},
+            .refresh => self.manager.rescan = true,
+            .settings => try self.openSettings(),
+            .install => |drop| try self.selectFiles(net, a, false, drop),
+            .import_language => try self.selectFiles(net, a, true, ""),
+            .language => |code| {
+                if (self.settings_window != null) return error.SettingsOpen;
+                self.selectLanguage(a, code);
+            },
+            .publish_roster => try self.publish(net, null),
+            .unload => |path| try self.unloadPlugin(a, path),
+            .control => |command| {
+                const inst = self.instances[index orelse return error.GhostStopped];
+                _ = try inst.manage(a, command);
+                self.manager.dirty = true;
+            },
+            .start, .call => |paths| {
+                const caller = if (effect == .call) self.instances[index orelse return error.GhostStopped].g.sakura else null;
+                const before = self.count;
+                for (paths) |path| {
+                    const pack = remembered(self.ghosts, path) orelse return error.StaleSelection;
+                    self.open(pack, caller, null, false) catch |err| {
+                        self.explorerError(a, err);
+                        continue;
+                    };
+                }
+                if (self.count == 0) return error.NoGhostStarted;
+                if (effect == .call and before != self.count) {
+                    try self.publish(net, null);
+                    try self.sendPeers(a);
+                }
+            },
+            .switch_ghost => |path| {
+                _ = try self.message(net, a, index orelse return error.GhostStopped, .{ .kind = .switch_ghost, .target = path });
+            },
+        }
+    }
+
+    fn completed(self: *App, a: Allocator, job: *jobs.Job) !void {
+        job.join();
+        self.manager.job = null;
+        if (self.reserved_packages.len != 0) self.releasePackages(a);
+        defer job.destroy();
+        self.manager.finish(a, job) catch |err| self.explorerError(a, err);
+        const inst = self.instances[self.residentIndex(job.owner) orelse return];
+        switch (job.action) {
+            .update => try inst.send(a, .{ .kind = .event, .event = try jobs.summary(a, job.kind, job.results) }),
+            .headline => |sensor| {
+                if (job.failure) |err| {
+                    _ = try inst.manage(a, .{ .kind = .headline, .events = try headline.failure(a, sensor, err) });
+                } else {
+                    _ = try inst.manage(a, job.speech.?);
+                    try headline.delivered(self.io, a, sensor, job.headline_result.?);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn pumpExplorer(self: *App, net: *Network, a: Allocator) !void {
+        const manager = &self.manager;
+        var modal = Modal{ .app = self, .net = net, .owner = manager.owner };
+        if (manager.view) |*view| {
+            if (self.count > 0) view.pulse = .{ .context = &modal, .stop = Modal.stop };
+        }
+        defer if (manager.view) |*view| {
+            view.pulse = .{ .context = null, .stop = null };
+        };
+        if (manager.job) |job| if (job.done.load(.acquire)) {
+            self.completed(a, job) catch |err| self.explorerError(a, err);
+        };
+        if (manager.rescan) {
+            manager.rescan = false;
+            try self.refresh(a, .{ .items = &.{} });
+            try lang.rescan(self.io, self.lifetime, self.exe, self.base);
+            if (manager.calendar_open) try manager.showCalendar(a);
+        }
+        if (!manager.visible()) return;
+        if (manager.view != null and manager.dirty) {
+            const active = try self.currentResidents(manager.beginPage());
+            manager.draw(a, active, self.settings.developer, self.ghosts) catch |err| {
+                manager.close();
+                return err;
+            };
+        }
+        modal.owner = manager.owner;
+        const pending = manager.poll(a, .{ .context = self, .check = checkSelection, .reserve = reserve }) catch |err| {
+            manager.dirty = true;
+            if (err == error.DialogUnavailable) manager.close();
+            self.explorerError(a, err);
+            return;
+        };
+        if (modal.failure) |err| return err;
+        const request = pending orelse return;
+        self.applyExplorer(net, a, request.effect) catch |err| {
+            manager.dirty = true;
+            self.explorerError(a, err);
+            return;
+        };
+        if (request.close_after) manager.close();
+    }
+
+    fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
+        try self.pumpSettings(net, a);
+        if (!self.quitting and self.count != 0 and !self.opts.headless)
+            self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
+    }
+
     fn drive(self: *App) !void {
         var pool = Arena.init(self.gpa);
         defer pool.deinit();
@@ -747,18 +1091,18 @@ const App = struct {
             const a = pool.allocator();
             const active = try self.service(&net, a);
             if (self.count == 0) break;
-            if (!self.quitting) try self.pumpSettings(&net, a);
+            if (!self.quitting) try self.pumpWindows(&net, a);
             if (self.count == 0) break;
             if (self.quitting) self.closeSettings() else try self.playback(a);
             if (!active) {
-                if (self.settings_window == null) {
+                if ((self.settings_window == null and !self.manager.visible()) or self.quitting) {
                     try self.io.sleep(.fromMilliseconds(70), .awake);
                 } else {
                     // Keep UI latency independent of the cross-process polling rate.
                     for (0..4) |_| {
                         try self.io.sleep(.fromMilliseconds(16), .awake);
-                        if (self.settings_window == null or self.quitting or self.count == 0) break;
-                        try self.pumpSettings(&net, a);
+                        if ((self.settings_window == null and !self.manager.visible()) or self.quitting or self.count == 0) break;
+                        try self.pumpWindows(&net, a);
                     }
                 }
             }
@@ -875,18 +1219,19 @@ pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
 
 pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Environ.Map, exe: Bytes, args: []const Bytes) !u8 {
     if (ui != void) ui.wx.configure(exe);
-    const base = try library.dataRoot(io, a, exe, env);
+    const installation = args.len != 0 and (is(args[0], "--install") or nar.isArchive(args[0]));
+    const opts = if (installation) Options{} else try Options.parse(a, args);
+    const base = if (opts.profile) |root| try library.openProfile(io, a, root) else try library.dataRoot(io, a, exe, env);
     const saved = try loadLanguage(io, a, exe, base);
-    if (args.len != 0 and (is(args[0], "--install") or nar.isArchive(args[0]))) {
+    if (installation) {
         return installLocal(io, gpa, a, base, args) catch |err| {
             if (nar.isArchive(args[0]) and err != error.TermsDeclined and err != error.TermsRequired and err != error.TermsFontUnavailable)
                 alert(try std.fmt.allocPrint(a, "{s} ({t})", .{ lang.text(.install_failed), err }));
             return err;
         };
     }
-    const opts = try Options.parse(a, args);
     if (opts.trace) std.debug.print("profile: {s}\n", .{base});
-    var guard = try Guard.acquire(io, a, base) orelse {
+    var guard = try Guard.launch(io, base, opts.explorer) orelse {
         std.debug.print("YASSP already running: {s}\n", .{base});
         return 0;
     };
@@ -896,11 +1241,32 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     const balloons = try library.list(io, a, base, .balloon);
     var inbox = try mail.Inbox.open(io, a, base);
     defer inbox.close(io);
-    var app = App{ .io = io, .gpa = gpa, .lifetime = a, .exe = exe, .base = base, .env = env, .opts = opts, .guard = guard, .inbox = inbox, .catalog = .init(gpa), .ghosts = ghosts, .balloons = balloons, .saved = saved, .settings = saved.forLaunch(opts.share_media), .selected = if (opts.balloon) |b| try library.resolve(io, a, balloons, b) else null };
+    var app = App{
+        .io = io,
+        .gpa = gpa,
+        .lifetime = a,
+        .exe = exe,
+        .base = base,
+        .env = env,
+        .opts = opts,
+        .guard = guard,
+        .inbox = inbox,
+        .catalog = .init(gpa),
+        .ghosts = ghosts,
+        .balloons = balloons,
+        .saved = saved,
+        .settings = saved.forLaunch(opts.share_media),
+        .selected = if (opts.balloon) |b| try library.resolve(io, a, balloons, b) else null,
+        .manager = try .init(io, gpa, base, exe),
+    };
+    defer app.manager.deinit();
     defer if (app.wine_prefix) |prefix| gpa.free(prefix);
     defer app.catalog.deinit();
     defer while (app.count > 0) app.remove(app.count - 1);
-    if (opts.roots.len == 0) {
+    if (opts.roots.len == 0 and !opts.headless and (opts.explorer or saved.choose_ghost or ghosts.len == 0)) {
+        try app.chooseGhosts();
+        if (app.count == 0) return 0;
+    } else if (opts.roots.len == 0) {
         const last = try library.last(io, a, base);
         // A saved absolute path is not an instruction to execute arbitrary code.
         // Only a currently installed, enumerated package is eligible on double-click.
@@ -911,6 +1277,13 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
                 std.log.warn("{s}: {t}", .{ pack.name, err });
             };
             break;
+        };
+        if (app.count == 0) if (App.remembered(ghosts, app.manager.store.data.ghost)) |pack| {
+            if (last == null or !library.samePath(last.?, pack.path))
+                app.open(pack, null, null, false) catch |err| {
+                    if (builtin.os.tag == .linux and err == error.WinePrefixCancelled) return 0;
+                    std.log.warn("{s}: {t}", .{ pack.name, err });
+                };
         };
         if (app.count == 0) for (ghosts) |pack| {
             if (last != null and is(last.?, pack.path)) continue;
@@ -936,6 +1309,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         announce(a, args.len == 0, base, error.NoGhostStarted);
         return 1;
     }
+    if (opts.explorer and opts.roots.len != 0) try app.manager.request(a, app.instances[0].id, "ghost", false);
     try app.drive();
     return @intFromBool(app.failed);
 }

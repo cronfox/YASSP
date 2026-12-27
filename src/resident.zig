@@ -6,6 +6,7 @@ const ghost = @import("ghost.zig");
 const relay = @import("relay.zig");
 const session = @import("session.zig");
 const desktop = @import("desktop.zig");
+const lang = @import("i18n.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -76,7 +77,10 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     if (frame.kind != .configure) return error.InvalidWorkerCommand;
     const config = try relay.decode(relay.Config, a, frame.payload);
     if (!config.headless) @import("ui/wx.zig").configure(exe);
-    try @import("i18n.zig").init(io, a, exe, config.base, config.settings.language, config.deferred_languages);
+    if (config.language_snapshot) |snapshot|
+        try lang.restore(a, exe, snapshot)
+    else
+        try lang.init(io, a, exe, config.base, config.settings.language, config.deferred_languages);
     var jobs: [128]relay.Job = undefined;
     var bridge: relay.Bridge = .{ .io = io, .gpa = gpa, .config = config, .jobs = .initBuffer(&jobs) };
     defer bridge.deinit();

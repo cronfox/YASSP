@@ -2,6 +2,7 @@
 
 #include <wx/filedlg.h>
 #include <wx/filefn.h>
+#include <wx/filename.h>
 #include <wx/timer.h>
 #ifdef __WXMSW__
 #include <wx/nativewin.h>
@@ -163,51 +164,86 @@ private:
 };
 #endif
 
-class PickerTimer final : public wxTimer {
+// Scope the supervisor pulse strictly to ShowModal. It may itself dispatch
+// messages, so cancellation must win even if the dialog accepted meanwhile.
+class ModalTimer : public wxTimer {
 public:
-    PickerTimer(wxFileDialog& dialog, YasspWxPulse pulse) : dialog(dialog), pulse(pulse) {}
+    ModalTimer(wxDialog& dialog, YasspWxPulse pulse) : dialog(dialog), pulse(pulse) {}
 
     int run() {
-#ifdef __WXMSW__
-        native.emplace(dialog);
-        if (native->find()) return -1;
-#else
-        windows.capture();
-#endif
-        if (pulse.stop && !Start(60)) return -1;
+        if (pulse.stop && !Start(60)) return wxID_NONE;
         const int result = dialog.ShowModal();
         Stop();
-        if (cancelled || result == wxID_CANCEL) return 0;
-        return result == wxID_OK ? 1 : -1;
+        return cancelled ? wxID_CANCEL : result;
     }
 
 private:
+    virtual void dismiss() {
+        if (dialog.IsModal()) dialog.EndModal(wxID_CANCEL);
+    }
+
     void Notify() override {
         if (busy) return;
         busy = true;
         if (!cancelled) cancelled = pulse.stop(pulse.context) != 0;
-        if (cancelled) {
-#ifdef __WXMSW__
-            native->dismiss();
-#else
-            windows.dismiss(dialog);
-#endif
-        }
+        if (cancelled) dismiss();
         busy = false;
     }
 
-    wxFileDialog& dialog;
+    wxDialog& dialog;
     YasspWxPulse pulse;
+    bool busy = false;
+    bool cancelled = false;
+};
+
+class PickerTimer final : public ModalTimer {
+public:
+    PickerTimer(wxFileDialog& picker, YasspWxPulse pulse) : ModalTimer(picker, pulse), picker(picker) {}
+
+    int run() {
+#ifdef __WXMSW__
+        native.emplace(picker);
+        if (native->find()) return -1;
+#else
+        windows.capture();
+#endif
+        const int result = ModalTimer::run();
+        if (result == wxID_CANCEL) return 0;
+        return result == wxID_OK ? 1 : -1;
+    }
+
+private:
+    void dismiss() override {
+#ifdef __WXMSW__
+        native->dismiss();
+#else
+        windows.dismiss(picker);
+#endif
+    }
+
+    wxFileDialog& picker;
 #ifdef __WXMSW__
     std::optional<NativePicker> native;
 #else
     PickerWindows windows;
 #endif
-    bool busy = false;
-    bool cancelled = false;
 };
 
 } // namespace
+
+int runModal(wxDialog& dialog, YasspWxPulse pulse) {
+    return ModalTimer(dialog, pulse).run();
+}
+
+wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initial,
+                  const wxString& filter, YasspWxPulse pulse) {
+    wxFileName file(initial);
+    wxFileDialog dialog;
+    PickerTimer timer(dialog, pulse); // Snapshot GTK windows before Create().
+    if (!dialog.Create(parent, title, file.GetPath(), file.GetFullName(), filter,
+                       wxFD_SAVE | wxFD_OVERWRITE_PROMPT) || timer.run() != 1) return {};
+    return dialog.GetPath();
+}
 
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
           void *context, YasspWxPath receive) noexcept {

@@ -40,7 +40,7 @@ fn load(dir: []const u8) !Api {
     const path = try std.fs.path.joinZ(a, &.{ dir, filename });
     defer a.free(path);
     const library = try Library.open(a, path);
-    const bind = library.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v2") orelse {
+    const bind = library.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v3") orelse {
         library.close();
         return error.IncompatibleWxBridge;
     };

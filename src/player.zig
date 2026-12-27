@@ -810,6 +810,19 @@ fn animation(scope: u32, args: []const Bytes, value: Bytes) ?t.Effect {
     return .{ .control = .{ .kind = .animation, .scope = scope, .number = id, .value = value, .args = args } };
 }
 
+// `open,explorer` is the external file manager, not a resident Explorer list.
+const explorer_targets = std.StaticStringMap(Bytes).initComptime(.{
+    .{ "ghostexplorer", "ghost" },
+    .{ "shellexplorer", "shell" },
+    .{ "balloonexplorer", "balloon" },
+    .{ "dressupexplorer", "dress" },
+    .{ "headlinesensorexplorer", "headline" },
+    .{ "pluginexplorer", "plugin" },
+    .{ "calendarskinexplorer", "calendar_skin" },
+    .{ "calendarpluginexplorer", "calendar_plugin" },
+    .{ "calendar", "calendar" },
+});
+
 fn control(args: []const Bytes, scope: u32) ?t.Control {
     const verb = args[0];
     const subject = arg(args, 1);
@@ -834,11 +847,9 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (is(subject, "teachbox")) c.kind = .teach;
         if (is(subject, "inputbox") or is(subject, "passwordinput")) c.kind = .input;
         if (is(subject, "configurationdialog")) c.kind = .settings;
-        if (is(subject, "ghostexplorer") or is(subject, "shellexplorer") or
-            is(subject, "balloonexplorer") or is(subject, "dressupexplorer"))
-        {
-            c.kind = .menu;
-            c.value = subject;
+        if (explorer_targets.get(subject)) |target| {
+            c.kind = .explorer;
+            c.value = target;
         }
     } else if (is(subject, "property") and args.len >= 4 and value.len != 0) {
         if (is(verb, "get")) c.kind = .get_property;
@@ -1159,6 +1170,28 @@ test "player yields surface transitions and scoped controls in execution order" 
     try testing.expectEqualStrings("Ask", input.value);
     try expectStep(&p, 10, .close);
     try testing.expect(!p.busy);
+}
+
+test "player opens only named Explorer lists and Calendar from trusted scripts in the current scope" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const script =
+        \\\_q\p[4]\![open,ghostexplorer]\![open,shellexplorer]\![open,balloonexplorer]\![open,dressupexplorer]
+        \\\![open,headlinesensorexplorer]\![open,pluginexplorer]\![open,calendarskinexplorer]\![open,calendarpluginexplorer]\![open,calendar]
+    ;
+    try p.start(script, false, 0);
+    for ([_]Bytes{ "ghost", "shell", "balloon", "dress", "headline", "plugin", "calendar_skin", "calendar_plugin", "calendar" }) |target| {
+        const open = try expectStep(&p, 0, .control);
+        try testing.expectEqualStrings(target, open.value);
+        try testing.expectEqual(4, open.scope);
+        try testing.expectEqual(.explorer, open.kind);
+    }
+    try expectStep(&p, 0, .finished);
+
+    try p.start(script, true, 1);
+    try expectStep(&p, 1, .finished);
+    try p.start("\\![open,explorer]\\![open,explorer,ghost,Emily/Phase4]\\![open,explorer,file]\\![open,unknownexplorer]", false, 2);
+    try expectStep(&p, 2, .finished);
 }
 
 test "player preserves password input type so prompts can mask the answer" {

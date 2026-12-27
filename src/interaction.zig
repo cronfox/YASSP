@@ -136,6 +136,18 @@ pub fn keyName(vk: u32) Bytes {
     };
 }
 
+/// Window commands take precedence over both the input method and OnKeyPress.
+pub fn shortcut(input: *const t.Input) ?t.Control {
+    if (input.kind != .key or !input.ctrl) return null;
+    if (input.vk == 188 or std.mem.eql(u8, input.key, ",")) return .{ .kind = .settings };
+    if (input.shift or input.alt) return null;
+    return switch (input.vk) {
+        'E' => .{ .kind = .explorer, .scope = input.window.scope },
+        'D' => .{ .kind = .explorer, .scope = input.window.scope, .value = "calendar" },
+        else => null,
+    };
+}
+
 pub fn key(a: Allocator, input: t.Input, scope: u32) !t.Event {
     const vk = try number(a, input.vk);
     var name = input.key;
@@ -275,6 +287,24 @@ test "key press uses the virtual key, not translated text, and preserves repeat,
     try expectEvent(event, "OnKeyPress", &.{ "a", "65", "5", "2", "ctrl,alt" });
     try expectEvent(try key(a, .{ .kind = .key, .vk = 13 }, 0), "OnKeyPress", &.{ "return", "13", "1", "0", "" });
     try expectEvent(try key(a, .{ .kind = .key, .vk = 226, .shift = true }, 1), "OnKeyPress", &.{ "226", "226", "1", "1", "shift" });
+}
+
+test "resident shortcuts target the focused Balloon without consuming plain or AltGr keys" {
+    var input: t.Input = .{ .kind = .key, .window = .{ .scope = 3, .part = .balloon }, .ctrl = true, .vk = 'E' };
+    try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 3 }, shortcut(&input).?);
+    input.vk = 'D';
+    try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 3, .value = "calendar" }, shortcut(&input).?);
+    input.alt = true;
+    try std.testing.expect(shortcut(&input) == null);
+    input.alt = false;
+    input.shift = true;
+    try std.testing.expect(shortcut(&input) == null);
+    input.shift = false;
+    input.ctrl = false;
+    try std.testing.expect(shortcut(&input) == null);
+    input.ctrl = true;
+    input.vk = 188;
+    try std.testing.expectEqual(.settings, shortcut(&input).?.kind);
 }
 
 test "UKADOC key names cover physical letters, keypad, function and Japanese OEM keys" {

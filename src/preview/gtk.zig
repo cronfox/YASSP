@@ -975,21 +975,22 @@ const Window = struct {
         }
         const vk = virtualKey(key.value, key.code);
         if (pump.suppressed[vk]) return;
-        const ctrl = key.state & 4 != 0;
-        if (pump.text_input and !(ctrl and vk == 188)) {
+        const interaction = @import("../interaction.zig");
+        var input: t.Input = .{
+            .kind = .key,
+            .vk = vk,
+            .ctrl = key.state & 4 != 0,
+            .shift = key.state & 1 != 0,
+            .alt = key.state & 8 != 0,
+        };
+        if (pump.text_input and interaction.shortcut(&input) == null) {
             if (self.api.gtk_im_context_filter_keypress(pump.im.?, key) != 0) return;
         }
         if (!pressed or vk == 0) return;
         pump.repeats[vk] +|= 1;
-        try self.send(.{
-            .kind = .key,
-            .vk = vk,
-            .key = @import("../interaction.zig").keyName(vk),
-            .repeat = pump.repeats[vk],
-            .ctrl = ctrl,
-            .shift = key.state & 1 != 0,
-            .alt = key.state & 8 != 0,
-        });
+        input.repeat = pump.repeats[vk];
+        input.key = interaction.keyName(vk);
+        try self.send(input);
     }
 
     fn scroll(self: *Window, e: *const Scroll) !void {

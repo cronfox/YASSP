@@ -480,8 +480,9 @@ struct YasspWxView {
         }
         const auto owner = reinterpret_cast<HWND>(dialog.GetHandle());
         if (message.hwnd != owner && !IsChild(owner, message.hwnd)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            // A modeless Explorer or Calendar on this thread has its own
+            // accelerators and focus traversal. Leave those to wxMSW.
+            loop.ProcessMessage(reinterpret_cast<WXMSG *>(&message));
             return true;
         }
         if (!dialog.IsEnabled() && message.message >= WM_KEYFIRST && message.message <= WM_KEYLAST)
@@ -631,7 +632,7 @@ wxWindow *yassp::settingsParent() noexcept {
     return settingsWindow;
 }
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v2() {
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v3() {
     // The first UI in a process can be a popup, installation terms or a
     // Wine prefix choice, with no settings window open.
     try {
@@ -653,6 +654,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v2() {
         invoke<&View::copy>, invoke<&View::openUrl>,
         yassp::alert, yassp::confirm, yassp::prefix, yassp::files,
         yassp::menu, yassp::menuResult, yassp::menuDestroy,
+        yassp::explorerApi(),
     };
     return &api;
 }

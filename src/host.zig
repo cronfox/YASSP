@@ -95,7 +95,7 @@ fn validate(arena: Allocator, kind: Bytes, raw: Bytes, is_response: bool) !void 
 pub fn module(io: Io, arena: Allocator, exe: Bytes, kind: Bytes, path: Bytes, input: Bytes) !Bytes {
     try validate(arena, kind, input, false);
     const dll = try ghost.findModule(io, arena, kind, path);
-    var client = try wrapper.spawn(io, arena, arena, exe, kind, dll, null);
+    var client = try wrapper.spawn(io, arena, arena, exe, kind, dll, .{});
     defer client.close(io);
     const reply = try response(try client.call(io, arena, .request, input));
     try validate(arena, kind, reply, true);

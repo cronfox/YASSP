@@ -12,6 +12,7 @@ pub const transport = @import("shiori_transport");
 pub const messages = @import("messages.zig");
 pub const discovery = @import("discovery.zig");
 pub const updates = @import("updates.zig");
+pub const explorer_http = @import("explorer/http.zig");
 pub const charset = @import("charset.zig");
 pub const ghost = @import("ghost.zig");
 pub const ipc = @import("ipc.zig");
@@ -67,6 +68,17 @@ test {
     _ = @import("plugin_events.zig");
     _ = @import("ui/dialogs.zig");
     _ = @import("ui/files.zig");
+    _ = @import("explorer.zig");
+    _ = @import("explorer/profile.zig");
+    _ = @import("explorer/model.zig");
+    _ = @import("explorer/catalog.zig");
+    _ = @import("explorer/files.zig");
+    _ = @import("explorer/live.zig");
+    _ = @import("explorer/headline.zig");
+    _ = @import("explorer/calendar.zig");
+    _ = @import("explorer/publish.zig");
+    _ = @import("explorer/update.zig");
+    _ = @import("explorer/jobs.zig");
     _ = @import("menu/wx.zig");
     _ = @import("settings/wx.zig");
     if (@import("builtin").os.tag == .linux) {

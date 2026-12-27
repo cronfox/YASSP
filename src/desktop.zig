@@ -208,8 +208,8 @@ const Desktop = struct {
                 try self.present(&result);
             return result;
         }
-        if (input.kind == .key and input.ctrl and (input.vk == 188 or std.mem.eql(u8, input.key, ","))) {
-            bridge.open_settings.store(true, .release);
+        if (@import("interaction.zig").shortcut(&input)) |cmd| {
+            if (input.repeat == 1) try command(context, cmd);
             return result;
         }
         var hit: t.Hit = switch (input.kind) {

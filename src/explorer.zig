@@ -1,0 +1,506 @@
+//! Profile-scoped Explorer. A view generation names exactly one resident and
+//! immutable inventory. Only the supervisor applies effects to that resident.
+const std = @import("std");
+const c = @import("wx_bridge");
+const lang = @import("i18n.zig");
+const n = @import("nar/types.zig");
+const nar = @import("nar.zig");
+const library = @import("library.zig");
+const t = @import("live_types.zig");
+const model = @import("explorer/model.zig");
+const profile = @import("explorer/profile.zig");
+const views = @import("explorer/window.zig");
+const catalog = @import("explorer/catalog.zig");
+const files = @import("explorer/files.zig");
+const jobs = @import("explorer/jobs.zig");
+const publishing = @import("explorer/publish.zig");
+const calendar = @import("explorer/calendar.zig");
+const headline = @import("explorer/headline.zig");
+const live = @import("explorer/live.zig");
+const Allocator = std.mem.Allocator;
+const Arena = std.heap.ArenaAllocator;
+const Io = std.Io;
+const Bytes = t.Bytes;
+const Row = model.Row;
+const Selection = []const *const Row;
+const Action = c.YasspExplorerAction;
+const testing = std.testing;
+
+pub const Effect = union(enum) {
+    none,
+    refresh,
+    settings,
+    install: Bytes,
+    import_language,
+    language: lang.Code,
+    publish_roster,
+    start: []const Bytes,
+    call: []const Bytes,
+    switch_ghost: Bytes,
+    control: live.Command,
+    unload: Bytes,
+};
+
+pub const Request = struct { effect: Effect, close_after: bool = false };
+
+/// A fresh resident check is required *after* a modal confirmation. A page
+/// snapshot alone cannot authorize moving a pack that is now in use.
+pub const Guard = struct {
+    context: *anyopaque,
+    check: *const fn (*anyopaque, Allocator, Selection) anyerror!void,
+    reserve: *const fn (*anyopaque, Allocator, []const Bytes) anyerror!void,
+};
+
+fn paths(a: Allocator, selected: Selection) ![]const Bytes {
+    const list = try a.alloc(Bytes, selected.len);
+    for (selected, list) |row, *path| path.* = row.entry.pack.path;
+    return list;
+}
+
+fn describe(a: Allocator, selected: Selection, network: bool) !Bytes {
+    var content: std.ArrayList(u8) = .empty;
+    for (selected) |row| {
+        const entry = row.entry;
+        try content.print(a, "{s}\n{s}\n\n", .{ entry.pack.name, if (network) entry.homeurl else entry.pack.path });
+    }
+    return content.items;
+}
+
+fn selection(a: Allocator, event: c.YasspExplorerEvent, generation: u64, rows: []const Row, startup: bool) !Selection {
+    if (event.generation != generation or event.count == 0 or event.count > rows.len) return error.StaleSelection;
+    if (event.count > 1) switch (event.action) {
+        c.YEX_FAVORITE, c.YEX_CALL, c.YEX_FOLDER, c.YEX_SITE, c.YEX_WEBSITE, c.YEX_TRASH, c.YEX_MOVE, c.YEX_UPDATE, c.YEX_CHECK, c.YEX_SHORTCUT, c.YEX_STARTUP => {},
+        c.YEX_PRIMARY => if (!startup) return error.InvalidSelection,
+        else => return error.InvalidSelection,
+    };
+    const result = try a.alloc(*const Row, event.count);
+    errdefer a.free(result);
+    for (event.indices[0..event.count], result) |index, *row| {
+        if (index >= rows.len or !rows[index].allows(event.action)) return error.StaleSelection;
+        row.* = &rows[index];
+    }
+    return result;
+}
+
+test "an old Explorer selection cannot activate its replacement or a disabled operation" {
+    const a = testing.allocator;
+    const rows = [_]Row{
+        .{ .entry = .{ .pack = .{ .path = "a", .name = "same" } }, .key = "a", .actions = model.bit(c.YEX_PRIMARY) },
+        .{ .entry = .{ .pack = .{ .path = "b", .name = "same" } }, .key = "b", .actions = model.bit(c.YEX_PRIMARY) },
+    };
+    const selected = [_]usize{ 1, 0 };
+    var event: c.YasspExplorerEvent = .{ .action = c.YEX_PRIMARY, .indices = &selected, .generation = 81, .count = 2 };
+    try testing.expectError(error.StaleSelection, selection(a, event, 82, &rows, true));
+    try testing.expectError(error.InvalidSelection, selection(a, event, 81, &rows, false));
+    const run = try selection(a, event, 81, &rows, true);
+    defer a.free(run);
+    try testing.expectEqualStrings("b", run[0].entry.pack.path);
+    try testing.expectEqualStrings("a", run[1].entry.pack.path);
+    event.action = c.YEX_TRASH;
+    try testing.expectError(error.StaleSelection, selection(a, event, 81, &rows, false));
+}
+
+pub const Manager = struct {
+    io: Io,
+    gpa: Allocator,
+    base: Bytes,
+    exe: Bytes,
+    store: profile.Store,
+    memory: Arena,
+    rows: []const Row = &.{},
+    owner: ?model.Id = null,
+    foreign: Bytes = "",
+    view: ?views.Window = null,
+    kind: model.Kind = .ghost,
+    generation: u64 = 0,
+    startup: bool = false,
+    dirty: bool = false,
+    raise: bool = false,
+    calendar_open: bool = false,
+    rescan: bool = false,
+    job: ?*jobs.Job = null,
+    wine_prefix: ?Bytes = null,
+
+    pub fn init(io: Io, gpa: Allocator, base: Bytes, exe: Bytes) !Manager {
+        return .{ .io = io, .gpa = gpa, .base = base, .exe = exe, .store = try .init(io, gpa, base), .memory = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Manager) void {
+        if (self.job) |job| {
+            job.join();
+            job.destroy();
+        }
+        self.close();
+        if (self.calendar_open) views.closeCalendar();
+        self.memory.deinit();
+        self.store.deinit();
+    }
+
+    pub fn close(self: *Manager) void {
+        const view = self.view orelse return;
+        defer view.deinit();
+        self.view = null;
+        self.owner = null;
+        self.clearForeign();
+        self.rows = &.{};
+        _ = self.memory.reset(.free_all);
+        if (view.layoutState()) |layout| {
+            var draft = self.store.data;
+            if (std.mem.eql(u8, draft.layout, layout)) return;
+            draft.layout = layout;
+            self.store.save(draft) catch |err| std.log.warn("Explorer layout: {t}", .{err});
+        }
+    }
+
+    fn clearForeign(self: *Manager) void {
+        self.gpa.free(self.foreign);
+        self.foreign = "";
+    }
+
+    pub fn request(self: *Manager, a: Allocator, owner: ?model.Id, target: Bytes, startup: bool) !void {
+        if (self.view == null) self.view = try .init(a, self.store.data.layout);
+        self.clearForeign();
+        self.owner = owner;
+        self.kind = std.meta.stringToEnum(model.Kind, target) orelse .ghost;
+        self.startup = startup;
+        self.dirty = true;
+        self.raise = true;
+    }
+
+    pub fn visible(self: *const Manager) bool {
+        return self.view != null or self.calendar_open;
+    }
+
+    pub fn reserved(self: *const Manager, path: Bytes) bool {
+        return if (self.job) |job| job.reserves(path) else false;
+    }
+
+    pub fn showCalendar(self: *Manager, a: Allocator) !void {
+        const skin = self.store.data.skin;
+        const data = try calendar.schedule(self.io, a, self.base, skin);
+        try views.showCalendar(a, data, std.fs.path.basename(skin));
+        self.calendar_open = true;
+    }
+
+    /// The caller populates resident states in this arena, not in its next
+    /// service tick's scratch space. Invalidating a page invalidates all rows.
+    pub fn beginPage(self: *Manager) Allocator {
+        self.generation +%= 1;
+        self.rows = &.{};
+        _ = self.memory.reset(.{ .retain_with_limit = 256 * 1024 });
+        return self.memory.allocator();
+    }
+
+    pub fn draw(self: *Manager, a: Allocator, active: []const model.Active, developer: bool, ghosts: []const t.Pack) !void {
+        const view = self.view orelse return;
+        const owner = for (active) |inst| {
+            if (inst.state != null and self.owner != null and std.mem.eql(u8, &inst.id, &self.owner.?)) break inst;
+        } else for (active) |inst| {
+            if (inst.state != null) break inst;
+        } else @as(?model.Active, null);
+        self.owner = if (owner) |inst| inst.id else null;
+        var foreign_name: Bytes = "";
+        if (self.foreign.len != 0) {
+            if (library.match(ghosts, self.foreign)) |ghost| {
+                if (owner != null and library.samePath(owner.?.root, ghost.path)) self.clearForeign() else foreign_name = ghost.name;
+            } else {
+                self.clearForeign();
+                self.kind = .ghost;
+            }
+        }
+        const context = model.Context{
+            .io = self.io,
+            .base = self.base,
+            .preferences = self.store.data,
+            .active = active,
+            .owner = owner,
+            .foreign = self.foreign,
+            .last = if (self.startup) (try library.last(self.io, a, self.base)) orelse self.store.data.ghost else "",
+            .developer = developer,
+            .startup = self.startup,
+            .busy = self.job != null,
+        };
+        self.rows = try context.list(self.memory.allocator(), self.kind);
+        try view.page(a, context, self.kind, foreign_name, self.generation, self.rows);
+        self.dirty = false;
+        if (self.raise) view.present();
+        self.raise = false;
+    }
+
+    pub fn poll(self: *Manager, a: Allocator, guard: Guard) !?Request {
+        if (self.calendar_open and !try views.calendarVisible(self.view == null)) {
+            views.closeCalendar();
+            self.calendar_open = false;
+        }
+        const view = self.view orelse return null;
+        const event = try view.poll() orelse return null;
+        if (event.action == c.YEX_CLOSE) {
+            self.close();
+            return null;
+        }
+        if (self.job != null) return null;
+        // A repeated drop remains an installation request, not a row action.
+        if (event.action != c.YEX_DROP and event.generation != self.generation) return null;
+        const value = if (event.value == null) "" else std.mem.span(event.value);
+        switch (event.action) {
+            c.YEX_REFRESH => return .{ .effect = .refresh },
+            c.YEX_INSTALL => return .{ .effect = .{ .install = "" } },
+            c.YEX_DROP => return .{ .effect = .{ .install = try a.dupe(u8, value) } },
+            c.YEX_PREFERENCES => return .{ .effect = .settings },
+            c.YEX_IMPORT_LANGUAGE => return .{ .effect = .import_language },
+            c.YEX_TYPE => {
+                self.kind = std.meta.stringToEnum(model.Kind, value) orelse return error.InvalidSelection;
+                self.clearForeign();
+                self.dirty = true;
+                return null;
+            },
+            c.YEX_CLEAR_RESULTS => {
+                var draft = self.store.data;
+                draft.results = &.{};
+                try self.store.save(draft);
+                self.dirty = true;
+                return null;
+            },
+            c.YEX_CALENDAR => {
+                try self.showCalendar(a);
+                return null;
+            },
+            else => {},
+        }
+        const selected = try selection(a, event, self.generation, self.rows, self.startup);
+        for (selected) |row| try row.verify(self.io, a);
+        const action = try self.execute(a, event.action, selected, guard) orelse return null;
+        return .{ .effect = action, .close_after = event.action == c.YEX_PRIMARY and event.stay == 0 };
+    }
+
+    fn execute(self: *Manager, a: Allocator, action: Action, selected: Selection, guard: Guard) !?Effect {
+        const first = selected[0];
+        const p = first.entry.pack;
+        const view = self.view.?;
+        var draft = self.store.data;
+        switch (action) {
+            c.YEX_PRIMARY => return self.primary(a, selected, guard),
+            c.YEX_CALL => return .{ .call = try paths(a, selected) },
+            c.YEX_SHELLS => {
+                self.clearForeign();
+                self.foreign = try self.gpa.dupe(u8, p.path);
+                self.kind = .shell;
+                self.dirty = true;
+                return null;
+            },
+            c.YEX_FAVORITE => {
+                const keys = try a.alloc(Bytes, selected.len);
+                for (keys, selected) |*key, row| key.* = row.key;
+                try draft.toggle(a, keys);
+            },
+            c.YEX_DEFAULT, c.YEX_PRIORITY => {
+                const target = if (action == c.YEX_PRIORITY) &draft.priority else if (self.kind == .ghost) &draft.ghost else &draft.balloon;
+                target.* = if (library.samePath(target.*, p.path)) "" else p.path;
+            },
+            c.YEX_FOLDER, c.YEX_SITE, c.YEX_WEBSITE => {
+                if (selected.len >= 6 and !try view.confirm(a, .ex_confirm_many, try describe(a, selected, false))) return null;
+                for (selected) |row| {
+                    const item = row.entry;
+                    if (action == c.YEX_FOLDER) try view.open(a, item.pack.path, .folder) else try view.open(a, if (action == c.YEX_SITE) item.url else item.website, .web);
+                }
+                return null;
+            },
+            c.YEX_README => {
+                const content = try files.readme(self.io, a, p.path, first.entry.readme, first.entry.readme_charset);
+                try view.text(a, p.name, content);
+                return null;
+            },
+            c.YEX_TRASH, c.YEX_MOVE => return self.relocate(a, action, selected, guard),
+            c.YEX_SHORTCUT, c.YEX_STARTUP => {
+                const startup = action == c.YEX_STARTUP;
+                if (!try view.confirm(a, if (startup) .ex_confirm_startup else .ex_confirm_launch, try describe(a, selected, false))) return null;
+                try view.shortcut(a, self.exe, self.base, p.name, try paths(a, selected), startup);
+                return null;
+            },
+            c.YEX_ENABLE, c.YEX_LOGGING => {
+                const enabled = if (action == c.YEX_ENABLE) first.disabled else !first.disabled;
+                const logging = enabled and if (action == c.YEX_LOGGING) !first.logging else first.logging;
+                try live.setPlugin(self.io, a, self.base, p.path, enabled, logging);
+                self.dirty = true;
+                if (!enabled) return .{ .unload = p.path };
+                return null;
+            },
+            c.YEX_EXPORT => {
+                const path = try calendar.cachePath(self.io, a, self.base, p.path);
+                if ((try Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false })).kind != .file) return error.StaleSelection;
+                try view.open(a, path, .ics);
+                return null;
+            },
+            c.YEX_UPDATE, c.YEX_CHECK, c.YEX_MANIFESTS, c.YEX_NAR, c.YEX_BOTH, c.YEX_ZIP => return self.schedule(a, action, selected, guard),
+            else => return error.InvalidSelection,
+        }
+        try self.store.save(draft);
+        self.dirty = true;
+        return if (action == c.YEX_PRIORITY) .publish_roster else null;
+    }
+
+    fn primary(self: *Manager, a: Allocator, selected: Selection, guard: Guard) !?Effect {
+        const row = selected[0];
+        const path = row.entry.pack.path;
+        switch (self.kind) {
+            .ghost => {
+                if (self.startup) return .{ .start = try paths(a, selected) };
+                return .{ .switch_ghost = path };
+            },
+            .shell => return .{ .control = .{ .kind = .shell, .path = path } },
+            .balloon => return .{ .control = .{ .kind = .balloon, .path = path } },
+            .dress => {
+                const part = row.dress.?;
+                return .{ .control = .{ .kind = .dress, .shell = path, .scope = part.scope, .id = part.id, .enabled = part.enabled, .revision = row.revision } };
+            },
+            .language => return .{ .language = row.locale.? },
+            .plugin => {
+                if (!try self.view.?.confirm(a, .ex_confirm_plugin, path)) return null;
+                return .{ .control = .{ .kind = .plugin, .path = path } };
+            },
+            .calendar_skin => {
+                var draft = self.store.data;
+                draft.skin = path;
+                try self.store.save(draft);
+                self.dirty = true;
+                try self.showCalendar(a);
+                return .none;
+            },
+            .headline, .calendar_plugin => return self.schedule(a, c.YEX_PRIMARY, selected, guard),
+        }
+    }
+
+    fn relocate(self: *Manager, a: Allocator, action: Action, selected: Selection, guard: Guard) !?Effect {
+        const view = self.view.?;
+        const kind = self.kind.package();
+        var group: Bytes = "";
+        if (action == c.YEX_MOVE) {
+            const groups = try catalog.groups(self.io, a, self.base);
+            const names = try std.mem.join(a, ", ", groups[@min(1, groups.len)..]);
+            const question = if (names.len == 0) lang.text(.ex_choose_group) else try std.fmt.allocPrint(a, "{s}\n{s}: {s}", .{ lang.text(.ex_choose_group), lang.text(.ex_group_hint), names });
+            group = try view.prompt(a, .ex_move, question, selected[0].entry.group, "") orelse return null;
+            if (group.len != 0 and !n.component(group)) return error.InvalidGroup;
+        } else {
+            const details = try describe(a, selected, false);
+            const warning = if (kind == .balloon and try self.recommended(a, selected)) try std.mem.concat(a, u8, &.{ lang.text(.ex_confirm_associated), "\n\n", details }) else details;
+            if (!try view.confirm(a, .ex_confirm_trash, warning)) return null;
+        }
+        try guard.check(guard.context, a, selected);
+        if (kind == .shell) {
+            const parent = std.fs.path.dirname(selected[0].entry.pack.path) orelse return error.StaleSelection;
+            const root = std.fs.path.dirname(parent) orelse return error.StaleSelection;
+            const shells = try library.list(self.io, a, root, .shell);
+            if (shells.len <= selected.len) return error.PackageInUse;
+        }
+        for (selected) |row| {
+            const item = row.entry;
+            const path = item.pack.path;
+            var draft = self.store.data;
+            if (action == c.YEX_MOVE) {
+                if (library.samePath(group, item.group)) continue;
+                const destination = files.move(self.io, a, self.base, kind, path, item.inode, group) catch |err| switch (err) {
+                    error.SameGroup => continue,
+                    else => return err,
+                };
+                self.rescan = true;
+                if (kind == .ghost) try library.moved(self.io, a, self.base, path, destination);
+                if (kind == .ghost or kind == .balloon)
+                    try @import("settings/personal.zig").moved(self.io, a, self.base, path, destination, kind == .ghost);
+                if (kind == .plugin) try live.setPlugin(self.io, a, self.base, destination, !row.disabled, row.logging);
+                try draft.rekey(a, path, destination);
+            } else {
+                try files.trash(self.io, a, self.base, kind, path, item.inode);
+                self.rescan = true;
+                draft.forget(path);
+            }
+            try self.store.save(draft);
+        }
+        return null;
+    }
+
+    fn recommended(self: *Manager, a: Allocator, selected: Selection) !bool {
+        for (try library.list(self.io, a, self.base, .ghost)) |ghost| {
+            const preferred = nar.preferredBalloon(self.io, a, ghost.path) catch continue;
+            const name = preferred orelse continue;
+            for (selected) |row| {
+                const p = row.entry.pack;
+                if (std.ascii.eqlIgnoreCase(name, p.name) or std.ascii.eqlIgnoreCase(name, p.folder)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn schedule(self: *Manager, a: Allocator, action: Action, selected: Selection, guard: Guard) !?Effect {
+        const view = self.view.?;
+        const job = try jobs.Job.prepare(self.io, self.gpa, self.base, self.exe, self.owner, self.kind.package(), selected);
+        defer if (self.job == null) job.destroy();
+        const memory = job.memory.allocator();
+        var effect: Effect = .none;
+        const work: jobs.Action = switch (action) {
+            c.YEX_UPDATE, c.YEX_CHECK => blk: {
+                if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, true))) return null;
+                if (action == c.YEX_UPDATE) try guard.check(guard.context, a, selected);
+                break :blk if (action == c.YEX_UPDATE) .update else .check;
+            },
+            c.YEX_PRIMARY => blk: {
+                const path = job.packages[0].path;
+                if (self.kind == .calendar_plugin) {
+                    const url = try calendar.address(self.io, memory, path);
+                    if (!try view.confirm(a, .ex_confirm_network, url)) return null;
+                    break :blk .{ .calendar = url };
+                }
+                var sensor = try headline.sensor(self.io, memory, path);
+                if (sensor.module) |module| {
+                    if (!try view.confirm(a, .ex_confirm_plugin, module.path)) return null;
+                    sensor.wine.profile = self.base;
+                    if (self.wine_prefix) |prefix| sensor.wine.prefix = try memory.dupe(u8, prefix);
+                }
+                if (!try view.confirm(a, .ex_confirm_network, sensor.address)) return null;
+                effect = .{ .control = .{ .kind = .headline, .events = try headline.begin(a, sensor) } };
+                break :blk .{ .headline = sensor };
+            },
+            else => blk: {
+                const mode: publishing.Mode = switch (action) {
+                    c.YEX_MANIFESTS => .manifests,
+                    c.YEX_NAR => .nar,
+                    c.YEX_BOTH => .both,
+                    c.YEX_ZIP => .zip,
+                    else => unreachable,
+                };
+                const pack = selected[0].entry.pack;
+                if (!try view.confirm(a, .ex_confirm_publish, pack.path)) return null;
+                const output = if (mode == .manifests) "" else try view.prompt(memory, if (mode == .zip) .ex_zip else .ex_nar, "", try std.mem.concat(a, u8, &.{ pack.folder, if (mode == .zip) ".zip" else ".nar" }), if (mode == .zip) "ZIP (*.zip)|*.zip" else "NAR (*.nar)|*.nar") orelse return null;
+                break :blk .{ .create = .{ .mode = mode, .output = output } };
+            },
+        };
+        const needs_lease = work == .update and (self.kind == .shell or self.kind == .balloon);
+        if (needs_lease) {
+            const roots = try memory.alloc(Bytes, job.packages.len);
+            for (roots, job.packages) |*root, pack| root.* = pack.path;
+            try guard.reserve(guard.context, a, roots);
+        }
+        errdefer if (needs_lease) guard.reserve(guard.context, a, &.{}) catch |err| std.log.warn("release packages: {t}", .{err});
+        try job.start(work);
+        self.job = job;
+        self.dirty = true;
+        return effect;
+    }
+
+    pub fn finish(self: *Manager, a: Allocator, job: *jobs.Job) !void {
+        self.dirty = true;
+        switch (job.action) {
+            .check, .update => {
+                if (job.action == .update) self.rescan = true;
+                var draft = self.store.data;
+                try draft.record(a, job.results);
+                try self.store.save(draft);
+            },
+            .calendar => if (job.failure == null and (self.view != null or self.calendar_open)) try self.showCalendar(a),
+            .create => |req| if (job.failure == null) {
+                if (self.view) |view| try view.text(a, lang.text(.ex_done), if (req.output.len == 0) job.packages[0].path else req.output);
+            },
+            .headline => {},
+        }
+        if (job.failure) |err| return err;
+    }
+};

@@ -66,11 +66,14 @@ fn dedicated(io: Io, a: Allocator, dir: Bytes, base: Bytes, env: *const Env) !bo
 
 /// A Wine runner may update the registry even at startup. A managed game
 /// prefix is never implicit permission to run a Ghost there.
-pub fn select(io: Io, a: Allocator, exe: Bytes, env: *const Env, interactive: bool) !Bytes {
+pub fn select(io: Io, a: Allocator, origin: union(enum) { executable: Bytes, profile: Bytes }, env: *const Env, interactive: bool) !Bytes {
     if (env.get("WINEPREFIX")) |explicit| {
         if (explicit.len != 0) return destination(io, explicit, true);
     }
-    const base = try library.dataLocation(io, a, exe, env);
+    const base = switch (origin) {
+        .executable => |exe| try library.dataLocation(io, a, exe, env),
+        .profile => |root| root,
+    };
     const paths = try prefixes.discover(io, a, base, env);
     if (paths.len == 0) {
         const dir = try path.join(a, &.{ base, "wineprefix" });
@@ -116,16 +119,16 @@ test "Wine resolution honors explicit selection over multiple candidates, never 
             try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ dir, file }), .data = "WINE REGISTRY Version 2\n" });
         }
     }
-    try testing.expectError(error.WinePrefixRequired, select(io, a, "/opt/yassp", &env, false));
+    try testing.expectError(error.WinePrefixRequired, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try env.put("WINEPREFIX", two);
-    try testing.expectEqualStrings(two, try select(io, a, "/opt/yassp", &env, false));
+    try testing.expectEqualStrings(two, try select(io, a, .{ .profile = root }, &env, false));
     try env.put("WINEPREFIX", "relative");
-    try testing.expectError(error.InvalidWinePrefix, select(io, a, "/opt/yassp", &env, false));
+    try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try tmp.dir.deleteFile(io, ".wine/dosdevices/z:");
     try env.put("WINEPREFIX", two);
-    try testing.expectError(error.InvalidWinePrefix, select(io, a, "/opt/yassp", &env, false));
+    try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try env.put("WINEPREFIX", "");
-    try testing.expectEqualStrings(one, try select(io, a, "/opt/yassp", &env, false));
+    try testing.expectEqualStrings(one, try select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
 }
 
 test "dedicated Wine locations resolve profile aliases and absolute XDG without HOME, but not redirected entries" {
@@ -147,9 +150,9 @@ test "dedicated Wine locations resolve profile aliases and absolute XDG without 
     try tmp.dir.createDirPath(io, "foreign");
     try tmp.dir.symLink(io, "foreign", "wineprefix", .{ .is_directory = true });
     try env.put("YASSP_HOME", root);
-    try testing.expectError(error.InvalidWinePrefix, select(io, a, "/opt/yassp", &env, false));
+    try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try env.put("WINEPREFIX", try path.join(a, &.{ root, "wineprefix" }));
-    try testing.expectEqualStrings(env.get("WINEPREFIX").?, try select(io, a, "/opt/yassp", &env, false));
+    try testing.expectEqualStrings(env.get("WINEPREFIX").?, try select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
 }
 
 test "a clean Wine search never creates ~/.wine, never initializes an unrelated existing directory" {
@@ -167,9 +170,12 @@ test "a clean Wine search never creates ~/.wine, never initializes an unrelated 
     const exe = try path.join(a, &.{ root, "yassp" });
     try testing.expectEqual(0, (try inventory(io, a, exe, &env)).len);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "new home", .{}));
-    try testing.expectEqualStrings(try path.join(a, &.{ base, "wineprefix" }), try select(io, a, exe, &env, false));
+    const chosen = try path.join(a, &.{ root, "explicit" });
+    try testing.expectEqualStrings(try path.join(a, &.{ chosen, "wineprefix" }), try select(io, a, .{ .profile = chosen }, &env, false));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "new home", .{}));
+    try testing.expectEqualStrings(try path.join(a, &.{ base, "wineprefix" }), try select(io, a, .{ .executable = exe }, &env, false));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, ".wine", .{}));
     try tmp.dir.createDirPath(io, "new home/wineprefix");
     try tmp.dir.writeFile(io, .{ .sub_path = "new home/wineprefix/other", .data = "unrelated" });
-    try testing.expectError(error.InvalidWinePrefix, select(io, a, exe, &env, false));
+    try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = exe }, &env, false));
 }

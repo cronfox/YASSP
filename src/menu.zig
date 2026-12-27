@@ -29,6 +29,7 @@ fn button(comptime id: t.Bytes) Button {
 
 const Item = struct {
     kind: Kind = .none,
+    value: t.Bytes = "",
     id: Button,
     label: lang.Key,
     group: enum { install, tools, packages, exit } = .tools,
@@ -41,6 +42,8 @@ const items = [_]Item{
     .{ .kind = .shell_scale, .id = button("shellscalerootbutton"), .label = .menu_shell_size },
     .{ .kind = .balloon_scale, .id = button("balloonscalerootbutton"), .label = .menu_balloon_size },
     .{ .id = button("utilityrootbutton"), .label = .menu_functions, .children = &.{
+        .{ .kind = .explorer, .value = "calendar", .id = button("calendarbutton"), .label = .menu_calendar },
+        .{ .kind = .explorer, .id = button("ghostexplorerbutton"), .label = .menu_explorer },
         .{ .kind = .communicate, .id = button("communicatebutton"), .label = .menu_talk },
         .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
         .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
@@ -110,6 +113,7 @@ pub const Row = struct {
     pub fn hint(self: Row) t.Bytes {
         return switch (self.action.kind) {
             .settings => "Ctrl+,",
+            .explorer => if (std.mem.eql(u8, self.action.value, "calendar")) "Ctrl+D" else "Ctrl+E",
             .close => "Ctrl+W",
             .quit => "Ctrl+Q",
             else => "",
@@ -216,7 +220,7 @@ fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: b
         const override = resource(o, item.id.caption);
         buffer[len] = .{
             .label = if (override.len != 0) override else lang.text(item.label),
-            .action = .{ .kind = item.kind, .scope = o.scope },
+            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value },
             .enabled = if (submenu) |sub| sub.available() else true,
             .checked = item.kind == .topmost and o.topmost,
             .submenu = submenu,
@@ -314,6 +318,24 @@ test "partner menu keeps non-settings commands only when full and respects popup
     try std.testing.expectEqual(0, model.root(&rows).len);
 }
 
+test "Functions opens Explorer and Calendar for the invoking character even with custom captions" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 4;
+    o.resources = &.{
+        .{ .id = "char4.popupmenu.type", .value = "0" },
+        .{ .id = "ghostexplorerbutton.caption", .value = "Browse" },
+        .{ .id = "calendarbutton.caption", .value = "Schedule" },
+    };
+    const functions = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    const explorer = byLabel(functions, "Browse") orelse return error.MissingExplorer;
+    const calendar = byLabel(functions, "Schedule") orelse return error.MissingCalendar;
+    try std.testing.expectEqualStrings("Ctrl+E", explorer.hint());
+    try std.testing.expectEqualStrings("Ctrl+D", calendar.hint());
+    try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 4 }, explorer.action);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .explorer, .scope = 4, .value = "calendar" }, calendar.action);
+}
+
 test "hidden parents suppress their commands and hidden children never leave empty cascades" {
     var rows: Rows = undefined;
     var o = test_options;
@@ -330,6 +352,8 @@ test "hidden parents suppress their commands and hidden children never leave emp
     o.resources = &.{
         .{ .id = "configurationbutton.visible", .value = "0" },
         .{ .id = "communicatebutton.visible", .value = "0" },
+        .{ .id = "ghostexplorerbutton.visible", .value = "0" },
+        .{ .id = "calendarbutton.visible", .value = "0" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
         .{ .id = "switchmovetodefaultpositionbutton.visible", .value = "0" },
     };

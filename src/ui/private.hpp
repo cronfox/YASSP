@@ -23,6 +23,9 @@ int prefix(const char *title, const char *heading, const char *cancel, const cha
            const char *const *paths, size_t count) noexcept;
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
           void *context, YasspWxPath receive) noexcept;
+int runModal(wxDialog& dialog, YasspWxPulse pulse);
+wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initial,
+                  const wxString& filter, YasspWxPulse pulse);
 YasspWxMenu *menu(uintptr_t parent, int x, int y, const YasspWxMenuRow *rows,
                   size_t count, YasspWxPulse pulse) noexcept;
 int menuResult(YasspWxMenu *popup) noexcept;

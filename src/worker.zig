@@ -157,7 +157,7 @@ pub const Backend = union(enum) {
         defer master.close(io);
         try prepareProfile(io, arena, master);
         switch (g.transport) {
-            .dll => return .{ .dll = try wrapper.spawn(io, arena, arena, self_exe, "shiori", g.dll, wine_prefix) },
+            .dll => return .{ .dll = try wrapper.spawn(io, arena, arena, self_exe, "shiori", g.dll, .{ .prefix = wine_prefix }) },
             .shiolink, .shiori_exe => {
                 try ipc.protectPipes();
                 const argv: []const Bytes = if (g.argv.len != 0) g.argv else &.{g.dll};

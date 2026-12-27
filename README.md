@@ -10,8 +10,8 @@ targeting [SSP](https://ssp.shillest.net/) compatibility. This is not a full
 SSP replacement. The resident desktop plays SakuraScript from SHIORI,
 updates Shells and Balloons, and routes timers, keyboard, clicks, choices
 and script-raised events back to the same engine. The inspection and
-single-frame commands remain separate. Local NAR installation is supported;
-network updates are not.
+single-frame commands remain separate. The current source also supports
+manual package updates and NAR creation in [Explorer](docs/usage.md#管理器).
 
 ## Start the desktop
 
@@ -39,6 +39,12 @@ The package contains `ghost/master/descript.txt`, its engine and dictionary,
 and `shell/master/`. Balloon packs go in `balloon/<name>/`. Double-click
 `yassp` or `yassp.exe` **without arguments**. The last successfully started
 installed Ghost is preferred. A second launch activates the existing instance.
+
+Open **Functions → Explorer** or press `Ctrl+E` on a character. Start with
+`yassp --explorer` to choose Ghosts before any run, or enable the startup
+picker under **General**. With no installed Ghosts, use the picker to
+install a local NAR. `--profile /absolute/path` selects a specific data
+directory for this launch. Without it, the search order is:
 
 | Priority | Data directory |
 | --- | --- |

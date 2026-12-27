@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const fold = @import("filename.zig").fold;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -15,6 +16,8 @@ pub const Key = enum {
     menu_reset,
     menu_settings,
     menu_functions,
+    menu_explorer,
+    menu_calendar,
     menu_preferences,
     menu_install,
     menu_switch,
@@ -77,6 +80,7 @@ pub const Key = enum {
     language,
     automatic,
     ghost_menu,
+    choose_ghost,
     language_help,
     import_language,
     import_title,
@@ -120,6 +124,111 @@ pub const Key = enum {
     ghost_path,
     balloon_path,
     startup_failed,
+
+    ex_title,
+    ex_start,
+    ex_file,
+    ex_edit,
+    ex_type,
+    ex_functions,
+    ex_settings,
+    ex_stay,
+    ex_favorites_only,
+    ex_search,
+    ex_select_all,
+    ex_copy,
+    ex_close,
+    ex_back,
+    ex_columns,
+    ex_status,
+    ex_favorite_column,
+    ex_name,
+    ex_author,
+    ex_path,
+    ex_group,
+    ex_sakura,
+    ex_kero,
+    ex_installed,
+    ex_updated,
+    ex_result,
+    ex_ghost,
+    ex_shell,
+    ex_balloon,
+    ex_dress,
+    ex_language,
+    ex_headline,
+    ex_plugin,
+    ex_calendar_skin,
+    ex_calendar_plugin,
+    ex_switch,
+    ex_run,
+    ex_read,
+    ex_execute,
+    ex_toggle,
+    ex_refresh,
+    ex_install,
+    ex_favorite,
+    ex_call,
+    ex_shells,
+    ex_folder,
+    ex_site,
+    ex_website,
+    ex_readme,
+    ex_trash,
+    ex_move,
+    ex_default,
+    ex_priority,
+    ex_enable,
+    ex_logging,
+    ex_update,
+    ex_check,
+    ex_clear_results,
+    ex_manifests,
+    ex_nar,
+    ex_both,
+    ex_zip,
+    ex_shortcut,
+    ex_startup,
+    ex_calendar,
+    ex_export,
+    ex_preferences,
+    ex_import_language,
+    ex_active,
+    ex_enabled,
+    ex_disabled,
+    ex_preferred,
+    ex_default_mark,
+    ex_ready,
+    ex_available,
+    ex_done,
+    ex_failed,
+    ex_stale,
+    ex_busy,
+    ex_protected,
+    ex_language_pack,
+    ex_base_group,
+    ex_choose_group,
+    ex_confirm_trash,
+    ex_confirm_network,
+    ex_confirm_update,
+    ex_confirm_launch,
+    ex_confirm_startup,
+    ex_confirm_publish,
+    ex_confirm_many,
+    ex_confirm_plugin,
+    ex_confirm_associated,
+    ex_unavailable,
+    ex_no_schedule,
+    ex_no_results,
+    ex_no_items,
+    ex_count,
+    ex_selected,
+    ex_unknown_date,
+    ex_favorites,
+    ex_offline,
+    ex_cancel,
+    ex_group_hint,
+    ex_refresh_required,
 };
 
 pub const Code = struct {
@@ -153,22 +262,33 @@ const Labels = std.enums.EnumArray(Key, [:0]const u8);
 const Profile = enum { none, startup, imported };
 const Translation = struct {
     labels: Labels,
-    directory: Bytes = "",
+    path: Bytes = "",
     profile: Profile = .none,
 
-    fn overlay(a: Allocator, prior: ?*const Translation, choice: *Choice, fields: *const Fields, directory: Bytes, profile: Profile) !*const Translation {
-        const out = try a.create(Translation);
-        out.* = .{
-            .labels = if (prior) |p| p.labels else Labels.initFill(""),
-            .directory = directory,
-            .profile = profile,
-        };
-        if (prior == null) out.labels.set(.name, choice.code.buf[0..choice.code.slice().len :0]);
-        for (fields.values, &out.labels.values) |field, *slot| {
-            const value = field orelse continue;
+    fn directory(self: *const Translation) Bytes {
+        return std.fs.path.dirname(self.path) orelse "";
+    }
+
+    // A rescan must neither leak a fresh catalog on every F5 nor make an
+    // unchanged language look like a switch to the settings controller.
+    fn overlay(a: Allocator, prior: ?*const Translation, old: ?*const Translation, code: Code, fields: *const Fields, path: Bytes, profile: Profile) !*const Translation {
+        var labels = if (prior) |p| p.labels else Labels.initFill("");
+        var changed = old == null or !std.mem.eql(u8, old.?.path, path) or old.?.profile != profile;
+        for (std.enums.values(Key), fields.values, &labels.values) |key, field, *slot| {
+            const value = field orelse if (prior == null and key == .name) code.slice() else slot.*;
+            if (old) |previous| {
+                const saved = previous.labels.get(key);
+                if (std.mem.eql(u8, saved, value)) {
+                    slot.* = saved;
+                    continue;
+                }
+                changed = true;
+            }
             if (!std.mem.eql(u8, slot.*, value)) slot.* = try a.dupeSentinel(u8, value, 0);
         }
-        choice.name = out.labels.get(.name);
+        if (!changed) return old.?;
+        const out = try a.create(Translation);
+        out.* = .{ .labels = labels, .path = try a.dupe(u8, path), .profile = profile };
         return out;
     }
 };
@@ -251,18 +371,45 @@ fn fileCode(name: Bytes) ?Code {
 const Candidates = struct {
     const Entry = struct {
         code: Code,
-        names: [2]Filename = @splat(@splat(0)),
+        names: [3]Filename = @splat(@splat(0)),
+        package: [Io.Dir.max_name_bytes]u8 = @splat(0),
     };
 
     items: [bundled.len + max_external]Entry = undefined,
     len: usize = bundled.len,
 
-    fn discover(self: *Candidates, io: Io, dir: Io.Dir, source: usize, deferred: []const Code) void {
+    fn discoverPackages(self: *Candidates, io: Io, tmp: Allocator, root: Io.Dir) !void {
+        // Count all spellings (even files and links) before opening any package.
+        var names: std.StringHashMapUnmanaged(?Bytes) = .empty;
+        var iter = root.iterate();
+        while (try iter.next(io)) |entry| {
+            if (!@import("nar/types.zig").component(entry.name)) continue;
+            var buf: [Io.Dir.max_name_bytes]u16 = undefined;
+            const key = std.mem.sliceAsBytes(try fold(entry.name, &buf));
+            const slot = try names.getOrPut(tmp, key);
+            if (slot.found_existing) {
+                slot.value_ptr.* = null;
+                continue;
+            }
+            slot.key_ptr.* = try tmp.dupe(u8, key);
+            slot.value_ptr.* = if (entry.kind == .directory or entry.kind == .unknown) try tmp.dupe(u8, entry.name) else null;
+        }
+        var it = names.valueIterator();
+        while (it.next()) |value| {
+            const package = value.* orelse continue;
+            const dir = Source.openDir(io, root, package, true) orelse continue;
+            defer dir.close(io);
+            self.discover(io, dir, .package, package, &.{});
+        }
+    }
+
+    fn discover(self: *Candidates, io: Io, dir: Io.Dir, layer: Layer, package: Bytes, deferred: []const Code) void {
+        const source = @backingInt(layer);
         var iter = dir.iterate();
         while (iter.next(io) catch null) |entry| {
             if (entry.kind != .file and entry.kind != .unknown) continue;
             const code = fileCode(entry.name) orelse continue;
-            if (source == 1 and excluded(code, deferred)) continue;
+            if (layer == .user and excluded(code, deferred)) continue;
             var i: usize = 0;
             while (i < self.len) : (i += 1) {
                 const order = std.ascii.orderIgnoreCase(code.slice(), self.items[i].code.slice());
@@ -276,7 +423,18 @@ const Candidates = struct {
             }
             const item = &self.items[i];
             const name = &item.names[source];
-            if (name[0] != 0 and std.mem.order(u8, entry.name, std.mem.sliceTo(name, 0)) != .lt) continue;
+            if (name[0] != 0) {
+                // Duplicate packages resolve by folder name, not iteration order.
+                switch (std.mem.order(u8, package, std.mem.sliceTo(&item.package, 0))) {
+                    .gt => continue,
+                    .eq => if (std.mem.order(u8, entry.name, std.mem.sliceTo(name, 0)) != .lt) continue,
+                    .lt => {},
+                }
+            }
+            if (layer == .package) {
+                @memcpy(item.package[0..package.len], package);
+                if (package.len < item.package.len) item.package[package.len] = 0;
+            }
             @memcpy(name[0..entry.name.len], entry.name);
             if (i >= bundled.len and (source == 0 or item.names[0][0] == 0)) item.code = code;
         }
@@ -287,6 +445,8 @@ fn excluded(code: Code, deferred: []const Code) bool {
     for (deferred) |other| if (std.ascii.eqlIgnoreCase(code.slice(), other.slice())) return true;
     return false;
 }
+
+const Layer = enum { program, package, user };
 
 const Source = struct {
     dir: Io.Dir,
@@ -305,11 +465,34 @@ const Source = struct {
         return dir;
     }
 
-    fn open(io: Io, a: Allocator, parent: Bytes) !?Source {
+    // Resolve each installed component using the same ordinal comparison as
+    // the installer. Even an exact match must be unique under case folding.
+    fn packageDir(io: Io, parent: Io.Dir, name: Bytes) ?Io.Dir {
+        var key_buf: [Io.Dir.max_name_bytes]u16 = undefined;
+        const key = fold(name, &key_buf) catch unreachable;
+        var spelling: [Io.Dir.max_name_bytes]u8 = undefined;
+        var len: usize = 0;
+        var iter = parent.iterate();
+        while (iter.next(io) catch return null) |entry| {
+            var buf: [Io.Dir.max_name_bytes]u16 = undefined;
+            if (!std.mem.eql(u16, key, fold(entry.name, &buf) catch continue)) continue;
+            if (len != 0 or (entry.kind != .directory and entry.kind != .unknown)) return null;
+            len = entry.name.len;
+            @memcpy(spelling[0..len], entry.name);
+        }
+        if (len == 0) return null;
+        return openDir(io, parent, spelling[0..len], true);
+    }
+
+    fn open(io: Io, a: Allocator, parent: Bytes, layer: Layer) !?Source {
         if (parent.len == 0) return null;
-        const root = openDir(io, .cwd(), parent, false) orelse return null;
+        const root = openDir(io, .cwd(), parent, layer == .package) orelse return null;
         defer root.close(io);
-        const dir = openDir(io, root, "i18n", true) orelse return null;
+        const dir = if (layer == .package) blk: {
+            const data = packageDir(io, root, "data") orelse return null;
+            defer data.close(io);
+            break :blk packageDir(io, data, "language") orelse return null;
+        } else openDir(io, root, "i18n", true) orelse return null;
         errdefer dir.close(io);
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = dir.realPath(io, &buf) catch {
@@ -319,7 +502,7 @@ const Source = struct {
         return .{ .dir = dir, .path = try a.dupe(u8, buf[0..n]) };
     }
 
-    fn read(io: Io, dir: Io.Dir, scratch: Allocator, filename: Bytes) !Bytes {
+    fn read(io: Io, dir: Io.Dir, scratch: Allocator, filename: Bytes, layer: ?Layer) !Bytes {
         // Never open a device or FIFO. Also use O_NONBLOCK on Linux in case
         // the file is exchanged for a pipe between stat and open.
         if (builtin.os.tag != .windows) {
@@ -333,6 +516,7 @@ const Source = struct {
         defer file.close(io);
         const stat = try file.stat(io);
         if (stat.kind != .file or stat.size == 0 or stat.size > max_file_size) return error.InvalidLanguage;
+        if (layer == .package and stat.nlink > 1) return error.InvalidLanguage;
         const buf = try scratch.alloc(u8, @intCast(stat.size));
         errdefer scratch.free(buf);
         const n = try file.readPositionalAll(io, buf, 0);
@@ -348,58 +532,82 @@ const Catalog = struct {
     automatic: usize = 0,
     selected: std.atomic.Value(usize) = .init(0),
 
+    exe: Bytes = "",
+    rescanned: bool = false,
+
     fn load(io: Io, a: Allocator, exe: Bytes, base: Bytes, locale: Bytes, deferred: []const Code) !Catalog {
-        const parent = std.fs.path.dirname(exe) orelse "";
-        const program = if (std.mem.eql(u8, parent, base)) null else try Source.open(io, a, parent);
-        defer if (program) |s| s.dir.close(io);
-        const user = try Source.open(io, a, base);
-        defer if (user) |s| s.dir.close(io);
-        const saved_locale = try a.dupe(u8, locale);
-        if (program == null and user == null) return .{ .locale = saved_locale, .automatic = localeIndex(&bundled_list, locale) };
+        return (try scan(io, a, exe, base, locale, deferred, null)).?;
+    }
 
-        var candidates: Candidates = .{};
-        for (bundled_list, 0..) |choice, i| candidates.items[i] = .{ .code = choice.code };
-        const sources = [_]?Source{ program, user };
-        for (sources, 0..) |source, j| if (source) |s| candidates.discover(io, s.dir, j, deferred);
-
-        const list = try a.alloc(Choice, candidates.len);
-        const translations = try a.alloc(*const Translation, candidates.len);
+    fn scan(io: Io, a: Allocator, exe: Bytes, base: Bytes, locale: Bytes, deferred: []const Code, old: ?*const Catalog) !?Catalog {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
+        const tmp = scratch.allocator();
+        const parent = std.fs.path.dirname(exe) orelse "";
+        var candidates: Candidates = .{};
+        for (bundled_list, 0..) |choice, i| candidates.items[i] = .{ .code = choice.code };
+        var sources: [3]?Source = @splat(null);
+        defer for (sources) |source| if (source) |s| s.dir.close(io);
+        for (std.enums.values(Layer), &sources) |layer, *source| {
+            if (layer == .program and std.mem.eql(u8, parent, base)) continue;
+            source.* = try Source.open(io, tmp, if (layer == .program) parent else base, layer);
+            const s = source.* orelse continue;
+            if (layer == .package) {
+                try candidates.discoverPackages(io, tmp, s.dir);
+            } else {
+                candidates.discover(io, s.dir, layer, "", deferred);
+            }
+        }
+
+        var list: [max_choices]Choice = undefined;
+        var translations: [max_choices]*const Translation = undefined;
+        var files = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer files.deinit();
         var n: usize = 0;
         for (candidates.items[0..candidates.len], 0..) |*item, i| {
-            defer _ = scratch.reset(.retain_capacity);
+            defer _ = files.reset(.retain_capacity);
             var fields = Fields.initFill(null);
-            var directory: Bytes = "";
+            var path: Bytes = "";
             var profile: Profile = .none;
-            for (sources, &item.names, 0..) |source, *name, j| {
+            const previous = if (old) |catalog| if (catalog.find(item.code)) |j| catalog.translations[j] else null else null;
+            for (sources, &item.names, std.enums.values(Layer)) |source, *name, layer| {
                 const s = source orelse continue;
                 if (name[0] == 0) continue;
-                const data = Source.read(io, s.dir, scratch.allocator(), std.mem.sliceTo(name, 0)) catch |err| switch (err) {
+                const filename = std.mem.sliceTo(name, 0);
+                const package = if (layer == .package) std.mem.sliceTo(&item.package, 0) else "";
+                const dir = if (layer == .package) Source.openDir(io, s.dir, package, false) orelse continue else s.dir;
+                defer if (layer == .package) dir.close(io);
+                const data = Source.read(io, dir, files.allocator(), filename, layer) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => continue,
                 };
                 if (parseInto(&fields, data)) {
-                    directory = s.path;
-                    if (j == 1) profile = .startup;
+                    path = try std.fs.path.join(files.allocator(), &.{ s.path, package, filename });
+                    if (layer == .user) profile = if (old == null or (previous != null and previous.?.profile == .startup)) .startup else .imported;
                 }
             }
-            list[n].code = item.code;
-            if (directory.len == 0) {
+            if (path.len == 0) {
                 if (i >= bundled.len) continue;
                 translations[n] = &bundled[i];
-                list[n].name = bundled_list[i].name;
             } else {
                 const prior = if (i < bundled.len) &bundled[i] else null;
-                translations[n] = try Translation.overlay(a, prior, &list[n], &fields, directory, profile);
+                translations[n] = try Translation.overlay(a, prior, previous, item.code, &fields, path, profile);
             }
+            list[n] = .{ .code = item.code, .name = translations[n].labels.get(.name) };
             n += 1;
         }
+        const automatic = localeIndex(list[0..n], locale);
+        if (old) |catalog| {
+            if (catalog.automatic == automatic and std.mem.eql(*const Translation, catalog.translations, translations[0..n]) and
+                std.mem.eql(u8, catalog.exe, exe)) return null;
+        }
         return .{
-            .list = list[0..n],
-            .translations = translations[0..n],
-            .locale = saved_locale,
-            .automatic = localeIndex(list[0..n], locale),
+            .list = try a.dupe(Choice, list[0..n]),
+            .translations = try a.dupe(*const Translation, translations[0..n]),
+            .locale = if (old) |catalog| catalog.locale else try a.dupe(u8, locale),
+            .automatic = automatic,
+            .exe = if (old != null and std.mem.eql(u8, old.?.exe, exe)) old.?.exe else try a.dupe(u8, exe),
+            .rescanned = old != null,
         };
     }
 
@@ -415,7 +623,7 @@ const Catalog = struct {
 
     // Copy the choice index, not the translations it points to. Old snapshots
     // (including borrowed menu strings) live in the process arena until exit.
-    fn withProfile(self: *const Catalog, io: Io, a: Allocator, dir: Io.Dir, code: Code, fields: *const Fields) !*Catalog {
+    fn withProfile(self: *const Catalog, io: Io, a: Allocator, dir: Io.Dir, filename: Bytes, code: Code, fields: *const Fields) !*Catalog {
         const old = self.find(code);
         var i = old orelse bundled.len;
         if (old == null) {
@@ -432,15 +640,20 @@ const Catalog = struct {
         @memcpy(translations[i + 1 ..], self.translations[tail..]);
         list[i].code = code;
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        const path = try a.dupe(u8, buf[0..try dir.realPath(io, &buf)]);
+        const len = try dir.realPath(io, &buf);
+        const suffix = try std.fmt.bufPrint(buf[len..], "{c}{s}", .{ std.fs.path.sep, filename });
+        const path = buf[0 .. len + suffix.len];
         const prior = if (old) |j| self.translations[j] else null;
-        translations[i] = try Translation.overlay(a, prior, &list[i], fields, path, .imported);
+        translations[i] = try Translation.overlay(a, prior, null, code, fields, path, .imported);
+        list[i].name = translations[i].labels.get(.name);
         const out = try a.create(Catalog);
         out.* = .{
             .list = list,
             .translations = translations,
             .locale = self.locale,
             .automatic = localeIndex(list, self.locale),
+            .exe = self.exe,
+            .rescanned = self.rescanned,
         };
         return out;
     }
@@ -528,6 +741,76 @@ pub fn choices() []const Choice {
     return available.load(.acquire).list;
 }
 
+/// Refresh the choice list without invalidating borrowed labels or committing
+/// a language change. Only Apply promotes the new snapshot to the live UI.
+pub fn rescan(io: Io, lifetime: Allocator, exe: Bytes, base: Bytes) !void {
+    const old = available.load(.acquire);
+    const next = try Catalog.scan(io, lifetime, exe, base, old.locale, &.{}, old) orelse return;
+    const catalog = try lifetime.create(Catalog);
+    catalog.* = next;
+    available.store(catalog, .release);
+}
+
+/// The highest-priority file that supplied a label, with its original spelling.
+pub fn choicePath(code: Code) Bytes {
+    const catalog = available.load(.acquire);
+    const i = if (code.buf[0] == 0) catalog.automatic else catalog.find(code) orelse return "";
+    return catalog.translations[i].path;
+}
+
+/// A package can be replaced or removed before the user applies a rescan.
+/// Excluding filenames cannot reconstruct the committed labels in that case.
+pub const Snapshot = struct {
+    code: Code,
+    path: Bytes,
+    labels: []const [:0]const u8,
+};
+
+pub fn snapshot(a: Allocator, language: Code) !?Snapshot {
+    const latest = available.load(.acquire);
+    const active = current.load(.acquire);
+    if (!latest.rescanned or latest == active or !needsApply(language)) return null;
+    const i = active.selected.load(.acquire);
+    const translation = active.translations[i];
+    var labels: []const [:0]const u8 = &translation.labels.values;
+    if (i >= bundled.len) {
+        // Freeze the English fallback as well as the custom language's fields.
+        const resolved = try a.dupe([:0]const u8, labels);
+        for (resolved, active.translations[0].labels.values) |*label, fallback| {
+            if (label.len == 0) label.* = fallback;
+        }
+        labels = resolved;
+    }
+    return .{ .code = active.list[i].code, .path = translation.path, .labels = labels };
+}
+
+/// Resident startup only. The decoded config outlives both resident threads.
+/// Keep both views on the committed labels until the next supervisor reload;
+/// unrelated settings changes must not implicitly apply a staged language.
+pub fn restore(a: Allocator, exe: Bytes, committed: Snapshot) !void {
+    if (committed.labels.len != std.enums.values(Key).len) return error.InvalidLanguage;
+    const catalog = try a.create(Catalog);
+    var buf: [85]u8 = undefined;
+    catalog.* = .{ .exe = exe, .locale = try a.dupe(u8, systemLocale(&buf)) };
+    const i = catalog.find(committed.code) orelse bundled.len;
+    const n = @max(bundled.len, i + 1);
+    const list = try a.alloc(Choice, n);
+    const translations = try a.alloc(*const Translation, n);
+    @memcpy(list[0..bundled.len], catalog.list);
+    @memcpy(translations[0..bundled.len], catalog.translations);
+    const translation = try a.create(Translation);
+    translation.* = .{ .path = committed.path, .labels = Labels.initUndefined() };
+    @memcpy(&translation.labels.values, committed.labels);
+    list[i] = .{ .code = committed.code, .name = translation.labels.get(.name) };
+    translations[i] = translation;
+    catalog.list = list;
+    catalog.translations = translations;
+    catalog.automatic = i;
+    catalog.select(committed.code);
+    available.store(catalog, .release);
+    current.store(catalog, .release);
+}
+
 /// A newly started resident must not discover a file the supervisor has
 /// installed but not yet applied, even if it matches the system locale.
 pub fn deferredLanguages(a: Allocator) ![]const Code {
@@ -547,6 +830,9 @@ pub fn deferredLanguages(a: Allocator) ![]const Code {
 /// Profiles added since startup may be missing from an already running resident.
 pub fn imported(code: Code) bool {
     const catalog = available.load(.acquire);
+    // After a changed scan, residents can have stale files even for built-in
+    // codes (a removed overlay) and for automatic language selection.
+    if (catalog.rescanned) return true;
     const i = if (code.buf[0] == 0) catalog.automatic else catalog.find(code) orelse return false;
     return catalog.translations[i].profile == .imported or
         (i >= bundled.len and catalog.translations[0].profile == .imported);
@@ -575,7 +861,7 @@ pub fn currentCode() Code {
 /// language, or the empty string if it is exclusively embedded.
 pub fn currentDirectory() Bytes {
     const catalog = current.load(.acquire);
-    return catalog.translations[catalog.selected.load(.acquire)].directory;
+    return catalog.translations[catalog.selected.load(.acquire)].directory();
 }
 
 pub fn text(key: Key) [:0]const u8 {
@@ -587,12 +873,12 @@ pub fn inLanguage(language: Code, key: Key) [:0]const u8 {
     return catalog.lookup(catalog.index(language), key);
 }
 
-fn profileDir(io: Io, base: Bytes, create: bool) !Io.Dir {
+fn profileDir(io: Io, base: Bytes) !Io.Dir {
     if (base.len == 0) return error.MissingProfile;
-    if (create) try Io.Dir.cwd().createDirPath(io, base);
+    try Io.Dir.cwd().createDirPath(io, base);
     const root = Source.openDir(io, .cwd(), base, false) orelse return error.MissingProfile;
     defer root.close(io);
-    if (create) root.createDir(io, "i18n", .default_dir) catch |err| switch (err) {
+    root.createDir(io, "i18n", .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -601,18 +887,16 @@ fn profileDir(io: Io, base: Bytes, create: bool) !Io.Dir {
 
 // Compare every spelling, even on case-sensitive volumes. Never follow an
 // existing link or treat an unreadable destination as available for writing.
-fn profileName(io: Io, dir: Io.Dir, code: Code, expected: ?Bytes) !?Filename {
+fn profileName(io: Io, dir: Io.Dir, code: Code, expected: Bytes) !?Filename {
     var found: ?Filename = null;
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         const other = fileCode(entry.name) orelse continue;
         if (!std.ascii.eqlIgnoreCase(code.slice(), other.slice())) continue;
-        if (expected) |data| {
-            if (entry.kind != .file and entry.kind != .unknown) return error.PathAlreadyExists;
-            const copy = Source.read(io, dir, std.heap.page_allocator, entry.name) catch return error.PathAlreadyExists;
-            defer std.heap.page_allocator.free(copy);
-            if (!std.mem.eql(u8, data, copy)) return error.PathAlreadyExists;
-        }
+        if (entry.kind != .file and entry.kind != .unknown) return error.PathAlreadyExists;
+        const copy = Source.read(io, dir, std.heap.page_allocator, entry.name, .user) catch return error.PathAlreadyExists;
+        defer std.heap.page_allocator.free(copy);
+        if (!std.mem.eql(u8, expected, copy)) return error.PathAlreadyExists;
         if (found) |*name| {
             if (std.mem.order(u8, entry.name, std.mem.sliceTo(name, 0)) != .lt) continue;
         }
@@ -634,11 +918,11 @@ fn install(io: Io, lifetime: Allocator, base: Bytes, path: Bytes) !Code {
     if (builtin.os.tag == .windows and (std.fs.path.parsePathWindows(u8, path).kind != .drive_absolute or
         std.mem.findScalar(u8, path[2..], ':') != null)) return error.InvalidLanguage;
     const requested = fileCode(std.fs.path.basename(path)) orelse return error.InvalidLanguage;
-    const data = try Source.read(io, .cwd(), std.heap.page_allocator, path);
+    const data = try Source.read(io, .cwd(), std.heap.page_allocator, path, null);
     defer std.heap.page_allocator.free(data);
     const fields = try importFields(data);
 
-    const dir = try profileDir(io, base, true);
+    const dir = try profileDir(io, base);
     defer dir.close(io);
     const existing = try profileName(io, dir, requested, data);
     const catalog = available.load(.acquire);
@@ -650,12 +934,12 @@ fn install(io: Io, lifetime: Allocator, base: Bytes, path: Bytes) !Code {
     var buf: Filename = undefined;
     var pending: ?Io.File.Atomic = null;
     defer if (pending) |*file| file.deinit(io);
+    const dest = if (existing) |*name| std.mem.sliceTo(name, 0) else std.fmt.bufPrint(&buf, "{s}.lang", .{code.slice()}) catch unreachable;
     if (existing == null) {
-        const dest = std.fmt.bufPrint(&buf, "{s}.lang", .{code.slice()}) catch unreachable;
         pending = try dir.createFileAtomic(io, dest, .{});
         try pending.?.file.writeStreamingAll(io, data);
     }
-    const updated = try catalog.withProfile(io, lifetime, dir, code, &fields);
+    const updated = try catalog.withProfile(io, lifetime, dir, dest, code, &fields);
     if (pending) |*file| try file.link(io);
     available.store(updated, .release);
     return code;
@@ -672,42 +956,10 @@ pub fn importFile(io: Io, lifetime: Allocator, base: Bytes, path: Bytes) ImportR
     return .{ .success = code };
 }
 
-/// Resident side of import. Since installs are exclusive, a loaded profile
-/// entry never needs to be read or allocated again on a subsequent switch.
-pub fn refresh(io: Io, lifetime: Allocator, base: Bytes, code: Code) !void {
-    // A partial custom language also depends on the current English overlay.
-    const catalog = available.load(.acquire);
-    if (code.buf[0] == 0 or (catalog.find(code) orelse bundled.len) >= bundled.len)
-        try refreshOne(io, lifetime, base, bundled_list[0].code);
-    try refreshOne(io, lifetime, base, code);
-}
-
-fn refreshOne(io: Io, lifetime: Allocator, base: Bytes, code: Code) !void {
-    const catalog = available.load(.acquire);
-    if (catalog.find(code)) |i| if (catalog.translations[i].profile != .none) return;
-    const dir = try profileDir(io, base, false);
-    defer dir.close(io);
-    const name = if (code.buf[0] == 0) blk: {
-        // A new profile language can be a closer locale match than the
-        // resident's old automatic choice. Compare names, not file contents.
-        var candidates: Candidates = .{ .len = catalog.list.len };
-        for (catalog.list, 0..) |choice, i| candidates.items[i] = .{ .code = choice.code };
-        candidates.discover(io, dir, 1, &.{});
-        const i = localeIndex(candidates.items[0..candidates.len], catalog.locale);
-        if (candidates.items[i].names[1][0] == 0) return;
-        break :blk candidates.items[i].names[1];
-    } else try profileName(io, dir, code, null) orelse return;
-    const filename = std.mem.sliceTo(&name, 0);
-    const requested = fileCode(filename).?;
-    const actual = if (catalog.find(requested)) |i| blk: {
-        if (catalog.translations[i].profile != .none) return;
-        break :blk catalog.list[i].code;
-    } else requested;
-    const data = try Source.read(io, dir, std.heap.page_allocator, filename);
-    defer std.heap.page_allocator.free(data);
-    const fields = try importFields(data);
-    const updated = try catalog.withProfile(io, lifetime, dir, actual, &fields);
-    available.store(updated, .release);
+/// Resident side of a language change. Rebuild from the same roots so a
+/// package replacement, removal or automatic locale match is also reflected.
+pub fn refresh(io: Io, lifetime: Allocator, base: Bytes, _: Code) !void {
+    try rescan(io, lifetime, available.load(.acquire).exe, base);
 }
 
 test "language codes cannot address a path, truncate, or shadow automatic" {
@@ -775,8 +1027,8 @@ test "user fields override executable fields individually and stay valid across 
     const exe = try std.fs.path.join(a, &.{ base, "bin", "yassp" });
     var catalog = try Catalog.load(io, a, exe, base, "fr_CA.utf8", &.{});
     const home = try tmp.dir.realPathFileAlloc(io, "i18n", a);
-    try testing.expectEqualStrings(home, catalog.translations[2].directory);
-    try testing.expectEqualStrings("", catalog.translations[1].directory);
+    try testing.expectEqualStrings(home, catalog.translations[2].directory());
+    try testing.expectEqualStrings("", catalog.translations[1].directory());
     try tmp.dir.deleteTree(io, "i18n");
     try tmp.dir.deleteTree(io, "bin");
     try testing.expectEqual(5, catalog.list.len);
@@ -795,6 +1047,155 @@ test "user fields override executable fields individually and stay valid across 
     try testing.expectEqualStrings("English override", catalog.label(.cancel));
 }
 
+test "language package rescans stage source changes and keep live translations until Apply" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const exe = try std.fs.path.join(a, &.{ base, "bin", "yassp" });
+    const saved = current.load(.acquire);
+    const saved_available = available.load(.acquire);
+    defer current.store(saved, .release);
+    defer available.store(saved_available, .release);
+    const ja = Code.parse("ja").?;
+    const fr = Code.parse("fr").?;
+    try tmp.dir.createDirPath(io, "bin/i18n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/i18n/ja.lang", .data = "ok=Program\napply=Apply" });
+    try init(io, a, exe, base, ja, &.{});
+    const resident = available.load(.acquire);
+    const program = try tmp.dir.realPathFileAlloc(io, "bin/i18n/ja.lang", a);
+    try testing.expectEqualStrings(program, choicePath(ja));
+    try testing.expectEqualStrings("", choicePath(Code.parse("en").?));
+
+    try tmp.dir.createDirPath(io, "data/language/pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/language/pack/JA.Lang", .data = "ok=Package" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/language/pack/fr.lang", .data = "ok=Oui" });
+    try rescan(io, a, exe, base);
+    const package = try tmp.dir.realPathFileAlloc(io, "data/language/pack/JA.Lang", a);
+    try testing.expectEqualStrings(package, choicePath(ja));
+    try testing.expectEqualStrings("Package", inLanguage(ja, .ok));
+    try testing.expectEqualStrings("Apply", inLanguage(ja, .apply));
+    try testing.expectEqualStrings("Oui", inLanguage(fr, .ok));
+    try testing.expectEqualStrings("Program", text(.ok));
+    try testing.expect(needsApply(ja));
+    apply(ja);
+    try testing.expect(imported(ja));
+    try testing.expectEqualStrings("Package", text(.ok));
+    try rescan(io, a, exe, base);
+    try testing.expect(!needsApply(ja));
+
+    available.store(resident, .release);
+    current.store(resident, .release);
+    try refresh(io, a, base, ja);
+    apply(ja);
+    try testing.expectEqualStrings("Package", text(.ok));
+    try tmp.dir.createDirPath(io, "i18n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "i18n/ja.LANG", .data = "cancel=Home" });
+    try rescan(io, a, exe, base);
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "i18n/ja.LANG", a), choicePath(ja));
+    try testing.expectEqualStrings("Home", inLanguage(ja, .cancel));
+    try testing.expectEqualStrings("Package", inLanguage(ja, .ok));
+    try tmp.dir.deleteTree(io, "i18n");
+    try tmp.dir.deleteTree(io, "data");
+    try rescan(io, a, exe, base);
+    try testing.expectEqualStrings("", choicePath(fr));
+    try testing.expectEqualStrings(program, choicePath(ja));
+    try testing.expectEqualStrings("Package", text(.ok));
+    apply(ja);
+    try testing.expectEqualStrings("Program", text(.ok));
+}
+
+test "mixed-case package roots resolve uniquely and reject aliases or links" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "Data/Language/Pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Language/Pack/en.lang", .data = "name=Mixed" });
+    const catalog = try Catalog.load(io, a, "", base, "en", &.{});
+    try testing.expectEqualStrings("Mixed", catalog.label(.name));
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "Data/Language/Pack/en.lang", a), catalog.translations[0].path);
+    if (builtin.os.tag != .linux) return;
+    try tmp.dir.createDirPath(io, "Data/Language/pack");
+    try testing.expectEqualStrings("English", (try Catalog.load(io, a, "", base, "en", &.{})).label(.name));
+    try tmp.dir.deleteDir(io, "Data/Language/pack");
+    try tmp.dir.createDirPath(io, "Data/language");
+    try testing.expectEqualStrings("English", (try Catalog.load(io, a, "", base, "en", &.{})).label(.name));
+    try tmp.dir.deleteDir(io, "Data/language");
+    try tmp.dir.symLink(io, "Data", "DATA", .{ .is_directory = true });
+    try testing.expectEqualStrings("English", (try Catalog.load(io, a, "", base, "en", &.{})).label(.name));
+    try tmp.dir.deleteFile(io, "DATA");
+    try tmp.dir.rename("Data/Language", tmp.dir, "elsewhere", io);
+    try tmp.dir.symLink(io, "../elsewhere", "Data/LANGUAGE", .{ .is_directory = true });
+    try testing.expectEqualStrings("English", (try Catalog.load(io, a, "", base, "en", &.{})).label(.name));
+}
+
+test "resident startup freezes active labels and fallback across package additions, replacement and removal" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const exe = try std.fs.path.join(a, &.{ base, "bin", "yassp" });
+    const saved = current.load(.acquire);
+    const saved_available = available.load(.acquire);
+    defer current.store(saved, .release);
+    defer available.store(saved_available, .release);
+    try tmp.dir.createDirPath(io, "Data/Language/French");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Language/French/en.lang", .data = "cancel=Back" });
+    var supervisor = try Catalog.load(io, a, exe, base, "fr", &.{});
+    supervisor.select(.{});
+    current.store(&supervisor, .release);
+    available.store(&supervisor, .release);
+    const fr = Code.parse("fr").?;
+    const en = Code.parse("en").?;
+    try testing.expect(try snapshot(a, .{}) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Language/French/fr.lang", .data = "ok=Oui" });
+    try rescan(io, a, exe, base);
+    const added = (try snapshot(a, .{})).?;
+    try testing.expect(try snapshot(a, en) == null);
+    try restore(a, exe, added);
+    try testing.expectEqual(en, currentCode());
+    try testing.expect(!needsApply(.{}));
+    try testing.expectEqualStrings("Back", text(.cancel));
+
+    try init(io, a, exe, base, fr, &.{});
+    const dir = currentDirectory();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Language/French/fr.lang", .data = "ok=D’accord" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Data/Language/French/en.lang", .data = "cancel=Return" });
+    try rescan(io, a, exe, base);
+    const wire = try std.json.Stringify.valueAlloc(a, (try snapshot(a, fr)).?, .{});
+    try restore(a, exe, try std.json.parseFromSliceLeaky(Snapshot, a, wire, .{}));
+    try testing.expect(!needsApply(fr));
+    try testing.expectEqualStrings("Oui", text(.ok));
+    try testing.expectEqualStrings("Back", text(.cancel));
+    try testing.expectEqualStrings(dir, currentDirectory());
+    try refresh(io, a, base, fr);
+    try testing.expect(needsApply(fr));
+    apply(fr);
+    try testing.expectEqualStrings("D’accord", text(.ok));
+    try testing.expectEqualStrings("Return", text(.cancel));
+    try testing.expect(try snapshot(a, fr) == null);
+
+    try tmp.dir.deleteTree(io, "Data");
+    try rescan(io, a, exe, base);
+    try restore(a, exe, (try snapshot(a, fr)).?);
+    try testing.expectEqual(fr, currentCode());
+    try testing.expectEqualStrings("D’accord", text(.ok));
+    try testing.expectEqualStrings("Return", text(.cancel));
+    try refresh(io, a, base, fr);
+    apply(fr);
+    try testing.expectEqual(en, currentCode());
+}
+
 test "language discovery does not follow a linked directory or file" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
@@ -810,6 +1211,10 @@ test "language discovery does not follow a linked directory or file" {
     try tmp.dir.symLink(io, "outside", "i18n", .{ .is_directory = true });
     try tmp.dir.symLink(io, "../../outside/en.lang", "bin/i18n/en.lang", .{});
     try tmp.dir.symLink(io, "../../outside/fr.lang", "bin/i18n/es.lang", .{});
+    try tmp.dir.createDirPath(io, "data/language/pack");
+    try tmp.dir.symLink(io, "../../outside", "data/language/link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../../outside/fr.lang", "data/language/pack/fr.lang", .{});
+    try tmp.dir.hardLink("outside/en.lang", tmp.dir, "data/language/pack/en.lang", io, .{});
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const exe = try std.fs.path.join(a, &.{ base, "bin", "yassp" });
     const catalog = try Catalog.load(io, a, exe, base, "en", &.{});
@@ -921,6 +1326,8 @@ test "imported choices and profile overlays remain drafts until applied, includi
     try tmp.dir.writeFile(io, .{ .sub_path = "EN.LaNg", .data = "name=Profile\nok=Home" });
     const overlay = try std.fs.path.join(a, &.{ base, "EN.LaNg" });
     try testing.expectEqual(en, importFile(io, a, base, overlay).success);
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "i18n/en.lang", a), choicePath(en));
+    try rescan(io, a, exe, base);
     try testing.expect(imported(en));
     try testing.expect(imported(fr));
     try testing.expect(!imported(Code.parse("xx").?));
@@ -977,6 +1384,7 @@ test "case variants of a profile language are idempotent only for byte-identical
     try testing.expect(importFile(io, a, base, path) == .exists);
     try tmp.dir.writeFile(io, .{ .sub_path = "fr.lang", .data = "ok=Oui" });
     const code = importFile(io, a, base, path).success;
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, "i18n/FR.Lang", a), choicePath(code));
     try testing.expectEqualStrings("Oui", inLanguage(code, .ok));
     try testing.expectEqual(code, importFile(io, a, base, path).success);
     var reloaded = try Catalog.load(io, a, "", base, "fr_CA", &.{});

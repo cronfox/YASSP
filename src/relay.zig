@@ -16,6 +16,8 @@ pub const Config = struct {
     settings: Settings = .{},
     personal: personal.Personal = .{},
     deferred_languages: []const @import("i18n.zig").Code = &.{},
+    language_snapshot: ?@import("i18n.zig").Snapshot = null,
+    reserved_packages: []const Bytes = &.{},
     base: Bytes,
     wine_prefix: ?Bytes = null,
     identity: t.Identity,
@@ -25,7 +27,8 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, wine_prefix },
+    kind: enum { activate, event, media, open_settings, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, wine_prefix },
+    explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
     display_revision: ?Settings.DisplayRevision = null,
     settings: ?Settings = null,
@@ -217,6 +220,7 @@ pub const Bridge = struct {
     display_defaults: ?Display = null,
     outbox: std.ArrayList(u8) = .empty,
     open_settings: std.atomic.Value(bool) = .init(false),
+    explorer_changed: std.atomic.Value(bool) = .init(false),
 
     pub fn deinit(self: *Bridge) void {
         if (self.pending) |*s| s.memory.deinit();
@@ -240,8 +244,10 @@ pub const Bridge = struct {
         defer self.mutex.unlock(self.io);
         const suffix: Bytes = if (!self.ended.isSet()) "" else if (self.failure != null) "{\"kind\":\"failed\"}\n" else "{\"kind\":\"stopped\"}\n";
         const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
-        if (prefix.len == 0 and self.outbox.items.len == 0) return suffix;
-        const data = try std.mem.concat(a, u8, &.{ prefix, self.outbox.items, suffix });
+        const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
+        if (prefix.len == 0 and self.outbox.items.len == 0 and suffix.len == 0) return changed;
+        if (prefix.len == 0 and self.outbox.items.len == 0 and changed.len == 0) return suffix;
+        const data = try std.mem.concat(a, u8, &.{ prefix, changed, self.outbox.items, suffix });
         self.outbox.clearRetainingCapacity();
         return data;
     }
@@ -465,6 +471,25 @@ pub const Bridge = struct {
         self.booted.set(self.io);
     }
 };
+
+test "wardrobe invalidation coalesces without swallowing an explicit Explorer request" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = undefined };
+    defer bridge.deinit();
+    bridge.explorer_changed.store(true, .release);
+    try bridge.signal(a, .{ .kind = .open_explorer, .target = "dress", .scope = 42 });
+    bridge.explorer_changed.store(true, .release);
+    var lines = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.explorer_changed, (try decode(Notice, a, lines.next().?)).kind);
+    const open = try decode(Notice, a, lines.next().?);
+    try std.testing.expectEqual(.open_explorer, open.kind);
+    try std.testing.expectEqualStrings("dress", open.target);
+    try std.testing.expectEqual(42, open.scope);
+    try std.testing.expect(lines.next() == null);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
 
 test "the supervisor gets a single settings request even when the input queue is full" {
     var arena = Arena.init(std.testing.allocator);

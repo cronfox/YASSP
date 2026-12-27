@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "explorer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -10,12 +11,6 @@ extern "C" {
 
 typedef struct YasspWxView YasspWxView;
 typedef struct YasspWxMenu YasspWxMenu;
-
-// Nonzero requests dismissal. Only callable synchronously inside a modal call.
-typedef struct {
-    void *context;
-    int (*stop)(void *context);
-} YasspWxPulse;
 
 typedef struct {
     const char *label;
@@ -88,6 +83,7 @@ typedef struct {
     // -1 pending, 0 cancelled, otherwise selected row id.
     int (*menu_result)(YasspWxMenu *);
     void (*menu_destroy)(YasspWxMenu *);
+    const YasspExplorerApi *explorer;
 } YasspWxApi;
 
 #ifdef _WIN32
@@ -95,7 +91,7 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v2(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v3(void);
 
 #ifdef __cplusplus
 }

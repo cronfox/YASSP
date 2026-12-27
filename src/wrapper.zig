@@ -107,9 +107,11 @@ pub fn command(io: Io, arena: Allocator, self_exe: Bytes, kind: Bytes, dll_path:
     return arena.dupe(Bytes, &.{ exe, "__wrapper", kind, path });
 }
 
+pub const Wine = struct { prefix: ?Bytes = null, profile: ?Bytes = null };
+
 /// DLL dispatch is shared by desktop Ghosts, diagnostic probes and plugins.
 /// A desktop caller may already have resolved the session's Wine prefix.
-pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, dll: Bytes, selected: ?Bytes) !ipc.Client {
+pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, dll: Bytes, selection: Wine) !ipc.Client {
     const argv = try command(io, arena, exe, kind, dll);
     if (builtin.os.tag != .linux or !std.mem.eql(u8, argv[0], "wine"))
         return ipc.Client.spawn(io, gpa, argv);
@@ -117,10 +119,10 @@ pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, 
         error.FileNotFound => return error.MissingWineWrapper,
         else => return err,
     };
-    const prefix = selected orelse blk: {
+    const prefix = selection.prefix orelse blk: {
         const wine = @import("wine.zig");
         const env = try wine.environment(arena);
-        break :blk try wine.select(io, arena, exe, &env, false);
+        break :blk try wine.select(io, arena, if (selection.profile) |root| .{ .profile = root } else .{ .executable = exe }, &env, false);
     };
     return ipc.Client.spawnWithEnv(io, gpa, argv, "WINEPREFIX", prefix) catch |err| switch (err) {
         error.FileNotFound => return error.WineNotFound,

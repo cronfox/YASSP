@@ -1,0 +1,160 @@
+//! Main-thread adapter. wx copies each page and never owns an arena pointer.
+const std = @import("std");
+const wx = @import("../ui/wx.zig");
+const lang = @import("../i18n.zig");
+const model = @import("model.zig");
+const calendar = @import("calendar.zig");
+const c = wx.c;
+const Allocator = std.mem.Allocator;
+const Bytes = []const u8;
+const Api = *const c.YasspExplorerApi;
+const View = *c.YasspExplorer;
+const String = [*:0]const u8;
+
+fn api() !Api {
+    return (try wx.get()).explorer;
+}
+
+fn z(a: Allocator, s: Bytes) !String {
+    if (s.len == 0) return "";
+    if (std.mem.findScalar(u8, s, 0) != null) return error.InvalidText;
+    return (try a.dupeSentinel(u8, s, 0)).ptr;
+}
+
+fn label(key: [*c]const u8) callconv(.c) [*c]const u8 {
+    const name = std.mem.span(key);
+    return lang.text(std.meta.stringToEnum(lang.Key, name) orelse return key).ptr;
+}
+
+pub const Window = struct {
+    bridge: Api,
+    view: View,
+    pulse: wx.Pulse = .{ .context = null, .stop = null },
+
+    pub fn init(a: Allocator, layout: Bytes) !Window {
+        const bridge = try api();
+        const view = bridge.create.?(try z(a, layout)) orelse return error.DialogUnavailable;
+        return .{ .bridge = bridge, .view = view };
+    }
+
+    pub fn deinit(self: Window) void {
+        self.bridge.destroy.?(self.view);
+    }
+
+    pub fn layoutState(self: Window) ?Bytes {
+        const data = self.bridge.layout.?(self.view) orelse return null;
+        return std.mem.span(data);
+    }
+
+    pub fn present(self: Window) void {
+        self.bridge.present.?(self.view);
+    }
+
+    pub fn page(self: Window, a: Allocator, context: model.Context, kind: model.Kind, foreign: Bytes, generation: u64, entries: []const model.Row) !void {
+        const rows = try a.alloc(c.YasspExplorerRow, entries.len);
+        for (rows, entries) |*row, entry| {
+            const p = entry.entry.pack;
+            const visible_path = if (p.path.len == 0 and entry.locale != null) lang.choicePath(entry.locale.?) else p.path;
+            row.* = .{
+                .key = try z(a, entry.key),
+                .name = try z(a, p.name),
+                .author = try z(a, entry.entry.author),
+                .path = try z(a, visible_path),
+                .group = if (entry.entry.group.len == 0) lang.text(.ex_base_group).ptr else try z(a, entry.entry.group),
+                .sakura = try z(a, p.sakura),
+                .kero = try z(a, p.kero),
+                .url = try z(a, entry.entry.url),
+                .result = try z(a, entry.result),
+                .status = try z(a, entry.status),
+                .installed = entry.entry.installed,
+                .updated = entry.entry.updated,
+                .actions = entry.actions,
+                .current = @intFromBool(entry.current),
+                .favorite = @intFromBool(context.preferences.favorite(entry.key)),
+                .disabled = @intFromBool(entry.disabled),
+                .logging = @intFromBool(entry.logging),
+                .rank = entry.rank,
+            };
+        }
+        const title = if (context.startup) lang.text(.ex_start) else if (context.owner) |owner|
+            try a.printSentinel("{s} - {s}", .{ lang.text(.ex_title), owner.name }, 0)
+        else
+            lang.text(.ex_title);
+        if (self.bridge.page.?(self.view, &.{
+            .label = label,
+            .kind = @tagName(kind).ptr,
+            .owner = try z(a, foreign),
+            .title = title.ptr,
+            .rows = rows.ptr,
+            .count = rows.len,
+            .generation = generation,
+            .startup = @intFromBool(context.startup),
+            .busy = @intFromBool(context.busy),
+            .developer = @intFromBool(context.developer),
+        }) == 0) return error.DialogUnavailable;
+    }
+
+    pub fn poll(self: Window) !?c.YasspExplorerEvent {
+        var event: c.YasspExplorerEvent = undefined;
+        return switch (self.bridge.poll.?(self.view, &event)) {
+            0 => null,
+            1 => event,
+            else => error.DialogUnavailable,
+        };
+    }
+
+    pub fn confirm(self: Window, a: Allocator, key: lang.Key, details: Bytes) !bool {
+        const question = try a.printSentinel("{s}\n\n{s}", .{ lang.text(key), details }, 0);
+        return self.bridge.confirm.?(self.view, lang.text(.ex_title).ptr, question.ptr, self.pulse) == 1;
+    }
+
+    pub fn text(self: Window, a: Allocator, title: Bytes, content: Bytes) !void {
+        self.bridge.text.?(self.view, try z(a, title), try z(a, content), self.pulse);
+    }
+
+    pub fn prompt(self: Window, a: Allocator, title: lang.Key, message: Bytes, initial: Bytes, filter: [:0]const u8) !?Bytes {
+        const value = self.bridge.prompt.?(self.view, lang.text(title).ptr, try z(a, message), try z(a, initial), filter.ptr, self.pulse) orelse return null;
+        return try a.dupe(u8, std.mem.span(value));
+    }
+
+    pub fn open(self: Window, a: Allocator, target: Bytes, mode: enum { folder, web, ics }) !void {
+        if (mode == .web and !model.webAddress(target)) return error.InvalidUrl;
+        if (self.bridge.open.?(try z(a, target), @backingInt(mode)) == 0) return error.OpenFailed;
+    }
+
+    pub fn shortcut(self: Window, a: Allocator, exe: Bytes, base: Bytes, title: Bytes, paths: []const Bytes, startup: bool) !void {
+        const list = try a.alloc(String, paths.len);
+        for (paths, list) |path, *item| item.* = try z(a, path);
+        if (self.bridge.shortcut.?(try z(a, exe), try z(a, base), try z(a, title), list.ptr, list.len, @intFromBool(startup)) == 0) return error.ShortcutFailed;
+    }
+};
+
+pub fn showCalendar(a: Allocator, schedule: calendar.View, skin: Bytes) !void {
+    const title = if (skin.len == 0) lang.text(.ex_calendar) else try a.printSentinel("{s} - {s}", .{ lang.text(.ex_calendar), skin }, 0);
+    const days = try a.alloc(c.YasspCalendarDay, schedule.days.len);
+    for (days, schedule.days) |*day, source| day.* = .{ .date = source.date, .text = try z(a, source.text) };
+    if ((try api()).calendar.?(&.{
+        .label = label,
+        .title = title.ptr,
+        .days = days.ptr,
+        .count = days.len,
+        .foreground = schedule.foreground,
+        .background = schedule.background,
+        .highlight = schedule.highlight,
+        .first_weekday = schedule.first_weekday,
+    }) == 0) return error.DialogUnavailable;
+}
+
+pub fn calendarVisible(pump: bool) !bool {
+    const bridge = try api();
+    if (pump) {
+        var event: c.YasspExplorerEvent = undefined;
+        if (bridge.poll.?(null, &event) < 0) return error.DialogUnavailable;
+    }
+    return bridge.calendar.?(null) == 1;
+}
+
+pub fn closeCalendar() void {
+    const bridge = api() catch return;
+    bridge.close_calendar.?();
+}

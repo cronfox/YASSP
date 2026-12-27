@@ -6,8 +6,8 @@
 
 | 范围 | ID 数 | 支持 | 部分 | 仅转发 | 未实现 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 原表全部条目 | 325 | 53 | 37 | 0 | 235 |
-| 标注 SSP 且未废止 | 322 | 53 | 37 | 0 | 232 |
+| 原表全部条目 | 325 | 60 | 39 | 0 | 226 |
+| 标注 SSP 且未废止 | 322 | 60 | 39 | 0 | 223 |
 | 四方交集 | 42 | 15 | 12 | 0 | 15 |
 
 三行是包含关系，不可相加。统计单位是事件 ID，不是参数、功能权重或测试通过率。
@@ -238,9 +238,9 @@
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
-| [`OnUpdateProcessExec`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateProcessExec) | 收到更新指令，可返回脚本接管默认流程 | 2.6.23 | — | 否 | 未实现 | 识别更新命令语法，但不执行网络更新 |
+| [`OnUpdateProcessExec`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateProcessExec) | 收到更新指令，可返回脚本接管默认流程 | 2.6.23 | — | 否 | 未实现 | 管理器的手动更新不交给脚本接管 |
 | [`OnUpdateBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateBegin) | 开始网络更新，报告目标名称与路径 | 是 | Materia、CROW、Ninix | **是** | 未实现 | 本地安装 NAR 不触发网络更新事件 |
-| [`OnUpdateReady`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateReady) | 确认待更新文件，报告末项序号与文件列表 | 是 | Materia、CROW、Ninix | **是** | 未实现 | 仅能离线解析 `updates2.dau` 和 `updates.txt` |
+| [`OnUpdateReady`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateReady) | 确认待更新文件，报告末项序号与文件列表 | 是 | Materia、CROW、Ninix | **是** | 未实现 | 管理器可检查更新，但不向 Ghost 发送中间文件清单 |
 | [`OnUpdateComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateComplete) | 网络更新成功，报告结果及已更新文件 | 是 | Materia、CROW、Ninix | **是** | 未实现 | — |
 | [`OnUpdateFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateFailure) | 网络更新失败，报告原因及失败文件名 | 是 | Materia、CROW、Ninix | **是** | 未实现 | — |
 | [`OnUpdate.OnDownloadBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdate.OnDownloadBegin) | 开始下载单个更新文件，报告文件名与进度序号 | 是 | Materia、CROW、Ninix | **是** | 未实现 | — |
@@ -261,7 +261,7 @@
 | [`OnUpdateResultEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateResultEx) | 汇总更新结果，并列出各目标名称 | 是 | — | 否 | 未实现 | — |
 | [`OnUpdateCheckResult`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateCheckResult) | 选择仅检查更新后，汇总各目标的检查结果 | 是 | — | 否 | 未实现 | — |
 | [`OnUpdateCheckResultEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateCheckResultEx) | 汇总仅检查更新的结果，并列出各目标名称 | 是 | — | 否 | 未实现 | — |
-| [`OnUpdateResultExplorer`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateResultExplorer) | 汇总从 Ghost 管理器发起的网络更新结果 | 是 | — | 否 | 未实现 | — |
+| [`OnUpdateResultExplorer`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnUpdateResultExplorer) | 汇总从 Ghost 管理器发起的网络更新结果 | 是 | — | 否 | 部分 | 按所选包的顺序返回类型、结果和文件数或失败原因；不含具体失败文件。仅检查不触发 |
 
 ## 网络校时
 
@@ -287,19 +287,19 @@
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
-| [`OnHeadlinesenseBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseBegin) | 开始获取新闻标题，报告站点名和网址 | 是 | Materia | 否 | 未实现 | 可单独调用 HEADLINE 模块，不触发订阅检查 |
-| [`OnHeadlinesense.OnFind`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesense.OnFind) | 找到可朗读的新闻标题，报告朗读阶段与内容 | 是 | Materia | 否 | 未实现 | — |
-| [`OnHeadlinesenseComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseComplete) | 新闻标题获取成功但没有更新 | 是 | Materia | 否 | 未实现 | — |
-| [`OnHeadlinesenseFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseFailure) | 新闻标题获取失败，报告原因 | 是 | Materia | 否 | 未实现 | — |
-| [`OnRSSBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSBegin) | 开始获取 RSS，未响应则改用新闻标题开始事件 | 是 | — | 否 | 未实现 | 能识别 RSS 安装包，但不抓取订阅源 |
-| [`OnRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSComplete) | 返回 RSS 条目或 `no update`，未响应则转新闻标题流程 | 作者与内容 2.4.10 | — | 否 | 未实现 | — |
-| [`OnRSSFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSFailure) | 获取 RSS 失败，未响应则改用新闻标题失败事件 | 是 | — | 否 | 未实现 | — |
+| [`OnHeadlinesenseBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseBegin) | 开始获取新闻标题，报告站点名和网址 | 是 | Materia | 否 | 支持 | 从管理器手动执行 |
+| [`OnHeadlinesense.OnFind`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesense.OnFind) | 找到可朗读的新闻标题，报告朗读阶段与内容 | 是 | Materia | 否 | 支持 | 按页交给 Ghost，未提供台词时显示转义后的标题 |
+| [`OnHeadlinesenseComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseComplete) | 新闻标题获取成功但没有更新 | 是 | Materia | 否 | 支持 | `no update` |
+| [`OnHeadlinesenseFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseFailure) | 新闻标题获取失败，报告原因 | 是 | Materia | 否 | 支持 | 区分下载与解析失败 |
+| [`OnRSSBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSBegin) | 开始获取 RSS，未响应则改用新闻标题开始事件 | 是 | — | 否 | 支持 | 从管理器手动执行 |
+| [`OnRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSComplete) | 返回 RSS 条目或 `no update`，未响应则转新闻标题流程 | 作者与内容 2.4.10 | — | 否 | 支持 | RSS 和 Atom 均按外部内容处理；204 回退 |
+| [`OnRSSFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSFailure) | 获取 RSS 失败，未响应则改用新闻标题失败事件 | 是 | — | 否 | 支持 | 204 回退到 `OnHeadlinesenseFailure` |
 
 ## 日历
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
-| [`OnScheduleTodayNotify`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnScheduleTodayNotify) | 今日日程有变时向所有运行中的 Ghost 广播新列表 | 2.8.90 | — | 否 | 未实现 | 能安装日历皮肤和插件，但不维护今日日程 |
+| [`OnScheduleTodayNotify`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnScheduleTodayNotify) | 今日日程有变时向所有运行中的 Ghost 广播新列表 | 2.8.90 | — | 否 | 未实现 | 只读日历可查看订阅，不广播日程 |
 | [`OnSchedule5MinutesToGo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSchedule5MinutesToGo) | 日历中的日程开始前五分钟提醒 | 是 | — | 否 | 未实现 | — |
 | [`OnScheduleRead`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnScheduleRead) | 鼠标悬停在日历图标上，准备朗读日程 | 是 | — | 否 | 未实现 | — |
 | [`OnSchedulesenseBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSchedulesenseBegin) | 仅在手动刷新日程订阅时广播连接开始通知 | 是 | — | 否 | 未实现 | — |

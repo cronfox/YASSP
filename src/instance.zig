@@ -82,6 +82,10 @@ pub const Guard = struct {
 
     pub fn acquire(io: std.Io, a: Allocator, base: Bytes) !?Guard {
         _ = a;
+        return launch(io, base, false);
+    }
+
+    pub fn launch(io: std.Io, base: Bytes, explorer: bool) !?Guard {
         const dir = try std.Io.Dir.openDirAbsolute(io, base, .{});
         defer dir.close(io);
 
@@ -105,16 +109,21 @@ pub const Guard = struct {
             if ((try file.stat(io)).size > inbox_offset) try file.setLength(io, inbox_offset);
             return .{ .file = file, .lease = lease, .seen = seen };
         }
-        try notify(io, file);
+        try signal(io, file, explorer);
         file.close(io);
         return null;
     }
 
     pub fn notify(io: std.Io, file: std.Io.File) !void {
-        // Only a change matters. Independent stamps avoid a read-modify-write
-        // race between concurrent launches; requests before a poll coalesce.
+        return signal(io, file, false);
+    }
+
+    fn signal(io: std.Io, file: std.Io.File, explorer: bool) !void {
+        // Coalesce launches without a read-modify-write. The discriminator
+        // can request a window, never an arbitrary package, script or action.
         var stamp: Stamp = undefined;
-        io.random(&stamp);
+        io.random(stamp[1..]);
+        stamp[0] = @intFromBool(explorer);
         try file.writePositionalAll(io, &stamp, stamp_offset);
     }
 
@@ -129,6 +138,10 @@ pub const Guard = struct {
         if (std.mem.eql(u8, &current, &self.seen)) return false;
         self.seen = current;
         return true;
+    }
+
+    pub fn wantsExplorer(self: *const Guard) bool {
+        return self.seen[0] == 1;
     }
 
     pub fn close(self: *Guard, io: std.Io) void {
@@ -158,6 +171,11 @@ test "only the owner of the same base receives and consumes repeat launch reques
         try testing.expect(try Guard.acquire(io, a, first) == null);
         try testing.expect(!try other.activated(io));
         try testing.expect(try owner.activated(io));
+        try testing.expect(!owner.wantsExplorer());
+        try testing.expect(!try owner.activated(io));
+        try testing.expect(try Guard.launch(io, first, true) == null);
+        try testing.expect(try owner.activated(io));
+        try testing.expect(owner.wantsExplorer());
         try testing.expect(!try owner.activated(io));
     }
 }

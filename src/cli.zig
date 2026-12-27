@@ -20,7 +20,8 @@ const transport = @import("shiori_transport");
 const help =
     \\YASSP | Yet Another SakuraScript Player
     \\
-    \\  yassp [--ghost NAME_OR_DIR ...] [--balloon NAME_OR_DIR] [--trace]
+    \\  yassp [--profile ABSOLUTE_DIR] [--ghost NAME_OR_DIR ...] [--balloon NAME_OR_DIR] [--trace]
+    \\        [--explorer]                  choose one or more Ghosts in the desktop Explorer
     \\        [--sstp-listen PORT|none] [--headless [--direct] [--limit N]]
     \\        [--media | --no-media]         override saved music and video sharing for this run
     \\  yassp FILE.nar [--ghost TARGET]     install a local package without running it

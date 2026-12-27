@@ -11,6 +11,7 @@ const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_
 music: bool = false,
 video: bool = false,
 ghost_menu: bool = true,
+choose_ghost: bool = false,
 language: lang.Code = .{},
 developer: bool = false,
 trace_shiori: bool = false, // Live session only; never part of Stored.
@@ -58,6 +59,7 @@ const Stored = struct {
     music: bool = defaults.music,
     video: bool = defaults.video,
     ghost_menu: bool = defaults.ghost_menu,
+    choose_ghost: bool = defaults.choose_ghost,
     language: []const u8 = "",
     developer: bool = defaults.developer,
     topmost: bool = defaults.topmost,
@@ -151,6 +153,37 @@ test "invalid presentation parameters do not erase privacy choices or valid zero
     try std.testing.expectEqual(0, reopened.text_speed);
     try std.testing.expectEqual(120, reopened.balloon_timeout);
     try std.testing.expectEqual(0, reopened.choice_timeout);
+}
+
+test "choosing Ghosts at startup requires Apply and survives changes to session overrides" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data = "{\"language\":\"ja\"}",
+        .flags = .{ .permissions = permissions },
+    });
+    var saved = try load(io, a, base);
+    const session = saved.forLaunch(true);
+    var draft = session;
+    draft.choose_ghost = true;
+    const enable: Change = .{ .developer = true };
+    const live = enable.resolve(session);
+    saved.update(session, live);
+    try saved.save(io, a, base);
+    try std.testing.expect(!(try load(io, a, base)).choose_ghost);
+
+    draft.developer = live.developer;
+    const change: Change = .{ .apply = draft };
+    saved.update(live, change.resolve(live));
+    try saved.save(io, a, base);
+    const restarted = try load(io, a, base);
+    try std.testing.expect(restarted.choose_ghost and !restarted.music and !restarted.video);
+    try std.testing.expectEqualStrings("ja", restarted.language.slice());
 }
 
 test "one profile's video opt-in survives a restart without saving temporary music sharing" {

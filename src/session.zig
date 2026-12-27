@@ -4,6 +4,7 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
+const explorer = @import("explorer/live.zig");
 const Change = @import("settings/personal.zig").Change;
 const ipc = @import("ipc.zig");
 const Backend = @import("worker.zig").Backend;
@@ -133,9 +134,9 @@ test "session dispatches changed display defaults per field and defers dialogue 
     try std.testing.expectEqual(90, first.scene.balloon_scale);
     try std.testing.expectEqualStrings("A", first.scene.actors[0].text);
 
-    _ = try session.control(a, .{ .kind = .topmost }, .{});
-    _ = try session.control(a, .{ .kind = .shell_scale, .number = 150 }, .{});
-    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 75 }, .{});
+    _ = try session.control(a, .{ .kind = .topmost });
+    _ = try session.control(a, .{ .kind = .shell_scale, .number = 150 });
+    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 75 });
     try stage.publish(&session.properties, null, 0, &.{});
     var edited = bridge.take() orelse return error.MissingFrame;
     defer edited.memory.deinit();
@@ -168,8 +169,8 @@ test "session dispatches changed display defaults per field and defers dialogue 
     try std.testing.expectEqual(3200, session.timeout_at);
 
     // A later Apply compares with the last accepted profile, not launch values.
-    _ = try session.control(a, .{ .kind = .topmost }, .{});
-    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 80 }, .{});
+    _ = try session.control(a, .{ .kind = .topmost });
+    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 80 });
     try stage.publish(&session.properties, null, 0, &.{});
     var before = bridge.take() orelse return error.MissingFrame;
     defer before.memory.deinit();
@@ -189,7 +190,7 @@ test "session dispatches changed display defaults per field and defers dialogue 
 
     // While SHIORI is busy the same field may be changed, reset, and
     // superseded again from the menu. Preserve the order per field.
-    _ = try session.control(a, .{ .kind = .shell_scale, .number = 150 }, .{});
+    _ = try session.control(a, .{ .kind = .shell_scale, .number = 150 });
     try bridge.post(.{ .input = .{ .kind = .tick, .offscreen = true } });
     try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell_scale, .number = 175 } });
     try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon_scale, .number = 90 } });
@@ -298,17 +299,18 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{ 3, 2 }, actor.binds);
 
-    try session.userControl(a, .{ .kind = .dress, .scope = 1, .number = 2 }, .{});
-    try session.userControl(a, .{ .kind = .shell, .value = "gone" }, .{});
-    try session.userControl(a, .{ .kind = .balloon, .value = "gone" }, .{});
-    _ = try session.control(a, .{ .kind = .reset }, .{});
+    try session.userControl(a, .{ .kind = .dress, .scope = 1, .number = 2 });
+    try session.userControl(a, .{ .kind = .shell, .value = "gone" });
+    try session.userControl(a, .{ .kind = .balloon, .value = "gone" });
+    _ = try session.control(a, .{ .kind = .reset });
     try std.testing.expectEqualStrings("", try bridge.poll(a));
 
     try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .dress, .scope = 1, .number = 1 } });
-    try session.userControl(a, .{ .kind = .shell, .value = "Night" }, .{});
-    try session.userControl(a, .{ .kind = .balloon, .value = "Night" }, .{});
+    try session.userControl(a, .{ .kind = .shell, .value = "Night" });
+    try session.userControl(a, .{ .kind = .balloon, .value = "Night" });
     try session.gesture(a, .{ .input = .{ .kind = .key, .ctrl = true, .shift = true, .vk = 123 } });
     var notices = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, notices.next().?)).kind);
     const outfit = try relay.decode(relay.Notice, a, notices.next().?);
     try std.testing.expectEqual(6, outfit.display_revision.?.shell_scale);
     const chosen = outfit.personal.?.dress;
@@ -325,23 +327,24 @@ test "only accepted manual choices persist and survive a round trip between Shel
 
     // Clearing an exclusive, optional category must not bring the descriptor
     // default (or its dependent layer) back when the Shell is reloaded.
-    for (0..2) |_| try session.userControl(a, .{ .kind = .dress, .number = 5 }, .{});
+    for (0..2) |_| try session.userControl(a, .{ .kind = .dress, .number = 5 });
     var pins = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, pins.next().?)).kind);
     try std.testing.expect((try relay.decode(relay.Notice, a, pins.next().?)).personal.?.dress.selected);
     const removed = (try relay.decode(relay.Notice, a, pins.next().?)).personal.?.dress;
     try std.testing.expect(!removed.selected and removed.clear_category);
-    _ = try session.control(a, .{ .kind = .shell, .value = "Day" }, .{});
+    _ = try session.control(a, .{ .kind = .shell, .value = "Day" });
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{1}, actor.binds);
-    _ = try session.control(a, .{ .kind = .bind, .scope = 1, .args = &.{ "bind", "Hat", "Blue", "1" } }, .{});
-    _ = try session.control(a, .{ .kind = .shell, .value = "Day" }, .{});
+    _ = try session.control(a, .{ .kind = .bind, .scope = 1, .args = &.{ "bind", "Hat", "Blue", "1" } });
+    _ = try session.control(a, .{ .kind = .shell, .value = "Day" });
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqualSlices(u32, &.{1}, actor.binds);
-    _ = try session.control(a, .{ .kind = .shell, .value = "Night" }, .{});
+    _ = try session.control(a, .{ .kind = .shell, .value = "Night" });
     actor.scope = 0;
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqual(0, actor.binds.len);
-    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
 }
 
 test "move waits for its own result; async motion survives new speech and signals only once" {
@@ -473,13 +476,13 @@ test "move waits for its own result; async motion survives new speech and signal
     try std.testing.expectEqualStrings("resumed", (try stage.player.actors(a))[0].text);
     try std.testing.expectEqual(4, capture.count);
     try std.testing.expect(std.mem.find(u8, capture.last, "Reference0: new\r\nReference1: 0\r\nReference2: canceled\r\nReference3: 0\r\nReference4: 10\r\nReference5: 0\r\nReference6: -10\r\nReference7: 7\r\n") != null);
-    _ = try session.control(a, .{ .kind = .reset, .value = "balloon" }, .{});
+    _ = try session.control(a, .{ .kind = .reset, .value = "balloon" });
     try stage.publish(&session.properties, null, 0, &.{});
     var reset = bridge.take() orelse return error.MissingFrame;
     defer reset.memory.deinit();
     try std.testing.expect(reset.reset_balloons and !reset.reset);
     try std.testing.expectEqual(0, reset.scene.moves.len);
-    _ = try session.control(a, .{ .kind = .reset, .value = "shell" }, .{});
+    _ = try session.control(a, .{ .kind = .reset, .value = "shell" });
     try stage.publish(&session.properties, null, 0, &.{});
     var shell = bridge.take() orelse return error.MissingFrame;
     defer shell.memory.deinit();
@@ -491,6 +494,336 @@ test "move waits for its own result; async motion survives new speech and signal
     try std.testing.expect(!stage.player.busy);
     try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
     try std.testing.expect(std.mem.find(u8, capture.last, "Reference2: canceled\r\nReference3: \r\nReference4: \r\nReference5: \r\nReference6: \r\nReference7: 0\r\n") != null);
+}
+
+const ExplorerTest = struct {
+    bridge: relay.Bridge,
+    ghost: Ghost,
+    session: Session,
+    pages: usize = 0,
+    rss: bool = false,
+    answer_page: bool = false,
+    answer_last: bool = false,
+
+    fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const rss = std.mem.find(u8, frame, "ID: OnRSSComplete\r\n") != null;
+        const page = std.mem.find(u8, frame, "ID: OnHeadlinesense.OnFind\r\n") != null;
+        if (rss or page) {
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            if (page) self.pages += 1;
+            if (page and self.answer_last and std.mem.find(u8, frame, "Reference0: last\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: final\r\n\r\n";
+            if ((rss and self.rss) or (page and self.answer_page and self.pages == 1))
+                return "SHIORI/3.0 200 OK\r\nValue: handled\r\n\r\n";
+        }
+        return "SHIORI/3.0 204 No Content\r\n\r\n";
+    }
+
+    fn init(self: *@This(), a: Allocator, dir: Io.Dir) !void {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        const path = try dir.realPathFileAlloc(io, ".", a);
+        try dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup4.name,Hat,Red\nchar42.bindgroup4.name,Cap,Green\n" });
+        self.* = .{
+            .ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null },
+            .bridge = .{
+                .io = io,
+                .gpa = gpa,
+                .jobs = undefined,
+                .config = .{
+                    .base = path,
+                    .headless = false,
+                    .trace = false,
+                    .settings = .{ .text_speed = 0 },
+                    .identity = .{ .name = "Test", .sakura = "A", .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
+                },
+            },
+            .session = undefined,
+        };
+        self.session = .{
+            .io = io,
+            .gpa = gpa,
+            .exe = "",
+            .lifetime = a,
+            .bridge = &self.bridge,
+            .channel = undefined,
+            .client = .{ .charset = "UTF-8", .context = self, .call = exchange },
+            .stage = try Stage.init(&self.bridge, &self.ghost),
+            .peers = .init(gpa),
+            .observer = .init(gpa),
+        };
+    }
+
+    fn deinit(self: *@This()) void {
+        self.session.deinit();
+        self.bridge.deinit();
+    }
+
+    fn run(self: *@This(), a: Allocator, command: explorer.Command) !Bytes {
+        return self.session.handle(a, .{ .signal = &.{ .kind = .explorer, .explorer = command } });
+    }
+};
+
+test "resident Explorer rejects stale dress rows and non-path shell selectors, including after a silent bind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const before = try fixture.run(a, .{ .kind = .query });
+    const toggle: explorer.Command = .{ .kind = .dress, .shell = fixture.ghost.shell, .scope = 42, .id = 4, .enabled = false };
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .shell, .path = "Day" }));
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .dress, .shell = "old", .scope = 42, .id = 4 }));
+    try std.testing.expectEqualStrings("", try fixture.run(a, toggle));
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, toggle));
+    const current = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    try std.testing.expectEqualStrings(fixture.ghost.shell, current.shell);
+    try std.testing.expectEqual(2, current.dress.len);
+    try std.testing.expect(!current.dress[0].enabled and current.dress[1].enabled);
+    try std.testing.expectEqual(42, current.dress[1].scope);
+    try std.testing.expectEqualStrings("Green", current.dress[1].name);
+    const prior = try relay.decode(explorer.State, a, before);
+    try std.testing.expect(!prior.dress[1].enabled);
+    const edit = try explorerEdit(a, &fixture.bridge);
+    try std.testing.expectEqualStrings("Green", edit.dress.name);
+
+    const silent: t.Control = .{ .kind = .bind, .scope = 42, .args = &.{ "bind-noevent", "Cap", "Green", "0" } };
+    _ = try session.control(a, silent);
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    _ = try session.control(a, silent);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    _ = try session.control(a, .{ .kind = .explorer, .scope = 42, .value = "calendar" });
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_calendar, notice.kind);
+    try std.testing.expectEqual(42, notice.scope);
+    fixture.bridge.config.headless = true;
+    _ = try session.control(a, .{ .kind = .explorer });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+fn explorerEdit(a: Allocator, bridge: *relay.Bridge) !Change {
+    var packets = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingInvalidation)).kind);
+    const choice = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingChoice);
+    try std.testing.expect(packets.next() == null);
+    return choice.personal orelse error.MissingChoice;
+}
+
+test "resident Explorer rejects a pre-reinstall dress row even if the replacement reused all its keys" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const prior = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    const stage = &fixture.session.stage;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nsakura.bindgroup4.name,Hat,Blue\n" });
+    try stage.changeShell(a, stage.info.shell, 0);
+    var toggle: explorer.Command = .{ .kind = .dress, .shell = prior.shell, .scope = 0, .id = 4, .enabled = false, .revision = prior.revision };
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, toggle));
+    const current = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    try std.testing.expectEqualStrings("Blue", current.dress[0].name);
+    toggle.revision = current.revision;
+    try std.testing.expectEqualStrings("", try fixture.run(a, toggle));
+    const changed = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    try std.testing.expect(changed.dress[0].enabled);
+}
+
+test "resident Explorer reservations cover boot, popup and script choices until replaced or released" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    fixture.bridge.config.reserved_packages = &.{night};
+    try session.stage.refresh();
+    try session.startup();
+    try std.testing.expect(!try session.control(a, .{ .kind = .shell, .value = "Night" }));
+    try std.testing.expectEqualStrings(fixture.ghost.shell, session.stage.info.shell.path);
+    try std.testing.expectError(error.PackageInUse, fixture.run(a, .{ .kind = .shell, .path = night }));
+
+    // A failed replacement must not release the boot reservation.
+    try std.testing.expectError(error.PackageInUse, fixture.run(a, .{ .kind = .reserve, .paths = &.{ cloud, fixture.ghost.shell } }));
+    try session.userControl(a, .{ .kind = .shell, .value = night });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const input = try a.dupe(u8, cloud);
+    _ = try fixture.run(a, .{ .kind = .reserve, .paths = &.{input} });
+    @memset(input, 'x');
+    try std.testing.expect(try session.control(a, .{ .kind = .shell, .value = "Night" }));
+    try std.testing.expectEqualStrings(night, session.stage.info.shell.path);
+    _ = try fixture.bridge.poll(a);
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon, .value = cloud } });
+    try std.testing.expect(!try session.control(a, .{ .kind = .balloon, .value = "Cloud" }));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expectEqualStrings("", session.stage.info.balloon.path);
+
+    _ = try fixture.run(a, .{ .kind = .reserve });
+    try std.testing.expect(try session.control(a, .{ .kind = .balloon, .value = "Cloud" }));
+    try std.testing.expectEqualStrings(cloud, session.stage.info.balloon.path);
+    try std.testing.expectError(error.PackageInUse, fixture.run(a, .{ .kind = .reserve, .paths = &.{cloud} }));
+    _ = try fixture.run(a, .{ .kind = .reserve, .paths = &.{fixture.ghost.shell} });
+    session.done = true;
+    try std.testing.expectError(error.GhostStopped, fixture.run(a, .{ .kind = .reserve, .paths = &.{night} }));
+}
+
+test "resident Explorer refuses a boot outfit reserved by an update" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    fixture.bridge.config.reserved_packages = &.{fixture.ghost.shell};
+    try std.testing.expectError(error.PackageInUse, fixture.session.startup());
+}
+
+test "resident Explorer uses exact live catalogs and replies outlive the selected outfit" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const before = try fixture.run(a, .{ .kind = .query });
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .shell, .path = cloud }));
+    try std.testing.expectEqualStrings("", try fixture.run(a, .{ .kind = .shell, .path = night }));
+    try std.testing.expectEqualStrings(night, (try explorerEdit(a, &fixture.bridge)).shell);
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .balloon, .path = "Cloud" }));
+    try std.testing.expectEqualStrings("", try fixture.run(a, .{ .kind = .balloon, .path = cloud }));
+    try std.testing.expectEqualStrings(cloud, (try explorerEdit(a, &fixture.bridge)).balloon);
+    const state = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    try std.testing.expectEqualStrings(night, state.shell);
+    try std.testing.expectEqualStrings(cloud, state.balloon);
+    try std.testing.expectEqual(0, state.dress.len);
+    const prior = try relay.decode(explorer.State, a, before);
+    try std.testing.expectEqualStrings("Red", prior.dress[0].name);
+    try tmp.dir.deleteFile(io, "balloon/cloud/descript.txt");
+    try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .balloon, .path = cloud }));
+}
+
+test "resident Explorer RSS alternatives, paged replies and escaped fallback never gain local authority" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const command: explorer.Command = .{
+        .kind = .headline,
+        .events = &.{ .{ .id = "OnRSSComplete" }, .{ .id = "OnHeadlinesense.OnFind" }, .{ .id = "OnHeadlinesense.OnFind" } },
+        .fallback = "\\0\\\\![open,pluginexplorer]\\e",
+    };
+    fixture.rss = true;
+    _ = try fixture.run(a, command);
+    try std.testing.expectEqual(0, fixture.pages);
+    try std.testing.expectEqualStrings("handled", session.stage.player.source);
+    try std.testing.expect(session.stage.player.external);
+    fixture.rss = false;
+    fixture.answer_page = true;
+    _ = try fixture.run(a, command);
+    try std.testing.expectEqual(1, fixture.pages);
+    try session.advance(session.stage.player.due);
+    try session.scheduled(a, session.stage.player.due + 1000);
+    try std.testing.expectEqual(2, fixture.pages);
+    try std.testing.expectEqualStrings("handled", session.stage.player.source);
+    fixture.answer_page = false;
+    _ = try fixture.run(a, command);
+    try std.testing.expect(session.stage.player.external);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("\\![open,pluginexplorer]", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    // A legacy Ghost that cannot encode a feed title hasn't given a 204
+    // permitting the alternative event. The native fallback remains usable.
+    fixture.pages = 0;
+    session.client.charset = "ASCII";
+    _ = try fixture.run(a, .{
+        .kind = .headline,
+        .events = &.{ .{ .id = "OnRSSComplete", .refs = &.{"表"} }, .{ .id = "OnHeadlinesense.OnFind" } },
+        .fallback = "\\0表\\e",
+    });
+    try std.testing.expectEqual(0, fixture.pages);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("表", (try session.stage.player.actors(a))[0].text);
+}
+
+test "resident Explorer queues the last speaking page beyond the IPC arena and cancels it on interruption" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    fixture.answer_page = true;
+    fixture.answer_last = true;
+    const command: explorer.Command = .{
+        .kind = .headline,
+        .events = &.{
+            .{ .id = "OnHeadlinesense.OnFind", .refs = &.{"first"} },
+            .{ .id = "OnHeadlinesense.OnFind", .refs = &.{"silent"} },
+            .{ .id = "OnHeadlinesense.OnFind", .refs = &.{"last"} },
+        },
+        .fallback = "unhandled",
+    };
+    const bytes = try relay.encode(a, command);
+    {
+        var request = Arena.init(std.testing.allocator);
+        defer request.deinit();
+        const arena = request.allocator();
+        _ = try fixture.run(arena, try relay.decode(explorer.Command, arena, try arena.dupe(u8, bytes)));
+    }
+    const now = session.stage.player.due;
+    try session.stage.player.embed("\\![set,balloontimeout,200]", true, false);
+    try session.advance(now);
+    try session.scheduled(a, now + 199);
+    try std.testing.expectEqualStrings("handled", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(1, fixture.pages);
+    try session.scheduled(a, now + 200);
+    try session.advance(now + 200);
+    try std.testing.expectEqualStrings("final", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expect(session.stage.player.external);
+    try std.testing.expectEqual(3, fixture.pages);
+
+    fixture.pages = 0;
+    _ = try fixture.run(a, command);
+    try session.advance(session.stage.player.due);
+    try session.interrupt(a);
+    try session.scheduled(a, now + 3000);
+    try std.testing.expectEqual(1, fixture.pages);
 }
 
 const Channel = struct {
@@ -530,7 +863,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         .bridge = bridge,
         .channel = &channel,
         .lifetime = lifetime,
-        .plugins = .{ .wine_prefix = bridge.config.wine_prefix },
+        .plugins = .{ .wine_prefix = bridge.config.wine_prefix, .developer = bridge.config.settings.developer },
         .client = .{
             .context = &channel,
             .call = Channel.exchange,
@@ -574,7 +907,14 @@ const Session = struct {
     timers: directives.Timers = .{},
     peers: Arena,
     observer: Arena,
+    reserved_packages: []const Bytes = &.{},
+    reservation_memory: ?Arena = null,
     talk: ?t.Event = null,
+    headlines: ?struct {
+        memory: Arena,
+        pages: []const t.Event,
+        due: ?u64 = null,
+    } = null,
     listen_talk: enum { disabled, before, after } = .disabled,
     listen_surface: bool = false,
     username: Bytes = "",
@@ -582,6 +922,7 @@ const Session = struct {
     hour_pending: bool = false,
     idle_from: u64 = 0,
     screen: t.Point = .{},
+    handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
     passive: bool = false,
     minimized: bool = false,
@@ -600,6 +941,8 @@ const Session = struct {
     hover: ?Hover = null,
 
     fn deinit(self: *Session) void {
+        self.cancelHeadlines();
+        self.releasePackages();
         self.timers.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
         self.properties.deinit(self.gpa);
@@ -620,6 +963,10 @@ const Session = struct {
     }
 
     fn startup(self: *Session) !void {
+        // Config outlives the interpreter. Establish the lock before even
+        // OnInitialize can return a program that switches a package.
+        self.reserved_packages = self.bridge.config.reserved_packages;
+        try self.checkReservations(self.reserved_packages);
         var pool = Arena.init(self.gpa);
         defer pool.deinit();
         const a = pool.allocator();
@@ -743,6 +1090,7 @@ const Session = struct {
     }
 
     fn finishTalk(self: *Session, a: Allocator, interrupted: bool) !void {
+        if (interrupted) self.cancelHeadlines();
         var event = self.talk orelse return;
         defer {
             self.talk = null;
@@ -865,10 +1213,47 @@ const Session = struct {
             try self.movement(a, .{ .scope = c.scope, .serial = started.serial, .canceled = true });
     }
 
+    fn checkReservations(self: *const Session, paths: []const Bytes) !void {
+        const info = &self.stage.info;
+        for (paths) |path| {
+            if (library.samePath(info.shell.path, path) or library.samePath(info.balloon.path, path)) return error.PackageInUse;
+        }
+    }
+
+    fn releasePackages(self: *Session) void {
+        if (self.reservation_memory) |*memory| memory.deinit();
+        self.reservation_memory = null;
+        self.reserved_packages = &.{};
+    }
+
+    fn reservePackages(self: *Session, paths: []const Bytes) !void {
+        if (paths.len == 0) return self.releasePackages();
+        try self.checkReservations(paths);
+        // A rejected replacement or allocation failure must leave the
+        // previous reservation intact. IPC slices expire when we reply.
+        var memory = Arena.init(self.gpa);
+        errdefer memory.deinit();
+        const owner = memory.allocator();
+        const next = try owner.alloc(Bytes, paths.len);
+        for (next, paths) |*dst, path| dst.* = try owner.dupe(u8, path);
+        self.releasePackages();
+        self.reservation_memory = memory;
+        self.reserved_packages = next;
+    }
+
+    fn reserved(self: *const Session, path: Bytes) bool {
+        for (self.reserved_packages) |item| if (library.samePath(item, path)) return true;
+        return false;
+    }
+
+    fn explorerChanged(self: *Session) void {
+        if (!self.bridge.config.headless) self.bridge.explorer_changed.store(true, .release);
+    }
+
     /// The gesture (or trusted Explorer selection), not its Control tag, is
     /// what distinguishes a persistent choice from a transient script effect.
-    fn userControl(self: *Session, a: Allocator, cmd: t.Control, point: t.Point) !void {
-        if (!try self.control(a, cmd, point)) return;
+    fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
+        if (!try self.control(a, cmd)) return;
         const stage = &self.stage;
         const change: Change = switch (cmd.kind) {
             .shell => .{ .shell = stage.info.shell.path },
@@ -896,13 +1281,18 @@ const Session = struct {
         try self.bridge.signal(a, .{ .kind = .personal, .personal = change, .display_revision = stage.display_revision });
     }
 
-    fn control(self: *Session, a: Allocator, c: t.Control, point: t.Point) anyerror!bool {
+    fn control(self: *Session, a: Allocator, c: t.Control) anyerror!bool {
         const stage = &self.stage;
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
             .install => return error.NativeMenuOnly,
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
+            .explorer => {
+                if (self.bridge.config.headless or self.close_by != null) return false;
+                try self.bridge.signal(a, .{ .kind = if (is(c.value, "calendar")) .open_calendar else .open_explorer, .target = c.value, .scope = c.scope });
+                return true;
+            },
             .close_input => stage.prompt.closeInput(self.gpa, c.value),
             .close, .quit, .reload, .switch_ghost, .call_ghost => {
                 if (self.close_by != null) return false;
@@ -931,6 +1321,7 @@ const Session = struct {
             },
             .dress, .bind => {
                 if (try stage.outfit.wardrobe.change(c)) {
+                    self.explorerChanged();
                     stage.outfit.dimensions.clearRetainingCapacity();
                     try stage.applyBinds(a, c.scope, now);
                     for (try stage.outfit.wardrobe.notifications(a, c.scope)) |ev| _ = try self.fire(a, ev, .replace, self.depth + 1);
@@ -938,12 +1329,16 @@ const Session = struct {
             },
             .shell => {
                 const pack = library.match(stage.info.shells, c.value) orelse return false;
+                if (self.reserved(pack.path)) return false;
                 _ = try self.send(a, .{ .id = "OnShellChanging", .refs = &.{ pack.name, pack.path } });
                 try stage.changeShell(a, pack, now);
+                self.explorerChanged();
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
             },
             .balloon => {
                 const pack = library.match(stage.info.balloons, c.value) orelse return false;
+                if (self.reserved(pack.path)) return false;
+                if (!is(stage.info.balloon.path, pack.path)) self.explorerChanged();
                 stage.info.balloon = pack;
                 _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
                 _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
@@ -968,10 +1363,6 @@ const Session = struct {
             .passive => self.passive = c.number != 0,
             .other_talk => self.listen_talk = if (is(c.value, "before")) .before else if (is(c.value, "true") or is(c.value, "after")) .after else .disabled,
             .other_surface => self.listen_surface = is(c.value, "true") or is(c.value, "1"),
-            .menu => {
-                try self.openMenu(a, point, c.scope);
-                return true;
-            },
             .script => try self.play(a, .{ .id = "" }, c.value, .replace, 0),
         }
         stage.dirty = true;
@@ -1027,14 +1418,21 @@ const Session = struct {
         const hit = g.hit;
         const now = relay.time(self.io);
         if (input.kind != .tick) self.idle_from = now;
-        if (g.control) |cmd| return self.userControl(a, cmd, input.point);
+        if (g.control) |cmd| return self.userControl(a, cmd);
         if (self.stage.prompt.active() and (input.kind == .key or input.kind == .text)) return self.edit(a, input);
         const player = &self.stage.player;
         switch (input.kind) {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
                 self.offscreen = input.offscreen;
-                if (!self.stage.info.legacy) try lifecycle.notifyWindows(a, self.dispatcher(), input.handles);
+                if (input.handles.len != 0) {
+                    // A geometry-only tick omits HWNDs. Retain the most recent
+                    // complete list beyond the lifetime of this input job.
+                    const handles = self.handles[0..input.handles.len];
+                    @memcpy(handles, input.handles);
+                    self.stage.info.handles = handles;
+                    if (!self.stage.info.legacy) try lifecycle.notifyWindows(a, self.dispatcher(), handles);
+                }
             },
             .minimize, .restore => {
                 self.minimized = input.kind == .minimize;
@@ -1042,7 +1440,7 @@ const Session = struct {
             },
             .key => {
                 if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
-                if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset }, .{});
+                if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
                     player.advance(now);
                     return;
@@ -1156,6 +1554,7 @@ const Session = struct {
         // parsed as commands, even when the receiving Ghost has no handler.
         const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
+        self.cancelHeadlines();
         try self.stage.start(script, true, relay.time(self.io));
         self.timeout_at = null;
         self.restore_at = null;
@@ -1165,6 +1564,7 @@ const Session = struct {
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
         const settings = update.settings;
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
+        self.plugins.developer = settings.developer;
         if (self.close_by != null) return;
         self.stage.applySettings(&update);
         if (update.reload_language) try lang.refresh(self.io, self.lifetime, self.bridge.config.base, settings.language);
@@ -1205,6 +1605,7 @@ const Session = struct {
                 for (installed.items) |item| {
                     if (item.kind != .shell or !library.samePath(item.path, self.stage.info.shell.path)) continue;
                     try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
+                    self.explorerChanged();
                     try lifecycle.changed(a, self.dispatcher(), self.stage.info);
                     break;
                 }
@@ -1261,9 +1662,131 @@ const Session = struct {
         self.done = !self.stage.player.busy;
     }
 
+    /// Read only the current interpreter state, including sparse scopes. The
+    /// encoded bytes, unlike the borrowed labels, belong to the request arena.
+    fn explorerState(self: *const Session, a: Allocator) !Bytes {
+        const scopes = &self.stage.outfit.wardrobe.scopes;
+        var count: usize = 0;
+        for (scopes.values()) |*s| count += s.named;
+        const rows = try a.alloc(explorer.Dress, count);
+        var i: usize = 0;
+        for (scopes.keys(), scopes.values()) |scope, *s| {
+            for (s.parts.keys(), s.parts.values()) |id, *part| {
+                if (part.name.len == 0) continue;
+                rows[i] = .{ .scope = scope, .id = id, .name = part.name, .enabled = part.enabled };
+                i += 1;
+            }
+        }
+        const info = &self.stage.info;
+        return relay.encode(a, explorer.State{ .shell = info.shell.path, .balloon = info.balloon.path, .revision = self.stage.shell_revision, .dress = rows });
+    }
+
+    fn cancelHeadlines(self: *Session) void {
+        if (self.headlines) |*pending| pending.memory.deinit();
+        self.headlines = null;
+    }
+
+    /// Dispatch through the first speaking response. A second GET can start
+    /// a replacement program, so don't issue it while this page is playing.
+    fn headlinePages(self: *Session, a: Allocator, pages: []const t.Event) ![]const t.Event {
+        const generation = self.stage.generation;
+        for (pages, 0..) |event, i| {
+            const ev: t.Event = .{ .id = event.id, .refs = event.refs, .notify = event.notify, .sender_type = "external,headline", .external = true };
+            const rss = i == 0 and std.mem.startsWith(u8, ev.id, "OnRSS");
+            const answer = self.send(a, ev) catch |err| switch (err) {
+                // An older SHIORI may not represent a title. The native
+                // fallback can still display the original escaped Unicode.
+                error.UnrepresentableCharacter => if (rss) break else continue,
+                else => return err,
+            };
+            // RSS is an alternative to the entire legacy page sequence.
+            if (rss and answer.status != 204) break;
+            if (self.stage.generation != generation) return pages[i + 1 ..];
+        }
+        return &.{};
+    }
+
+    fn headline(self: *Session, a: Allocator, command: explorer.Command) !void {
+        self.cancelHeadlines();
+        const generation = self.stage.generation;
+        const remaining = try self.headlinePages(a, command.events);
+        if (remaining.len != 0) {
+            // Only the unplayed tail needs to outlive the IPC request. A
+            // spoken page already rules out the native fallback for this run.
+            var memory = Arena.init(self.gpa);
+            errdefer memory.deinit();
+            const owner = memory.allocator();
+            const pages = try owner.alloc(t.Event, remaining.len);
+            for (pages, remaining) |*out, ev| {
+                out.* = try detached(owner, .{ .id = ev.id, .refs = ev.refs, .notify = ev.notify });
+            }
+            self.headlines = .{ .memory = memory, .pages = pages };
+        } else if (command.fallback.len != 0 and self.stage.generation == generation) {
+            try self.play(a, .{ .id = "", .external = true, .notranslate = true, .sender_type = "external,headline" }, command.fallback, .replace, 0);
+        }
+    }
+
+    fn resumeHeadlines(self: *Session, a: Allocator, now: u64) !void {
+        var pending = self.headlines orelse return;
+        if (now < (pending.due orelse return)) return;
+        // play() cancels interrupted talks. Hold ownership locally until all
+        // references have been consumed, then retain only the remaining tail.
+        self.headlines = null;
+        errdefer pending.memory.deinit();
+        const remaining = try self.headlinePages(a, pending.pages);
+        if (remaining.len == 0) {
+            pending.memory.deinit();
+        } else {
+            self.headlines = .{ .memory = pending.memory, .pages = remaining };
+        }
+    }
+
+    fn explorerCommand(self: *Session, a: Allocator, cmd: explorer.Command) !Bytes {
+        if (cmd.kind == .reserve) {
+            if (cmd.paths.len != 0 and (self.close_by != null or self.done)) return error.GhostStopped;
+            try self.reservePackages(cmd.paths);
+            return "";
+        }
+        if (cmd.kind == .unload_plugin) {
+            self.plugins.unload(self.io, self.gpa, cmd.path);
+            return "";
+        }
+        if (self.close_by != null or self.done) return error.GhostStopped;
+        if (self.bridge.config.headless) return error.Headless;
+        const stage = &self.stage;
+        switch (cmd.kind) {
+            .query => return self.explorerState(a),
+            .shell, .balloon => {
+                if (!std.fs.path.isAbsolute(cmd.path)) return error.StaleSelection;
+                if (self.reserved(cmd.path)) return error.PackageInUse;
+                // A package can be moved between displaying a row and acting
+                // on it. Never allow the name/folder fallback used by scripts.
+                try stage.refresh();
+                const packs = if (cmd.kind == .shell) stage.info.shells else stage.info.balloons;
+                const pack = library.match(packs, cmd.path) orelse return error.StaleSelection;
+                if (!is(pack.path, cmd.path)) return error.StaleSelection;
+                try self.userControl(a, .{ .kind = if (cmd.kind == .shell) .shell else .balloon, .value = pack.path });
+            },
+            .dress => {
+                if (stage.shell_revision != cmd.revision or !is(stage.info.shell.path, cmd.shell)) return error.StaleSelection;
+                const scope = stage.outfit.wardrobe.scopes.getPtr(cmd.scope) orelse return error.StaleSelection;
+                const part = scope.parts.getPtr(cmd.id) orelse return error.StaleSelection;
+                if (part.name.len == 0 or part.enabled != cmd.enabled) return error.StaleSelection;
+                try self.userControl(a, .{ .kind = .dress, .scope = cmd.scope, .number = cmd.id });
+            },
+            .plugin => if (try self.plugins.menu(self.io, self.gpa, a, self.exe, self.bridge.config.base, stage.info, cmd.path)) |script| {
+                try self.play(a, .{ .id = "", .sender_type = "external,plugin", .external = true }, script, .replace, 1);
+            },
+            .reserve, .unload_plugin => unreachable,
+            .headline => try self.headline(a, cmd),
+        }
+        return "";
+    }
+
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
         const frame = switch (command) {
             .signal => |msg| {
+                if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
                 try self.notice(a, msg.*);
                 return "";
             },
@@ -1285,7 +1808,7 @@ const Session = struct {
 
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
         const player = &self.stage.player;
-        const free = !player.busy and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+        const free = !player.busy and self.headlines == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
         if (is(id, "OnHourTimeSignal")) {
             if (!free) return;
             self.hour_pending = false;
@@ -1304,6 +1827,7 @@ const Session = struct {
     }
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
+        try self.resumeHeadlines(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
         if (self.hover) |*hover| if (hover.at) |due| if (now >= due) {
             hover.at = null;
@@ -1354,6 +1878,9 @@ const Session = struct {
                     try self.finishTalk(a, false);
                     const duration = if (stage.player.choices()) stage.player.choice_timeout else stage.player.balloon_timeout;
                     self.timeout_at = if (duration) |ms| now +| ms else null;
+                    // Leave instant text visible, but resume by the expiry
+                    // deadline: scheduled() gives the next page first refusal.
+                    if (self.headlines) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);
                     if (self.close_by != null) self.done = true;
                 },
                 .close => {
@@ -1364,7 +1891,7 @@ const Session = struct {
                 .control => |c| {
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
-                    _ = try self.control(a, c, .{});
+                    if (c.kind != .explorer or !stage.player.external) _ = try self.control(a, c);
                 },
             }
         }
@@ -1376,10 +1903,11 @@ const Session = struct {
         const player = &self.stage.player;
         if (player.busy and !player.waiting and self.stage.waiting == null and !self.stage.moves.stopping()) next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
+        const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);
@@ -1401,7 +1929,7 @@ const Session = struct {
             if (bridge.stop.isSet() and self.close_by == null) try self.close(a, .{ .kind = .quit });
             const job = bridge.next();
             if (job) |item| switch (item) {
-                .exit => |exit| self.userControl(a, exit.control(), .{}) catch |err| std.log.warn("exit: {t}", .{err}),
+                .exit => |exit| self.userControl(a, exit.control()) catch |err| std.log.warn("exit: {t}", .{err}),
                 .movement => |result| self.movement(a, result) catch |err| std.log.warn("movement: {t}", .{err}),
                 .settings => |update| self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err}),
                 .request => |req| {
@@ -1422,6 +1950,7 @@ const Session = struct {
             } else self.scheduled(a, now) catch |err| std.log.warn("scheduled: {t}", .{err});
             self.advance(relay.time(self.io)) catch |err| {
                 std.log.warn("playback: {t}", .{err});
+                self.cancelHeadlines();
                 self.stage.player.stop();
                 self.stage.waiting = null;
             };

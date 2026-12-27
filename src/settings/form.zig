@@ -36,6 +36,7 @@ pub fn sections(comptime page: Page) []const Section {
                 .{ .kind = .note, .id = "language_help" },
             } },
             .{ .title = .menu_group, .rows = &.{
+                .{ .kind = .check, .id = "choose_ghost" },
                 .{ .kind = .check, .id = "ghost_menu" },
             } },
         },

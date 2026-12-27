@@ -3,7 +3,8 @@ const t = @import("live_types.zig");
 const protocol = @import("protocol.zig");
 const charset = @import("charset.zig");
 const ghost = @import("ghost.zig");
-const library = @import("library.zig");
+const catalog = @import("explorer/catalog.zig");
+const live = @import("explorer/live.zig");
 const ipc = @import("ipc.zig");
 const wrapper = @import("wrapper.zig");
 const Io = std.Io;
@@ -13,7 +14,6 @@ const testing = std.testing;
 const messages = @import("messages.zig");
 const eql = std.ascii.eqlIgnoreCase;
 const path = std.fs.path;
-const dir_options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 
 fn safeSelector(value: Bytes) bool {
     if (value.len == 0 or std.mem.findAny(u8, value, "/\\:") != null or
@@ -22,79 +22,28 @@ fn safeSelector(value: Bytes) bool {
     return std.unicode.utf8ValidateSlice(value);
 }
 
-fn matches(io: Io, a: Allocator, parent: Io.Dir, folder: Bytes, selector: Bytes) !bool {
-    const dir = try parent.openDir(io, folder, dir_options);
-    defer dir.close(io);
-    const bytes = try library.descriptor(io, a, dir);
-    const text = charset.text(a, bytes) catch |err| switch (err) {
-        error.InvalidUtf8, error.InvalidEncoding, error.UnsupportedCharset => return false,
-        else => return err,
-    };
-    var id: Bytes = "";
-    var name: Bytes = "";
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (lines.next()) |line| {
-        const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
-        const property = std.mem.trim(u8, key, " \t");
-        const value = std.mem.trim(u8, raw, " \t");
-        if (value.len == 0) continue;
-        if (eql(property, "type") and !eql(value, "plugin")) return false;
-        if (eql(property, "id")) id = value;
-        if (eql(property, "name")) name = value;
-    }
-    return eql(selector, id) or eql(selector, name) or eql(selector, folder);
-}
+const Selector = union(enum) { script: Bytes, menu: Bytes };
+const Module = struct { root: Bytes, dll: Bytes, sender: Bytes };
 
-// Only actual directory entries form paths. findModule reads the explicit
-// filename and checks all descendant components, including nested libraries.
-fn resolve(io: Io, a: Allocator, base: Bytes, selector: Bytes) !?Bytes {
-    if (!safeSelector(selector) or !path.isAbsolute(base)) return null;
-    // findModule interprets backslashes as separators, even on POSIX.
+// Never treat a script selector as a path. Both routes start from the same
+// no-follow inventory, including grouped installations. findModule checks the
+// explicit filename and each of its child components.
+fn resolve(io: Io, a: Allocator, base: Bytes, selector: Selector) !?Module {
+    if (!path.isAbsolute(base)) return null;
     if (path.sep != '\\' and std.mem.findScalar(u8, base, '\\') != null) return null;
-    const profile = Io.Dir.openDirAbsolute(io, base, dir_options) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
-        else => return err,
-    };
-    defer profile.close(io);
-    const root = library.childName(io, a, profile, "plugin") catch |err| switch (err) {
-        error.FileNotFound, error.AmbiguousPath, error.UnsafePath => return null,
-        else => return err,
-    };
-    defer a.free(root);
-    const dir = profile.openDir(io, root, dir_options) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
-        else => return err,
-    };
-    defer dir.close(io);
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    var found: ?Bytes = null;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if ((entry.kind != .directory and entry.kind != .unknown) or !safeSelector(entry.name)) continue;
-        defer _ = scratch.reset(.retain_capacity);
-        const temp = scratch.allocator();
-        const match = matches(io, temp, dir, entry.name, selector) catch |err| switch (err) {
-            error.FileNotFound,
-            error.NotDir,
-            error.IsDir,
-            error.AccessDenied,
-            error.PermissionDenied,
-            error.SymLinkLoop,
-            error.AmbiguousPath,
-            error.UnsafePath,
-            error.InvalidFileType,
-            error.FileTooBig,
-            error.EndOfStream,
-            error.NameTooLong,
-            error.BadPathName,
-            => continue,
-            else => return err,
-        };
-        if (!match) continue;
-        const folder = try path.join(temp, &.{ base, root, entry.name });
-        // Case-insensitive lookup on POSIX can also return AmbiguousPath.
-        const dll = ghost.findModule(io, temp, "plugin", folder) catch |err| switch (@as(anyerror, err)) {
+    switch (selector) {
+        .script => |name| if (!safeSelector(name)) return null,
+        .menu => |root| if (!path.isAbsolute(root)) return null,
+    }
+    var found: ?Module = null;
+    for (try catalog.list(io, a, base, .plugin, "")) |entry| {
+        const pack = entry.pack;
+        switch (selector) {
+            .script => |name| if (!eql(name, entry.id) and !eql(name, pack.name) and !eql(name, pack.folder)) continue,
+            .menu => |root| if (!std.mem.eql(u8, root, pack.path)) continue,
+        }
+        if (!safeSelector(pack.folder)) continue;
+        const dll = ghost.findModule(io, a, "plugin", pack.path) catch |err| switch (@as(anyerror, err)) {
             error.FileNotFound,
             error.NotDir,
             error.AccessDenied,
@@ -112,9 +61,30 @@ fn resolve(io: Io, a: Allocator, base: Bytes, selector: Bytes) !?Bytes {
         if (!eql(ext, ".so") and !eql(ext, ".dll") and !eql(ext, ".dylib")) continue;
         // Don't let enumeration order decide which code runs.
         if (found != null) return null;
-        found = try a.dupe(u8, dll);
+        found = .{ .root = pack.path, .dll = dll, .sender = if (safeSelector(entry.id)) entry.id else pack.folder };
     }
     return found;
+}
+
+fn menuDirective(a: Allocator, info: t.Identity, sender: Bytes) !t.Directive {
+    var handles: std.ArrayList(u8) = .empty;
+    var scope: u32 = 0;
+    // Windows are sorted by scope. Bound sparse, script-selected indices
+    // just as for SHIORI hwnd, but use PLUGIN's zero for missing windows.
+    for (info.handles) |pair| {
+        if (pair.scope > std.math.maxInt(u16)) break;
+        while (scope < pair.scope) : (scope += 1) try handles.appendSlice(a, "0\x01");
+        try handles.print(a, "{d}\x01", .{pair.shell});
+        scope += 1;
+    }
+    const windows = if (handles.items.len == 0) "0" else handles.items[0 .. handles.items.len - 1];
+    return .{
+        .kind = .raise,
+        .plugin = true,
+        .id = "OnMenuExec",
+        .target = sender,
+        .refs = try a.dupe(Bytes, &.{ windows, info.name, info.shell.name, info.id, info.root }),
+    };
 }
 
 fn field(value: Bytes) !Bytes {
@@ -168,27 +138,32 @@ fn forOrigin(info: t.Identity, target: Bytes) bool {
 const Instance = struct {
     client: ipc.Client,
     encoding: Bytes,
+    dll: Bytes,
 
-    fn start(io: Io, gpa: Allocator, a: Allocator, exe: Bytes, dll: Bytes, wine_prefix: ?Bytes) !Instance {
-        var client = try wrapper.spawn(io, gpa, a, exe, "plugin", dll, wine_prefix);
+    fn start(io: Io, gpa: Allocator, a: Allocator, exe: Bytes, dll: Bytes, wine: wrapper.Wine) !Instance {
+        var client = try wrapper.spawn(io, gpa, a, exe, "plugin", dll, wine);
         errdefer client.close(io);
         const version = try client.call(io, a, .request, version_request);
         if (version.kind == .failure) return error.ChildRequestFailed;
         const label = try versionCharset(a, version.payload);
-        return .{ .client = client, .encoding = try gpa.dupe(u8, label) };
+        const owned = try gpa.dupe(u8, dll);
+        errdefer gpa.free(owned);
+        return .{ .client = client, .encoding = try gpa.dupe(u8, label), .dll = owned };
     }
 
     fn close(self: *Instance, io: Io, gpa: Allocator) void {
         self.client.close(io);
         gpa.free(self.encoding);
+        gpa.free(self.dll);
     }
 };
 
-/// Owned by one resident interpreter. Only the DLL key, negotiated encoding
-/// and wrapper live past a call; request and reply text use the caller's arena.
+/// Key by installed root so disabling still unloads the wrapper if its
+/// descriptor changed or the package has already disappeared.
 pub const Plugins = struct {
     dispatcher: ?t.Dispatcher = null,
     wine_prefix: ?Bytes = null,
+    developer: bool = false,
     instances: std.StringHashMapUnmanaged(Instance) = .empty,
 
     pub fn deinit(self: *Plugins, io: Io, gpa: Allocator) void {
@@ -201,11 +176,21 @@ pub const Plugins = struct {
         self.* = .{};
     }
 
-    fn instance(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, dll: Bytes) !*Instance {
-        if (self.instances.getPtr(dll)) |active| return active;
-        const key = try gpa.dupe(u8, dll);
+    pub fn unload(self: *Plugins, io: Io, gpa: Allocator, root: Bytes) void {
+        const dead = self.instances.fetchRemove(root) orelse return;
+        var old = dead.value;
+        old.close(io, gpa);
+        gpa.free(dead.key);
+    }
+
+    fn instance(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, module: Module) !*Instance {
+        if (self.instances.getPtr(module.root)) |active| {
+            if (std.mem.eql(u8, active.dll, module.dll)) return active;
+            self.unload(io, gpa, module.root);
+        }
+        const key = try gpa.dupe(u8, module.root);
         errdefer gpa.free(key);
-        var active = try Instance.start(io, gpa, a, exe, dll, self.wine_prefix);
+        var active = try Instance.start(io, gpa, a, exe, module.dll, .{ .prefix = self.wine_prefix, .profile = base });
         errdefer active.close(io, gpa);
         const entry = try self.instances.getOrPut(gpa, key);
         entry.value_ptr.* = active;
@@ -214,14 +199,32 @@ pub const Plugins = struct {
 
     pub fn send(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, d: t.Directive) !?Bytes {
         if (d.external or !d.plugin or (d.kind != .raise and d.kind != .notify) or d.id.len == 0) return null;
-        const dll = try resolve(io, a, base, d.target orelse return null) orelse return null;
-        const active = try self.instance(io, gpa, a, exe, dll);
+        const module = try resolve(io, a, base, .{ .script = d.target orelse return null }) orelse return null;
+        return self.invoke(io, gpa, a, exe, base, info, module, d);
+    }
+
+    pub fn menu(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, root: Bytes) !?Bytes {
+        const module = try resolve(io, a, base, .{ .menu = root }) orelse return error.PluginNotFound;
+        return self.invoke(io, gpa, a, exe, base, info, module, null);
+    }
+
+    fn invoke(self: *Plugins, io: Io, gpa: Allocator, a: Allocator, exe: Bytes, base: Bytes, info: t.Identity, module: Module, script: ?t.Directive) !?Bytes {
+        const settings = try live.pluginSettings(io, a, base, module.root);
+        if (!settings.enabled) {
+            self.unload(io, gpa, module.root);
+            if (script == null) return error.PluginDisabled;
+            return null;
+        }
+        const d = script orelse try menuDirective(a, info, module.sender);
+        if (self.developer and settings.logging) {
+            // IDs, references, sender names and replies can contain private data.
+            const action: Bytes = if (script == null) "OnMenuExec" else if (d.kind == .notify) "NOTIFY" else "GET";
+            std.debug.print("PLUGIN {s} {s}\n", .{ path.basename(module.root), action });
+        }
+        const active = try self.instance(io, gpa, a, exe, base, module);
         const wire = try request(a, info.name, d, active.encoding);
         const reply = active.client.call(io, a, .request, wire) catch |err| {
-            const dead = self.instances.fetchRemove(dll).?;
-            var old = dead.value;
-            old.close(io, gpa);
-            gpa.free(dead.key);
+            self.unload(io, gpa, module.root);
             return err;
         };
         if (reply.kind == .failure) return error.ChildRequestFailed;
@@ -361,6 +364,57 @@ fn fixture(dir: Io.Dir, comptime folder: Bytes, descriptor: Bytes) !void {
     try dir.writeFile(testing.io, .{ .sub_path = folder ++ "/descript.txt", .data = descriptor });
 }
 
+test "resident plugin: menu identifies current shell and sparse native HWNDs without borrowing a temporary list" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var info = caller;
+    info.root = "/profile/ghost/one";
+    info.shell.name = "Summer";
+    info.handles = &.{
+        .{ .scope = 0, .shell = 42, .balloon = 77 },
+        .{ .scope = 2, .shell = 21, .balloon = 88 },
+    };
+    const d = try menuDirective(a, info, "chosen");
+    const get = try protocol.parse(a, try request(a, info.name, d, "UTF-8"));
+    try testing.expectEqualStrings("GET", get.method.?);
+    try testing.expectEqualStrings("OnMenuExec", get.get("ID").?);
+    try testing.expectEqualStrings("42\x010\x0121", get.get("Reference0").?);
+    try testing.expectEqualStrings("Ghostあ", get.get("Reference1").?);
+    try testing.expectEqualStrings("Summer", get.get("Reference2").?);
+    try testing.expectEqualStrings("ghost-id", get.get("Reference3").?);
+    try testing.expectEqualStrings("/profile/ghost/one", get.get("Reference4").?);
+}
+
+test "resident plugin: grouped menu selection is exact; disabling stops script calls and ambiguous names never run" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const grouped = "groups/Other/plugin/stamps";
+    const descriptor = "type,plugin\nname,Tools\nid,stamps\nfilename,stamp.so\n";
+    try fixture(tmp.dir, grouped, descriptor);
+    try tmp.dir.writeFile(io, .{ .sub_path = grouped ++ "/stamp.so", .data = "not an engine" });
+    const selected = try tmp.dir.realPathFileAlloc(io, grouped, a);
+    var plugins: Plugins = .{};
+    defer plugins.deinit(io, testing.allocator);
+    try testing.expectError(error.InvalidModule, plugins.send(io, testing.allocator, a, "", base, caller, raised));
+    try live.setPlugin(io, a, base, selected, false, false);
+    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, raised) == null);
+    try testing.expectError(error.PluginDisabled, plugins.menu(io, testing.allocator, a, "", base, caller, selected));
+    try fixture(tmp.dir, "plugin/stamps", descriptor);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "other" });
+    try testing.expect(try plugins.send(io, testing.allocator, a, "", base, caller, raised) == null);
+    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, "stamps"));
+    const dll = try path.join(a, &.{ selected, "stamp.so" });
+    try testing.expectError(error.PluginNotFound, plugins.menu(io, testing.allocator, a, "", base, caller, dll));
+    const original = try tmp.dir.realPathFileAlloc(io, "plugin/stamps", a);
+    try testing.expectError(error.InvalidModule, plugins.menu(io, testing.allocator, a, "", base, caller, original));
+}
+
 test "resident plugin: select installed id, name or folder only; refuse external directives before loading" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -374,7 +428,7 @@ test "resident plugin: select installed id, name or folder only; refuse external
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/stamps/bin/stamp.dll", .data = "not an engine" });
     const module = try std.fs.path.join(a, &.{ base, "plugin", "stamps", "bin", "stamp.dll" });
     for ([_]Bytes{ "ABC-123", "あ", "stamps" }) |selector| {
-        try testing.expectEqualStrings(module, (try resolve(io, a, base, selector)).?);
+        try testing.expectEqualStrings(module, (try resolve(io, a, base, .{ .script = selector })).?.dll);
     }
     try fixture(tmp.dir, "plugin/notplugin", "type,ghost\nfilename,ghost.dll\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/notplugin/ghost.dll", .data = "" });
@@ -383,7 +437,7 @@ test "resident plugin: select installed id, name or folder only; refuse external
     try fixture(tmp.dir, "plugin/evil", "name,../stamps\nid,file:stamps\nfilename,evil.so\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/evil/evil.so", .data = "" });
     for ([_]Bytes{ "", ".", "..", "../stamps", "file:stamps", "stamps/bin/stamp.dll", "stamps\\bin", "stamp.dll", module, "notplugin", "escape", "missing" }) |selector| {
-        try testing.expect(try resolve(io, a, base, selector) == null);
+        try testing.expect(try resolve(io, a, base, .{ .script = selector }) == null);
     }
     var plugins: Plugins = .{};
     defer plugins.deinit(io, testing.allocator);
@@ -410,15 +464,15 @@ test "resident plugin: resolve mixed-case installations and reject ambiguous pro
     try tmp.dir.writeFile(io, .{ .sub_path = "PLUGIN/Pack/DESCRIPT.TXT", .data = descriptor });
     try tmp.dir.writeFile(io, .{ .sub_path = "PLUGIN/Pack/Stamp.DLL", .data = "" });
     const expected = try path.join(a, &.{ base, "PLUGIN", "Pack", "Stamp.DLL" });
-    const module = try resolve(io, a, base, "stamp-id") orelse return error.MissingPlugin;
-    try testing.expectEqualStrings(expected, module);
+    const module = try resolve(io, a, base, .{ .script = "stamp-id" }) orelse return error.MissingPlugin;
+    try testing.expectEqualStrings(expected, module.dll);
 
     // An exact lowercase match must not shadow a second folded spelling.
     try fixture(tmp.dir, "PLUGIN/Pack", descriptor);
-    try testing.expect(try resolve(io, a, base, "stamp-id") == null);
+    try testing.expect(try resolve(io, a, base, .{ .script = "stamp-id" }) == null);
     try fixture(tmp.dir, "plugin/Other", descriptor);
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/Other/stamp.dll", .data = "" });
-    try testing.expect(try resolve(io, a, base, "Other") == null);
+    try testing.expect(try resolve(io, a, base, .{ .script = "Other" }) == null);
 }
 
 test "resident plugin: do not follow symlinks at any package boundary" {
@@ -433,7 +487,7 @@ test "resident plugin: do not follow symlinks at any package boundary" {
     try fixture(tmp.dir, "outside/pack", "name,linked\nid,plugin-id\nfilename,test.so\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "outside/pack/test.so", .data = "" });
     try tmp.dir.symLink(io, "outside", "plugin", .{ .is_directory = true });
-    try testing.expect(try resolve(io, a, base, "pack") == null);
+    try testing.expect(try resolve(io, a, base, .{ .script = "pack" }) == null);
     try tmp.dir.deleteFile(io, "plugin");
     try tmp.dir.createDirPath(io, "plugin/descriptor");
     try tmp.dir.symLink(io, "../outside/pack", "plugin/pack", .{ .is_directory = true });
@@ -441,7 +495,7 @@ test "resident plugin: do not follow symlinks at any package boundary" {
     try tmp.dir.writeFile(io, .{ .sub_path = "plugin/descriptor/test.so", .data = "" });
     try fixture(tmp.dir, "plugin/library", "filename,test.so\n");
     try tmp.dir.symLink(io, "../../outside/pack/test.so", "plugin/library/test.so", .{});
-    for ([_]Bytes{ "pack", "descriptor", "library" }) |selector| try testing.expect(try resolve(io, a, base, selector) == null);
+    for ([_]Bytes{ "pack", "descriptor", "library" }) |selector| try testing.expect(try resolve(io, a, base, .{ .script = selector }) == null);
 }
 
 test "resident plugin: POSIX profile backslashes cannot redirect module resolution into a different installation" {
@@ -456,5 +510,5 @@ test "resident plugin: POSIX profile backslashes cannot redirect module resoluti
     try fixture(tmp.dir, "a/b/plugin/example", "filename,other.so\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/plugin/example/other.so", .data = "" });
     const base = try tmp.dir.realPathFileAlloc(io, "a\\b", a);
-    try testing.expect(try resolve(io, a, base, "test-id") == null);
+    try testing.expect(try resolve(io, a, base, .{ .script = "test-id" }) == null);
 }
