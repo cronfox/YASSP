@@ -133,10 +133,10 @@ pub const Source = struct {
     fn properties(msg: *Message, self: *Source, _: ?Handle) callconv(.c) c_int {
         const api = &self.api;
         var name: Z = undefined;
-        if (api.sd_bus_message_read_basic(msg, 's', &name) <= 0 or !std.mem.eql(u8, std.mem.span(name), login ++ ".Session")) return 0;
+        if (api.sd_bus_message_read_basic(msg, 's', @ptrCast(&name)) <= 0 or !std.mem.eql(u8, std.mem.span(name), login ++ ".Session")) return 0;
         if (api.sd_bus_message_enter_container(msg, 'a', "{sv}") <= 0) return 0;
         while (api.sd_bus_message_enter_container(msg, 'e', "sv") > 0) {
-            if (api.sd_bus_message_read_basic(msg, 's', &name) <= 0) break;
+            if (api.sd_bus_message_read_basic(msg, 's', @ptrCast(&name)) <= 0) break;
             if (sessionChange(std.mem.span(name), false) != null) {
                 if (api.sd_bus_message_enter_container(msg, 'v', "b") <= 0) break;
                 const value = self.boolean(msg) orelse break;
