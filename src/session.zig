@@ -13779,6 +13779,66 @@ test "temporary Ghost keep cancels a pending expiry and never reboots the runnin
     try std.testing.expectEqualStrings("", fixture.transitions.items);
 }
 
+test "resident reload cache refreshes properties before restore and the first call or switch" {
+    const Capture = struct {
+        session: *Session,
+        called: bool,
+        events: std.ArrayList(u8) = .empty,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const event = (try @import("protocol.zig").parse(a, raw)).get("ID") orelse return error.MissingEvent;
+            try self.events.appendSlice(self.session.lifetime, event);
+            try self.events.append(self.session.lifetime, ' ');
+            const vars = try self.session.variables(a, false, null);
+            const path = "%property[activeghostlist.index(1).path]";
+            const update = "%property[currentghost.update_result]/%property[currentghost.update_time]";
+            try std.testing.expectEqualStrings(if (self.called) "/caller" else path, try translate.expand(a, path, vars));
+            try std.testing.expectEqualStrings(if (self.called) update else "updated/750", try translate.expand(a, update, vars));
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.stage.info.root = fixture.ghost.root;
+    try s.notice(a, .{ .kind = .update_results, .updates = &.{.{ .path = fixture.ghost.root, .status = .checked, .time = 500 }} });
+    const original = s.client;
+    for ([_]bool{ true, false }) |called| {
+        try s.park(a);
+        var capture: Capture = .{ .session = s, .called = called };
+        s.client = .{ .charset = "UTF-8", .context = &capture, .call = Capture.exchange };
+        defer s.client = original;
+        const restore: relay.Notice = .{
+            .kind = .cache_restore,
+            .origin = .{ .kind = if (called) .call else .change, .sakura = "B", .name = "Caller", .path = "/caller" },
+            .others = if (called) &.{"B\x010\x0110"} else &.{},
+            .active = if (called) &.{.{ .name = "Caller", .path = "/caller", .sakura = "B", .metadata = &.{ .craftmanw = "Author" } }} else &.{},
+            .updates = if (called) &.{} else &.{.{ .path = fixture.ghost.root, .status = .updated, .time = 750 }},
+        };
+        {
+            var packet = Arena.init(std.testing.allocator);
+            defer packet.deinit();
+            const temp = packet.allocator();
+            const notice = try relay.decode(relay.Notice, temp, try relay.encode(temp, restore));
+            _ = try s.handle(temp, .{ .signal = &notice });
+        }
+        try s.notice(a, .{ .kind = .peers, .others = restore.others, .active = restore.active });
+        if (!called) {
+            try s.notice(a, .{ .kind = .activity, .activity = .{}, .updates = &.{} });
+            const update = "%property[currentghost.update_time]";
+            try std.testing.expectEqualStrings(update, try translate.expand(a, update, try s.variables(a, false, null)));
+        }
+        try std.testing.expectEqualStrings(if (called) "OnCacheRestore OnGhostCalled OnBoot otherghostname " else "OnCacheRestore OnGhostChanged OnBoot otherghostname ", capture.events.items);
+    }
+}
+
 test "resident reload cache parks a switching ghost without a second boot or stale timers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14397,6 +14457,35 @@ const Session = struct {
         const folder = if (std.mem.findAny(u8, dir, "\r\n") == null and std.unicode.utf8ValidateSlice(dir) and
             (if (charset.check(dir, self.client.charset)) |_| true else |_| false)) dir else "";
         _ = try self.send(a, .{ .id = "OnLanguageChange", .notify = initial, .refs = &.{ name, code.slice(), folder, "" } });
+    }
+
+    // Profile-only changes refresh properties without another otherghostname.
+    fn replacePeers(self: *Session, msg: relay.Notice) !bool {
+        const old = self.stage.info;
+        const unchanged = old.others.len == msg.others.len and for (msg.others, old.others) |left, right| {
+            if (!is(left, right)) break false;
+        } else true;
+        if (unchanged and msg.active.len == old.active.len) {
+            for (msg.active, old.active) |left, right| {
+                if (!left.same(right)) break;
+            } else return false;
+        }
+        var next = Arena.init(self.gpa);
+        errdefer next.deinit();
+        const owner = next.allocator();
+        const names = try owner.alloc(Bytes, msg.others.len);
+        for (names, msg.others) |*dst, src| dst.* = try owner.dupe(u8, src);
+        const active = try owner.alloc(t.ActiveGhost, msg.active.len);
+        for (active, msg.active) |*dst, src| dst.* = try src.copy(owner);
+        self.peers.deinit();
+        self.peers = next;
+        self.stage.info.active = active;
+        self.stage.info.others = names;
+        return !unchanged;
+    }
+
+    fn notifyPeers(self: *Session, a: Allocator) !void {
+        _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, self.stage.info.others) });
     }
 
     fn replaceUpdates(self: *Session, msg: relay.Notice) !void {
@@ -16698,37 +16787,18 @@ const Session = struct {
                     _ = try self.fire(a, incoming, .replace, msg.depth);
                 }
             },
-            .activity => try self.properties.activity.replace(self.gpa, msg.activity orelse return error.InvalidHistory),
-            .peers => {
-                const old = self.stage.info;
-                const unchanged = old.others.len == msg.others.len and for (msg.others, old.others) |left, right| {
-                    if (!is(left, right)) break false;
-                } else true;
-                if (unchanged and msg.active.len == old.active.len) {
-                    for (msg.active, old.active) |left, right| {
-                        if (!left.same(right)) break;
-                    } else return;
-                }
-                var next = Arena.init(self.gpa);
-                errdefer next.deinit();
-                const owner = next.allocator();
-                const names = try owner.alloc(Bytes, msg.others.len);
-                for (names, msg.others) |*dst, src| dst.* = try owner.dupe(u8, src);
-                const active = try owner.alloc(t.ActiveGhost, msg.active.len);
-                for (active, msg.active) |*dst, src| dst.* = try src.copy(owner);
-                self.peers.deinit();
-                self.peers = next;
-                next = .init(self.gpa);
-                self.stage.info.active = active;
-                self.stage.info.others = names;
-                if (unchanged) return;
-                _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, names) });
+            .activity => {
+                try self.properties.activity.replace(self.gpa, msg.activity orelse return error.InvalidHistory);
+                try self.replaceUpdates(msg);
             },
+            .peers => if (try self.replacePeers(msg)) try self.notifyPeers(a),
             .peer_declined => self.awaiting_peer = false,
             .close, .quit, .baseware_updating, .switch_ghost, .reload => try self.close(a, msg),
             .manager_proxy => self.stage.manager_proxy = msg.manager_proxy,
             .cache_restore => {
                 if (!self.cached) return error.GhostNotCached;
+                const names_changed = try self.replacePeers(msg);
+                try self.replaceUpdates(msg);
                 self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
                 self.stage.player.reading.enabled = self.synthesis != null;
@@ -16755,6 +16825,9 @@ const Session = struct {
                     defer self.stage.info.origin = null;
                     try self.boot(a);
                 }
+                // Keep the normal post-start notification order. The following
+                // supervisor roster broadcast will see an unchanged snapshot.
+                if (names_changed) self.notifyPeers(a) catch |err| std.log.warn("otherghostname: {t}", .{err});
             },
             else => {},
         }

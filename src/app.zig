@@ -1284,9 +1284,20 @@ const App = struct {
     };
 
     fn restore(self: *App, a: Allocator, cached: *Instance, options: Launch) !bool {
+        // As at cold startup, the resident is not yet in the published roster.
+        const notice: relay.Notice = .{
+            .kind = .cache_restore,
+            .origin = options.origin,
+            .temporary = options.temporary,
+            .activity = self.activity.view(),
+            .manager_proxy = self.manager.proxyState(),
+            .others = try self.peers(a, null),
+            .active = try self.activeGhosts(a, null),
+            .updates = self.manager.store.data.results,
+        };
         self.cached = null;
         const started = relay.time(self.io);
-        cached.send(a, .{ .kind = .cache_restore, .origin = options.origin, .temporary = options.temporary, .activity = self.activity.view(), .manager_proxy = self.manager.proxyState() }) catch |err| {
+        cached.send(a, notice) catch |err| {
             cached.destroy(self.gpa) catch |shutdown_err| std.log.warn("cached Ghost teardown: {t}", .{shutdown_err});
             // A dead parked engine is a cache miss, not a failed switch.
             // Fall through to normal checked startup for the requested pack.
@@ -2896,8 +2907,13 @@ const App = struct {
                 inst.clearReplacement(self.gpa);
                 inst.closing = false;
                 self.manager.dirty = true;
-                // The farewell excluded this resident from menu broadcasts.
+                // The farewell excluded this resident from snapshot broadcasts.
                 self.syncManagerProxy(a, inst);
+                if (!inst.disconnected) inst.send(a, .{
+                    .kind = .activity,
+                    .activity = self.activity.view(),
+                    .updates = self.manager.store.data.results,
+                }) catch |err| std.log.warn("sharing usage: {t}", .{err});
             },
             .reload, .switch_ghost, .call_ghost => {
                 if (inst.closing or self.quitting) return false;
@@ -4390,7 +4406,7 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     {
         const replies = try tmp.dir.createFile(io, "replies", .{});
         defer replies.close(io);
-        for (0..4) |_| try ipc.send(io, replies, .response, "");
+        for (0..6) |_| try ipc.send(io, replies, .response, "");
     }
     const replies = try tmp.dir.openFile(io, "replies", .{});
     defer replies.close(io);
@@ -4430,6 +4446,19 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     const switching = &residents[0];
     switching.closing = true;
     switching.replacement = .{ .name = "", .path = try a.dupe(u8, "replacement") };
+    const caller = &residents[1];
+    caller.g.root = try std.fs.path.join(a, &.{ base, "caller" });
+    caller.g.sakura = "Caller";
+    caller.ids = .{ 3, 12 };
+    caller.username = null;
+    caller.metadata = &.{ .craftmanw = "Author" };
+
+    const departed = try std.fs.path.join(a, &.{ base, "departed" });
+    try app.activity.boot(a, .{ .name = "Departed", .path = departed }, .{ .name = "", .path = "" }, false, 100);
+    app.activity.stop(departed, 600);
+    app.activity_writable = false;
+    app.flushActivity(a);
+    app.manager.store.data.results = &.{.{ .path = base, .status = .checked, .time = 700 }};
     _ = try app.message(&net, a, 1, .{ .kind = .manager_proxy, .manager_proxy = true });
     try testing.expectEqual(0, (try first.stat(io)).size);
     _ = try app.message(&net, a, 0, .{ .kind = .switch_cancelled });
@@ -4441,17 +4470,32 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     try testing.expectEqual(.signal, resumed.kind);
     const update = try relay.decode(relay.Notice, a, resumed.payload);
     try testing.expect(update.kind == .manager_proxy and update.manager_proxy.?);
+    const sync = try ipc.receive(io, a, inbox) orelse return error.MissingActivityRefresh;
+    const snapshot = try relay.decode(relay.Notice, a, sync.payload);
+    try testing.expectEqual(.activity, snapshot.kind);
+    const usage = snapshot.activity.?.ghost[0];
+    try testing.expectEqualStrings(departed, usage.pack.path);
+    try testing.expectEqual(500, usage.elapsed(9000));
+    try testing.expectEqual(700, snapshot.updates.?[0].time);
 
     switching.closing = true;
+    app.manager.store.data.results = &.{};
     app.cached = switching;
     app.instances[0] = &residents[1];
     app.count = 1;
     _ = try app.message(&net, a, 0, .{ .kind = .manager_proxy, .manager_proxy = false });
-    try testing.expect(try app.restore(a, switching, .{}));
+    try testing.expect(try app.restore(a, switching, .{ .caller = caller.id, .origin = .{ .kind = .call, .sakura = caller.g.sakura, .name = caller.g.name, .path = caller.g.root } }));
     defer switching.closeTray();
     const restored = try ipc.receive(io, a, inbox) orelse return error.MissingCacheRestore;
     const restore = try relay.decode(relay.Notice, a, restored.payload);
     try testing.expect(restore.kind == .cache_restore and restore.manager_proxy == false);
+    try testing.expectEqual(1, restore.others.len);
+    try testing.expectEqualStrings("Caller\x013\x0112", restore.others[0]);
+    try testing.expectEqual(1, restore.active.len);
+    try testing.expectEqualStrings(caller.g.root, restore.active[0].path);
+    try testing.expectEqualStrings("Author", restore.active[0].metadata.?.craftmanw.?);
+    try testing.expect(restore.active[0].username == null);
+    try testing.expect(restore.updates != null and restore.updates.?.len == 0);
     try testing.expect(app.manager.activeProxy() == null);
 }
 
@@ -5266,7 +5310,25 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     };
     defer bridge.deinit();
     bridge.sound.allowDisc(io, true);
+    // Cancellation resynchronizes the resident even without a configured proxy.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const reply = try tmp.dir.createFile(io, "reply", .{});
+        defer reply.close(io);
+        try ipc.send(io, reply, .response, "");
+    }
+    const reply = try tmp.dir.openFile(io, "reply", .{});
+    defer reply.close(io);
+    const input = try tmp.dir.createFile(io, "input", .{});
+    defer input.close(io);
     var child: Instance = undefined;
+    child.io = io;
+    child.id = @splat('a');
+    child.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+    child.client.child.id = null;
+    child.client.child.stdin = input;
+    child.client.child.stdout = reply;
     child.g.root = "/first";
     child.replacement_key = null;
     child.closing = true;
@@ -5277,6 +5339,8 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     app.gpa = gpa;
     app.quitting = false;
     app.manager.proxy = null;
+    app.manager.store.data = .{};
+    app.activity = .{};
     app.instances[0] = &child;
     var net: Network = undefined;
 
