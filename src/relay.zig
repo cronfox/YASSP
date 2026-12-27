@@ -430,10 +430,13 @@ test "web consent expires with a peer departure carrying script and Shell refere
 }
 
 // One live native popup per resident. Its one-shot choice must not compete
-// for space with pointer events. The UI may launch only the worker's reply.
+// for space with pointer events. Only sites can return a URL to the UI;
+// a clock selection is bound to the page on which its menu was opened.
 const SiteMailbox = struct {
     serial: u64 = 0,
     state: enum { idle, open, processing } = .idle,
+    ghost_menu: bool = false,
+    clock: ?struct { scope: u32, generation: u64 } = null,
     pending: ?Input = null,
     accepted: ?[]u8 = null,
 
@@ -767,8 +770,12 @@ pub const Bridge = struct {
         if (slot.*.?.popup) |*opening| {
             self.site.invalidate(self.gpa);
             opening.serial = self.site.serial;
-            if (opening.ghost_menu and (self.pending_settings == null or self.pending_settings.?.settings.ghost_menu))
+            if (self.pending_settings == null or self.pending_settings.?.settings.ghost_menu == opening.ghost_menu) {
                 self.site.state = .open;
+                self.site.ghost_menu = opening.ghost_menu;
+                if (opening.dialogue_mode.allowsUser(.query_sntp) and Menu.offersClock(snapshot.resources, opening.scope))
+                    self.site.clock = .{ .scope = opening.scope, .generation = snapshot.generation };
+            }
             obsolete = self.pending;
             if (obsolete) |*prev| slot.*.?.inheritResets(prev);
             self.pending = null;
@@ -809,6 +816,16 @@ pub const Bridge = struct {
         self.site.invalidate(self.gpa);
     }
 
+    pub fn takeClockChoice(self: *Bridge, cmd: t.Control, generation: u64, ghost_menu: bool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.site.state != .processing or self.site.serial != cmd.site_serial or self.closed or self.stop.isSet()) return false;
+        const clock = self.site.clock orelse return false;
+        self.site.state = .idle;
+        self.site.clock = null;
+        return clock.scope == cmd.scope and clock.generation == generation and self.site.ghost_menu == ghost_menu;
+    }
+
     /// Only Session calls this, after the original choice has reached SHIORI.
     /// A settings change can revoke the popup while the worker is in the DLL.
     pub fn acceptSite(self: *Bridge, serial: u64, url: Bytes) !void {
@@ -833,9 +850,13 @@ pub const Bridge = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed) return;
-        if (gesture.control) |cmd| if (cmd.kind == .portal or cmd.kind == .recommend) {
+        if (gesture.control) |cmd| if (cmd.kind == .portal or cmd.kind == .recommend or cmd.kind == .query_sntp) {
             if (self.site.state != .open or cmd.site_serial != self.site.serial or self.stop.isSet()) return;
+            if (cmd.kind == .query_sntp) {
+                if (self.site.clock == null or cmd.value.len != 0 or cmd.args.len != 0) return;
+            } else if (!self.site.ghost_menu) return;
             self.site.pending = try Input.copy(.init(self.gpa), gesture);
+            if (cmd.kind != .query_sntp) self.site.clock = null;
             self.site.state = .idle;
             self.wake.set(self.io);
             return;

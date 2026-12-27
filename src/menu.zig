@@ -128,6 +128,7 @@ const items = [_]Item{
     .{ .kind = .balloon_scale, .id = button("balloonscalerootbutton"), .label = .menu_balloon_size },
     .{ .id = button("utilityrootbutton"), .label = .menu_functions, .children = &.{
         .{ .kind = .explorer, .value = "calendar", .id = button("calendarbutton"), .label = .menu_calendar },
+        .{ .kind = .query_sntp, .id = button("sntpbutton"), .label = .menu_sntp },
         .{ .kind = .explorer, .id = button("ghostexplorerbutton"), .label = .menu_explorer },
         .{ .kind = .explorer, .value = "headline", .id = button("headlinesenserootbutton"), .label = .ex_headline, .opt_in = true },
         .{ .kind = .explorer, .value = "plugin", .id = button("pluginrootbutton"), .label = .ex_plugin, .opt_in = true },
@@ -238,6 +239,12 @@ fn abbreviated(resources: []const t.Resource, scope: u32) bool {
     if (eq(u8, mode, "0")) return false;
     if (eq(u8, mode, "1")) return true;
     return scope != 0;
+}
+
+// Only issue a one-shot clock choice for a full popup that offers it.
+pub fn offersClock(resources: []const t.Resource, scope: u32) bool {
+    return !abbreviated(resources, scope) and !eq(u8, scoped(resources, scope, "popupmenu.visible"), "0") and
+        !eq(u8, resource(resources, "utilityrootbutton.visible"), "0") and !eq(u8, resource(resources, "sntpbutton.visible"), "0");
 }
 
 pub fn dressScope(resources: []const t.Resource, scope: u32) u32 {
@@ -551,6 +558,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (submenu) |sub| if (sub.len == 0) continue;
         var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
         if (item.kind == .check_biff) action.number = o.mail.serial;
+        if (item.kind == .query_sntp) action.site_serial = o.popup_serial;
         if (item.kind == .close or item.kind == .quit) action.menu_scope = menuScope(o);
         if (item.kind == .shell_movement or item.kind == .defined_only or item.kind == .ignore_seriko_move)
             action.value = o.shell.path;
@@ -1224,6 +1232,7 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "messengerbutton.visible", .value = "0" },
         .{ .id = "ghostexplorerbutton.visible", .value = "0" },
         .{ .id = "calendarbutton.visible", .value = "0" },
+        .{ .id = "sntpbutton.visible", .value = "0" },
         .{ .id = "closeballoonbutton.visible", .value = "0" },
         .{ .id = "switchmovetodefaultpositionbutton.visible", .value = "0" },
         .{ .id = "addressbarbutton.visible", .value = "0" },

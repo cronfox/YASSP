@@ -5743,14 +5743,130 @@ test "resident BIFF retained links keep script selections, fallback and hover pr
     }
 }
 
+fn clockMenuChoice(a: Allocator, s: *Session, caption: ?Bytes) !t.Control {
+    try s.openMenu(a, .{}, 0);
+    var snapshot = s.bridge.take() orelse return error.MissingMenu;
+    defer snapshot.memory.deinit();
+    const opening = snapshot.popup.?;
+    const popup = menu.Popup{ .point = opening.point, .options = .{
+        .scope = opening.scope,
+        .popup_serial = opening.serial,
+        .dialogue_mode = opening.dialogue_mode,
+        .io = s.io,
+        .ghost = snapshot.shell,
+        .shell = snapshot.shell,
+        .balloon = snapshot.balloon,
+        .ghosts = snapshot.ghosts,
+        .shells = snapshot.shells,
+        .balloons = snapshot.balloons,
+        .dress = snapshot.dress,
+        .resources = snapshot.resources,
+        .shell_scale = 100,
+        .balloon_scale = 100,
+        .topmost = false,
+    } };
+    var rows: menu.Rows = undefined;
+    for (popup.root(&rows).rows) |parent| {
+        const submenu = parent.submenu orelse continue;
+        for (submenu.rows) |row| {
+            if (row.action.kind != .query_sntp) continue;
+            if (caption) |label| try std.testing.expectEqualStrings(label, row.label);
+            try std.testing.expect(row.enabled and row.action.value.len == 0);
+            return row.action;
+        }
+    }
+    return error.MissingClockCommand;
+}
+
+test "resident SNTP menu rejects stale choices and sends confined failures for absent grants and denial" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    defer bridge.finish();
+    const Replies = struct {
+        const label = "\\![executesntp,untrusted]";
+        hidden: bool = false,
+        count: usize = 0,
+
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = try @import("protocol.zig").parse(arena, raw);
+            const id = frame.get("ID").?;
+            if (is(id, "sntpbutton.caption")) return "SHIORI/3.0 200 OK\r\nValue: " ++ label ++ "\r\n\r\n";
+            if (self.hidden and is(id, "sntpbutton.visible")) return "SHIORI/3.0 200 OK\r\nValue: 0\r\n\r\n";
+            if (std.mem.startsWith(u8, id, "On")) {
+                const failure = self.count % 2 != 0;
+                try std.testing.expectEqualStrings(if (failure) "OnSNTPFailure" else "OnSNTPBegin", id);
+                try std.testing.expectEqualStrings(if (self.count < 2) "" else "::1", frame.get("Reference0").?);
+                self.count += 1;
+                if (failure) return "SHIORI/3.0 200 OK\r\nValue: \\7\\6Denied\\e\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var replies: Replies = .{};
+    s.client.context = &replies;
+    s.client.call = Replies.exchange;
+    replies.hidden = true;
+    try std.testing.expectError(error.MissingClockCommand, clockMenuChoice(a, s, null));
+    replies.hidden = false;
+    var click = relay.Gesture{ .input = .{ .kind = .tick }, .control = try clockMenuChoice(a, s, Replies.label) };
+    const current = try clockMenuChoice(a, s, Replies.label);
+    try bridge.post(click);
+    try drainGestures(a, s);
+    click.control = current;
+    try bridge.post(click);
+    s.setDialogueMode(.passive, 0);
+    s.setDialogueMode(.normal, 0);
+    try drainGestures(a, s);
+    click.control = try clockMenuChoice(a, s, Replies.label);
+    try s.play(a, .{ .id = "OnBoot", .notranslate = true }, "\\_w[500]local", .replace, 0);
+    try bridge.post(click);
+    try drainGestures(a, s);
+    try s.userControl(a, .{ .kind = .query_sntp });
+    try s.userControl(a, .{ .kind = .correct_sntp });
+    try std.testing.expectEqual(0, replies.count);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+
+    click.control = try clockMenuChoice(a, s, Replies.label);
+    try bridge.post(click);
+    try drainGestures(a, s);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqual(2, replies.count);
+    try std.testing.expectEqualStrings("Denied", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    s.stage.ghost_menu = false;
+    click.control = try clockMenuChoice(a, s, null);
+    try bridge.post(click);
+    try drainGestures(a, s);
+    const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expectEqual(.sntp_query, prompt.kind);
+    try std.testing.expectEqual(3, replies.count);
+    try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = false });
+    try bridge.post(click);
+    try drainGestures(a, s);
+    try std.testing.expectEqual(4, replies.count);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
+
 test "resident SNTP loopback delivers Ex then silent fallback, confines compare and requires separate correction consent" {
     const io = std.testing.io;
     const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     const server = try local.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer server.close(io);
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
-    const Scenario = enum { page_turn, legacy_fallback, expired };
-    for ([_]Scenario{ .page_turn, .legacy_fallback, .expired }) |scenario| {
+    const Scenario = enum { page_turn, legacy_fallback, expired, menu_fallback };
+    for ([_]Scenario{ .page_turn, .legacy_fallback, .expired, .menu_fallback }) |scenario| {
         const legacy = scenario == .legacy_fallback;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -5765,6 +5881,7 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
         try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
         const Replies = struct {
             legacy: bool,
+            fallback: bool,
             expired: bool,
             n: usize = 0,
             fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
@@ -5772,24 +5889,29 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
                 const frame = try @import("protocol.zig").parse(arena, raw);
                 const id = frame.get(if (self.legacy) "Event" else "ID").?;
                 const sequence = [_]Bytes{ "OnSNTPBegin", "OnSNTPCompareEx", "OnSNTPCompare", "OnSNTPFailure" };
-                const index = if (self.n == 2 and !self.legacy) 3 else self.n;
+                const index = if (self.n == 2 and !self.fallback) 3 else self.n;
                 try std.testing.expectEqualStrings(sequence[index], id);
                 try std.testing.expectEqualStrings("127.0.0.1", frame.get("Reference0").?);
                 self.n += 1;
                 if (index == 1 or index == 2) {
                     try std.testing.expect((try std.fmt.parseInt(i64, frame.get("Reference4").?, 10)) > 0);
                     if (self.expired) return "SHIORI/3.0 200 OK\r\nValue: \\_w[31000]\\6\\e\r\n\r\n";
-                    if (!self.legacy) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![raise,OnEscape]\\x\\6\\e\r\nValueNotify: \\![raise,OnEscape]\r\nReference0: Other\r\n\r\n";
-                    if (index == 2) return "SHIORI/2.5 200 OK\r\nSentence: \\6\\e\r\n\r\n";
+                    if (!self.fallback) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![raise,OnEscape]\\x\\6\\e\r\nValueNotify: \\![raise,OnEscape]\r\nReference0: Other\r\n\r\n";
+                    if (index == 2) return if (self.legacy) "SHIORI/2.5 200 OK\r\nSentence: \\6\\e\r\n\r\n" else "SHIORI/3.0 200 OK\r\nValue: \\6\\e\r\n\r\n";
                 }
                 return if (self.legacy) "SHIORI/2.5 204 No Content\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
             }
         };
-        var replies: Replies = .{ .legacy = legacy, .expired = scenario == .expired };
+        const choice = if (scenario == .menu_fallback) try clockMenuChoice(a, s, null) else null;
+        var replies: Replies = .{ .legacy = legacy, .fallback = legacy or scenario == .menu_fallback, .expired = scenario == .expired };
         s.client.context = &replies;
         s.client.call = Replies.exchange;
         if (legacy) s.client.legacy = "2.5";
-        try s.play(a, .{ .id = "OnBoot", .notranslate = true }, if (legacy) "\\7" else "\\![executesntp]", .replace, 0);
+        if (choice) |cmd| {
+            try fixture.bridge.post(.{ .input = .{ .kind = .tick }, .control = cmd });
+            try drainGestures(a, s);
+            try std.testing.expect(!s.stage.player.busy);
+        } else try s.play(a, .{ .id = "OnBoot", .notranslate = true }, if (legacy) "\\7" else "\\![executesntp]", .replace, 0);
         try s.advance(relay.time(io));
         const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
         try std.testing.expectEqual(.sntp_query, prompt.kind);
@@ -5843,9 +5965,9 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
         s.timeout_at = instant;
         try std.testing.expect(s.balloonDeadline() == null);
         try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
-        try std.testing.expectEqual(if (legacy) @as(usize, 3) else 2, replies.n);
+        try std.testing.expectEqual(if (replies.fallback) @as(usize, 3) else 2, replies.n);
         try s.notice(a, .{ .kind = .sntp_decision, .scope = correction.scope, .sntp_allowed = false });
-        try std.testing.expectEqual(if (legacy) @as(usize, 4) else 3, replies.n);
+        try std.testing.expectEqual(if (replies.fallback) @as(usize, 4) else 3, replies.n);
         try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     }
 }
@@ -14788,6 +14910,15 @@ const Session = struct {
     fn userControl(self: *Session, a: Allocator, cmd: t.Control) !void {
         // A native menu can outlive both the page and the mode it opened in.
         if (!self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
+        // The menu can request comparison, never correction. Do not borrow
+        // clock access from the script that happens to be playing.
+        if (cmd.kind == .correct_sntp) return;
+        if (cmd.kind == .query_sntp) {
+            if (self.done or self.close_by != null or self.bridge.config.headless) return;
+            if (self.bridge.takeClockChoice(cmd, self.stage.generation, self.stage.ghost_menu))
+                try self.sntp.begin(a, self.clockHost());
+            return;
+        }
         if (cmd.recent) |key| return self.recentControl(a, cmd, key);
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
         if (cmd.kind == .check_biff) {

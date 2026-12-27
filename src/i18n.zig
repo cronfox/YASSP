@@ -57,6 +57,7 @@ pub const Key = enum {
     menu_functions,
     menu_explorer,
     menu_calendar,
+    menu_sntp,
     menu_preferences,
     menu_ghost_preferences,
     menu_charset,
