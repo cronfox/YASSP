@@ -65,6 +65,37 @@ struct CalendarWindow {
     wxStaticText *heading;
     wxTextCtrl *details;
     wxButton *close;
+    wxTimer hover;
+    wxPoint position;
+    uint32_t hovered = 0, pending = 0;
+
+    void cancelHover() {
+        hover.Stop();
+        hovered = pending = 0;
+    }
+
+    void motion(wxMouseEvent& event) {
+        event.Skip();
+        const auto point = event.GetPosition();
+        if (hovered && point == position) return;
+        position = point;
+        wxDateTime date;
+        if (picker->HitTest(point, &date) != wxCAL_HITTEST_DAY || !date.IsValid() ||
+            !(schedule.marks(date) & (1u << date.GetDay()))) {
+            cancelHover();
+            return;
+        }
+        const auto day = monthKey(date) + date.GetDay();
+        if (hovered == day && !hover.IsRunning()) return;
+        hovered = day;
+        pending = 0;
+        hover.StartOnce(500);
+    }
+
+    void read(wxTimerEvent&) {
+        if (dialog.IsShown() && !dialog.IsIconized() && picker->ScreenToClient(wxGetMousePosition()) == position)
+            pending = hovered;
+    }
 
     CalendarWindow(Skin skin, Schedule&& schedule) : skin(skin), schedule(std::move(schedule)) {}
 
@@ -81,6 +112,7 @@ struct CalendarWindow {
 
     void changed(wxCalendarEvent& event) {
         try {
+            cancelHover();
             select(event.GetDate(), event.GetEventType() == wxEVT_CALENDAR_PAGE_CHANGED);
         } catch (...) {
             dialog.Hide();
@@ -88,6 +120,7 @@ struct CalendarWindow {
     }
 
     void update(const YasspCalendar& data) {
+        cancelHover();
         dialog.SetTitle(wxString::FromUTF8(data.title));
         close->SetLabel(wxString::FromUTF8(data.label("ex_close")));
         select(picker->GetDate(), true);
@@ -98,16 +131,16 @@ struct CalendarWindow {
         if (!dialog.Create(nullptr, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize,
                            wxDEFAULT_DIALOG_STYLE | wxDIALOG_NO_PARENT | wxRESIZE_BORDER | wxMINIMIZE_BOX))
             return false;
-        // GTK fixes the week start to the locale, and native controls don't
-        // support arbitrary highlight colours. Use wx's stock generic calendar
-        // for an explicit skin, retaining the platform control otherwise.
-        if (skin == Skin{-1, -1, -1, -1}) {
-            picker = new wxCalendarCtrl(&dialog, wxID_ANY, date, wxDefaultPosition, wxDefaultSize, 0);
-        } else {
-            const long style = data.first_weekday == 0 ? wxCAL_SUNDAY_FIRST :
-                               data.first_weekday == 1 ? wxCAL_MONDAY_FIRST : 0;
-            picker = new wxGenericCalendarCtrl(&dialog, wxID_ANY, date, wxDefaultPosition, wxDefaultSize, style);
-        }
+        // Native controls (notably GTK) don't all implement date HitTest.
+        const long style = data.first_weekday == 0 ? wxCAL_SUNDAY_FIRST :
+                           data.first_weekday == 1 ? wxCAL_MONDAY_FIRST : 0;
+        picker = new wxGenericCalendarCtrl(&dialog, wxID_ANY, date, wxDefaultPosition, wxDefaultSize, style);
+        hover.Bind(wxEVT_TIMER, &CalendarWindow::read, this);
+        picker->Bind(wxEVT_MOTION, &CalendarWindow::motion, this);
+        picker->Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent& event) {
+            cancelHover();
+            event.Skip();
+        });
         heading = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
         heading->SetFont(heading->GetFont().Bold());
         details = new wxTextCtrl(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition,
@@ -155,7 +188,10 @@ CalendarWindow *current = nullptr;
 
 int calendar(const YasspCalendar *data) noexcept {
     try {
-        if (!data) return current && current->dialog.IsShown();
+        if (!data) {
+            if (!current || !current->dialog.IsShown()) return 0;
+            return current->pending ? static_cast<int>(std::exchange(current->pending, 0)) : 1;
+        }
 #ifdef __WXMSW__
         DialogDpi dpi;
 #endif

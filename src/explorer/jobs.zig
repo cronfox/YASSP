@@ -8,6 +8,7 @@ const update = @import("update.zig");
 const events = @import("update/events.zig");
 const headline = @import("headline.zig");
 const calendar = @import("calendar.zig");
+const calendarEvent = @import("calendar/ical.zig").buildEvent;
 const live = @import("live.zig");
 const n = @import("../nar/types.zig");
 const t = @import("../live_types.zig");
@@ -29,7 +30,7 @@ pub const Action = union(enum) {
     update,
     create: struct { mode: publish.Mode, output: Bytes },
     headline: headline.Sensor,
-    calendar: Bytes,
+    calendar: struct { url: Bytes, name: Bytes },
 };
 
 pub const Job = struct {
@@ -89,6 +90,24 @@ pub const Job = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
+    pub fn startCalendar(self: *Job, a: Allocator, name: Bytes, url: Bytes) !t.Event {
+        const saved = try self.memory.allocator().dupe(u8, name);
+        const begin = try calendarEvent(a, "OnSchedulesenseBegin", &.{saved});
+        try self.start(.{ .calendar = .{ .url = url, .name = saved } });
+        return begin;
+    }
+
+    pub fn calendarResult(self: *const Job, a: Allocator) !t.Event {
+        if (self.failure) |failure| {
+            const reason_text: Bytes = switch (failure) {
+                error.InvalidCalendar, error.CalendarTooLarge => "can't analyze",
+                else => "can't download",
+            };
+            return calendarEvent(a, "OnSchedulesenseFailure", &.{reason_text});
+        }
+        return calendarEvent(a, "OnSchedulesenseComplete", &.{ self.action.calendar.name, try a.print("{d}", .{self.results[0].count}) });
+    }
+
     pub fn destroy(self: *Job) void {
         const gpa = self.memory.child_allocator;
         self.memory.deinit();
@@ -118,7 +137,7 @@ pub const Job = struct {
                 try publish.create(self.io, a, p.path, self.kind, req.mode, req.output);
                 return 1;
             },
-            .calendar => |url| return calendar.fetchAddress(self.io, a, self.base, p.path, url),
+            .calendar => |sensor| return calendar.fetchAddress(self.io, a, self.base, p.path, sensor.url),
             .headline => |sensor| {
                 const result = try headline.readSensor(self.io, a, self.exe, sensor);
                 self.headline_result = result;
@@ -198,6 +217,83 @@ const Batch = struct {
         if (!check) channel.send(io, .{ .id = "OnUpdateResultExplorer", .refs = self.short.items, .external = true });
     }
 };
+
+test "calendar sensor job reports the confirmed name, accepted count and download versus parse failures" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = Arena.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = "calendar/plugin/dates";
+    try tmp.dir.createDirPath(io, path);
+    const root = try tmp.dir.realPathFileAlloc(io, path, a);
+    const row: model.Row = .{
+        .key = "dates",
+        .entry = .{ .pack = .{ .name = "Dates", .path = root }, .inode = @bitCast((try tmp.dir.statFile(io, path, .{})).inode) },
+    };
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const url = try a.print("http://127.0.0.1:{d}/data?private", .{server.socket.address.getPort()});
+    try tmp.dir.writeFile(io, .{ .sub_path = path ++ "/descript.txt", .data = try a.print("name,Dates\nurl,{s}", .{url}) });
+    const Fixture = struct {
+        fn serve(s: *Io.net.Server) !void {
+            for ([_]Bytes{
+                "200 OK\r\n\r\nBEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20250101\nDTEND:20250103\nSUMMARY:Trip\nEND:VEVENT\nBEGIN:VEVENT\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR\n",
+                "200 OK\r\n\r\nnot a calendar",
+                "404 Not Found\r\n\r\n",
+                "200 OK\r\n\r\nBEGIN:VCALENDAR\nEND:VCALENDAR\n",
+            }) |reply| {
+                const stream = try s.accept(testing.io);
+                defer stream.close(testing.io);
+                var buf: [1024]u8 = undefined;
+                var reader = stream.reader(testing.io, &buf);
+                while ((try reader.interface.takeDelimiterExclusive('\n')).len > 1) {}
+                var writer = stream.writer(testing.io, &.{});
+                try writer.interface.writeAll("HTTP/1.1 ");
+                try writer.interface.writeAll(reply);
+            }
+        }
+    };
+    var fixture = try io.concurrent(Fixture.serve, .{&server});
+    errdefer _ = fixture.cancel(io) catch {};
+    var manager = try @import("../explorer.zig").Manager.init(io, testing.allocator, base, "");
+    defer manager.deinit();
+    const owner: model.Id = @splat(1);
+    for ([_]Bytes{ "1", "can't analyze", "can't download", "0" }, 0..) |expected, i| {
+        const job = try Job.prepare(io, testing.allocator, base, "", owner, "Owner", .calendar_plugin, &.{&row});
+        defer job.destroy();
+        const begin = try job.startCalendar(a, row.entry.pack.name, try calendar.address(io, job.memory.allocator(), root));
+        job.thread.join();
+        try testing.expectEqualStrings("OnSchedulesenseBegin", begin.id);
+        try testing.expectEqual(1, begin.refs.len);
+        try testing.expectEqualStrings("Dates", begin.refs[0].?);
+        const result = try job.calendarResult(a);
+        try testing.expect(begin.external and result.external and result.confidential);
+        if (i == 1 or i == 2) {
+            try testing.expectEqualStrings("OnSchedulesenseFailure", result.id);
+            try testing.expectEqual(1, result.refs.len);
+            try testing.expectEqualStrings(expected, result.refs[0].?);
+            try testing.expectError(if (i == 1) error.InvalidCalendar else error.NotFound, manager.finish(a, job));
+        } else {
+            try testing.expectEqualStrings("OnSchedulesenseComplete", result.id);
+            try testing.expectEqualStrings("Dates", result.refs[0].?);
+            try testing.expectEqualStrings(expected, result.refs[1].?);
+            try manager.finish(a, job);
+            try manager.schedules.finish();
+        }
+        // Explorer can close before networking finishes. The old cache still
+        // supplies the owner's schedule after either failure, but not after
+        // a successful empty response.
+        try testing.expectEqual(owner, manager.schedules.owner.?);
+        manager.schedules.read(20250102);
+        const read = try manager.schedules.next(a, 1735689600);
+        if (i == 3) try testing.expect(read == null) else try testing.expectEqualStrings("Trip", read.?.refs[1].?);
+    }
+    try fixture.await(io);
+}
 
 test "Explorer reports mixed update success and failure in selection order" {
     var memory = Arena.init(testing.allocator);

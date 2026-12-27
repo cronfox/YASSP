@@ -506,6 +506,14 @@ const App = struct {
         self.catalog = fresh;
         self.inventory = inventory;
         self.manager.dirty = true;
+        const schedules = &self.manager.schedules;
+        if (schedules.show or schedules.owner != null) {
+            const rescan = result.items.len == 0 or for (result.items) |item| {
+                if (item.kind == .calendar_plugin or item.kind == .calendar_skin) break true;
+            } else false;
+            if (rescan) self.manager.showCalendar(schedules.owner, schedules.show) catch |err| std.log.warn("calendar: {t}", .{err});
+            self.invalidateCalendar(a) catch |err| std.log.warn("calendar: {t}", .{err});
+        }
         for (result.items) |item| if (item.kind == .language) {
             lang.rescan(self.io, self.lifetime, self.exe, self.base) catch |err| std.log.warn("language catalog: {t}", .{err});
             break;
@@ -795,7 +803,7 @@ const App = struct {
         }
         const tracing_changed = before.trace_shiori != next.trace_shiori or before.developer != next.developer;
         if (switching or before.developer != next.developer) self.manager.dirty = true;
-        if (switching and self.manager.calendar_open) self.manager.showCalendar(a) catch |err| std.log.warn("calendar: {t}", .{err});
+        if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
         const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
             // Closing Ghosts can still raise events during their farewell.
@@ -894,11 +902,12 @@ const App = struct {
                     try self.dialogResult(a, &item, .cancel);
                 }
             },
+            .calendar => self.manager.schedules.acknowledge(inst.id, msg.calendar_cancelled orelse false),
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
             .open_calendar => if (!inst.closing and !self.opts.headless and !self.quitting) {
-                self.manager.showCalendar(a) catch |err| self.explorerError(a, err);
+                self.manager.showCalendar(inst.id, true) catch |err| self.explorerError(a, err);
             },
             .open_settings => if (!inst.closing) {
                 self.openSettings() catch |err| {
@@ -1198,6 +1207,10 @@ const App = struct {
             },
             .publish_roster => try self.publish(net, null),
             .unload => |path| try self.unloadPlugin(a, path),
+            .schedule_begin => |event| {
+                const inst = self.instances[self.residentIndex(self.manager.job.?.owner) orelse return];
+                try inst.send(a, .{ .kind = .calendar_status, .event = event });
+            },
             .control => |command| {
                 const inst = self.instances[index orelse return error.GhostStopped];
                 _ = try inst.manage(a, command);
@@ -1234,15 +1247,28 @@ const App = struct {
         }
     }
 
+    fn invalidateCalendar(self: *App, a: Allocator) !void {
+        const schedules = &self.manager.schedules;
+        const pending = schedules.pending orelse return;
+        const index = self.residentIndex(pending.owner) orelse return schedules.acknowledge(pending.owner, true);
+        const cancel = schedules.invalidation() orelse return;
+        try self.instances[index].send(a, cancel);
+        schedules.pending.?.cancelling = true;
+    }
+
     fn completed(self: *App, a: Allocator, job: *jobs.Job) !void {
         job.join();
         self.manager.job = null;
         if (self.reserved_packages.len != 0) self.releasePackages(a);
         defer job.destroy();
         self.manager.finish(a, job) catch |err| self.explorerError(a, err);
+        // Revoke the old credit before a synchronous sensor status can
+        // wake the interpreter and resume an obsolete appointment.
+        try self.invalidateCalendar(a);
         if (job.action == .check or job.action == .update) try self.sendUpdates(a);
         const inst = self.instances[self.residentIndex(job.owner) orelse return];
         switch (job.action) {
+            .calendar => try inst.send(a, .{ .kind = .calendar_status, .event = try job.calendarResult(a) }),
             .headline => |sensor| {
                 if (job.failure) |err| {
                     _ = try inst.manage(a, .{ .kind = .headline, .events = try headline.failure(a, sensor, err) });
@@ -1281,7 +1307,18 @@ const App = struct {
             manager.rescan = false;
             try self.refresh(a, .{ .items = &.{} });
             try lang.rescan(self.io, self.lifetime, self.exe, self.base);
-            if (manager.calendar_open) try manager.showCalendar(a);
+        }
+        try self.invalidateCalendar(a);
+        try manager.pumpCalendar(a);
+        const schedules = &manager.schedules;
+        if (self.residentIndex(schedules.owner)) |index| {
+            const inst = self.instances[index];
+            if (try schedules.dispatch(a, Io.Clock.real.now(self.io).toSeconds())) |notice| {
+                inst.send(a, notice) catch |err| {
+                    schedules.acknowledge(inst.id, true);
+                    return err;
+                };
+            }
         }
         if (!manager.visible()) return;
         if (manager.view != null and manager.dirty) {
@@ -1307,6 +1344,7 @@ const App = struct {
         };
         if (modal.failure) |err| return err;
         if (had_results and manager.store.data.results.len == 0) try self.sendUpdates(a);
+        try self.invalidateCalendar(a);
         const request = pending orelse return;
         self.applyExplorer(net, a, request.effect) catch |err| {
             manager.dirty = true;

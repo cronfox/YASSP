@@ -4,18 +4,64 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const eq = std.ascii.eqlIgnoreCase;
 const epoch = std.time.epoch;
+const ShioriEvent = @import("../../live_types.zig").Event;
 
 pub const max_bytes = 4 * 1024 * 1024;
 const max_events = 10_000;
 const max_marks = 32_768;
+pub const max_view_marks = 4 * max_marks;
 const max_text = max_bytes * 2;
 
-pub const Day = struct { date: u32, text: Bytes };
+pub const Mark = struct { date: u32, event: *const Event };
+
+pub const Day = struct { date: u32, text: Bytes, marks: []const Mark };
+
+pub fn buildEvent(a: Allocator, id: Bytes, fields: []const Bytes) !ShioriEvent {
+    const refs = try a.alloc(?Bytes, fields.len);
+    for (refs, fields) |*ref, raw| {
+        // Keep individual headers small even for a multi-megabyte DESCRIPTION.
+        var end = @min(raw.len, 4096);
+        while (end < raw.len and raw[end] & 0xc0 == 0x80) end -= 1;
+        const part = raw[0..end];
+        if (std.mem.findAny(u8, part, "\\%\r\n\x00") != null) {
+            var escaped: std.ArrayList(u8) = .empty;
+            try @import("../../translate.zig").appendText(a, &escaped, part);
+            ref.* = escaped.items;
+        } else ref.* = part;
+    }
+    return .{ .id = id, .refs = refs, .external = true, .confidential = true, .sender_type = "external,calendar" };
+}
+
+const Category = enum { default, event, meeting, appointment, reservation, duedate, party, date, work, go, tv, recording, cd, game, video, book, release };
+
+fn category(raw: Bytes) Category {
+    var values = std.mem.tokenizeScalar(u8, raw, ',');
+    while (values.next()) |s| {
+        const value = std.mem.trim(u8, s, " \t");
+        inline for (@typeInfo(Category).@"enum".field_names) |name| {
+            if (eq(name, value)) return @field(Category, name);
+        }
+    }
+    return .default;
+}
 pub const Event = struct {
     date: u32,
     time: u32,
     text: Bytes,
     span: usize,
+    zone: Bytes,
+    caption: Bytes,
+    subtitle: Bytes,
+    script: Bytes,
+    kind: Category,
+    private: bool,
+    key: u64,
+
+    pub fn notification(self: Event, a: Allocator, action: enum { read, remind }) !ShioriEvent {
+        return buildEvent(a, if (action == .read) "OnScheduleRead" else "OnSchedule5MinutesToGo", &.{
+            @tagName(self.kind), self.caption, self.subtitle, self.script,
+        });
+    }
 };
 
 fn monthDays(date: u32) u32 {
@@ -89,6 +135,9 @@ const Appointment = struct {
     location: Bytes = "",
     description: Bytes = "",
     uid: Bytes = "",
+    kind: Category = .event,
+    script: Bytes = "",
+    private: bool = false,
     cancelled: bool = false,
 
     fn property(self: *Appointment, p: Property) !void {
@@ -106,6 +155,12 @@ const Appointment = struct {
             self.description = p.value;
         } else if (eq(p.name, "UID")) {
             self.uid = p.value;
+        } else if (eq(p.name, "CATEGORIES")) {
+            self.kind = category(p.value);
+        } else if (eq(p.name, "CLASS")) {
+            if (!eq(p.value, "PUBLIC")) self.private = true;
+        } else if (eq(p.name, "X-SAKURASCRIPT")) {
+            self.script = p.value;
         } else if (eq(p.name, "STATUS")) {
             self.cancelled = eq(p.value, "CANCELLED");
         }
@@ -137,17 +192,36 @@ const Appointment = struct {
                 try end.write(w);
             }
         }
+        var caption: [2]usize = .{ 0, 0 };
+        var subtitle: ?usize = null;
         var first = true;
-        for ([_]Bytes{ self.summary, self.location, self.description }) |part| {
+        for ([_]Bytes{ self.summary, self.location, self.description }, 0..) |part, i| {
             if (part.len == 0) continue;
             if (w.end > 0) try w.writeAll(if (first) "  " else "\n");
+            const start_pos = w.end;
             try text(w, part);
+            if (i == 0) caption = .{ start_pos, w.end } else if (subtitle == null) {
+                subtitle = start_pos;
+            }
             first = false;
         }
         if (w.end == 0) {
             if (self.uid.len > 0) try text(w, self.uid) else try w.print("{d:0>8}", .{from.date});
         }
-        return .{ .date = from.date, .time = if (from.time) |time| time + 1 else 0, .text = out.written(), .span = span };
+        const rendered = out.written();
+        return .{
+            .date = from.date,
+            .time = if (from.time) |time| time + 1 else 0,
+            .text = rendered,
+            .span = span,
+            .zone = from.zone,
+            .caption = rendered[caption[0]..caption[1]],
+            .subtitle = rendered[subtitle orelse rendered.len ..],
+            .script = self.script,
+            .kind = self.kind,
+            .private = self.private,
+            .key = std.hash.Wyhash.hash(0, if (self.uid.len == 0) rendered else self.uid),
+        };
     }
 };
 
@@ -261,8 +335,8 @@ pub fn parse(a: Allocator, input: Bytes) ![]const Event {
     return result.items;
 }
 
-fn before(_: void, x: Event, y: Event) bool {
-    return if (x.date == y.date) x.time < y.time else x.date < y.date;
+fn before(_: void, x: Mark, y: Mark) bool {
+    return if (x.date == y.date) x.event.time < y.event.time else x.date < y.date;
 }
 
 /// Merge sensors in stable start-time order. Preserve the advertised civil
@@ -273,29 +347,30 @@ pub fn days(a: Allocator, events: []const Event) ![]const Day {
     for (events) |event| {
         count += event.span;
         size += event.text.len * event.span;
-        if (count > 4 * max_marks or size > 4 * max_text) return error.CalendarTooLarge;
+        if (count > max_view_marks or size > 4 * max_text) return error.CalendarTooLarge;
     }
-    var marks = try std.ArrayList(Event).initCapacity(a, count);
-    for (events) |event| {
-        var mark = event;
+    var marks = try std.ArrayList(Mark).initCapacity(a, count);
+    for (events) |*event| {
+        var mark = Mark{ .date = event.date, .event = event };
         for (0..event.span) |_| {
             marks.appendAssumeCapacity(mark);
             mark.date = tomorrow(mark.date);
         }
     }
-    std.mem.sort(Event, marks.items, {}, before);
+    std.mem.sort(Mark, marks.items, {}, before);
     var result: std.ArrayList(Day) = .empty;
     var i: usize = 0;
     while (i < marks.items.len) {
+        const begin = i;
         const first = marks.items[i];
         i += 1;
         var combined: std.Io.Writer.Allocating = .init(a);
         while (i < marks.items.len and marks.items[i].date == first.date) : (i += 1) {
-            if (combined.writer.end == 0) try combined.writer.writeAll(first.text);
+            if (combined.writer.end == 0) try combined.writer.writeAll(first.event.text);
             try combined.writer.writeAll("\n\n");
-            try combined.writer.writeAll(marks.items[i].text);
+            try combined.writer.writeAll(marks.items[i].event.text);
         }
-        try result.append(a, .{ .date = first.date, .text = if (combined.writer.end == 0) first.text else combined.written() });
+        try result.append(a, .{ .date = first.date, .text = if (combined.writer.end == 0) first.event.text else combined.written(), .marks = marks.items[begin..i] });
     }
     return result.items;
 }

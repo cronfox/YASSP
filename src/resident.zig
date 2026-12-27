@@ -21,6 +21,13 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
         .poll => return .{ .payload = try bridge.poll(arena) },
         .signal => {
             const msg = try relay.decode(relay.Notice, arena, frame.payload);
+            if (msg.kind == .calendar) {
+                const generation = msg.calendar_generation orelse return error.InvalidWorkerCommand;
+                if (msg.event) |event| {
+                    try bridge.queueCalendar(event, msg.calendar_until, generation);
+                } else bridge.calendar.invalidate(generation);
+                return .{};
+            }
             if (msg.kind == .settings) return .{ .settings = .{
                 .settings = msg.settings orelse return error.InvalidSettings,
                 .reload_language = msg.reload_language,
@@ -30,6 +37,104 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
         .request, .request_untranslated, .script, .script_untranslated, .value_notify => return .{ .payload = try bridge.submit(arena, .{ .frame = frame }) },
         else => return error.InvalidWorkerCommand,
     }
+}
+
+test "calendar sensor IPC returns while the resident input queue is occupied" {
+    const testing = std.testing;
+    var jobs: [1]relay.Job = undefined;
+    var bridge: relay.Bridge = .{ .io = testing.io, .gpa = testing.allocator, .config = undefined, .jobs = .initBuffer(&jobs) };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .tick, .offscreen = true } });
+    bridge.wake.reset();
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const a = request.allocator();
+    const frame: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, relay.Notice{
+        .kind = .calendar,
+        .calendar_generation = 1,
+        .event = .{ .id = "OnScheduleRead", .refs = &.{ "work", "First", "", "" } },
+    }) };
+    // No interpreter is running here. Both the ordinary submit path and
+    // the calendar handoff wake it; only the latter can return unaided.
+    var pending = try testing.io.concurrent(handle, .{ &bridge, a, frame });
+    bridge.wake.waitUncancelable(testing.io);
+    if (bridge.pending_request != null) bridge.finish();
+    _ = try pending.await(testing.io);
+    try testing.expectError(error.CalendarBusy, handle(&bridge, a, frame));
+    _ = request.reset(.free_all);
+    const item = bridge.calendar.take() orelse return error.MissingAppointment;
+    defer item.destroy();
+    try testing.expectEqualStrings("First", item.event.refs[1].?);
+    try testing.expect(item.event.external and item.event.confidential);
+    const job = bridge.next() orelse return error.LostGesture;
+    var memory = job.input.memory;
+    defer memory.deinit();
+    try testing.expect(job.input.value.input.offscreen);
+}
+
+test "calendar sensor empty refresh retires an unplayed reminder and returns its credit exactly once" {
+    const testing = std.testing;
+    const io = testing.io;
+    const cache = @import("explorer/calendar/cache.zig");
+    const Calendar = @import("explorer/calendar.zig").Service;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = "calendar/plugin/plan";
+    const url = "https://example.org/plan";
+    try tmp.dir.createDirPath(io, path);
+    try tmp.dir.writeFile(io, .{ .sub_path = path ++ "/descript.txt", .data = "name,Plan\nurl," ++ url });
+    const key = try cache.key(try tmp.dir.realPathFileAlloc(io, path, a), url);
+    const original = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\nDTSTART:20250101T000500Z\nSUMMARY:Visit\nEND:VEVENT\nEND:VCALENDAR\n";
+    const owner: [32]u8 = @splat(1);
+    var service: Calendar = .{};
+    defer service.deinit();
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .config = undefined, .jobs = undefined };
+    defer bridge.deinit();
+
+    _ = try cache.store(io, a, base, key, original);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    const first = try service.dispatch(a, 1735689600) orelse return error.MissingReminder;
+    _ = try handle(&bridge, a, .{ .kind = .signal, .payload = try relay.encode(a, first) });
+    // Keep the interpreter busy until an empty feed has replaced its cache.
+    try testing.expectEqualStrings("", try bridge.poll(a));
+    _ = try cache.store(io, a, base, key, "BEGIN:VCALENDAR\nEND:VCALENDAR\n");
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    const cancel = service.invalidation() orelse return error.MissingInvalidation;
+    const frame: ipc.Frame = .{ .kind = .signal, .payload = try relay.encode(a, cancel) };
+    _ = try handle(&bridge, a, frame);
+    try testing.expect(bridge.calendar.take() == null);
+    const ack = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try testing.expect(ack.kind == .calendar and (ack.calendar_cancelled orelse false));
+    service.acknowledge(owner, ack.calendar_cancelled orelse false);
+    try testing.expect(try service.dispatch(a, 1735689601) == null);
+
+    // Restoring an unplayed appointment within the same minute must work.
+    _ = try cache.store(io, a, base, key, original);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    const next = try service.dispatch(a, 1735689602) orelse return error.CreditNotReleased;
+    _ = try handle(&bridge, a, .{ .kind = .signal, .payload = try relay.encode(a, next) });
+    _ = try handle(&bridge, a, frame);
+    try testing.expectEqualStrings("", try bridge.poll(a));
+    const item = bridge.calendar.take() orelse return error.StaleCancellation;
+    defer item.destroy();
+    try testing.expectEqualStrings("Visit", item.event.refs[1].?);
+    // The consumer can also win the race with a fresh invalidation.
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    _ = try handle(&bridge, a, .{ .kind = .signal, .payload = try relay.encode(a, service.invalidation().?) });
+    const taken = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try testing.expect(taken.kind == .calendar and !(taken.calendar_cancelled orelse false));
+    service.acknowledge(owner, taken.calendar_cancelled orelse false);
+    try testing.expect(try service.dispatch(a, 1735689603) == null);
+    try testing.expectEqualStrings("", try bridge.poll(a));
 }
 
 fn receive(bridge: *relay.Bridge) !void {

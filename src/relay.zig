@@ -30,8 +30,11 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status },
     dialog: ?dialogs.Command = null,
+    calendar_until: ?i64 = null,
+    calendar_generation: ?u64 = null,
+    calendar_cancelled: ?bool = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -326,9 +329,11 @@ pub const Bridge = struct {
     // Actor slots are append-only. Return just the UI's current automatic
     // side preference, never a borrowed frame or a native callback.
     balloon_sides: [t.max_scopes]std.atomic.Value(enum(u8) { auto, left, right }) = @splat(.init(.auto)),
+    calendar: @import("explorer/calendar/delivery.zig").Inbox = .{},
 
     pub fn deinit(self: *Bridge) void {
         self.sound.deinit(self.io, self.gpa);
+        self.calendar.deinit();
         if (self.pending) |*s| s.memory.deinit();
         if (self.pending_menu) |*s| s.memory.deinit();
         if (self.pending_display) |*entry| entry.memory.deinit();
@@ -345,15 +350,25 @@ pub const Bridge = struct {
         self.outbox.appendAssumeCapacity('\n');
     }
 
+    pub fn queueCalendar(self: *Bridge, event: t.Event, expires: ?i64, generation: u64) !void {
+        try self.calendar.offer(self.gpa, event, expires, generation);
+        self.wake.set(self.io);
+    }
+
     pub fn poll(self: *Bridge, a: Allocator) !Bytes {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const suffix: Bytes = if (!self.ended.isSet()) "" else if (self.failure != null) "{\"kind\":\"failed\"}\n" else "{\"kind\":\"stopped\"}\n";
         const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
         const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
-        if (prefix.len == 0 and self.outbox.items.len == 0 and suffix.len == 0) return changed;
-        if (prefix.len == 0 and self.outbox.items.len == 0 and changed.len == 0) return suffix;
-        const data = try std.mem.concat(a, u8, &.{ prefix, changed, self.outbox.items, suffix });
+        const consumed: Bytes = switch (self.calendar.consumed.swap(.none, .acq_rel)) {
+            .none => "",
+            .taken => "{\"kind\":\"calendar\"}\n",
+            .cancelled => "{\"kind\":\"calendar\",\"calendar_cancelled\":true}\n",
+        };
+        if (prefix.len == 0 and self.outbox.items.len == 0 and consumed.len == 0 and suffix.len == 0) return changed;
+        if (prefix.len == 0 and self.outbox.items.len == 0 and consumed.len == 0 and changed.len == 0) return suffix;
+        const data = try std.mem.concat(a, u8, &.{ prefix, changed, consumed, self.outbox.items, suffix });
         self.outbox.clearRetainingCapacity();
         return data;
     }

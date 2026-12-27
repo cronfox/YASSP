@@ -193,13 +193,15 @@ pub fn showCalendar(a: Allocator, schedule: calendar.View, skin: Bytes) !void {
     }) == 0) return error.DialogUnavailable;
 }
 
-pub fn calendarVisible(pump: bool) !bool {
+pub fn calendarVisible(pump: bool, service: *calendar.Service) !bool {
     const bridge = try api();
     if (pump) {
         var event: c.YasspExplorerEvent = undefined;
         if (bridge.poll.?(null, &event) < 0) return error.DialogUnavailable;
     }
-    return bridge.calendar.?(null) == 1;
+    const status = bridge.calendar.?(null);
+    if (status > 1) service.read(@intCast(status));
+    return status > 0;
 }
 
 pub fn closeCalendar() void {

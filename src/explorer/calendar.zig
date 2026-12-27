@@ -13,6 +13,7 @@ const testing = std.testing;
 const eq = std.ascii.eqlIgnoreCase;
 
 pub const Day = ical.Day;
+pub const Service = @import("calendar/service.zig").Service;
 pub const View = struct {
     days: []const Day = &.{},
     foreground: i32 = -1,
@@ -171,11 +172,144 @@ pub fn schedule(io: Io, a: Allocator, base: Bytes, skin: Bytes) !View {
     // Enumerate installed packages, not cache files: removing a sensor also
     // removes it from the read-only view, without ever consulting personal ICS.
     for (try library.discover(Sensor, io, a, base, .calendar_plugin, null)) |sensor| {
-        const items = try cache.load(io, a, dir, sensor.id orelse continue, &budget);
+        const id = sensor.id orelse continue;
+        const items = try cache.load(io, a, dir, id, &budget);
+        if (events.items.len + items.len > ical.max_view_marks) return error.CalendarTooLarge;
+        const start = events.items.len;
         try events.appendSlice(a, items);
+        for (events.items[start..]) |*item| item.key = std.hash.Wyhash.hash(item.key, &id);
     }
     view.days = try ical.days(a, events.items);
     return view;
+}
+
+test "calendar sensor reads marked dates and reminds once across midnight, reload and expiry" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = "calendar/plugin/plan";
+    const url = "https://example.org/plan";
+    try tmp.dir.createDirPath(io, dir);
+    const root = try tmp.dir.realPathFileAlloc(io, dir, a);
+    try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/descript.txt", .data = "name,Plan\nurl," ++ url });
+    _ = try finishFetch(io, a, base, root, url,
+        \\BEGIN:VCALENDAR
+        \\BEGIN:VEVENT
+        \\DTSTART:20241231
+        \\DTEND:20250102
+        \\SUMMARY:Break
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART:20250101T000200Z
+        \\SUMMARY:Team\, A
+        \\DESCRIPTION:Hall\nWest
+        \\CATEGORIES:MEETING
+        \\UID:1
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART;TZID=Asia/Tokyo:20250101T090200
+        \\SUMMARY:Japan
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART;TZID=Invalid/Zone:20250101T000200
+        \\SUMMARY:Unknown
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART:20250101T000200Z
+        \\CLASS:PRIVATE
+        \\SUMMARY:Private
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART:20250101T010000Z
+        \\SUMMARY:Expired
+        \\END:VEVENT
+        \\END:VCALENDAR
+    );
+    var service: Service = .{};
+    defer service.deinit();
+    const owner: [32]u8 = @splat(1);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    try testing.expect(try service.next(a, 1735689419) == null);
+    service.read(20241231);
+    const read = (try service.next(a, 1735689419)).?;
+    try testing.expectEqualStrings("OnScheduleRead", read.id);
+    try testing.expectEqualStrings("Break", read.refs[1].?);
+    try testing.expect(try service.next(a, 1735689419) == null);
+    const due = (try service.next(a, 1735689420)).?;
+    try testing.expectEqualStrings("OnSchedule5MinutesToGo", due.id);
+    try testing.expectEqualStrings("meeting", due.refs[0].?);
+    try testing.expectEqualStrings("Team, A", due.refs[1].?);
+    try testing.expectEqualStrings("Hall West", due.refs[2].?);
+    try testing.expectEqualStrings("", due.refs[3].?);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    try testing.expectEqualStrings("Japan", (try service.next(a, 1735689421)).?.refs[1].?);
+    try testing.expect(try service.next(a, 1735689422) == null);
+    service.read(20250101);
+    for ([_]Bytes{ "Break", "Team, A", "Unknown", "Expired", "Japan" }) |caption| {
+        const item = (try service.next(a, 1735689423)).?;
+        try testing.expectEqualStrings("OnScheduleRead", item.id);
+        try testing.expectEqualStrings(caption, item.refs[1].?);
+    }
+    try testing.expect(try service.next(a, 1735689423) == null);
+    service.read(20250102);
+    try testing.expect(try service.next(a, 1735693200) == null);
+    // A second request supersedes the in-flight snapshot even if its worker
+    // has already finished. Never report a hover against the discarded view.
+    try service.request(io, testing.allocator, base, "", owner, true);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    service.read(20250101);
+    try testing.expect(try service.next(a, 1735693200) == null);
+    try service.finish();
+    service.read(20250101);
+    try testing.expectEqualStrings("Break", (try service.next(a, 1735693200)).?.refs[1].?);
+    try tmp.dir.deleteFile(io, dir ++ "/descript.txt");
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    service.read(20250101);
+    try testing.expect(try service.next(a, 1735693200) == null);
+}
+
+test "calendar sensor reload retains due and identity without hiding newly discovered earlier reminders" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = "calendar/plugin/updates";
+    const url = "https://example.org/updates";
+    try tmp.dir.createDirPath(io, path);
+    const root = try tmp.dir.realPathFileAlloc(io, path, a);
+    try tmp.dir.writeFile(io, .{ .sub_path = path ++ "/descript.txt", .data = "name,Updates\nurl," ++ url });
+    const first = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20250101T000530Z\nUID:one\nSUMMARY:First\nEND:VEVENT\n";
+    const updated = first ++
+        "BEGIN:VEVENT\nDTSTART:20250101T000520Z\nUID:two\nSUMMARY:Added\nEND:VEVENT\n" ++
+        "BEGIN:VEVENT\nDTSTART:20250101T000600Z\nUID:one\nSUMMARY:Next instance\nEND:VEVENT\n";
+    _ = try finishFetch(io, a, base, root, url, first ++ "END:VCALENDAR\n");
+    var service: Service = .{};
+    defer service.deinit();
+    const owner: [32]u8 = @splat(2);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    try testing.expectEqualStrings("First", (try service.next(a, 1735689630)).?.refs[1].?);
+    _ = try finishFetch(io, a, base, root, url, updated ++ "END:VCALENDAR\n");
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    const new = try service.next(a, 1735689635) orelse return error.MissingEarlierReminder;
+    try testing.expectEqualStrings("Added", new.refs[1].?);
+    try testing.expect(try service.next(a, 1735689635) == null);
+    try testing.expectEqualStrings("Next instance", (try service.next(a, 1735689660)).?.refs[1].?);
+    try service.request(io, testing.allocator, base, "", owner, false);
+    try service.finish();
+    try testing.expect(try service.next(a, 1735689661) == null);
 }
 
 test "calendar consent uses only validated subscription URLs from the installed descriptor" {

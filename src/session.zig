@@ -5,6 +5,7 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const explorer = @import("explorer/live.zig");
+const calendar = @import("explorer/calendar/delivery.zig");
 const Change = @import("settings/personal.zig").Change;
 const ipc = @import("ipc.zig");
 const Backend = @import("worker.zig").Backend;
@@ -701,9 +702,25 @@ const ExplorerTest = struct {
     rss: bool = false,
     answer_page: bool = false,
     answer_last: bool = false,
+    appointments: usize = 0,
 
     fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
         const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, frame, "ID: OnSchedule") != null and std.mem.find(u8, frame, "Reference0: work\r\n") != null) {
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference2: \r\nReference3: tail\r\n") != null);
+            self.appointments += 1;
+            if (std.mem.find(u8, frame, "Reference1: First\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\_w[500]first\r\n\r\n";
+            try std.testing.expect(std.mem.find(u8, frame, "Reference1: Second\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: \\_w[500]second\r\n\r\n";
+        }
+        if (std.mem.find(u8, frame, "ID: OnScheduleRead\r\n") != null) {
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference1: \\\\![open,pluginexplorer]\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference2: Hall\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: \\![open,pluginexplorer]read\r\n\r\n";
+        }
         const rss = std.mem.find(u8, frame, "ID: OnRSSComplete\r\n") != null;
         const page = std.mem.find(u8, frame, "ID: OnHeadlinesense.OnFind\r\n") != null;
         if (rss or page) {
@@ -3265,6 +3282,97 @@ test "Explorer lifecycle uses text resources without speaking and only a script 
     try std.testing.expectEqualStrings("custom", fixture.session.stage.player.source);
 }
 
+test "calendar sensor read reaches resident SHIORI as private external data, not a local script" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const ical = @import("explorer/calendar/ical.zig");
+    const items = try ical.parse(a, "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20250101\nSUMMARY:\\\\![open\\,pluginexplorer]\nLOCATION:Hall\nEND:VEVENT\nEND:VCALENDAR\n");
+    const event = try items[0].notification(a, .read);
+    const msg = try relay.decode(relay.Notice, a, try relay.encode(a, .{ .kind = .calendar, .event = event, .calendar_generation = 1 }));
+    try fixture.bridge.queueCalendar(msg.event.?, msg.calendar_until, msg.calendar_generation.?);
+    try fixture.session.scheduled(a, 0);
+    try std.testing.expect(fixture.session.stage.player.external and fixture.session.confidential_talk);
+    try fixture.session.advance(fixture.session.stage.player.due);
+    try std.testing.expectEqualStrings("read", (try fixture.session.stage.player.actors(a))[0].text);
+    const ack = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.calendar, ack.kind);
+}
+
+test "calendar sensor serializes concurrent appointment reads and reminders without blocking IPC or losing legacy fields" {
+    const ical = @import("explorer/calendar/ical.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const items = try ical.parse(a,
+        \\BEGIN:VCALENDAR
+        \\BEGIN:VEVENT
+        \\DTSTART:20250101T100500Z
+        \\CATEGORIES:work
+        \\SUMMARY:First
+        \\DESCRIPTION:𠀀
+        \\X-SAKURASCRIPT:tail
+        \\END:VEVENT
+        \\BEGIN:VEVENT
+        \\DTSTART:20250101T100500Z
+        \\CATEGORIES:work
+        \\SUMMARY:Second
+        \\DESCRIPTION:𠀀
+        \\X-SAKURASCRIPT:tail
+        \\END:VEVENT
+        \\END:VCALENDAR
+    );
+    inline for (.{ .read, .remind }) |action| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const session = &fixture.session;
+        session.client.charset = "Shift_JIS";
+        const player = &session.stage.player;
+        try session.stage.start("\\_w[200]unrelated", false, 0);
+        try session.advance(0);
+        {
+            var request = Arena.init(std.testing.allocator);
+            defer request.deinit();
+            const scratch = request.allocator();
+            try fixture.bridge.queueCalendar(try items[0].notification(scratch, action), null, 1);
+        }
+        try session.scheduled(a, 100);
+        try std.testing.expectEqual(0, fixture.appointments);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+        try session.advance(200);
+        try session.scheduled(a, 201);
+        try std.testing.expectEqual(1, fixture.appointments);
+        const ack = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try std.testing.expectEqual(.calendar, ack.kind);
+        try fixture.bridge.queueCalendar(try items[1].notification(a, action), null, 1);
+        const start = player.due;
+        try session.advance(start);
+        try session.scheduled(a, start + 499);
+        try std.testing.expectEqual(1, fixture.appointments);
+        try session.advance(start + 500);
+        try std.testing.expectEqualStrings("first", (try player.actors(a))[0].text);
+        try session.scheduled(a, start + 501);
+        try std.testing.expectEqual(1, fixture.appointments);
+        try session.scheduled(a, start + 1500);
+        try std.testing.expectEqual(2, fixture.appointments);
+        try session.advance(player.due);
+        try session.advance(player.due);
+        try std.testing.expectEqualStrings("second", (try player.actors(a))[0].text);
+        try std.testing.expect(player.external and session.confidential_talk);
+        try fixture.bridge.queueCalendar(try items[0].notification(a, .remind), 1, 1);
+        try session.scheduled(a, start + 4000);
+        try std.testing.expectEqual(2, fixture.appointments);
+    }
+}
+
 test "resident Explorer RSS alternatives, paged replies and escaped fallback never gain local authority" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3681,6 +3789,8 @@ const Session = struct {
     pending_shell: ?struct { path: Bytes, generation: u64, user: bool, cause: u8 } = null,
     scaling_due: ?u64 = null,
     talk: ?t.Event = null,
+    calendar_speaking: bool = false,
+    calendar_resume: ?u64 = null,
     headlines: ?struct {
         memory: Arena,
         pages: []const t.Event,
@@ -3971,6 +4081,8 @@ const Session = struct {
         if (interrupted) {
             self.cancelHeadlines();
             self.cancelShell();
+            self.calendar_speaking = false;
+            self.calendar_resume = null;
         }
         var event = self.talk orelse return;
         defer {
@@ -4686,6 +4798,10 @@ const Session = struct {
                 try self.publish(a, null, 0, &.{});
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
             },
+            .calendar_status => {
+                if (self.close_by != null) return;
+                _ = try self.send(a, try calendar.forRecipient(a, msg.event orelse return, self.client.charset));
+            },
             .media => {
                 if (self.close_by != null) return;
                 const event = try @import("media.zig").forRecipient(a, msg.event orelse return, self.client.charset);
@@ -5000,8 +5116,25 @@ const Session = struct {
         _ = try self.send(a, try detached(a, event));
     }
 
+    fn resumeCalendar(self: *Session, a: Allocator, now: u64) !void {
+        if (self.calendar_resume) |due| {
+            if (now < due) return;
+            self.calendar_resume = null;
+        }
+        if (self.bridge.calendar.pending.load(.acquire) == null) return;
+        const player = &self.stage.player;
+        if (player.busy or player.choices() or self.headlines != null or self.stage.prompt.active()) return;
+        const item = self.bridge.calendar.take() orelse return;
+        defer item.destroy();
+        if (item.expires) |expires| if (Io.Clock.real.now(self.io).toSeconds() >= expires) return;
+        const generation = self.stage.generation;
+        _ = try self.send(a, try calendar.forRecipient(a, item.event, self.client.charset));
+        self.calendar_speaking = self.stage.generation != generation;
+    }
+
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         try self.resumeHeadlines(a, now);
+        try self.resumeCalendar(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
         try self.fireHover(a, now);
         if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
@@ -5073,6 +5206,10 @@ const Session = struct {
                     // Leave instant text visible, but resume by the expiry
                     // deadline: scheduled() gives the next page first refusal.
                     if (self.headlines) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);
+                    if (self.calendar_speaking) {
+                        self.calendar_speaking = false;
+                        self.calendar_resume = now +| @min(duration orelse 1000, 1000);
+                    }
                     if (self.close_by != null) self.done = true;
                 },
                 .close => {
@@ -5121,7 +5258,7 @@ const Session = struct {
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at, self.calendar_resume }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);

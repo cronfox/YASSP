@@ -86,6 +86,7 @@ typedef struct {
                           const char *initial, const char *filter, YasspWxPulse pulse);
     // Mode: 0 = folder, 1 = approved HTTP(S) URL, 2 = local .ics via associated application.
     int (*open)(const char *path, int mode);
+    // NULL polls: 0 closed, 1 open, otherwise a hovered YYYYMMDD (consumed).
     int (*calendar)(const YasspCalendar *);
     void (*close_calendar)(void);
     int (*shortcut)(const char *exe, const char *base, const char *title,

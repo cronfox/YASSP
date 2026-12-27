@@ -40,6 +40,7 @@ pub const Effect = union(enum) {
     call: []const Bytes,
     switch_ghost: Bytes,
     control: live.Command,
+    schedule_begin: t.Event,
     unload: Bytes,
 };
 
@@ -214,6 +215,7 @@ pub const Manager = struct {
     dirty: bool = false,
     raise: bool = false,
     calendar_open: bool = false,
+    schedules: calendar.Service = .{},
     rescan: bool = false,
     job: ?*jobs.Job = null,
     wine_prefix: ?Bytes = null,
@@ -229,6 +231,7 @@ pub const Manager = struct {
         }
         self.close();
         if (self.calendar_open) views.closeCalendar();
+        self.schedules.deinit();
         self.memory.deinit();
         self.store.deinit();
     }
@@ -272,11 +275,19 @@ pub const Manager = struct {
         return if (self.job) |job| job.reserves(path) else false;
     }
 
-    pub fn showCalendar(self: *Manager, a: Allocator) !void {
-        const skin = self.store.data.skin;
-        const data = try calendar.schedule(self.io, a, self.base, skin);
-        try views.showCalendar(a, data, std.fs.path.basename(skin));
-        self.calendar_open = true;
+    pub fn showCalendar(self: *Manager, owner: ?model.Id, show: bool) !void {
+        try self.schedules.request(self.io, self.gpa, self.base, self.store.data.skin, owner, show);
+    }
+
+    pub fn pumpCalendar(self: *Manager, a: Allocator) !void {
+        const service = &self.schedules;
+        if (!service.ready()) return;
+        try service.finish();
+        const load = service.active orelse return;
+        if (service.show) {
+            try views.showCalendar(a, load.view, std.fs.path.basename(load.skin));
+            self.calendar_open = true;
+        }
     }
 
     /// The caller populates resident states in this arena, not in its next
@@ -330,9 +341,11 @@ pub const Manager = struct {
     }
 
     pub fn poll(self: *Manager, a: Allocator, guard: Guard) !?Request {
-        if (self.calendar_open and !try views.calendarVisible(self.view == null)) {
+        if (self.calendar_open and !try views.calendarVisible(self.view == null, &self.schedules)) {
             views.closeCalendar();
             self.calendar_open = false;
+            self.schedules.show = false;
+            self.schedules.reading = &.{};
         }
         const view = self.view orelse return null;
         const event = try view.poll() orelse return null;
@@ -365,7 +378,7 @@ pub const Manager = struct {
                 return null;
             },
             c.YEX_CALENDAR => {
-                try self.showCalendar(a);
+                try self.showCalendar(self.owner, true);
                 return null;
             },
             else => {},
@@ -467,7 +480,7 @@ pub const Manager = struct {
                 draft.skin = path;
                 try self.store.save(draft);
                 self.dirty = true;
-                try self.showCalendar(a);
+                try self.showCalendar(self.owner, true);
                 return .none;
             },
             .headline, .calendar_plugin => return self.schedule(a, c.YEX_PRIMARY, selected, guard),
@@ -551,7 +564,10 @@ pub const Manager = struct {
                 if (self.kind == .calendar_plugin) {
                     const url = try calendar.address(self.io, memory, path);
                     if (!try view.confirm(a, .ex_confirm_network, url)) return null;
-                    break :blk .{ .calendar = url };
+                    const begin = try job.startCalendar(a, selected[0].entry.pack.name, url);
+                    self.job = job;
+                    self.dirty = true;
+                    return if (job.owner != null) .{ .schedule_begin = begin } else .none;
                 }
                 var sensor = try headline.sensor(self.io, memory, path);
                 if (sensor.module) |module| {
@@ -601,7 +617,12 @@ pub const Manager = struct {
                 try draft.record(a, job.results);
                 try self.store.save(draft);
             },
-            .calendar => if (job.failure == null and (self.view != null or self.calendar_open)) try self.showCalendar(a),
+            .calendar => if (job.failure == null) {
+                // Opening the calendar from a different resident during a
+                // download must not redirect that window's hover events.
+                const owner = if (self.schedules.show) self.schedules.owner else job.owner;
+                try self.showCalendar(owner, self.view != null or self.schedules.show);
+            },
             .create => |req| if (job.failure == null) {
                 if (self.view) |view| try view.text(a, lang.text(.ex_done), if (req.output.len == 0) job.packages[0].path else req.output);
             },
