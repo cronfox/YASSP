@@ -24,7 +24,7 @@
 | [脚本回调 `\![raise]`](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/event/bang-raise-r0-r1-r2.md) | 支持按序传参，保留空槽 | 是 | 四方都标注 |
 | [打开输入框](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-open-inputbox-ID.md) | 支持单行输入、超时、选项与输入共存 | 是 | 四方都标注；扩展选项不全是共同能力 |
 | [按 ID 关闭输入框](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-close-inputbox-ID.md) | 支持 ID 和 `__SYSTEM_ALL_INPUT__` | 否 | SSP、Ninix |
-| [设置菜单标题](https://ukatech.shillest.net/ukadoc-spec/list/shiori-resource/ownerdraw-item-name/configurationrootbutton.caption.md) | 支持 `configurationrootbutton.caption` | 否 | 仅标注 SSP |
+| [设置菜单标题](https://ukatech.shillest.net/ukadoc-spec/list/shiori-resource/ownerdraw-item-name/configurationrootbutton.caption.md) | `configurationrootbutton` 控制「选项」父菜单，`configurationbutton` 控制「本体设置」子项；均支持 `.caption` 和 `.visible` | 否 | 父菜单仅标注 SSP |
 | [脚本打开设置](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-open-configurationdialog-ID.md) | 部分：本地 `\![open,configurationdialog]` 打开同一窗口；不按 SSP 页 ID 定位 | 是 | 四方都标注 |
 | [播放器通知](#播放器通知) | 支持音乐回退，扩展元数据和视频分类部分支持 | 否 | 三个事件都只标注 SSP |
 
@@ -41,7 +41,8 @@
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 初始化、首次与常规启动、时钟、键鼠、选择、通信、教学、翻译、关闭和销毁；多 Ghost 独立运行 | 按[早期事件表](https://usada.sakura.vg/contents/specification2.html#shioriprotocol)与现行规范实现对话相关事件。空闲时长按本实例收到的输入计 |
-| [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、语言下拉框、[导入 `.lang`](usage.md#界面语言)、应用与取消、菜单覆盖开关、按数据目录保存 | 不含完整的 SSP 设置页，不直接解析 SSP 语言包格式 |
+| [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、[导入 `.lang`](usage.md#界面语言)、菜单覆盖、播放通知、窗口置顶、缩放、文字速度与超时；可选 [wxWidgets](usage.md#wxwidgets-设置窗口) | 沿用分类和分组布局，但保留应用、确定和取消。只展示已实现的选项，不直接解析 SSP 语言包 |
+| [开发者选项](usage.md#关于与开发者选项) | 在「关于」点击版本号 7 次开启，可单独启用本次运行的 SHIORI 跟踪 | 不等同于 SSP 调试面板；不自动启用跟踪或解除限制 |
 | [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 单独调用 SHIORI、SAORI、PLUGIN、HEADLINE；本地脚本可向已安装插件传递事件 | 不提供完整的插件管理、事件广播或新闻订阅界面，不通过 DirectSSTP 开放任意 SAORI 调用 |
 | [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限 |

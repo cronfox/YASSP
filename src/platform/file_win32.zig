@@ -2,8 +2,8 @@
 //! message pump and consumes the result on its normal supervisor/desktop tick.
 const std = @import("std");
 const win = std.os.windows;
-const user = @import("direct_win32.zig");
-const lang = @import("i18n.zig");
+const user = @import("win32.zig");
+const lang = @import("../i18n.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Kind = enum { language, archive };
 const Result = error{ FileDialogFailed, InvalidUtf8, OutOfMemory }!?[*:0]u16;

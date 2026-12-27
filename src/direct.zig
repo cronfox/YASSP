@@ -4,7 +4,7 @@ const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const discovery = @import("discovery.zig");
-const api = @import("direct_win32.zig");
+const api = @import("platform/win32.zig");
 const win = std.os.windows;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 

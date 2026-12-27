@@ -201,7 +201,7 @@ const Pending = struct {
 // to one process-owned thread with independent storage and no DLL access.
 // A slow peer can retain at most one further, latest confirmed send.
 const Outbox = struct {
-    const win = @import("direct_win32.zig");
+    const win = @import("platform/win32.zig");
     var lock: usize = 0;
     var running = false;
     var next: ?Job = null;

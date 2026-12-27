@@ -1,8 +1,8 @@
 //! USER32 owns navigation, grabs and rendering. No command is dispatched
 //! from the nested window procedure while the driver's snapshot is borrowed.
 const std = @import("std");
-const menu = @import("menu.zig");
-const t = @import("live_types.zig");
+const menu = @import("../menu.zig");
+const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Point = extern struct { x: i32, y: i32 };
 const TimerProc = *const fn (usize, u32, usize, u32) callconv(.winapi) void;
@@ -34,7 +34,7 @@ pub fn choose(a: Allocator, hwnd: usize, model: menu.Popup, driver: t.Driver) !?
     var builder = Builder{ .a = a };
     defer builder.actions.deinit(a);
     defer builder.scratch.deinit(a);
-    const popup = try builder.build(root, true);
+    const popup = try builder.build(root);
     defer _ = DestroyMenu(popup);
 
     var point = Point{ .x = model.point.x, .y = model.point.y };
@@ -57,7 +57,7 @@ const Builder = struct {
     actions: std.ArrayList(t.Control) = .empty,
     scratch: std.ArrayList(u16) = .empty,
 
-    fn build(self: *Builder, list: menu.List, root: bool) error{ OutOfMemory, MenuCreationFailed }!usize {
+    fn build(self: *Builder, list: menu.List) error{ OutOfMemory, MenuCreationFailed }!usize {
         const popup = CreatePopupMenu();
         if (popup == 0) return error.MenuCreationFailed;
         errdefer _ = DestroyMenu(popup);
@@ -67,32 +67,32 @@ const Builder = struct {
             var flags: u32 = 0;
             if (!row.enabled) flags |= 0x0001; // MF_GRAYED
             if (row.checked) flags |= 0x0008; // MF_CHECKED
-            const id = if (row.cascade) blk: {
+            const id = if (row.submenu) |children| blk: {
                 flags |= 0x0010; // MF_POPUP
-                break :blk try self.build(list.children(row.action.kind), false);
+                break :blk try self.build(children);
             } else blk: {
                 try self.actions.append(self.a, row.action);
                 break :blk self.actions.items.len; // zero means cancelled
             };
             // A successful append transfers the submenu to its parent.
-            errdefer if (row.cascade) {
+            errdefer if (row.submenu != null) {
                 _ = DestroyMenu(id);
             };
-            const label = try self.caption(row.label, row.hint(), root);
+            const label = try self.caption(row.label, row.hint(), row.mnemonic);
             if (AppendMenuW(popup, flags, id, label) == 0) return error.MenuCreationFailed;
         }
         return popup;
     }
 
     // USER32 copies the string. Reuse one conversion buffer for the whole
-    // hierarchy; only root labels contain Windows mnemonic markers.
-    fn caption(self: *Builder, label: []const u8, hint: []const u8, root: bool) ![*:0]const u16 {
+    // hierarchy; command captions can contain mnemonics at any depth.
+    fn caption(self: *Builder, label: []const u8, hint: []const u8, mnemonic: bool) ![*:0]const u16 {
         try self.scratch.ensureTotalCapacity(self.a, label.len * 2 + hint.len + 2);
         const buf = self.scratch.allocatedSlice();
         var n: usize = 0;
         var rest = label;
         while (true) {
-            const end = if (root) rest.len else std.mem.findScalar(u8, rest, '&') orelse rest.len;
+            const end = if (mnemonic) rest.len else std.mem.findScalar(u8, rest, '&') orelse rest.len;
             n += std.unicode.utf8ToUtf16Le(buf[n..], rest[0..end]) catch return std.unicode.utf8ToUtf16LeStringLiteral("?");
             if (end == rest.len) break;
             buf[n..][0..2].* = .{ '&', '&' };

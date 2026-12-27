@@ -130,9 +130,6 @@ pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, 
 
 const Win = struct {
     const Handle = *anyopaque;
-    extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?Handle, u32) callconv(.winapi) ?Handle;
-    extern "kernel32" fn FreeLibrary(Handle) callconv(.winapi) c_int;
-    extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?[*]u8;
     extern "kernel32" fn GlobalFree([*]u8) callconv(.winapi) ?Handle;
     extern "kernel32" fn GlobalSize([*]u8) callconv(.winapi) usize;
@@ -186,37 +183,7 @@ fn legacyDirectory(arena: Allocator, dir: Bytes) !Bytes {
     return result;
 }
 
-const Library = struct {
-    handle: *anyopaque,
-
-    fn open(arena: Allocator, path: [:0]const u8) !Library {
-        const handle = switch (builtin.os.tag) {
-            .windows => blk: {
-                const wide = try std.unicode.utf8ToUtf16LeAllocZ(arena, path);
-                // Resolve dependencies beside this absolute DLL, then in the
-                // default application/user/system directories, not the CWD.
-                const search_dll_load_dir = 0x100;
-                const search_default_dirs = 0x1000;
-                break :blk Win.LoadLibraryExW(wide.ptr, null, search_dll_load_dir | search_default_dirs);
-            },
-            .linux => std.c.dlopen(path.ptr, .{ .NOW = true }),
-            else => return error.UnsupportedPlatform,
-        };
-        return .{ .handle = handle orelse return error.ModuleOpenFailed };
-    }
-
-    fn lookup(self: Library, comptime T: type, name: [*:0]const u8) ?T {
-        const symbol = if (windows)
-            Win.GetProcAddress(self.handle, name)
-        else
-            @call(.never_tail, std.c.dlsym, .{ self.handle, name });
-        return @ptrCast(@alignCast(symbol));
-    }
-
-    fn close(self: Library) void {
-        if (windows) _ = Win.FreeLibrary(self.handle) else _ = std.c.dlclose(self.handle);
-    }
-};
+const Library = @import("platform/library.zig");
 
 fn validateSaoriVersion(arena: Allocator, reply: Bytes) !void {
     const message = try protocol.parse(arena, reply);

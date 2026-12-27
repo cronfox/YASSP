@@ -1,9 +1,9 @@
 //! GtkMenu owns the widgets. Activation only queues a command; the desktop
 //! consumes it outside GTK dispatch, after the menu has released its grabs.
 const std = @import("std");
-const gtk = @import("gtk.zig");
-const menu = @import("menu.zig");
-const t = @import("live_types.zig");
+const gtk = @import("../platform/gtk.zig");
+const menu = @import("../menu.zig");
+const t = @import("../live_types.zig");
 const W = gtk.Widget;
 const Allocator = std.mem.Allocator;
 const Rect = extern struct { x: c_int, y: c_int, width: c_int = 1, height: c_int = 1 };
@@ -50,7 +50,7 @@ pub const Popup = struct {
         api.gtk_menu_attach_to_widget(widget, parent, null);
         self.* = .{ .api = api, .widget = widget, .arena = .init(a) };
         errdefer self.deinit();
-        try self.populate(widget, root, true);
+        try self.populate(widget, root);
 
         // A SHIORI round trip (or a script) can open the menu outside an event
         // handler. Supply the seat's pointer at GDK_CURRENT_TIME in that case;
@@ -117,7 +117,7 @@ pub const Popup = struct {
         }
     };
 
-    fn populate(self: *Popup, widget: *W, list: menu.List, root: bool) Allocator.Error!void {
+    fn populate(self: *Popup, widget: *W, list: menu.List) Allocator.Error!void {
         const api = self.api;
         const arena = self.arena.?.allocator();
         const a = self.arena.?.child_allocator;
@@ -128,9 +128,8 @@ pub const Popup = struct {
                 api.gtk_menu_shell_append(widget, separator);
                 gtk.api.gtk_widget_show(separator);
             }
-            const label = try caption(a, &self.scratch, row.label, root);
-            const check = row.checked or row.action.kind == .topmost or (row.action.kind == .dress and !row.cascade);
-            const item = if (check) api.gtk_check_menu_item_new_with_mnemonic(label) else api.gtk_menu_item_new_with_mnemonic(label);
+            const label = try caption(a, &self.scratch, row.label, row.mnemonic);
+            const item = if (row.checkable()) api.gtk_check_menu_item_new_with_mnemonic(label) else api.gtk_menu_item_new_with_mnemonic(label);
             api.gtk_menu_shell_append(widget, item);
             if (row.checked) api.gtk_check_menu_item_set_active(item, 1);
             if (!row.enabled) gtk.api.gtk_widget_set_sensitive(item, 0);
@@ -141,10 +140,10 @@ pub const Popup = struct {
                 api.gtk_accel_label_set_accel(api.gtk_bin_get_child(item), key, 1 << 2); // GDK_CONTROL_MASK
             }
             gtk.api.gtk_widget_show_all(item);
-            if (row.cascade) {
+            if (row.submenu) |children| {
                 const submenu = api.gtk_menu_new();
                 api.gtk_menu_item_set_submenu(item, submenu);
-                try self.populate(submenu, list.children(row.action.kind), false);
+                try self.populate(submenu, children);
             } else if (row.enabled) {
                 const binding = try arena.create(Binding);
                 binding.* = .{ .owner = self, .command = row.action };
@@ -160,15 +159,15 @@ pub const Popup = struct {
     }
 };
 
-// GTK uses '_' as the mnemonic marker. Only root captions interpret '&';
-// package and dress names always display both characters literally.
-fn caption(a: Allocator, scratch: *std.ArrayList(u8), label: []const u8, root: bool) ![*:0]const u8 {
+// GTK uses '_' as the mnemonic marker. Package and dress names display
+// both '_' and '&' literally, unlike localized or SHIORI command captions.
+fn caption(a: Allocator, scratch: *std.ArrayList(u8), label: []const u8, mnemonic: bool) ![*:0]const u8 {
     try scratch.ensureTotalCapacity(a, label.len * 2 + 1);
     scratch.clearRetainingCapacity();
     var i: usize = 0;
     while (i < label.len) : (i += 1) {
         const c = label[i];
-        if (root and c == '&' and i + 1 < label.len) {
+        if (mnemonic and c == '&' and i + 1 < label.len) {
             const next = label[i + 1];
             if (next == '&') {
                 i += 1;

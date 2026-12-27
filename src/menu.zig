@@ -21,42 +21,55 @@ pub const Options = struct {
     topmost: bool,
 };
 
+const Button = struct { caption: t.Bytes, visible: t.Bytes };
+
+fn button(comptime id: t.Bytes) Button {
+    return .{ .caption = id ++ ".caption", .visible = id ++ ".visible" };
+}
+
 const Item = struct {
-    kind: Kind,
-    id: t.Bytes,
+    kind: Kind = .none,
+    id: Button,
     label: lang.Key,
-    group: enum { size, actions, packages, exit },
+    group: enum { install, tools, packages, exit } = .tools,
     brief: bool = false,
+    children: []const Item = &.{},
 };
 
 const items = [_]Item{
-    .{ .kind = .shell_scale, .id = "shellscalerootbutton", .label = .menu_shell_size, .group = .size },
-    .{ .kind = .balloon_scale, .id = "balloonscalerootbutton", .label = .menu_balloon_size, .group = .size },
-    .{ .kind = .communicate, .id = "communicatebutton", .label = .menu_talk, .group = .actions },
-    .{ .kind = .hide_balloon, .id = "closeballoonbutton", .label = .menu_hide, .group = .actions },
-    .{ .kind = .topmost, .id = "alwaysstayontopbutton", .label = .menu_topmost, .group = .actions },
-    .{ .kind = .reset, .id = "switchmovetodefaultpositionbutton", .label = .menu_reset, .group = .actions },
-    .{ .kind = .settings, .id = "configurationrootbutton", .label = .menu_settings, .group = .actions },
-    .{ .kind = .install, .id = "ghostinstallbutton", .label = .menu_install, .group = .packages },
-    .{ .kind = .switch_ghost, .id = "ghostrootbutton", .label = .menu_switch, .group = .packages },
-    .{ .kind = .call_ghost, .id = "callghostrootbutton", .label = .menu_call, .group = .packages },
-    .{ .kind = .shell, .id = "shellrootbutton", .label = .menu_shell, .group = .packages },
-    .{ .kind = .dress, .id = "dressuprootbutton", .label = .menu_dress, .group = .packages, .brief = true },
-    .{ .kind = .balloon, .id = "balloonrootbutton", .label = .menu_balloon, .group = .packages },
-    .{ .kind = .close, .id = "closebutton", .label = .menu_close, .group = .exit, .brief = true },
-    .{ .kind = .quit, .id = "quitbutton", .label = .menu_quit, .group = .exit, .brief = true },
+    .{ .kind = .install, .id = button("ghostinstallbutton"), .label = .menu_install, .group = .install },
+    .{ .kind = .shell_scale, .id = button("shellscalerootbutton"), .label = .menu_shell_size },
+    .{ .kind = .balloon_scale, .id = button("balloonscalerootbutton"), .label = .menu_balloon_size },
+    .{ .id = button("utilityrootbutton"), .label = .menu_functions, .children = &.{
+        .{ .kind = .communicate, .id = button("communicatebutton"), .label = .menu_talk },
+        .{ .kind = .hide_balloon, .id = button("closeballoonbutton"), .label = .menu_hide },
+        .{ .kind = .reset, .id = button("switchmovetodefaultpositionbutton"), .label = .menu_reset },
+    } },
+    .{ .id = button("configurationrootbutton"), .label = .menu_settings, .children = &.{
+        .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
+        .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
+    } },
+    .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
+    .{ .kind = .call_ghost, .id = button("callghostrootbutton"), .label = .menu_call, .group = .packages },
+    .{ .kind = .shell, .id = button("shellrootbutton"), .label = .menu_shell, .group = .packages },
+    .{ .kind = .dress, .id = button("dressuprootbutton"), .label = .menu_dress, .group = .packages, .brief = true },
+    .{ .kind = .balloon, .id = button("balloonrootbutton"), .label = .menu_balloon, .group = .packages },
+    .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
+    .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
 };
 
-pub const resource_ids: []const t.Bytes = blk: {
-    var ids: [4 + 2 * items.len]t.Bytes = undefined;
-    ids[0..4].* = .{ "sakura.popupmenu.visible", "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type" };
-    for (items, 0..) |item, i| {
-        ids[4 + 2 * i] = item.id ++ ".caption";
-        ids[5 + 2 * i] = item.id ++ ".visible";
+fn buttonIds(comptime entries: []const Item) []const t.Bytes {
+    comptime var ids: []const t.Bytes = &.{};
+    inline for (entries) |item| {
+        ids = ids ++ [_]t.Bytes{ item.id.caption, item.id.visible } ++ buttonIds(item.children);
     }
-    const result = ids;
-    break :blk &result;
-};
+    return ids;
+}
+
+const button_ids = buttonIds(&items);
+pub const resource_ids: []const t.Bytes = &[_]t.Bytes{
+    "sakura.popupmenu.visible", "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type",
+} ++ button_ids;
 
 fn resource(o: *const Options, id: t.Bytes) t.Bytes {
     for (o.resources) |r| {
@@ -86,8 +99,13 @@ pub const Row = struct {
     action: t.Control,
     enabled: bool = true,
     checked: bool = false,
-    cascade: bool = false,
+    submenu: ?List = null,
+    mnemonic: bool = false,
     divider: bool = false,
+
+    pub fn checkable(self: Row) bool {
+        return self.checked or self.action.kind == .topmost or (self.action.kind == .dress and self.submenu == null);
+    }
 
     pub fn hint(self: Row) t.Bytes {
         return switch (self.action.kind) {
@@ -99,7 +117,8 @@ pub const Row = struct {
     }
 };
 
-pub const Rows = [items.len]Row;
+// One row per caption/visible pair. Catalog entries are generated lazily.
+pub const Rows = [button_ids.len / 2]Row;
 
 pub const Popup = struct {
     point: t.Point,
@@ -116,19 +135,16 @@ pub const List = struct {
     rows: []const Row = &.{},
     kind: Kind = .none,
 
-    pub fn children(self: List, kind: Kind) List {
-        return .{
-            .o = self.o,
-            .kind = kind,
-            .len = switch (kind) {
-                .switch_ghost, .call_ghost => self.o.ghosts.len,
-                .shell => self.o.shells.len,
-                .balloon => self.o.balloons.len,
-                .dress => self.o.dress.len,
-                .shell_scale, .balloon_scale => scales.len,
-                else => unreachable,
-            },
+    fn choices(o: *const Options, kind: Kind) ?List {
+        const len = switch (kind) {
+            .switch_ghost, .call_ghost => o.ghosts.len,
+            .shell => o.shells.len,
+            .balloon => o.balloons.len,
+            .dress => o.dress.len,
+            .shell_scale, .balloon_scale => scales.len,
+            else => return null,
         };
+        return .{ .o = o, .kind = kind, .len = len };
     }
 
     pub fn at(self: List, i: usize) Row {
@@ -175,34 +191,42 @@ pub const List = struct {
 };
 
 fn rootList(buffer: *Rows, o: *const Options) List {
-    var list = List{ .o = o, .len = 0 };
-    const scope = o.scope;
-    if (std.mem.eql(u8, popup(o, scope, "visible"), "0")) return list;
-    const mode = popup(o, scope, "type");
-    const brief = if (mode.len == 0) scope != 0 else std.mem.eql(u8, mode, "1");
+    if (std.mem.eql(u8, popup(o, o.scope, "visible"), "0")) return .{ .o = o, .len = 0 };
+    const mode = popup(o, o.scope, "type");
+    const brief = if (mode.len == 0) o.scope != 0 else std.mem.eql(u8, mode, "1");
+    var space: []Row = buffer;
+    return commandList(&space, o, &items, brief);
+}
+
+fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: bool) List {
+    // Reserve a contiguous block before building any submenus in the same buffer.
+    const buffer = space.*[0..entries.len];
+    space.* = space.*[entries.len..];
+    var len: usize = 0;
     var last: ?@FieldType(Item, "group") = null;
-    for (items, 0..) |item, i| {
+    for (entries) |item| {
         if (brief and !item.brief) continue;
-        if (item.kind == .settings and scope != 0) continue;
-        if (std.mem.eql(u8, resource(o, resource_ids[5 + 2 * i]), "0")) continue;
-        const override = resource(o, resource_ids[4 + 2 * i]);
-        const cascade = switch (item.kind) {
-            .switch_ghost, .call_ghost, .shell, .balloon, .dress, .shell_scale, .balloon_scale => true,
-            else => false,
-        };
-        buffer[list.len] = .{
+        if (item.kind == .settings and o.scope != 0) continue;
+        if (std.mem.eql(u8, resource(o, item.id.visible), "0")) continue;
+        const submenu = if (item.children.len != 0)
+            commandList(space, o, item.children, false)
+        else
+            List.choices(o, item.kind);
+        if (submenu) |sub| if (sub.len == 0) continue;
+        const override = resource(o, item.id.caption);
+        buffer[len] = .{
             .label = if (override.len != 0) override else lang.text(item.label),
-            .action = .{ .kind = item.kind, .scope = scope },
-            .enabled = !cascade or list.children(item.kind).available(),
+            .action = .{ .kind = item.kind, .scope = o.scope },
+            .enabled = if (submenu) |sub| sub.available() else true,
             .checked = item.kind == .topmost and o.topmost,
-            .cascade = cascade,
+            .submenu = submenu,
+            .mnemonic = true,
             .divider = last != null and last != item.group,
         };
         last = item.group;
-        list.len += 1;
+        len += 1;
     }
-    list.rows = buffer[0..list.len];
-    return list;
+    return .{ .o = o, .len = len, .rows = buffer[0..len] };
 }
 
 const test_packs = [_]t.Pack{
@@ -229,35 +253,111 @@ fn find(list: List, kind: Kind) ?Row {
     return null;
 }
 
-test "native menu honors Ghost captions and hidden actions without exposing settings on a secondary scope" {
+fn byLabel(list: List, label: t.Bytes) ?Row {
+    for (list.rows) |row| if (std.mem.eql(u8, row.label, label)) return row;
+    return null;
+}
+
+test "native menu keeps Ghost mnemonics on command submenus but not on package names" {
     var rows: Rows = undefined;
     var model = Popup{ .point = .{}, .options = test_options };
     model.options.resources = &.{
         .{ .id = "ghostinstallbutton.caption", .value = "Add package (&A)" },
+        .{ .id = "utilityrootbutton.caption", .value = "&Utilities" },
+        .{ .id = "communicatebutton.caption", .value = "&Talk" },
+        .{ .id = "closeballoonbutton.visible", .value = "0" },
+        .{ .id = "configurationrootbutton.caption", .value = "Optio&ns" },
+        .{ .id = "configurationbutton.caption", .value = "&Preferences" },
         .{ .id = "quitbutton.visible", .value = "0" },
-        .{ .id = "kero.popupmenu.type", .value = "0" },
     };
+    model.options.ghosts = &.{.{ .name = "A_B (&P)", .path = "/ghost/a" }};
+    model.options.topmost = true;
     const main = model.root(&rows);
-    try std.testing.expectEqualStrings("Add package (&A)", find(main, .install).?.label);
-    try std.testing.expect(find(main, .settings) != null);
+    try std.testing.expectEqualStrings("Add package (&A)", main.at(0).label);
     try std.testing.expect(find(main, .quit) == null);
+    try std.testing.expect(find(main, .settings) == null);
+    const functions = byLabel(main, "&Utilities").?.submenu.?;
+    try std.testing.expectEqualStrings("&Talk", find(functions, .communicate).?.label);
+    try std.testing.expect(find(functions, .hide_balloon) == null);
+    try std.testing.expect(find(functions, .reset) != null);
+    const parent = byLabel(main, "Optio&ns").?;
+    try std.testing.expect(parent.mnemonic and parent.hint().len == 0);
+    const prefs = parent.submenu.?.at(0);
+    try std.testing.expect(prefs.action.kind == .settings and prefs.mnemonic);
+    try std.testing.expectEqualStrings("&Preferences", prefs.label);
+    try std.testing.expectEqualStrings("Ctrl+,", prefs.hint());
+    try std.testing.expect(find(parent.submenu.?, .topmost).?.checked);
+    const ghost = find(main, .switch_ghost).?.submenu.?.at(0);
+    try std.testing.expect(!ghost.mnemonic);
+    try std.testing.expectEqualStrings("A_B (&P)", ghost.label);
+}
+
+test "partner menu keeps non-settings commands only when full and respects popup visibility" {
+    var rows: Rows = undefined;
+    var model = Popup{ .point = .{}, .options = test_options };
     model.options.scope = 1;
+    const brief = model.root(&rows);
+    try std.testing.expect(find(brief, .close) != null and find(brief, .quit) != null);
+    try std.testing.expect(find(brief, .install) == null);
+    try std.testing.expect(byLabel(brief, lang.text(.menu_settings)) == null);
+    try std.testing.expect(byLabel(brief, lang.text(.menu_functions)) == null);
+    model.options.resources = &.{.{ .id = "kero.popupmenu.type", .value = "0" }};
     const partner = model.root(&rows);
     try std.testing.expect(find(partner, .settings) == null);
     try std.testing.expect(find(partner, .install) != null);
+    const options = byLabel(partner, lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(find(options, .settings) == null);
+    try std.testing.expectEqual(1, find(options, .topmost).?.action.scope);
+    const functions = byLabel(partner, lang.text(.menu_functions)).?.submenu.?;
+    try std.testing.expectEqual(1, find(functions, .communicate).?.action.scope);
     model.options.resources = &.{.{ .id = "kero.popupmenu.visible", .value = "0" }};
     try std.testing.expectEqual(0, model.root(&rows).len);
+}
+
+test "hidden parents suppress their commands and hidden children never leave empty cascades" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "configurationrootbutton.visible", .value = "0" },
+        .{ .id = "utilityrootbutton.visible", .value = "0" },
+    };
+    const hidden = rootList(&rows, &o);
+    try std.testing.expect(byLabel(hidden, lang.text(.menu_settings)) == null);
+    try std.testing.expect(byLabel(hidden, lang.text(.menu_functions)) == null);
+    try std.testing.expect(find(hidden, .topmost) == null);
+    try std.testing.expect(find(hidden, .reset) == null);
+
+    o.resources = &.{
+        .{ .id = "configurationbutton.visible", .value = "0" },
+        .{ .id = "communicatebutton.visible", .value = "0" },
+        .{ .id = "closeballoonbutton.visible", .value = "0" },
+        .{ .id = "switchmovetodefaultpositionbutton.visible", .value = "0" },
+    };
+    const partial = rootList(&rows, &o);
+    try std.testing.expect(byLabel(partial, lang.text(.menu_functions)) == null);
+    const options = byLabel(partial, lang.text(.menu_settings)).?.submenu.?;
+    try std.testing.expect(find(options, .settings) == null);
+    try std.testing.expect(find(options, .topmost) != null);
+
+    o.scope = 3;
+    o.resources = &.{
+        .{ .id = "char3.popupmenu.type", .value = "0" },
+        .{ .id = "alwaysstayontopbutton.visible", .value = "0" },
+    };
+    const partner = rootList(&rows, &o);
+    try std.testing.expect(byLabel(partner, lang.text(.menu_settings)) == null);
+    try std.testing.expect(byLabel(partner, lang.text(.menu_functions)) != null);
 }
 
 test "native submenus retain paths, marks and disabled states rather than acting on display indices" {
     var rows: Rows = undefined;
     var o = test_options;
     const main = rootList(&rows, &o);
-    try std.testing.expect(!find(main, .shell).?.enabled);
-    const calls = main.children(.call_ghost);
+    try std.testing.expect(find(main, .shell) == null);
+    const calls = find(main, .call_ghost).?.submenu.?;
     try std.testing.expect(calls.at(0).checked and !calls.at(0).enabled);
     try std.testing.expectEqualStrings("/ghost/other", calls.at(1).action.value);
-    try std.testing.expect(main.children(.switch_ghost).at(0).enabled);
+    try std.testing.expect(find(main, .switch_ghost).?.submenu.?.at(0).enabled);
     o.ghosts = test_packs[0..1];
     try std.testing.expect(!find(rootList(&rows, &o), .call_ghost).?.enabled);
 
@@ -267,8 +367,8 @@ test "native submenus retain paths, marks and disabled states rather than acting
     o.dress = &choices;
     const brief = rootList(&rows, &o);
     try std.testing.expect(find(brief, .install) == null);
-    const last = brief.children(.dress).at(39);
-    try std.testing.expect(last.checked);
+    const last = find(brief, .dress).?.submenu.?.at(39);
+    try std.testing.expect(last.checked and !last.mnemonic);
     try std.testing.expectEqual(4, last.action.scope);
     try std.testing.expectEqual(139, last.action.number);
 }

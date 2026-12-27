@@ -34,8 +34,8 @@ pub const cli = @import("cli.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("inspect.zig");
-    _ = @import("preview_linux.zig");
-    _ = @import("preview_windows.zig");
+    _ = @import("preview/gtk.zig");
+    _ = @import("preview/win32.zig");
     _ = @import("relay.zig");
     _ = @import("session.zig");
     _ = @import("stage.zig");
@@ -57,21 +57,23 @@ test {
     _ = @import("menu.zig");
     _ = @import("media.zig");
     _ = @import("settings.zig");
+    _ = @import("settings/model.zig");
+    _ = @import("platform/win32.zig");
     _ = @import("i18n.zig");
     _ = @import("runtime_properties.zig");
     _ = @import("plugin_events.zig");
     switch (@import("builtin").os.tag) {
         .linux => {
             _ = @import("wine.zig");
-            _ = @import("gtk.zig");
-            _ = @import("menu_linux.zig");
-            _ = @import("terms_linux.zig");
-            _ = @import("settings_linux.zig");
+            _ = @import("platform/gtk.zig");
+            _ = @import("menu/gtk.zig");
+            _ = @import("terms/gtk.zig");
+            _ = @import("settings/gtk.zig");
         },
         .windows => {
-            _ = @import("terms_windows.zig");
-            _ = @import("menu_windows.zig");
-            _ = @import("settings_windows.zig");
+            _ = @import("terms/win32.zig");
+            _ = @import("menu/win32.zig");
+            _ = @import("settings/win32.zig");
         },
         else => {},
     }

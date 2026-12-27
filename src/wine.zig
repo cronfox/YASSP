@@ -3,7 +3,7 @@
 const std = @import("std");
 const lang = @import("i18n.zig");
 const library = @import("library.zig");
-const prefixes = @import("wine_prefix.zig");
+const prefixes = @import("wine/prefix.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -80,7 +80,7 @@ pub fn select(io: Io, a: Allocator, exe: Bytes, env: *const Env, interactive: bo
     }
     if (paths.len == 1 and try dedicated(io, a, paths[0], base, env)) return paths[0];
     if (interactive) {
-        const choice = @import("wine_picker.zig").choose(a, paths) catch |err| switch (err) {
+        const choice = @import("wine/picker.zig").choose(a, paths) catch |err| switch (err) {
             error.DialogUnavailable => return requireChoice(paths),
             else => return err,
         };

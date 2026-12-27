@@ -88,10 +88,27 @@ pub const Input = struct {
     }
 };
 
+pub const Display = struct {
+    shell_scale: u32,
+    balloon_scale: u32,
+    topmost: bool,
+
+    pub fn from(settings: *const Settings) Display {
+        return .{ .shell_scale = settings.shell_scale, .balloon_scale = settings.balloon_scale, .topmost = settings.topmost };
+    }
+};
+
 /// Settings and the language code are inline values, never views of IPC data.
 pub const SettingsUpdate = struct {
     settings: Settings,
     reload_language: bool = false,
+    // Preserve a change followed by a reset even when a busy Ghost receives
+    // both as one update. Only the changed fields cancel local overrides.
+    changed: struct {
+        topmost: bool = false,
+        shell_scale: bool = false,
+        balloon_scale: bool = false,
+    } = .{},
 };
 
 /// Menu actions carry a scope; keyboard and window closes use Session's focus.
@@ -180,6 +197,7 @@ pub const Bridge = struct {
     pending: ?Snapshot = null,
     pending_menu: ?Snapshot = null,
     pending_settings: ?SettingsUpdate = null,
+    display_defaults: ?Display = null,
     outbox: std.ArrayList(u8) = .empty,
     open_settings: std.atomic.Value(bool) = .init(false),
 
@@ -275,14 +293,53 @@ pub const Bridge = struct {
             self.mutex.unlock(self.io);
             return;
         }
-        const previous = self.pending_settings;
-        self.pending_settings = update;
-        if (previous) |old| {
+        var merged = update;
+        if (self.pending_settings) |old| {
             if (old.reload_language and std.meta.eql(old.settings.language, update.settings.language))
-                self.pending_settings.?.reload_language = true;
+                merged.reload_language = true;
+            merged.changed = old.changed;
         }
+        const before = self.display_defaults orelse Display.from(&self.config.settings);
+        const after = Display.from(&update.settings);
+        if (!std.meta.eql(before, after)) {
+            inline for (comptime std.meta.fieldNames(Display)) |field| {
+                if (@field(before, field) != @field(after, field)) @field(merged.changed, field) = true;
+            }
+            self.discardOverrides(before, after);
+        }
+        self.display_defaults = after;
+        self.pending_settings = merged;
         self.mutex.unlock(self.io);
         self.wake.set(self.io);
+    }
+
+    // Settings bypass the FIFO. Remove superseded menu gestures entirely:
+    // their carrier tick has no screen geometry and must never be dispatched.
+    // Use this Apply's delta, not the accumulated changes of earlier Applies.
+    fn discardOverrides(self: *Bridge, before: Display, after: Display) void {
+        var keep: usize = 0;
+        for (0..self.jobs.len) |i| {
+            const job = self.jobs.atPtr(i);
+            if (job.* == .input) if (job.input.value.control) |cmd| switch (cmd.kind) {
+                inline .topmost, .shell_scale, .balloon_scale => |kind| {
+                    const field = @tagName(kind);
+                    if (@field(before, field) != @field(after, field)) {
+                        job.input.memory.deinit();
+                        continue;
+                    }
+                },
+                else => {},
+            };
+            if (i != keep) self.jobs.atPtr(keep).* = job.*;
+            keep += 1;
+        }
+        if (keep == self.jobs.len) return;
+        self.jobs.len = keep;
+        // A waiting synchronous request precedes any newly posted gestures.
+        if (self.pending_request) |request| {
+            self.jobs.pushBackAssumeCapacity(.{ .request = request });
+            self.pending_request = null;
+        }
     }
 
     fn enqueueRequest(self: *Bridge, request: *Request) !void {
@@ -365,7 +422,12 @@ test "the supervisor gets a single settings request even when the input queue is
 
 test "settings bypass a full input queue and retain an import only for the selected code" {
     var slots: [1]Job = undefined;
-    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&slots) };
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&slots),
+    };
     defer bridge.deinit();
     defer bridge.finish();
     try bridge.post(.{ .input = .{ .kind = .key, .key = "a" } });
@@ -387,6 +449,31 @@ test "settings bypass a full input queue and retain an import only for the selec
     var input = (bridge.next() orelse return error.MissingInput).input;
     defer input.memory.deinit();
     try std.testing.expectEqualStrings("a", input.value.input.key);
+    try std.testing.expect(bridge.next() == null);
+}
+
+test "a superseded menu action releases its slot to an already waiting request first" {
+    var slots: [2]Job = undefined;
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&slots),
+    };
+    defer bridge.deinit();
+    var request = Request{ .arena = std.testing.allocator, .command = .{ .signal = &.{ .kind = .activate } } };
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell_scale, .number = 150 } });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .topmost } });
+    try bridge.enqueueRequest(&request);
+    bridge.queueSettings(.{ .settings = .{ .shell_scale = 125, .topmost = true } });
+    try bridge.post(.{ .input = .{ .kind = .key, .key = "b" } });
+    try std.testing.expect((bridge.next() orelse return error.MissingSettings) == .settings);
+    const next = bridge.next() orelse return error.MissingRequest;
+    try std.testing.expect(next == .request and next.request == &request);
+    var key = (bridge.next() orelse return error.MissingInput).input;
+    defer key.memory.deinit();
+    try std.testing.expectEqualStrings("b", key.value.input.key);
     try std.testing.expect(bridge.next() == null);
 }
 

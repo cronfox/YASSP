@@ -39,11 +39,25 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 
 ## 本体设置
 
-**右键主角 → 设置…**，或在角色窗口按 `Ctrl+,`。即使 Ghost 接管右键，快捷键仍可用。设置是主进程管理的独立窗口，不占用角色的气球。再次打开会唤起同一个窗口。不同数据根目录各自保存设置。
+**右键主角 → 选项 → 本体设置…**，或在角色窗口按 `Ctrl+,`。即使 Ghost 接管右键，仍可用快捷键。如果输入法占用了 `Ctrl+,`，可在默认右键菜单中依次按 `N`、`P`。设置是主进程管理的独立窗口，不占用角色的气球。再次打开会唤起同一个窗口。不同数据根目录各自保存设置。
+
+右键菜单的「功能」包含对话、关闭气球和重置位置；「选项 → 总在最前」只切换当前 Ghost 的置顶状态。主菜单中的外壳缩放、气球缩放也只调整当前 Ghost。自定义菜单标题或隐藏项目的 Ghost 可能显示不同的名称和选项。
 
 - **常规**：在“界面语言”下拉框中选择语言，或点击“导入语言文件…”（`Ctrl+O`）。关闭“使用 Ghost 指定的菜单标题和显示方式”会恢复宿主菜单，包括隐藏的外壳和换装项，不影响 Ghost 的鼠标事件。
 - **播放通知**：音乐、视频与浏览器分开设置，详情见[播放通知](#播放通知)。
+- **显示**：默认置顶、外壳倍率和气球倍率（分别为 25%～300%）。修改其中一项并应用，所有运行中的 Ghost 同步这一项。调整其他选项不会覆盖先前在右键菜单里做的单独调整。
+- **对话与气球**：文字间隔为每字 0～200 毫秒，默认 40 毫秒。设为 0 时文字立即显示，仍遵守脚本中的等待指令。对话和选择项超时分别默认为 15 秒和 30 秒，可设为 0～120 秒，0 表示不自动关闭。应用后从下一段新对话开始使用，脚本明确指定的速度和超时优先。
 - **应用**（`Ctrl+Enter`）立即生效并保持窗口打开；**确定**保存并关闭；**取消**、Esc 或标题栏关闭只丢弃尚未应用的修改。可用方向键切换左栏，用 Tab 移动焦点，空格勾选。保存位置是数据根下的 `.yassp-settings.json`。Linux 用当前用户私有权限写入，不接受其他用户拥有或组内、其他用户可写的设置文件。
+
+### 关于与开发者选项
+
+「关于」显示当前 YASSP 版本、构建目标、构建模式、Zig 版本和实际窗口后端。「复制诊断信息」只复制这些信息，不包含数据路径、Ghost 名称或正在播放的内容。「项目主页」「最新版本」「第三方许可」在系统浏览器中打开对应的 GitHub 页面，不自动检查或安装更新。
+
+在「关于」连续点击 **YASSP 版本号 7 次**，或用 Tab 聚焦版本按钮后按 7 次空格。前 3 次没有提示，第 4 至 6 次显示剩余次数，第 7 次在「关于」上方显示「开发者选项」。没有限时。离开页面或关闭窗口会清空未完成的计数；已经启用时再次点击不会关闭。
+
+- 启用和「关闭开发者模式」立即保存到当前数据目录，不会提交尚未应用的语言、菜单或播放通知更改。取消设置也不会撤回这两项操作。
+- 解锁本身不打开日志，不改变 Ghost 权限。需要跟踪时，勾选「跟踪 SHIORI 方法和事件 ID」并应用。它只在本次运行期间向标准错误输出方法和事件 ID，不记录请求参数或响应正文。可从终端启动并重定向标准错误查看。
+- 取消勾选后应用，或关闭开发者模式，即停止从界面开启的跟踪。启动时显式传入的 `--trace` 不受此开关影响。
 
 ## 界面语言
 
@@ -54,7 +68,8 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 ```ini
 # 使用 UTF-8 保存
 settings_title=YASSP - 我的设置
-menu_settings=本体设置(&N)…
+menu_settings=设置(&N)
+menu_preferences=本体偏好(&P)…
 playback=媒体通知
 ```
 
@@ -100,6 +115,33 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 - 可安装 Ghost、Balloon、Shell、补充包、插件、新闻模块、语言和日历资源，含 `type,package` 多包与随附气球。能安装资源不代表所有附属功能都已实现。`accept` 按 `sakura.name` 或 `install.accept` 匹配；无 `accept` 的补充包请明确指定目标。补充包默认合并到目标 Ghost 根目录，`directory,ghost/master` 则合并到该 Ghost 的 `ghost/master` 下。
 - 默认把新内容合并进旧目录。`refresh,1` 会移除未列入保留范围的旧文件；`refreshundeletemask` 指定的文件名与既有 `profile` 内容会保留。替换前的目录留在数据根下的 `.yassp-backups`。恢复前先关闭相应 Ghost，检查备份和存档，再手动恢复。备份会占用磁盘空间。
 - 每个归档独立处理，先解到同一数据目录中的临时位置，准备好全部对象后再发布。单个归档内的多对象发布失败时尝试回滚；不要把此机制当作断电恢复或同其他写入程序之间的事务。
+
+## wxWidgets 设置窗口
+
+默认构建在 Linux 使用 GTK 3、在 Windows 使用 USER32。另可使用 wxWidgets 3.4 构建同一套设置页面。它只替换设置窗口的控件和事件适配器，不替换角色窗口、气球、原生右键菜单或安装确认框。两种构建共用 `.lang` 和同一数据目录中的设置。无需迁移配置。
+
+Linux 版沿用 GTK 主题和缩放。Windows 默认版采用系统控件颜色；深色桌面下，控件仍可能使用浅色。wxMSW 版向 wxWidgets 请求跟随系统外观。可在「关于」查看当前使用的后端。
+
+使用 CMake 3.18 或更新版本、C++17 编译器和与主程序同平台、同架构的 SDK。Linux 还需要 GTK 3 开发包、`pkg-config` 和 wxGTK 3.4（GTK 3 版本，`wx-config` 在 PATH 中）。以下命令从仓库根目录执行：
+
+```sh
+cmake -S src/settings/wx -B zig-out/wx-build -DCMAKE_BUILD_TYPE=Release
+cmake --build zig-out/wx-build --config Release
+zig build -Dwx-bridge="$PWD/zig-out/wx-build/libyassp-wx.so" -p zig-out/wx
+zig-out/wx/bin/yassp
+```
+
+Windows 使用 wxMSW 3.4 的 Unicode 头文件与对应的动态库开发包。可在 Windows 上用 CMake 指定 `wxWidgets_ROOT_DIR` 和 `wxWidgets_LIB_DIR`。从 Linux 交叉编译 x86-64 版时，以下示例使用与编译器匹配的 [wxWidgets 3.4.0 MinGW 发行包](https://github.com/wxWidgets/wxWidgets/releases/tag/v3.4.0)。`WX` 指向含 `include/wx` 和 `lib/gcc1620_x64_dll` 的 SDK 目录。
+
+```sh
+cmake -S src/settings/wx -B zig-out/wx-msw -DCMAKE_SYSTEM_NAME=Windows \
+  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release \
+  -DwxWidgets_ROOT_DIR="$WX" -DwxWidgets_LIB_DIR="$WX/lib/gcc1620_x64_dll"
+cmake --build zig-out/wx-msw --config Release
+zig build -Dtarget=x86_64-windows-gnu -Dwx-bridge="$PWD/zig-out/wx-msw/yassp-wx.dll" -p zig-out/wx-win
+```
+
+`-Dwx-bridge` 指向构建好的本机库，不是 SDK 目录。Zig 将其安装到主程序旁；还需安装匹配的 wxWidgets 和编译器运行库。上述 MinGW 示例需在 `zig-out/wx-win/bin/` 放置 wxMSW core、wxBase 的 Release DLL，以及该编译器的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`。不要混用不同架构或 Debug 与 Release 版。仅在打开设置时加载这份库，不从 Ghost 或数据目录搜索。缺少依赖时本体会提示设置窗口无法打开；默认构建无需这些文件。
 
 ## 构建与获取示例
 

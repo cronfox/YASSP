@@ -70,7 +70,7 @@
 | `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 未实现此状态。前三类输入框可以打开，也会影响能否说话，但不写入 `opening(...)` | 否（SSP 扩展） |
 | `balloon(ID组)` | `角色ID=气球ID`，多组用 `/` 分隔，如 `balloon(0=2/1=0)` | 支持。列出可见气球及当前等待点击的气球；报告 ID 时清除最低位，如 `3` 报为 `2` | 否（SSP 扩展） |
 
-依据：[播放器状态](../src/player.zig)、[会话状态与计时](../src/session.zig)、[Linux 窗口](../src/preview_linux.zig)、[Windows 窗口](../src/preview_windows.zig)。
+依据：[播放器状态](../src/player.zig)、[会话状态与计时](../src/session.zig)、[Linux 窗口](../src/preview/gtk.zig)、[Windows 窗口](../src/preview/win32.zig)。
 
 ## 响应
 

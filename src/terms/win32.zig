@@ -1,6 +1,7 @@
 //! Native modal agreement for an interactive Windows installation.
 const std = @import("std");
-const lang = @import("i18n.zig");
+const user = @import("../platform/win32.zig");
+const lang = @import("../i18n.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Handle = std.os.windows.HANDLE;
 const DC = std.os.windows.HDC;
@@ -78,10 +79,9 @@ const Dialog = struct {
 };
 
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
-    // UTF-8 byte length bounds UTF-16 code units, plus one CR for each LF.
-    const buf = try a.alloc(u16, text.len + std.mem.countScalar(u8, text, '\n') + 1);
+    const buf = try a.alloc(u16, user.lineCapacity(text));
     defer a.free(buf);
-    const content = try editText(buf, text);
+    const content = try user.wideLines(buf, text);
     const caption = try std.unicode.utf8ToUtf16LeAllocZ(a, lang.text(.terms_title));
     defer a.free(caption);
     const decline = try std.unicode.utf8ToUtf16LeAllocZ(a, lang.text(.decline));
@@ -103,20 +103,6 @@ pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
         cancel => false,
         else => error.TermsDialogFailed,
     };
-}
-
-fn editText(buf: []u16, text: []const u8) ![:0]u16 {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var n: usize = 0;
-    while (lines.next()) |line| {
-        n += try std.unicode.utf8ToUtf16Le(buf[n..], line);
-        if (lines.index != null) {
-            buf[n..][0..2].* = .{ '\r', '\n' };
-            n += 2;
-        }
-    }
-    buf[n] = 0;
-    return buf[0..n :0];
 }
 
 // A successful SetWindowTextW says nothing about missing-glyph boxes. Test
@@ -291,12 +277,4 @@ test "Windows terms buttons require complete captions, even if only the final ch
     try std.testing.expect(buttonCaption(&buf, wide("Нет𠀀 &&"), 4) == null);
     try std.testing.expect(buttonCaption(&buf, wide("利用規約に同意する"), 7) == null);
     try std.testing.expect(buttonCaption(&buf, wide("利用規約に同意しない"), 7) == null);
-}
-
-test "Windows terms retain blank lines, tabs and supplementary characters in the multiline edit" {
-    comptime {
-        var buf: [32]u16 = undefined;
-        const actual = editText(&buf, "约款\n\n文\t𠀀\n") catch unreachable;
-        if (!std.mem.eql(u16, actual, wide("约款\r\n\r\n文\t𠀀\r\n"))) @compileError("incorrect Windows terms text");
-    }
 }

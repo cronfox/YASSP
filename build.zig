@@ -35,6 +35,29 @@ pub fn build(b: *Build) void {
     });
     platform(core, target);
     const release = b.addOptions();
+    if (target.result.os.tag == .windows) {
+        core.linkSystemLibrary("comctl32", .{});
+        core.linkSystemLibrary("dwmapi", .{});
+    }
+
+    // Optional native settings toolkit. Do not link C++ or a display server
+    // into the supervisor, its headless tools, or either wrapper process.
+    const bridge = b.option([]const u8, "wx-bridge", "Path to the wxWidgets settings bridge for this target");
+    release.addOption(bool, "wx", bridge != null);
+    if (bridge) |path| {
+        const name = switch (target.result.os.tag) {
+            .windows => "yassp-wx.dll",
+            .linux => "libyassp-wx.so",
+            else => @panic("wxWidgets settings require Windows or Linux"),
+        };
+        release.addOption([]const u8, "wx_name", name);
+        core.addImport("wx_bridge", b.addTranslateC(.{
+            .root_source_file = b.path("src/settings/wx/bridge.h"),
+            .target = target,
+            .optimize = optimize,
+        }).createModule());
+        b.getInstallStep().dependOn(&b.addInstallBinFile(.{ .cwd_relative = path }, name).step);
+    }
     const version = @import("build.zig.zon").version;
     const semver = std.SemanticVersion.parse(version) catch @panic("invalid YASSP version");
     release.addOption([]const u8, "version", version);
@@ -43,7 +66,7 @@ pub fn build(b: *Build) void {
     inline for (.{ "en.lang", "zh-CN.lang", "ja.lang" }) |name| {
         const source = "i18n/" ++ name;
         core.addAnonymousImport(name, .{ .root_source_file = b.path(source) });
-        b.installFile(source, "bin/" ++ source);
+        b.installBinFile(source, source);
     }
     // The public-domain LZMA SDK from 7-Zip. Keep ZIP metadata, output
     // paths, size limits and publication under the installer's control.

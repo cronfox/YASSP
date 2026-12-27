@@ -47,13 +47,23 @@ host menu unless the Ghost handles the click. Double-click for the Ghost's
 own response. Ctrl+W closes this Ghost; Ctrl+Q closes all. Windows and
 Linux have desktop backends; macOS does not.
 
-Right-click the main character → **Settings**, or press `Ctrl+,`. The main
+Right-click the main character → **Options → Preferences**, or press `Ctrl+,`. The main
 process owns one modeless window for the whole profile. Under **General**, use
 the language dropdown or **Import language file…** (`Ctrl+O`), then Apply.
 You can also control Ghost-defined menus and opt in to music or video/browser
 metadata. Both playback options are off by default. `--media` and `--no-media`
 override both for this launch. See [external `.lang` files](docs/usage.md#界面语言)
 and [platform support and privacy](docs/usage.md#播放通知).
+
+**Display** controls the default window layer and independent Shell and
+Balloon scales. **Talk and Balloon** sets the character delay and timeouts
+for future scripts. Apply updates running Ghosts without restarting a talk;
+unrelated edits preserve a Ghost's own zoom and window-layer choices.
+
+In **About**, click the YASSP version seven times without leaving the page
+to reveal **Developer**. This saves only the visibility of that page in the
+current profile. SHIORI tracing is a separate opt-in for this session; it
+writes methods and event IDs to standard error, not to the profile.
 
 ```sh
 zig build
@@ -94,6 +104,9 @@ resident desktop and `preview` use the system [GTK 3.24](https://docs.gtk.org/gt
 runtime. Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
 Windows uses USER32 controls and a layered window. Both platforms use native
 menus and dialogs; only the Shell and Balloon are painted as bitmaps.
+An [optional wxWidgets 3.4 settings build](docs/usage.md#wxwidgets-设置窗口)
+uses the same forms in the supervisor process. The default builds do not
+need wxWidgets or a C++ toolchain.
 Linux Balloon text requires PangoCairo and installed fonts; Windows uses GDI.
 `balloon DIR ID --preview` displays the same static image as PNG export.
 See the [Balloon guide](docs/balloon.md) for choices, input boxes, markers,
@@ -278,6 +291,15 @@ Ghost program or dictionary is included.
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
   The standard edition's PNGs, Shell definitions and notice are unmodified;
   distribution and authoring files are omitted.
+
+## Third-party licenses
+
+Installed notices are in `share/licenses/yassp/`. The package includes
+`encoding`, `arch` and `utf` (MIT) and the WHATWG Encoding data
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), BSD 3-Clause
+for portions incorporated into source code). The ZIP-LZMA decoder comes
+from the public-domain [7-Zip LZMA SDK](https://www.7-zip.org/sdk.html).
+YASSP itself is distributed under the [BSD 3-Clause License](LICENSE).
 
 ## Developer reference
 

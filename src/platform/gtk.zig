@@ -1,7 +1,7 @@
 //! System GTK 3 is loaded only by graphical commands. All GTK calls, including
 //! initialization and signal dispatch, belong to the process's UI thread.
 const std = @import("std");
-const lang = @import("i18n.zig");
+const lang = @import("../i18n.zig");
 const Allocator = std.mem.Allocator;
 const String = [*:0]const u8;
 const gtk = @This();
@@ -79,8 +79,39 @@ pub fn connect(obj: *anyopaque, signal: String, callback: anytype, data: ?*anyop
     _ = api.g_signal_connect_data(obj, signal, @ptrCast(&callback), data, null, 0);
 }
 
-// The supervisor only pumps GTK while a dialog is active. Send the final
-// unmap/destroy now, not when a future window happens to start another pump.
+/// GTK owns clipboard selections after the settings window closes. Keep
+/// servicing paste requests, without initializing GTK on headless launches.
+pub fn idle() void {
+    if (library == null) return;
+    for (0..8) |_| {
+        if (api.g_main_context_iteration(null, 0) == 0) break;
+    }
+}
+
+/// An external XDG portal owns the initial key press in a different process.
+/// X11 can deliver its repeats to the parent as soon as the chooser closes.
+/// Sample only at that handoff; in-process grabs are covered by GTK signals.
+pub fn heldActivation() ?struct { symbol: c_uint, code: u8 } {
+    const X11 = struct {
+        g_type_name_from_instance: *const fn (*anyopaque) callconv(.c) String,
+        gdk_x11_display_get_xdisplay: *const fn (*anyopaque) callconv(.c) *anyopaque,
+        XKeysymToKeycode: *const fn (*anyopaque, c_ulong) callconv(.c) u8,
+        XQueryKeymap: *const fn (*anyopaque, *[32]u8) callconv(.c) c_int,
+    };
+    const x = load(X11) catch return null;
+    const display = api.gdk_display_get_default();
+    if (!std.mem.eql(u8, std.mem.span(x.g_type_name_from_instance(display)), "GdkX11Display")) return null;
+    const connection = x.gdk_x11_display_get_xdisplay(display);
+    var keys: [32]u8 = undefined;
+    if (x.XQueryKeymap(connection, &keys) == 0) return null;
+    for ([_]c_uint{ 0xff0d, 0xff8d, 0xff1b, ' ' }) |symbol| {
+        const code = x.XKeysymToKeycode(connection, symbol);
+        if (code != 0 and keys[code / 8] & (@as(u8, 1) << @truncate(code)) != 0)
+            return .{ .symbol = symbol, .code = code };
+    }
+    return null;
+}
+
 pub fn closeWindow(window: *W) void {
     api.gtk_widget_destroy(window);
     api.gdk_display_flush(api.gdk_display_get_default());

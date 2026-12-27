@@ -4,13 +4,31 @@ const sakura = @import("sakura.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
+const Settings = @import("settings.zig");
 
 const max_scopes = 16;
 const max_input = 256 * 1024;
 const max_text = 64 * 1024;
-const normal_speed = 40;
-const default_choice_ms = 30_000;
-const default_balloon_ms = 15_000;
+
+const Timing = struct {
+    glyph_ms: u16,
+    choice_seconds: u16,
+    balloon_seconds: u16,
+
+    fn from(settings: *const Settings) Timing {
+        return .{
+            .glyph_ms = settings.text_speed,
+            .choice_seconds = settings.choice_timeout,
+            .balloon_seconds = settings.balloon_timeout,
+        };
+    }
+};
+
+const initial_timing = Timing.from(&.{});
+
+fn timeout(seconds: u16) ?u64 {
+    return if (seconds == 0) null else @as(u64, seconds) * 1000;
+}
 
 fn is(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
@@ -26,22 +44,22 @@ fn boolean(value: Bytes) ?bool {
     return null;
 }
 
-fn duration(value: Bytes, default: u64, old: ?u64) ?u64 {
-    if (value.len == 0) return default;
+fn duration(value: Bytes, default_seconds: u16, old: ?u64) ?u64 {
+    if (value.len == 0 or is(value, "default")) return timeout(default_seconds);
     const ms = std.fmt.parseInt(i64, value, 10) catch return old;
     return if (ms > 0) @intCast(ms) else null;
 }
 
-fn speed(value: Bytes, current: u64) u64 {
-    if (value.len == 0 or is(value, "default")) return normal_speed;
+fn speed(value: Bytes, normal: u64, current: u64) u64 {
+    if (value.len == 0 or is(value, "default")) return normal;
     if (std.mem.endsWith(u8, value, "ms"))
         return @min(10_000, std.fmt.parseInt(u64, value[0 .. value.len - 2], 10) catch return current);
     if (std.mem.endsWith(u8, value, "%")) {
         const percent = std.fmt.parseInt(u64, value[0 .. value.len - 1], 10) catch return current;
-        return @min(10_000, percent) * normal_speed / 100;
+        return @min(10_000, percent) * normal / 100;
     }
     const scale = std.fmt.parseFloat(f32, value) catch return current;
-    return if (scale >= 0 and scale <= 100) @intFromFloat(@round(scale * normal_speed)) else current;
+    return if (scale >= 0 and scale <= 100) @intFromFloat(@round(scale * @as(f32, @floatFromInt(normal)))) else current;
 }
 
 fn color(args: []const Bytes) ?u32 {
@@ -325,7 +343,9 @@ pub const Player = struct {
     depth: usize = 0,
     due: u64 = 0,
     epoch: u64 = 0,
-    glyph_ms: u64 = normal_speed,
+    preferences: Timing = initial_timing,
+    timing: Timing = initial_timing,
+    glyph_ms: u64 = initial_timing.glyph_ms,
     quick: bool = false,
     noclear: bool = false,
     external: bool = false,
@@ -335,8 +355,8 @@ pub const Player = struct {
     waiting: bool = false,
     critical: bool = false,
     no_break: bool = false,
-    choice_timeout: ?u64 = default_choice_ms,
-    balloon_timeout: ?u64 = default_balloon_ms,
+    choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
+    balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
     source: Bytes = "",
 
     pub fn init(gpa: Allocator, primary: u32, partner: ?u32) Player {
@@ -344,6 +364,12 @@ pub const Player = struct {
         var p: Player = .{ .gpa = gpa, .defaults = pair, .count = if (partner == null) 1 else 2 };
         for (0..p.count) |i| p.scopes[i] = Scope.init(gpa, @intCast(i), pair[i]);
         return p;
+    }
+
+    /// Snapshot these only at start: even a later reset or embed in the
+    /// current talk must keep using that talk's original timing.
+    pub fn configure(p: *Player, settings: *const Settings) void {
+        p.preferences = .from(settings);
     }
 
     pub fn deinit(p: *Player) void {
@@ -471,7 +497,6 @@ pub const Player = struct {
         p.quick = false;
         p.sync = 0;
         p.current = 0;
-        p.glyph_ms = normal_speed;
     }
 
     fn resetPage(p: *Player) void {
@@ -505,8 +530,10 @@ pub const Player = struct {
         p.external = external;
         p.due = now;
         p.epoch = now;
-        p.choice_timeout = default_choice_ms;
-        p.balloon_timeout = default_balloon_ms;
+        p.timing = p.preferences;
+        p.glyph_ms = p.timing.glyph_ms;
+        p.choice_timeout = timeout(p.timing.choice_seconds);
+        p.balloon_timeout = timeout(p.timing.balloon_seconds);
     }
 
     pub fn embed(p: *Player, script: Bytes, external: bool, restart: bool) !void {
@@ -688,11 +715,11 @@ pub const Player = struct {
             if (s.marker != mark and s.balloon >= 0) p.revision +%= 1;
             s.marker = mark;
         } else if (is(verb, "set") and is(subject, "choicetimeout")) {
-            p.choice_timeout = duration(value, default_choice_ms, p.choice_timeout);
+            p.choice_timeout = duration(value, p.timing.choice_seconds, p.choice_timeout);
         } else if (is(verb, "set") and is(subject, "balloontimeout")) {
-            p.balloon_timeout = duration(value, default_balloon_ms, p.balloon_timeout);
+            p.balloon_timeout = duration(value, p.timing.balloon_seconds, p.balloon_timeout);
         } else if (is(verb, "set") and is(subject, "balloonwait")) {
-            p.glyph_ms = speed(value, p.glyph_ms);
+            p.glyph_ms = speed(value, p.timing.glyph_ms, p.glyph_ms);
         } else if (!p.external) {
             if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
                 return animation(s.id, args, value);
@@ -841,6 +868,36 @@ test "player paces whole UTF-8 characters and stops at raise before the suffix" 
     try expectStep(&p, 2000, .finished);
     try testing.expectEqualStrings("桜子next", (try actor(&p, 0)).text);
     try testing.expect(try p.step(2000) == null);
+}
+
+test "player scales balloon waits from the talk's character delay, not the previous directive" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 60 });
+    try p.start("A\\![set,balloonwait,7ms]B\\![set,balloonwait,50%]C\\![set,balloonwait,1.5]D\\![set,balloonwait,default]E", false, 0);
+    for ([_]u64{ 59, 66, 96, 186, 246 }, 1..) |now, len| {
+        try testing.expect(try p.step(now) == null);
+        try testing.expectEqualStrings("ABCDE"[0..len], (try actor(&p, 0)).text);
+    }
+    try expectStep(&p, 247, .finished);
+}
+
+test "player keeps explicit waits and timeouts even with immediate text and disabled expiry" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 0, .balloon_timeout = 0, .choice_timeout = 0 });
+    try p.start("桜子\\_w[40]\\![set,balloonwait,9ms]AB\\![set,balloontimeout,42]\\![set,choicetimeout,51]", false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("桜子", (try actor(&p, 0)).text);
+    try testing.expect(try p.step(48) == null);
+    try testing.expectEqualStrings("桜子A", (try actor(&p, 0)).text);
+    try expectStep(&p, 58, .finished);
+    try testing.expectEqual(42, p.balloon_timeout);
+    try testing.expectEqual(51, p.choice_timeout);
+
+    try p.start("\\![set,balloontimeout,20]\\![set,balloontimeout,default]\\![set,choicetimeout,30]\\![set,choicetimeout]Now", false, 100);
+    try expectStep(&p, 100, .finished);
+    try testing.expect(p.balloon_timeout == null and p.choice_timeout == null);
 }
 
 test "player embeds inline, inherits the clock and font, and an embedded end cuts off every suffix" {

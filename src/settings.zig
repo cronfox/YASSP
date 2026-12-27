@@ -6,20 +6,135 @@ const Allocator = std.mem.Allocator;
 const Settings = @This();
 const lang = @import("i18n.zig");
 const filename = ".yassp-settings.json";
+const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
 
 music: bool = false,
 video: bool = false,
 ghost_menu: bool = true,
 language: lang.Code = .{},
+developer: bool = false,
+trace_shiori: bool = false, // Live session only; never part of Stored.
+topmost: bool = false,
+shell_scale: u16 = 100,
+balloon_scale: u16 = 100,
+text_speed: u16 = 40,
+balloon_timeout: u16 = 15,
+choice_timeout: u16 = 30,
+
+pub const Numeric = enum { shell_scale, balloon_scale, text_speed, balloon_timeout, choice_timeout };
+pub const Range = struct { min: u16, max: u16 };
+
+/// Percentage, milliseconds per character, and seconds until dismissal.
+/// A zero timeout means that only user or script input closes the balloon.
+pub fn range(comptime key: Numeric) Range {
+    return switch (key) {
+        .shell_scale, .balloon_scale => .{ .min = 25, .max = 300 },
+        .text_speed => .{ .min = 0, .max = 200 },
+        .balloon_timeout, .choice_timeout => .{ .min = 0, .max = 120 },
+    };
+}
+
+pub fn presentationChanged(before: Settings, after: Settings) bool {
+    if (before.topmost != after.topmost) return true;
+    inline for (std.enums.values(Numeric)) |key| {
+        if (@field(before, @tagName(key)) != @field(after, @tagName(key))) return true;
+    }
+    return false;
+}
 
 pub const Key = enum { music, video };
 
+const defaults = Settings{};
 const Stored = struct {
-    music: bool = false,
-    video: bool = false,
-    ghost_menu: bool = true,
+    music: bool = defaults.music,
+    video: bool = defaults.video,
+    ghost_menu: bool = defaults.ghost_menu,
     language: []const u8 = "",
+    developer: bool = defaults.developer,
+    topmost: bool = defaults.topmost,
+    // Only integer tokens in the slider's range override its default.
+    // A fractional or oversized number must not invalidate other fields.
+    shell_scale: std.json.Value = .null,
+    balloon_scale: std.json.Value = .null,
+    text_speed: std.json.Value = .null,
+    balloon_timeout: std.json.Value = .null,
+    choice_timeout: std.json.Value = .null,
 };
+
+/// An immediate mode change must not consent to anything still in the
+/// dialog's draft, including playback permissions or a language import.
+pub const Change = union(enum) {
+    apply: Settings,
+    developer: bool,
+
+    pub fn resolve(self: Change, current: Settings) Settings {
+        return switch (self) {
+            .apply => |draft| draft,
+            .developer => |enabled| blk: {
+                var next = current;
+                next.developer = enabled;
+                next.trace_shiori = false;
+                break :blk next;
+            },
+        };
+    }
+};
+
+test "invalid presentation parameters do not erase privacy choices or valid zero timeouts" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data =
+        \\{"music":true,"topmost":true,"shell_scale":-1,"balloon_scale":65536,
+        \\ "text_speed":201,"balloon_timeout":0,"choice_timeout":121}
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    var saved = try load(io, a, base);
+    try std.testing.expect(saved.music and !saved.video and saved.topmost);
+    try std.testing.expectEqual(100, saved.shell_scale);
+    try std.testing.expectEqual(100, saved.balloon_scale);
+    try std.testing.expectEqual(40, saved.text_speed);
+    try std.testing.expectEqual(0, saved.balloon_timeout);
+    try std.testing.expectEqual(30, saved.choice_timeout);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data =
+        \\{"video":true,"language":"ja","shell_scale":300.5,
+        \\ "balloon_scale":9223372036854775808,"choice_timeout":12}
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    const partial = try load(io, a, base);
+    try std.testing.expect(partial.video);
+    try std.testing.expectEqualStrings("ja", partial.language.slice());
+    try std.testing.expectEqual(100, partial.shell_scale);
+    try std.testing.expectEqual(100, partial.balloon_scale);
+    try std.testing.expectEqual(12, partial.choice_timeout);
+
+    const launched = saved.forLaunch(false);
+    var draft = launched;
+    draft.shell_scale = 300;
+    draft.balloon_scale = 25;
+    draft.text_speed = 0;
+    draft.balloon_timeout = 120;
+    draft.choice_timeout = 0;
+    saved.update(launched, draft);
+    try saved.save(io, a, base);
+    const reopened = try load(io, a, base);
+    try std.testing.expect(reopened.music and reopened.topmost);
+    try std.testing.expectEqual(300, reopened.shell_scale);
+    try std.testing.expectEqual(25, reopened.balloon_scale);
+    try std.testing.expectEqual(0, reopened.text_speed);
+    try std.testing.expectEqual(120, reopened.balloon_timeout);
+    try std.testing.expectEqual(0, reopened.choice_timeout);
+}
 
 test "one profile's video opt-in survives a restart without saving temporary music sharing" {
     const io = std.testing.io;
@@ -54,6 +169,46 @@ test "one profile's video opt-in survives a restart without saving temporary mus
     try std.testing.expect(!invalid.music and !invalid.video);
 }
 
+test "developer visibility belongs to one profile, not to the session trace or media overrides" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var first = std.testing.tmpDir(.{});
+    defer first.cleanup();
+    var second = std.testing.tmpDir(.{});
+    defer second.cleanup();
+    const base = try first.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const other = try second.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(other);
+    try first.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data = "{\"ghost_menu\":false,\"language\":\"ja\"}",
+        .flags = .{ .permissions = permissions },
+    });
+    var saved = try load(io, a, base);
+    try std.testing.expect(!saved.developer and !saved.ghost_menu);
+    const session = saved.forLaunch(true);
+    const enable: Change = .{ .developer = true };
+    var live = enable.resolve(session);
+    try std.testing.expect(live.developer and !live.trace_shiori and live.music);
+    saved.update(session, live);
+    live.trace_shiori = true;
+    saved.update(session, live);
+    try saved.save(io, a, base);
+    const reopened = try load(io, a, base);
+    try std.testing.expect(reopened.developer and !reopened.trace_shiori);
+    try std.testing.expect(!reopened.video and !reopened.music and !reopened.ghost_menu);
+    try std.testing.expectEqualStrings("ja", reopened.language.slice());
+    try std.testing.expect(!(try load(io, a, other)).developer);
+
+    const disable: Change = .{ .developer = false };
+    const off = disable.resolve(live);
+    try std.testing.expect(!off.developer and !off.trace_shiori and off.music);
+    saved.update(live, off);
+    try saved.save(io, a, base);
+    try std.testing.expect(!(try load(io, a, base)).developer);
+}
+
 pub fn forLaunch(self: Settings, override: ?bool) Settings {
     const enabled = override orelse return self;
     var current = self;
@@ -65,7 +220,7 @@ pub fn forLaunch(self: Settings, override: ?bool) Settings {
 /// An untouched checkbox may reflect a command-line override; never persist
 /// that override while saving an unrelated edit.
 pub fn update(self: *Settings, before: Settings, after: Settings) void {
-    inline for (comptime std.meta.fieldNames(Settings)) |field| {
+    inline for (comptime std.meta.fieldNames(Stored)) |field| {
         if (!std.meta.eql(@field(before, field), @field(after, field))) @field(self, field) = @field(after, field);
     }
 }
@@ -95,21 +250,33 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
     };
     defer parsed.deinit();
     const record = parsed.value;
-    return .{
-        .music = record.music,
-        .video = record.video,
-        .ghost_menu = record.ghost_menu,
-        .language = lang.Code.parse(record.language) orelse .{},
-    };
+    var result: Settings = .{ .language = lang.Code.parse(record.language) orelse .{} };
+    inline for (comptime std.meta.fieldNames(Stored)) |field| {
+        if (@FieldType(Stored, field) == bool) @field(result, field) = @field(record, field);
+    }
+    inline for (std.enums.values(Numeric)) |key| {
+        const bounds = range(key);
+        const token = @field(record, @tagName(key));
+        if (token == .integer and token.integer >= bounds.min and token.integer <= bounds.max)
+            @field(result, @tagName(key)) = @intCast(token.integer);
+    }
+    return result;
 }
 
 pub fn save(self: Settings, io: Io, a: Allocator, base: []const u8) !void {
     const dir = try Io.Dir.openDirAbsolute(io, base, .{});
     defer dir.close(io);
-    const data = Stored{ .music = self.music, .video = self.video, .ghost_menu = self.ghost_menu, .language = self.language.slice() };
+    var data = Stored{ .language = self.language.slice() };
+    inline for (comptime std.meta.fieldNames(Stored)) |field| {
+        switch (@FieldType(Stored, field)) {
+            []const u8 => {},
+            bool => @field(data, field) = @field(self, field),
+            std.json.Value => @field(data, field) = .{ .integer = @field(self, field) },
+            else => unreachable,
+        }
+    }
     const json = try std.json.Stringify.valueAlloc(a, data, .{});
     defer a.free(json);
-    const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
     var file = try dir.createFileAtomic(io, filename, .{ .replace = true, .permissions = permissions });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, json);

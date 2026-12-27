@@ -14,6 +14,8 @@ pub const Key = enum {
     menu_topmost,
     menu_reset,
     menu_settings,
+    menu_functions,
+    menu_preferences,
     menu_install,
     menu_switch,
     menu_call,
@@ -25,6 +27,53 @@ pub const Key = enum {
     settings_title,
     general,
     playback,
+    display,
+    dialogue,
+    developer,
+    about,
+    general_heading,
+    playback_heading,
+    display_heading,
+    dialogue_heading,
+    developer_heading,
+    about_heading,
+    interface_group,
+    menu_group,
+    media_group,
+    privacy_group,
+    window_group,
+    scale_group,
+    speed_group,
+    timeouts_group,
+    diagnostics_group,
+    developer_group,
+    version_group,
+    links_group,
+    topmost,
+    shell_scale,
+    balloon_scale,
+    scale_help,
+    text_speed,
+    balloon_timeout,
+    choice_timeout,
+    timeout_help,
+    help,
+    project_home,
+    latest_release,
+    third_party,
+    copy_info,
+    copied_info,
+    copy_failed,
+    link_failed,
+    developer_three,
+    developer_two,
+    developer_one,
+    developer_enabled,
+    developer_already,
+    developer_disabled,
+    trace_shiori,
+    trace_help,
+    disable_developer,
     language,
     automatic,
     ghost_menu,
@@ -45,6 +94,7 @@ pub const Key = enum {
     cancel,
     apply,
     settings_failed,
+    settings_open_failed,
     wine_title,
     wine_heading,
     wine_required,
@@ -96,6 +146,8 @@ pub const Choice = struct {
 
 pub const ImportResult = union(enum) { success: Code, invalid, failed, exists, unavailable };
 
+// Sort the enum names once, not once per line of each embedded catalog.
+const field_names = std.StaticStringMap(Key).initEnum();
 const Fields = std.enums.EnumArray(Key, ?Bytes);
 const Labels = std.enums.EnumArray(Key, [:0]const u8);
 const Profile = enum { none, startup, imported };
@@ -167,7 +219,7 @@ fn parseInto(fields: *Fields, data: Bytes) bool {
         const line = std.mem.trimStart(u8, std.mem.cutSuffix(u8, raw, "\r") orelse raw, " \t");
         if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
         const left, const right = std.mem.cutScalar(u8, line, '=') orelse continue;
-        const key = std.meta.stringToEnum(Key, std.mem.trimEnd(u8, left, " \t")) orelse continue;
+        const key = field_names.get(std.mem.trimEnd(u8, left, " \t")) orelse continue;
         const value = std.mem.trim(u8, right, " \t");
         if (!validLabel(value)) continue;
         fields.set(key, value);
@@ -177,6 +229,7 @@ fn parseInto(fields: *Fields, data: Bytes) bool {
 }
 
 const max_external = 64;
+pub const max_choices = bundled.len + max_external;
 const max_file_size = 256 * 1024;
 
 const extension = ".lang";

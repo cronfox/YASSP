@@ -23,7 +23,7 @@
 
 ## 启动与切换
 
-代码：[app](../src/app.zig)、[library](../src/library.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[wardrobe](../src/wardrobe.zig)、[preview_linux](../src/preview_linux.zig)、[preview_windows](../src/preview_windows.zig)。
+代码：[app](../src/app.zig)、[library](../src/library.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[wardrobe](../src/wardrobe.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -134,7 +134,7 @@
 
 ## 鼠标
 
-代码：[session](../src/session.zig)、[interaction](../src/interaction.zig)、[desktop](../src/desktop.zig)、[preview_linux](../src/preview_linux.zig)、[preview_windows](../src/preview_windows.zig)、[scene](../src/scene.zig)。
+代码：[session](../src/session.zig)、[interaction](../src/interaction.zig)、[desktop](../src/desktop.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[scene](../src/scene.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -202,7 +202,7 @@
 
 ## 文件拖放
 
-代码：[session](../src/session.zig)、[nar](../src/nar.zig)、[preview_linux](../src/preview_linux.zig)、[preview_windows](../src/preview_windows.zig)。
+代码：[session](../src/session.zig)、[nar](../src/nar.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -382,7 +382,7 @@
 
 ## 系统状态
 
-代码：[app](../src/app.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[live_types](../src/live_types.zig)、[preview_windows](../src/preview_windows.zig)、[translate](../src/translate.zig)、[preview_linux](../src/preview_linux.zig)、[desktop](../src/desktop.zig)、[player](../src/player.zig)、[sakura_catalog](../src/sakura_catalog.zig)。
+代码：[app](../src/app.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[live_types](../src/live_types.zig)、[preview/win32](../src/preview/win32.zig)、[translate](../src/translate.zig)、[preview/gtk](../src/preview/gtk.zig)、[desktop](../src/desktop.zig)、[player](../src/player.zig)、[sakura/catalog](../src/sakura/catalog.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -445,7 +445,7 @@
 
 [播放器设置与验证](compatibility.md#播放器通知) · [原生事件](../src/media.zig) · [MPRIS](../src/media/linux.zig) · [GSMTC](../src/media/windows.zig)
 
-代码：[preview_linux](../src/preview_linux.zig)、[preview_windows](../src/preview_windows.zig)、[desktop](../src/desktop.zig)、[session](../src/session.zig)、[interaction](../src/interaction.zig)、[translate](../src/translate.zig)、[router](../src/router.zig)、[player](../src/player.zig)、[app](../src/app.zig)、[runtime_properties](../src/runtime_properties.zig)。
+代码：[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[session](../src/session.zig)、[interaction](../src/interaction.zig)、[translate](../src/translate.zig)、[router](../src/router.zig)、[player](../src/player.zig)、[app](../src/app.zig)、[runtime_properties](../src/runtime_properties.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |
@@ -479,7 +479,7 @@
 
 ## 启动与状态通知
 
-代码：[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[preview_windows](../src/preview_windows.zig)、[desktop](../src/desktop.zig)、[app](../src/app.zig)、[router](../src/router.zig)、[events](../src/events.zig)、[library](../src/library.zig)、[stage](../src/stage.zig)、[wardrobe](../src/wardrobe.zig)。
+代码：[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[app](../src/app.zig)、[router](../src/router.zig)、[events](../src/events.zig)、[library](../src/library.zig)、[stage](../src/stage.zig)、[wardrobe](../src/wardrobe.zig)。
 
 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | :---: | --- | --- |

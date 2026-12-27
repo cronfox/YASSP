@@ -78,6 +78,146 @@ test "install feedback displays a bracketed translation and literal script chara
     try std.testing.expectEqualStrings("NAR[OK]: \\e%username", (try player.actors(a))[0].text);
 }
 
+test "session dispatches changed display defaults per field and defers dialogue settings until the next talk" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var jobs: [4]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .initBuffer(&jobs),
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
+            .settings = .{ .language = lang.currentCode(), .shell_scale = 125, .balloon_scale = 90, .topmost = true, .text_speed = 25, .balloon_timeout = 120 },
+        },
+    };
+    defer bridge.deinit();
+    var session: Session = .{
+        .io = io,
+        .gpa = gpa,
+        .exe = "",
+        .lifetime = a,
+        .bridge = &bridge,
+        .channel = undefined,
+        .client = .{ .charset = g.charset, .context = &bridge, .call = struct {
+            fn unexpected(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+                return error.UnexpectedShioriRequest;
+            }
+        }.unexpected },
+        .stage = try Stage.init(&bridge, &g),
+        .peers = .init(gpa),
+        .observer = .init(gpa),
+    };
+    defer session.deinit();
+    const stage = &session.stage;
+    try stage.start("A\\![set,balloonwait,default]B\\![set,balloontimeout,42]\\![set,balloontimeout]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var first = bridge.take() orelse return error.MissingFrame;
+    defer first.memory.deinit();
+    try std.testing.expect(first.topmost);
+    try std.testing.expectEqual(125, first.scene.shell_scale);
+    try std.testing.expectEqual(90, first.scene.balloon_scale);
+    try std.testing.expectEqualStrings("A", first.scene.actors[0].text);
+
+    try session.control(a, .{ .kind = .topmost }, .{});
+    try session.control(a, .{ .kind = .shell_scale, .number = 150 }, .{});
+    try session.control(a, .{ .kind = .balloon_scale, .number = 75 }, .{});
+    try stage.publish(&session.properties, null, 0, &.{});
+    var edited = bridge.take() orelse return error.MissingFrame;
+    defer edited.memory.deinit();
+    try std.testing.expectEqual(75, edited.scene.balloon_scale);
+
+    var settings = bridge.config.settings;
+    settings.balloon_scale = 110;
+    settings.text_speed = 0;
+    settings.balloon_timeout = 0;
+    settings.choice_timeout = 3;
+    bridge.queueSettings(.{ .settings = settings });
+    try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var live = bridge.take() orelse return error.MissingFrame;
+    defer live.memory.deinit();
+    try std.testing.expect(!live.topmost);
+    try std.testing.expectEqual(150, live.scene.shell_scale);
+    try std.testing.expectEqual(110, live.scene.balloon_scale);
+    try std.testing.expectEqual(first.generation, live.generation);
+    try session.advance(49);
+    try std.testing.expect(stage.player.busy);
+    try session.advance(50);
+    try std.testing.expectEqual(120_050, session.timeout_at);
+
+    try stage.start("Immediate", false, 100);
+    try session.advance(100);
+    try std.testing.expect(!stage.player.busy and session.timeout_at == null);
+    try stage.start("\\q[Yes,OnYes]", false, 200);
+    try session.advance(200);
+    try std.testing.expectEqual(3200, session.timeout_at);
+
+    // A later Apply compares with the last accepted profile, not launch values.
+    try session.control(a, .{ .kind = .topmost }, .{});
+    try session.control(a, .{ .kind = .balloon_scale, .number = 80 }, .{});
+    try stage.publish(&session.properties, null, 0, &.{});
+    var before = bridge.take() orelse return error.MissingFrame;
+    defer before.memory.deinit();
+    try std.testing.expect(before.topmost);
+    settings.topmost = false;
+    settings.shell_scale = 95;
+    settings.choice_timeout = 0;
+    bridge.queueSettings(.{ .settings = settings });
+    try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var after = bridge.take() orelse return error.MissingFrame;
+    defer after.memory.deinit();
+    try std.testing.expect(!after.topmost);
+    try std.testing.expectEqual(95, after.scene.shell_scale);
+    try std.testing.expectEqual(80, after.scene.balloon_scale);
+    try std.testing.expectEqual(3200, session.timeout_at);
+
+    // While SHIORI is busy the same field may be changed, reset, and
+    // superseded again from the menu. Preserve the order per field.
+    try session.control(a, .{ .kind = .shell_scale, .number = 150 }, .{});
+    try bridge.post(.{ .input = .{ .kind = .tick, .offscreen = true } });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell_scale, .number = 175 } });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon_scale, .number = 90 } });
+    settings.shell_scale = 125;
+    settings.topmost = true;
+    bridge.queueSettings(.{ .settings = settings });
+    settings.shell_scale = 95;
+    bridge.queueSettings(.{ .settings = settings });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .topmost } });
+    settings.ghost_menu = false;
+    bridge.queueSettings(.{ .settings = settings });
+    try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
+    while (bridge.next()) |job| {
+        var input = job.input;
+        defer input.memory.deinit();
+        try session.gesture(a, input.value);
+    }
+    try stage.publish(&session.properties, null, 0, &.{});
+    var combined = bridge.take() orelse return error.MissingFrame;
+    defer combined.memory.deinit();
+    try std.testing.expectEqual(95, combined.scene.shell_scale);
+    try std.testing.expectEqual(90, combined.scene.balloon_scale);
+    try std.testing.expect(!combined.topmost);
+    // Cancelling a menu action must not introduce a synthetic geometry report.
+    try std.testing.expect(session.offscreen);
+    try stage.start("\\q[No,OnNo]", false, 300);
+    try session.advance(300);
+    try std.testing.expect(session.timeout_at == null);
+}
+
 const Channel = struct {
     io: Io,
     backend: Backend,
@@ -116,7 +256,13 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         .channel = &channel,
         .lifetime = lifetime,
         .plugins = .{ .wine_prefix = bridge.config.wine_prefix },
-        .client = .{ .context = &channel, .call = Channel.exchange, .charset = g.charset, .legacy = g.legacy, .trace = bridge.config.trace },
+        .client = .{
+            .context = &channel,
+            .call = Channel.exchange,
+            .charset = g.charset,
+            .legacy = g.legacy,
+            .trace = bridge.config.trace or bridge.config.settings.trace_shiori,
+        },
         .stage = Stage.init(bridge, g) catch |err| {
             bridge.failure = err;
             return;
@@ -478,9 +624,9 @@ const Session = struct {
                 _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
             },
             .reset => stage.reset = true,
-            .topmost => stage.topmost = !stage.topmost,
-            .shell_scale => stage.shell_scale = std.math.clamp(c.number, 25, 400),
-            .balloon_scale => stage.balloon_scale = std.math.clamp(c.number, 25, 400),
+            .topmost => stage.display.topmost = !stage.display.topmost,
+            .shell_scale => stage.display.shell_scale = std.math.clamp(c.number, 25, 400),
+            .balloon_scale => stage.display.balloon_scale = std.math.clamp(c.number, 25, 400),
             .hide_balloon => try self.interrupt(a),
             .communicate, .input, .teach => {
                 try stage.prompt.open(self.gpa, c, now);
@@ -688,7 +834,9 @@ const Session = struct {
 
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
         const settings = update.settings;
-        self.stage.ghost_menu = settings.ghost_menu;
+        self.client.trace = self.bridge.config.trace or settings.trace_shiori;
+        if (self.close_by != null) return;
+        self.stage.applySettings(&update);
         if (update.reload_language) try lang.refresh(self.io, self.lifetime, self.bridge.config.base, settings.language);
         if (!lang.needsApply(settings.language)) return;
         lang.apply(settings.language);
@@ -802,7 +950,7 @@ const Session = struct {
             self.hour_pending = false;
         }
         const uptime = if (@import("builtin").os.tag == .windows)
-            @import("direct_win32.zig").GetTickCount64() / 1000
+            @import("platform/win32.zig").GetTickCount64() / 1000
         else
             @as(u64, @intCast(@max(0, Io.Clock.boot.now(self.io).toSeconds())));
         const ev = try lifecycle.clock(a, id, .{
@@ -913,9 +1061,7 @@ const Session = struct {
             const job = bridge.next();
             if (job) |item| switch (item) {
                 .exit => |exit| self.control(a, exit.control(self.focus), .{}) catch |err| std.log.warn("exit: {t}", .{err}),
-                .settings => |update| {
-                    if (self.close_by == null) self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err});
-                },
+                .settings => |update| self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err}),
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from gui_smoke import MAGICK, capture, ppm, run
+from gui_smoke import MAGICK, capture, kitsune_pixels, ppm, run
 from loop_smoke import install, read_events
 
 
@@ -122,6 +122,7 @@ def exercise(exe, driver, click, tmp, handled):
     for code, label in (("en", "First"), ("zh-CN", "Second")):
         (languages / f"{code}.lang").write_text(
             f"name=Fixture {label}\nsettings_title=YASSP - Fixture {label}\n"
+            "import_title=Fixture language file\n"
             f"menu_settings=Fixture {label} Setti&ngs\n", encoding="utf-8")
     shell = locator(master.parents[1] / "shell/master/surface0.png", 59, 336)
     balloon = locator(next((home / "balloon").glob("*/balloons0.png")), 24, 7)
@@ -235,6 +236,18 @@ def exercise(exe, driver, click, tmp, handled):
 
         until("language dropdown dismissed", closed)
 
+    def cancel_import(dialog):
+        # Return focus as a WM would. Repeats of the Escape that dismissed
+        # the chooser must not discard the pending language selection.
+        press("ctrl+o")
+        chooser, = until("language file chooser", lambda: xwindows("--name", "^Fixture language file$"))
+        run("xdotool", "windowfocus", "--sync", chooser, "keydown", "Escape")
+        try:
+            until("chooser closed", lambda: not xwindows("--name", "^Fixture language file$"))
+            run("xdotool", "windowfocus", "--sync", dialog, "keydown", "Escape")
+        finally:
+            run("xdotool", "keyup", "Escape")
+
     def saved(**fields):
         path = home / ".yassp-settings.json"
         return path.is_file() and fields.items() <= json.loads(path.read_text(encoding="utf-8")).items()
@@ -244,6 +257,7 @@ def exercise(exe, driver, click, tmp, handled):
         event("OnMouseClick", Reference3="0", Reference4="head", Reference5="1")
         menu = popup("default menu after unhandled right click", bare)
         press("n")
+        press("p")
         dialog = settings_window("First" if expected else "Second", bare, menu)
         if expected:
             if driver == "x11":
@@ -260,6 +274,8 @@ def exercise(exe, driver, click, tmp, handled):
             choose_language(False)
             choose_language(True)
             settings_window("First", bare)
+            if driver == "x11":
+                cancel_import(dialog)
             if saved(language="zh-CN"):
                 raise RuntimeError("confirming the dropdown applied the draft")
             press("ctrl+Return")
@@ -284,6 +300,96 @@ def exercise(exe, driver, click, tmp, handled):
         dismissed(bare)
         if not saved(music=expected, video=False):
             raise RuntimeError("Cancel changed already applied settings")
+
+    def panel(index, *, draft_music=False):
+        bare = sample()
+        press("ctrl+comma")
+        settings_window("Second", bare)
+        for step in range(index):
+            press("Down")
+            if draft_music and step == 0:
+                press("Tab")
+                press("space")
+                press("shift+Tab")
+        press("Tab")
+        return bare
+
+    def presentation():
+        # Check live Apply and draft cancellation without leaving the shell
+        # scaled for the artwork-dependent interaction checks that follow.
+        bare = panel(2)
+        press("space")
+        press("Tab")
+        press("Right")
+        press("ctrl+Return")
+        until("display preferences", lambda: saved(topmost=True, shell_scale=101))
+        press("Tab")
+        press("Left")
+        press("Escape")
+        if driver == "x11":
+            dismissed(bare)
+
+        def live_scale():
+            frame = capture(driver)
+            if driver == "wayland" and changed(bare, sample(frame)) >= 80000:
+                return False  # the settings window is still mapped
+            # The unscaled strip must disappear, but not the underlying Ghost.
+            if shell(frame):
+                return False
+            gold, white, _ = kitsune_pixels(frame, 101)
+            return gold > 4000 and white > 11000
+
+        until("resampled Shell on the running Ghost", live_scale)
+        if not saved(balloon_scale=100):
+            raise RuntimeError("Cancel kept the uncommitted Balloon scale")
+        panel(2)
+        press("space")
+        press("Tab")
+        press("Left")
+        press("ctrl+Return")
+        until("restored scale and topmost", lambda: saved(shell_scale=100, topmost=False))
+        press("Escape")
+        dismissed(bare)
+        until("restored artwork", lambda: shell(capture(driver)))
+
+        bare = panel(3)
+        press("Home")
+        press("Tab")
+        press("End")
+        press("Tab")
+        press("Home")
+        press("ctrl+Return")
+        until("instant text and timeout limits", lambda: saved(text_speed=0, balloon_timeout=120, choice_timeout=0))
+        press("Escape")
+        dismissed(bare)
+
+    def developer_options():
+        # The first six activations are private to this About page.
+        bare = panel(4)
+        for _ in range(6):
+            press("space")
+        press("Escape")
+        dismissed(bare)
+        if saved(developer=True):
+            raise RuntimeError("developer mode opened before the seventh press")
+        # Leave the opt-out as a draft; revealing a page is not Apply.
+        bare = panel(4, draft_music=True)
+        for _ in range(7):
+            press("space")
+        until("developer mode without applying other edits", lambda: saved(developer=True, music=True, video=False))
+        press("Escape")
+        dismissed(bare)
+        if b"SHIORI " in os.pread(log.fileno(), 65536, 0):
+            raise RuntimeError("unlocking developer options also enabled tracing")
+
+        # The newly inserted page is immediately before About. It must
+        # control an already running Ghost, not just the next launch.
+        bare = panel(4)
+        press("space")
+        press("ctrl+Return")
+        until("live SHIORI trace", lambda: b" OnSecondChange\n" in os.pread(log.fileno(), 65536, 0))
+        press("Escape")
+        dismissed(bare)
 
     def link_click(offset):
         def visible_link():
@@ -341,6 +447,8 @@ def exercise(exe, driver, click, tmp, handled):
             event("OnKeyPress", Reference0="f2")
 
             settings(True)
+            presentation()
+            developer_options()
             # A second right press on the head would be a native double-click.
             bare = body_click(95, 340, "right")
             popup("reopened menu", bare)
@@ -357,7 +465,7 @@ def exercise(exe, driver, click, tmp, handled):
         buttons = [i for i in ids if i in ("OnMouseDown", "OnMouseUp", "OnMouseClick")]
         if buttons[:3] != ["OnMouseDown", "OnMouseUp", "OnMouseClick"]:
             raise RuntimeError(f"unexpected button sequence: {buttons}")
-        if not handled and any(e["ID"] == "OnKeyPress" and e.get("Reference0") in ("n", "down", "escape", "end", "return")
+        if not handled and any(e["ID"] == "OnKeyPress" and e.get("Reference0") in ("n", "p", "down", "escape", "end", "return")
                                for e in events):
             raise RuntimeError("menu or settings navigation leaked to SHIORI")
 
@@ -369,6 +477,39 @@ def exercise(exe, driver, click, tmp, handled):
             ghost_pid = focus_ghost()
             event("OnLanguageChange", Method="NOTIFY", Reference0="Fixture Second", Reference1="zh-CN")
             settings(False)
+            if not saved(text_speed=0, balloon_timeout=120, choice_timeout=0):
+                raise RuntimeError("an unrelated edit after restart reset the dialogue controls")
+            if b"SHIORI " in os.pread(log.fileno(), 65536, 0):
+                raise RuntimeError("developer mode persisted a session-only trace")
+            bare = panel(4)
+            press("space")
+            press("ctrl+Return")
+            until("re-enabled trace", lambda: b" OnSecondChange\n" in os.pread(log.fileno(), 65536, 0))
+            press("Tab")
+            if driver == "x11":
+                # Hold Return through the native button's delayed activation.
+                # Once the button disappears, repeats must not turn into OK.
+                run("xdotool", "keydown", "Return")
+                try:
+                    until("turn developer mode off", lambda: saved(developer=False, music=False))
+                    run("xdotool", "keydown", "Return")
+                finally:
+                    run("xdotool", "keyup", "Return")
+                key_events = len(read_events(master))
+                until("Ghost tick after key release", lambda: any(
+                    e["ID"] == "OnSecondChange" for e in read_events(master)[key_events:]))
+                if not xwindows("--name", "^YASSP - Fixture Second$"):
+                    raise RuntimeError("held Return submitted the dialog after disabling developer mode")
+            else:
+                press("space")
+                until("turn developer mode off", lambda: saved(developer=False, music=False))
+            press("Escape")
+            dismissed(bare)
+            offset = os.fstat(log.fileno()).st_size
+            press("F3")
+            event("OnKeyPress", Reference0="f3")
+            if b" OnKeyPress\n" in os.pread(log.fileno(), 65536, offset):
+                raise RuntimeError("leaving developer mode kept tracing live input")
             press("ctrl+q")
             if proc.wait(timeout=10) != 0:
                 raise RuntimeError("restart did not exit cleanly")
@@ -401,7 +542,7 @@ def main():
         for handled in (False, True):
             with tempfile.TemporaryDirectory(prefix="yassp-desktop-") as directory:
                 exercise(exe, args.driver, click, Path(directory), handled)
-    print(f"{args.driver}: launch, gestures, choice, editor, menu, settings, language, Apply/Cancel and restart passed")
+    print(f"{args.driver}: launch, gestures, choice, editor, submenus, language, live zoom, timing, Apply/Cancel, developer mode, trace and restart passed")
 
 
 if __name__ == "__main__":

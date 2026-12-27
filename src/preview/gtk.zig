@@ -1,68 +1,31 @@
 const std = @import("std");
-const lang = @import("i18n.zig");
-const model = @import("surface/model.zig");
-const t = @import("live_types.zig");
+const lang = @import("../i18n.zig");
+const model = @import("../surface/model.zig");
+const t = @import("../live_types.zig");
 const Bitmap = model.Bitmap;
 
-const gtk = @import("gtk.zig");
+const gtk = @import("../platform/gtk.zig");
 const W = gtk.Widget;
 const Handle = *anyopaque;
-const Popup = @import("menu_linux.zig").Popup;
-const Point = extern struct { x: c_int, y: c_int };
-const Rect = extern struct {
-    x: c_int,
-    y: c_int,
-    w: c_int,
-    h: c_int,
+const Popup = @import("../menu/gtk.zig").Popup;
+const common = @import("common.zig");
+const Point = common.Point;
+const Rect = common.Rect;
+const Size = common.Size;
+const FrameAnchor = common.FrameAnchor;
+const Zoom = common.Zoom;
+const Buttons = common.Buttons;
+const View = common.View(.fixed16);
 
-    fn center(self: Rect) Point {
-        return .{ .x = self.x + @divFloor(self.w, 2), .y = self.y + @divFloor(self.h, 2) };
-    }
-
-    fn onScreen(self: Rect, width: c_int, height: c_int) Rect {
-        // RandR can advertise a larger mode than the actual X root.
-        const x = @max(0, self.x);
-        const y = @max(0, self.y);
-        const right = @min(width, self.x + self.w);
-        const bottom = @min(height, self.y + self.h);
-        if (right <= x or bottom <= y) return .{ .x = 0, .y = 0, .w = width, .h = height };
-        return .{ .x = x, .y = y, .w = right - x, .h = bottom - y };
-    }
-
-    fn place(self: Rect, anchor: Point, size: Size) Point {
-        return self.fit(.{
-            .x = anchor.x - @as(i32, @intCast(size.w / 2)),
-            .y = anchor.y - @as(i32, @intCast(size.h / 2)),
-        }, size);
-    }
-
-    fn fit(self: Rect, pos: Point, size: Size) Point {
-        const w: c_int = @intCast(size.w);
-        const h: c_int = @intCast(size.h);
-        // Keep the window inside the work area, or the work area inside
-        // the window on any axis too large to fit.
-        const right = self.x + self.w - w;
-        const bottom = self.y + self.h - h;
-        return .{
-            .x = std.math.clamp(pos.x, @min(self.x, right), @max(self.x, right)),
-            .y = std.math.clamp(pos.y, @min(self.y, bottom), @max(self.y, bottom)),
-        };
-    }
-};
-
-// Keep the logical shell position independent of the native window: the
-// latter may be clamped temporarily while a balloon is visible.
-const FrameAnchor = struct {
-    point: Point,
-
-    fn from(pos: Point, origin: t.Point) FrameAnchor {
-        return .{ .point = .{ .x = pos.x -| origin.x, .y = pos.y -| origin.y } };
-    }
-
-    fn place(self: FrameAnchor, area: Rect, origin: t.Point, size: Size) Point {
-        return area.fit(.{ .x = self.point.x +| origin.x, .y = self.point.y +| origin.y }, size);
-    }
-};
+fn onScreen(area: Rect, width: c_int, height: c_int) Rect {
+    // RandR can advertise a larger mode than the actual X root.
+    const x = @max(0, area.x);
+    const y = @max(0, area.y);
+    const right = @min(width, area.x + area.w);
+    const bottom = @min(height, area.y + area.h);
+    if (right <= x or bottom <= y) return .{ .x = 0, .y = 0, .w = width, .h = height };
+    return .{ .x = x, .y = y, .w = right - x, .h = bottom - y };
+}
 
 // Common prefixes of GTK 3's GdkEvent union. Coordinates, monitor bounds,
 // Cairo regions and window sizes all use the same logical units, even on HiDPI.
@@ -164,187 +127,45 @@ const Api = struct {
     g_source_remove: *const fn (u32) callconv(.c) c_int,
 };
 
-const Size = struct {
-    w: u32,
-    h: u32,
+fn zoomKey(key: u32) ?Zoom.Action {
+    return Zoom.key(switch (key) {
+        0xffab => '+',
+        0xffbd => '=',
+        0xffad => '-',
+        0xffb0 => '0',
+        else => key,
+    });
+}
 
-    fn zoom(self: Size, quarters: u32) ?Size {
-        const w = @max(1, (self.w * quarters + 2) / 4);
-        const h = @max(1, (self.h * quarters + 2) / 4);
-        if (w > 32768 or h > 32768 or @as(u64, w) * h > 64 * 1024 * 1024) return null;
-        return .{ .w = w, .h = h };
-    }
-};
+test "a smooth scroll burst larger than i32 still zooms to the limit and reverses normally" {
+    const size: Size = .{ .w = 8, .h = 8 };
+    var zoom: Zoom = .{};
+    var wheel: f32 = 0;
+    try std.testing.expectEqual(32, zoom.resize(size, .{ .steps = detents(&wheel, 0x1p31, 0) }).?.w);
+    try std.testing.expectEqual(2, zoom.resize(size, .{ .steps = detents(&wheel, -0x1p32, 0) }).?.w);
+    try std.testing.expectEqual(0, detents(&wheel, 0.5, 0));
+    try std.testing.expectEqual(4, zoom.resize(size, .{ .steps = detents(&wheel, 0.5, 0) }).?.w);
+}
 
-const Zoom = struct {
-    quarters: u32 = 4,
-    remainder: f32 = 0,
-
-    fn key(self: *Zoom, code: u32) u32 {
-        self.quarters = switch (code) {
-            '+', '=', 0xffab, 0xffbd => @min(16, self.quarters + 1),
-            '-', 0xffad => @max(1, self.quarters - 1),
-            '0', 0xffb0 => 4,
-            else => self.quarters,
-        };
-        return self.quarters;
-    }
-
-    fn resize(self: *Zoom, native: Size, previous: u32) ?Size {
-        // A burst may cross the allocation limit. Keep every step that
-        // fits, and don't issue a resize when already at the limit.
-        while (self.quarters != previous) : (self.quarters -= 1) {
-            if (native.zoom(self.quarters)) |size| return size;
-        }
-        return null;
-    }
-
-    fn wheel(self: *Zoom, y: f32, direction: u32) u32 {
-        const ticks = detents(&self.remainder, y, direction);
-        const current: f32 = @floatFromInt(self.quarters);
-        self.quarters = @intFromFloat(std.math.clamp(current + ticks, 1, 16));
-        return self.quarters;
-    }
-};
-
-fn detents(remainder: *f32, y: f32, direction: u32) f32 {
+fn detents(remainder: *f32, y: f32, direction: u32) i32 {
+    if (!std.math.isFinite(y)) return 0;
     remainder.* += if (direction == 1) -y else y;
     const ticks = @trunc(remainder.*);
     remainder.* -= ticks;
-    return ticks;
+    return std.math.lossyCast(i32, ticks);
 }
 
-// Use the same centered 16.16 nearest sample for pixels and hit regions.
-fn sample(step: u32, coordinate: u32) u32 {
-    return (step / 2 + coordinate * step) >> 16;
+fn render(view: View, gpa: std.mem.Allocator, pixels: []u32, rects: *std.ArrayList(Rect)) !void {
+    rects.clearRetainingCapacity();
+    var runs = view.paint(pixels);
+    while (runs.next()) |rect| try rects.append(gpa, rect);
 }
-
-const Run = struct { start: u32, end: u32 };
-const Row = struct {
-    pixels: []const model.Pixel,
-    width: u32,
-    step: u32,
-    x: u32 = 0,
-
-    fn opaqueAt(self: Row, x: u32) bool {
-        return self.pixels[sample(self.step, x)].a != 0;
-    }
-
-    fn next(self: *Row) ?Run {
-        while (self.x < self.width and !self.opaqueAt(self.x)) self.x += 1;
-        if (self.x == self.width) return null;
-        const start = self.x;
-        self.x += 1;
-        while (self.x < self.width and self.opaqueAt(self.x)) self.x += 1;
-        return .{ .start = start, .end = self.x };
-    }
-};
-
-const View = struct {
-    image: Bitmap,
-    size: Size,
-
-    fn row(self: View, y: u32) Row {
-        const source_y = sample((self.image.height << 16) / self.size.h, y);
-        const start = source_y * self.image.width;
-        return .{
-            .pixels = self.image.pixels[start..][0..self.image.width],
-            .width = self.size.w,
-            .step = (self.image.width << 16) / self.size.w,
-        };
-    }
-
-    fn coordinate(value: f64, extent: u32, source: u32) i32 {
-        const x: i32 = @intFromFloat(@floor(value));
-        if (x < 0 or source == extent) return x;
-        if (x >= extent) return @intCast(source);
-        return @intCast(sample((source << 16) / extent, @intCast(x)));
-    }
-
-    fn pixel(self: View, x: f64, y: f64) t.Point {
-        return .{
-            .x = coordinate(x, self.size.w, self.image.width),
-            .y = coordinate(y, self.size.h, self.image.height),
-        };
-    }
-
-    fn hit(self: View, x: f64, y: f64) bool {
-        const p = self.pixel(x, y);
-        if (p.x < 0 or p.y < 0 or p.x >= self.image.width or p.y >= self.image.height) return false;
-        return self.image.at(@intCast(p.x), @intCast(p.y)).a != 0;
-    }
-
-    fn argb(p: model.Pixel) u32 {
-        const a: u32 = p.a;
-        const r = (p.r * a + 127) / 255;
-        const g = (p.g * a + 127) / 255;
-        const b = (p.b * a + 127) / 255;
-        return (a << 24) | (r << 16) | (g << 8) | b;
-    }
-
-    fn render(self: View, gpa: std.mem.Allocator, pixels: []u32, rects: *std.ArrayList(Rect)) !void {
-        rects.clearRetainingCapacity();
-        for (0..self.size.h) |y| {
-            var src = self.row(@intCast(y));
-            const dst = pixels[y * self.size.w ..][0..self.size.w];
-            var x: usize = 0;
-            while (src.next()) |run| {
-                @memset(dst[x..run.start], 0);
-                for (run.start..run.end) |i| dst[i] = argb(src.pixels[sample(src.step, @intCast(i))]);
-                x = run.end;
-                try rects.append(gpa, .{ .x = @intCast(run.start), .y = @intCast(y), .w = @intCast(run.end - run.start), .h = 1 });
-            }
-            @memset(dst[x..], 0);
-        }
-    }
-};
 
 fn diagnosticStream() ?std.Io.File {
     // Probe before GTK can reuse a closed fd 2 for its display connection.
     const stderr = std.Io.File.stderr();
     return if (std.c.fcntl(stderr.handle, std.c.F.GETFD) < 0) null else stderr;
 }
-
-fn announce(io: std.Io, stream: ?std.Io.File, mode: []const u8, backend: []const u8, w: i32, h: i32) void {
-    const file = stream orelse return;
-    var buf: [96]u8 = undefined;
-    const status = std.fmt.bufPrint(&buf, "{s}: {s} {d}x{d}\n", .{ mode, backend, w, h }) catch return;
-    file.writeStreamingAll(io, status) catch {};
-}
-
-const Buttons = struct {
-    pending: [5]bool = @splat(false),
-    anchor: ?t.Point = null,
-    dragging: bool = false,
-
-    fn press(self: *Buttons, button: u8, point: t.Point, draggable: bool, double: bool) void {
-        self.pending[button] = !double;
-        if (button == 0) {
-            self.anchor = if (draggable and !double) point else null;
-            self.dragging = false;
-        }
-    }
-
-    fn move(self: *Buttons, point: t.Point) bool {
-        const p = self.anchor orelse return false;
-        if (self.dragging or (@abs(point.x - p.x) < 4 and @abs(point.y - p.y) < 4)) return false;
-        self.dragging = true;
-        return true;
-    }
-
-    fn release(self: *Buttons, button: u8, point: t.Point) ?t.Input {
-        if (!self.pending[button]) return null;
-        self.pending[button] = false;
-        if (button == 0) {
-            self.anchor = null;
-            if (self.dragging) {
-                self.dragging = false;
-                return .{ .kind = .drag_end, .point = point };
-            }
-        }
-        return .{ .kind = .up, .button = button, .point = point };
-    }
-};
 
 fn appendDrop(gpa: std.mem.Allocator, paths: *std.ArrayList(u8), path: []const u8) !void {
     if (path.len == 0 or std.mem.findAny(u8, path, "\r\n\x00\x01") != null) return;
@@ -433,6 +254,7 @@ const Window = struct {
     region: ?Handle = null,
     rects: std.ArrayList(Rect) = .empty,
     zoom: Zoom = .{},
+    wheel: f32 = 0,
     origin: t.Point = .{},
     anchor: ?FrameAnchor = null,
     buttons: Buttons = .{},
@@ -503,7 +325,7 @@ const Window = struct {
     fn bounds(self: *const Window, point: ?Point) !Rect {
         var area: Rect = undefined;
         self.api.gdk_monitor_get_workarea(try self.monitor(point), &area);
-        return area.onScreen(self.api.gdk_screen_get_width(self.screen), self.api.gdk_screen_get_height(self.screen));
+        return onScreen(area, self.api.gdk_screen_get_width(self.screen), self.api.gdk_screen_get_height(self.screen));
     }
 
     fn position(self: *const Window) Point {
@@ -535,7 +357,7 @@ const Window = struct {
         api.cairo_surface_flush(surface);
         // ARGB32 rows have no padding beyond their four-byte pixels.
         const pixels: [*]u32 = @ptrCast(@alignCast(api.cairo_image_surface_get_data(surface)));
-        try view.render(self.gpa, pixels[0 .. size.w * size.h], &self.rects);
+        try render(view, self.gpa, pixels[0 .. size.w * size.h], &self.rects);
         api.cairo_surface_mark_dirty(surface);
         if (self.region) |old| api.cairo_region_destroy(old);
         self.region = api.cairo_region_create_rectangles(self.rects.items.ptr, @intCast(self.rects.items.len));
@@ -570,10 +392,9 @@ const Window = struct {
         return 1;
     }
 
-    fn resizePreview(self: *Window, previous: u32) !void {
+    fn resizePreview(self: *Window, action: Zoom.Action) !void {
         const image = self.mode.preview;
-        const native: Size = .{ .w = image.width, .h = image.height };
-        const size = self.zoom.resize(native, previous) orelse return;
+        const size = self.zoom.resize(Size.from(image), action) orelse return;
         if (self.x11) {
             const p = self.position();
             const old: Rect = .{ .x = p.x, .y = p.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
@@ -588,7 +409,7 @@ const Window = struct {
         if (reset) self.anchor = null;
         if (self.anchor != null and std.meta.eql(self.size, size) and std.meta.eql(self.origin, origin)) return;
         const area = try self.bounds(null);
-        if (self.anchor == null) self.anchor = FrameAnchor.from(area.place(area.center(), size), origin);
+        if (self.anchor == null) self.anchor = FrameAnchor.centered(area, origin, size);
         const pos = self.anchor.?.place(area, origin, size);
         if (self.buttons.anchor) |*a| {
             const old = self.position();
@@ -606,7 +427,7 @@ const Window = struct {
         if (input.kind == .down or input.kind == .double_click)
             self.buttons.press(input.button, input.point, update.draggable, input.kind == .double_click);
         if (update.frame) |frame| {
-            const size: Size = .{ .w = frame.bitmap.width, .h = frame.bitmap.height };
+            const size = Size.from(frame.bitmap);
             try self.placeFrame(size, frame.origin, update.reset_position);
             try self.present(.{ .image = frame.bitmap, .size = size });
         } else if (update.reset_position) try self.placeFrame(self.size, self.origin, true);
@@ -705,9 +526,7 @@ const Window = struct {
                 self.done = true;
                 return;
             }
-            const previous = self.zoom.quarters;
-            _ = self.zoom.key(key.value);
-            return self.resizePreview(previous);
+            return self.resizePreview(zoomKey(key.value) orelse return);
         }
         const vk = virtualKey(key.value, key.code);
         if (self.suppressed[vk]) return;
@@ -720,7 +539,7 @@ const Window = struct {
         try self.send(.{
             .kind = .key,
             .vk = vk,
-            .key = @import("interaction.zig").keyName(vk),
+            .key = @import("../interaction.zig").keyName(vk),
             .repeat = self.repeats[vk],
             .ctrl = ctrl,
             .shift = key.state & 1 != 0,
@@ -734,14 +553,10 @@ const Window = struct {
             4 => @floatCast(-e.dy), // smooth scrolling is positive down
             else => return,
         };
-        const down = @intFromBool(e.direction == 1);
-        if (self.mode == .preview) {
-            const previous = self.zoom.quarters;
-            _ = self.zoom.wheel(y, down);
-            return self.resizePreview(previous);
-        }
-        const steps = detents(&self.zoom.remainder, y, down);
-        if (steps != 0) try self.send(.{ .kind = .wheel, .point = local(e.x, e.y), .wheel = @intFromFloat(steps) });
+        const steps = detents(&self.wheel, y, @intFromBool(e.direction == 1));
+        if (steps == 0) return;
+        if (self.mode == .preview) return self.resizePreview(.{ .steps = steps });
+        try self.send(.{ .kind = .wheel, .point = local(e.x, e.y), .wheel = steps });
     }
 
     fn local(x: f64, y: f64) t.Point {
@@ -789,7 +604,7 @@ const Window = struct {
         }
         if (self.mode == .preview) {
             const view: View = .{ .image = self.mode.preview, .size = self.size };
-            if (b == 0 and view.hit(e.x, e.y)) self.buttons.press(b, point, true, false);
+            if (b == 0 and view.hit(point)) self.buttons.press(b, point, true, false);
             return;
         }
         // GDK queues a regular press immediately before its double press.
@@ -887,7 +702,7 @@ const Window = struct {
     fn run(self: *Window, io: std.Io, diagnostics: ?std.Io.File) !void {
         switch (self.mode) {
             .preview => |image| {
-                const size: Size = .{ .w = image.width, .h = image.height };
+                const size = Size.from(image);
                 try self.placeFrame(size, .{}, false);
                 try self.present(.{ .image = image, .size = size });
             },
@@ -916,7 +731,7 @@ const Window = struct {
         defer if (desktop) {
             _ = self.api.g_source_remove(timer);
         };
-        announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", @intCast(self.size.w), @intCast(self.size.h));
+        common.announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", self.size);
         if (desktop) self.mode.desktop.presented.set(io);
         while (!self.done) {
             _ = gtk.api.g_main_context_iteration(null, 1);
@@ -961,29 +776,19 @@ pub fn alert(message: []const u8) void {
     _ = api.gtk_dialog_run(dialog);
 }
 
+test {
+    _ = common;
+}
+
 test "live bitmap coordinates follow the blitter and preserve captured motion outside the window" {
     var pixels: [4]model.Pixel = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
     const view: View = .{ .image = .{ .width = 2, .height = 2, .pixels = &pixels }, .size = .{ .w = 3, .h = 3 } };
-    try std.testing.expectEqual(t.Point{ .x = 0, .y = 1 }, view.pixel(1.9, 2.0));
-    try std.testing.expectEqual(t.Point{ .x = -1, .y = 2 }, view.pixel(-0.1, 3.0));
+    try std.testing.expectEqual(t.Point{ .x = 0, .y = 1 }, view.pixel(Window.local(1.9, 2.0)));
+    try std.testing.expectEqual(t.Point{ .x = -1, .y = 2 }, view.pixel(Window.local(-0.1, 3.0)));
     pixels[0].a = 1;
-    try std.testing.expect(view.hit(1, 1));
+    try std.testing.expect(view.hit(.{ .x = 1, .y = 1 }));
     pixels[0].a = 0;
-    try std.testing.expect(!view.hit(1, 1));
-}
-
-test "live shell recovers its original position when a clamped balloon closes" {
-    const area: Rect = .{ .x = 0, .y = 30, .w = 1024, .h = 738 };
-    const balloon = t.Point{ .x = -130, .y = -50 };
-    const open: Size = .{ .w = 330, .h = 350 };
-    const closed: Size = .{ .w = 200, .h = 300 };
-    var anchor = FrameAnchor.from(.{ .x = 100, .y = 50 }, .{});
-    try std.testing.expectEqual(Point{ .x = 0, .y = 30 }, anchor.place(area, balloon, open));
-    try std.testing.expectEqual(Point{ .x = 100, .y = 50 }, anchor.place(area, .{}, closed));
-    // Only a real drag with the balloon still visible changes the shell anchor.
-    anchor = FrameAnchor.from(.{ .x = 170, .y = 150 }, balloon);
-    try std.testing.expectEqual(Point{ .x = 300, .y = 200 }, anchor.place(area, .{}, closed));
-    try std.testing.expectEqual(Point{ .x = 170, .y = 150 }, anchor.place(area, balloon, open));
+    try std.testing.expect(!view.hit(.{ .x = 1, .y = 1 }));
 }
 
 test "live input preserves clicks but suppresses the up after a double click or a real drag" {
@@ -1033,9 +838,11 @@ test "live keyboard maps GDK navigation, keypad and shortcuts to Windows virtual
 
 test "modified punctuation follows the layout rather than the unshifted zoom key" {
     var zoom: Zoom = .{};
-    try std.testing.expectEqual(4, zoom.key('_'));
-    try std.testing.expectEqual(5, zoom.key('+'));
-    try std.testing.expectEqual(4, zoom.key('-'));
+    const size: Size = .{ .w = 4, .h = 4 };
+    try std.testing.expect(zoomKey('_') == null);
+    try std.testing.expectEqual(4, zoom.quarters);
+    try std.testing.expectEqual(5, zoom.resize(size, zoomKey('+').?).?.w);
+    try std.testing.expectEqual(4, zoom.resize(size, zoomKey('-').?).?.w);
 }
 
 test "Cairo output premultiplies straight RGBA and shapes in logical pixels without changing the source" {
@@ -1049,7 +856,7 @@ test "Cairo output premultiplies straight RGBA and shapes in logical pixels with
     var dst: [6]u32 = undefined;
     var rects: std.ArrayList(Rect) = .empty;
     defer rects.deinit(std.testing.allocator);
-    try scaled.render(std.testing.allocator, &dst, &rects);
+    try render(scaled, std.testing.allocator, &dst, &rects);
     try std.testing.expectEqualSlices(model.Pixel, &original, &src);
     try std.testing.expectEqualSlices(u32, &.{ 0x80800000, 0x80800000, 0, 0, 0xff0000ff, 0xff0000ff }, &dst);
     try std.testing.expectEqualSlices(Rect, &.{
@@ -1062,7 +869,7 @@ test "Cairo output premultiplies straight RGBA and shapes in logical pixels with
     pixels[0].a = 1;
     const view: View = .{ .image = .{ .width = 2, .height = 2, .pixels = &pixels }, .size = .{ .w = 3, .h = 3 } };
     var square: [9]u32 = undefined;
-    try view.render(std.testing.allocator, &square, &rects);
+    try render(view, std.testing.allocator, &square, &rects);
     try std.testing.expectEqualSlices(u32, &.{ 0x01010000, 0x01010000, 0, 0x01010000, 0x01010000, 0, 0, 0, 0 }, &square);
     try std.testing.expectEqualSlices(Rect, &.{
         .{ .x = 0, .y = 0, .w = 2, .h = 1 },
@@ -1072,84 +879,47 @@ test "Cairo output premultiplies straight RGBA and shapes in logical pixels with
 
 test "X11 placement clips stale RandR bounds to the root and honors the work area" {
     const stale: Rect = .{ .x = 0, .y = 0, .w = 1280, .h = 1024 };
-    const usable = stale.onScreen(1280, 800);
+    const usable = onScreen(stale, 1280, 800);
     try std.testing.expectEqual(Point{ .x = 547, .y = 176 }, usable.place(usable.center(), .{ .w = 187, .h = 448 }));
     try std.testing.expectEqual(Point{ .x = 500, .y = 64 }, usable.place(usable.center(), .{ .w = 281, .h = 672 }));
     const panel: Rect = .{ .x = 1280, .y = 30, .w = 1440, .h = 870 };
-    const second = panel.onScreen(2720, 900);
+    const second = onScreen(panel, 2720, 900);
     try std.testing.expectEqual(Point{ .x = 2439, .y = 30 }, second.place(.{ .x = 2700, .y = 150 }, .{ .w = 281, .h = 672 }));
 }
 
-test "X11 zoom retains a dragged center across odd and even sizes" {
-    const area: Rect = .{ .x = 0, .y = 0, .w = 1280, .h = 800 };
-    const original: Rect = .{ .x = 311, .y = 149, .w = 187, .h = 448 };
-    const zoomed = area.place(original.center(), .{ .w = 234, .h = 560 });
-    try std.testing.expectEqual(Point{ .x = 287, .y = 93 }, zoomed);
-    const enlarged: Rect = .{ .x = zoomed.x, .y = zoomed.y, .w = 234, .h = 560 };
-    try std.testing.expectEqual(Point{ .x = 311, .y = 149 }, area.place(enlarged.center(), .{ .w = 187, .h = 448 }));
-    try std.testing.expectEqual(Point{ .x = 311, .y = 352 }, area.place(.{ .x = 404, .y = 800 }, .{ .w = 187, .h = 448 }));
-}
-
-test "zoom preserves tiny surfaces and refuses impractically large buffers" {
-    const native: Size = .{ .w = 1, .h = 7 };
-    try std.testing.expectEqual(Size{ .w = 1, .h = 2 }, native.zoom(1).?);
-    try std.testing.expectEqual(Size{ .w = 1, .h = 9 }, native.zoom(5).?);
-    const wide: Size = .{ .w = 32000, .h = 64 };
-    const large: Size = .{ .w = 8192, .h = 8192 };
-    try std.testing.expect(wide.zoom(5) == null);
-    try std.testing.expect(large.zoom(5) == null);
-    try std.testing.expectEqual(large, large.zoom(4).?);
-}
-
 test "zoom keys and natural scrolling agree and reset uses native size" {
+    const size: Size = .{ .w = 4, .h = 4 };
     var zoom: Zoom = .{};
-    try std.testing.expectEqual(5, zoom.key('='));
-    try std.testing.expectEqual(4, zoom.wheel(1, 1));
-    try std.testing.expectEqual(3, zoom.key('-'));
-    try std.testing.expectEqual(4, zoom.key('0'));
-    for (0..50) |_| _ = zoom.key('+');
-    try std.testing.expectEqual(16, zoom.key('+'));
-    for (0..50) |_| _ = zoom.wheel(-1, 0);
-    try std.testing.expectEqual(1, zoom.key('-'));
+    var wheel: f32 = 0;
+    try std.testing.expectEqual(5, zoom.resize(size, zoomKey('=').?).?.w);
+    try std.testing.expectEqual(4, zoom.resize(size, .{ .steps = detents(&wheel, 1, 1) }).?.w);
+    try std.testing.expectEqual(3, zoom.resize(size, zoomKey('-').?).?.w);
+    try std.testing.expectEqual(4, zoom.resize(size, zoomKey('0').?).?.w);
+    for (0..50) |_| _ = zoom.resize(size, zoomKey('+').?);
+    try std.testing.expect(zoom.resize(size, zoomKey('+').?) == null);
+    try std.testing.expectEqual(16, zoom.quarters);
+    for (0..50) |_| _ = zoom.resize(size, .{ .steps = detents(&wheel, -1, 0) });
+    try std.testing.expect(zoom.resize(size, zoomKey('-').?) == null);
+    try std.testing.expectEqual(1, zoom.quarters);
 }
 
 test "wheel burst takes all valid steps before hitting the bitmap budget" {
     const native: Size = .{ .w = 4096, .h = 4096 };
     var zoom: Zoom = .{};
-    _ = zoom.wheel(10.5, 0);
-    try std.testing.expectEqual(Size{ .w = 8192, .h = 8192 }, zoom.resize(native, 4).?);
+    var wheel: f32 = 0;
+    try std.testing.expectEqual(Size{ .w = 8192, .h = 8192 }, zoom.resize(native, .{ .steps = detents(&wheel, 10.5, 0) }).?);
     try std.testing.expectEqual(8, zoom.quarters);
-    _ = zoom.wheel(2, 0);
-    try std.testing.expect(zoom.resize(native, 8) == null);
+    try std.testing.expect(zoom.resize(native, .{ .steps = detents(&wheel, 2, 0) }) == null);
     try std.testing.expectEqual(8, zoom.quarters);
-    _ = zoom.wheel(-1.5, 0);
-    try std.testing.expectEqual(Size{ .w = 7168, .h = 7168 }, zoom.resize(native, 8).?);
+    try std.testing.expectEqual(Size{ .w = 7168, .h = 7168 }, zoom.resize(native, .{ .steps = detents(&wheel, -1.5, 0) }).?);
 }
 
 test "wheel accumulates touchpad fractions and consumes all whole ticks" {
+    const size: Size = .{ .w = 4, .h = 4 };
     var zoom: Zoom = .{};
-    try std.testing.expectEqual(4, zoom.wheel(0.25, 0));
-    try std.testing.expectEqual(4, zoom.wheel(0.5, 0));
-    try std.testing.expectEqual(5, zoom.wheel(0.5, 0));
-    try std.testing.expectEqual(7, zoom.wheel(1.75, 0));
-    try std.testing.expectEqual(5, zoom.wheel(2.5, 1));
-    try std.testing.expectEqual(4, zoom.wheel(-0.5, 0));
-}
-
-test "zoomed input excludes transparent holes and includes faint pixels at both edges" {
-    var pixels: [6]model.Pixel = @splat(.{ .r = 255, .g = 0, .b = 0, .a = 0 });
-    pixels[0].a = 1;
-    pixels[2].a = 255;
-    pixels[4].a = 128;
-    const view: View = .{ .image = .{ .width = 3, .height = 2, .pixels = &pixels }, .size = .{ .w = 6, .h = 4 } };
-    try std.testing.expect(!view.hit(-1, 0));
-    try std.testing.expect(!view.hit(6, 0));
-    try std.testing.expect(!view.hit(0, 4));
-    var row = view.row(1);
-    try std.testing.expectEqual(Run{ .start = 0, .end = 2 }, row.next().?);
-    try std.testing.expectEqual(Run{ .start = 4, .end = 6 }, row.next().?);
-    try std.testing.expect(row.next() == null);
-    var bottom = view.row(3);
-    try std.testing.expectEqual(Run{ .start = 2, .end = 4 }, bottom.next().?);
-    try std.testing.expect(bottom.next() == null);
+    var wheel: f32 = 0;
+    for ([_]f32{ 0.25, 0.5, 0.5, 1.75, 2.5, -0.5 }, [_]u32{ 0, 0, 0, 0, 1, 0 }, [_]i32{ 4, 4, 5, 7, 5, 4 }) |y, down, expected| {
+        _ = zoom.resize(size, .{ .steps = detents(&wheel, y, down) });
+        try std.testing.expectEqual(expected, zoom.quarters);
+    }
 }

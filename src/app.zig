@@ -15,11 +15,8 @@ const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
 const lang = @import("i18n.zig");
-const SettingsWindow = switch (builtin.os.tag) {
-    .linux => @import("settings_linux.zig").Window,
-    .windows => @import("settings_windows.zig").Window,
-    else => void,
-};
+const ui = @import("platform.zig").Native;
+const SettingsWindow = if (ui == void) void else @import("settings/window.zig").Window;
 const media = @import("media.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -351,11 +348,10 @@ const App = struct {
         var running: [max_ghosts]Bytes = undefined;
         for (self.instances[0..self.count], 0..) |inst, i| running[i] = inst.g.root;
         var start = InstallStart{ .receiver = receiver };
-        // USER32 can run a nested message pump in a terms dialog. Don't let
-        // it queue an Apply followed by further changes to the same controls.
-        const dialog = if (windows and from_drop) self.settings_window != null else false;
-        if (windows and dialog) self.settings_window.?.suspendDialog();
-        defer if (windows and dialog) self.settings_window.?.resumeDialog();
+        // A modal terms prompt must not submit the modeless settings draft.
+        const dialog = SettingsWindow != void and from_drop and self.settings_window != null;
+        if (dialog) self.settings_window.?.suspendDialog();
+        defer if (dialog) self.settings_window.?.resumeDialog();
         const result = nar.install(self.io, self.gpa, a, self.base, req.path, .{
             .begin = .{ .context = &start, .notify = InstallStart.notify },
             .running = running[0..self.count],
@@ -451,7 +447,7 @@ const App = struct {
     fn openSettings(self: *App) !void {
         if (SettingsWindow == void or self.opts.headless or self.quitting) return;
         if (self.settings_window) |*window| return window.raise();
-        self.settings_window = try SettingsWindow.open(self.gpa, self.settings);
+        self.settings_window = try SettingsWindow.open(self.gpa, self.settings, self.exe);
     }
 
     fn closeSettings(self: *App) void {
@@ -462,7 +458,10 @@ const App = struct {
 
     fn pumpSettings(self: *App, a: Allocator) void {
         if (SettingsWindow == void) return;
-        const window = if (self.settings_window) |*value| value else return;
+        const window = if (self.settings_window) |*value| value else {
+            if (ui.idle) |idle| idle();
+            return;
+        };
         const next = window.poll() catch |err| {
             self.closeSettings();
             std.log.warn("settings window: {t}", .{err});
@@ -485,10 +484,12 @@ const App = struct {
         try window.imported(lang.importFile(self.io, self.lifetime, self.base, path));
     }
 
-    fn applySettings(self: *App, a: Allocator, next: Settings) void {
+    fn applySettings(self: *App, a: Allocator, change: Settings.Change) void {
         const before = self.settings;
-        const switching = !std.meta.eql(before.language, next.language) or lang.needsApply(next.language);
+        const next = change.resolve(before);
+        const switching = change == .apply and (!std.meta.eql(before.language, next.language) or lang.needsApply(next.language));
         if (!self.unsaved and !switching and std.meta.eql(before, next)) return;
+        const saved_before = self.saved;
         self.saved.update(before, next);
         self.settings = next;
         if (switching) lang.apply(next.language);
@@ -497,15 +498,20 @@ const App = struct {
             self.monitor.close(self.io);
             self.configureMedia();
         }
-        self.unsaved = if (self.saved.save(self.io, a, self.base)) |_| false else |err| blk: {
-            std.log.warn("cannot save settings: {t}", .{err});
-            break :blk true;
-        };
+        if (self.unsaved or !std.meta.eql(saved_before, self.saved)) {
+            self.unsaved = if (self.saved.save(self.io, a, self.base)) |_| false else |err| blk: {
+                std.log.warn("cannot save settings: {t}", .{err});
+                break :blk true;
+            };
+        }
+        const tracing_changed = before.trace_shiori != next.trace_shiori;
+        const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
-            if (inst.closing or inst.disconnected) continue;
+            // Closing Ghosts can still raise events during their farewell.
+            if (inst.disconnected or (inst.closing and !tracing_changed)) continue;
             if (before.music != next.music) inst.playback.forget(.music);
             if (before.video != next.video) inst.playback.forget(.video);
-            if (!switching and before.ghost_menu == next.ghost_menu) continue;
+            if (!notify_ghosts) continue;
             inst.send(a, .{
                 .kind = .settings,
                 .settings = next,
@@ -513,10 +519,8 @@ const App = struct {
             }) catch |err| std.log.warn("settings: {t}", .{err});
         }
         if (self.unsaved) {
-            if (windows) if (self.settings_window) |*window| window.suspendDialog();
-            defer if (windows) {
-                if (self.settings_window) |*window| window.resumeDialog();
-            };
+            if (self.settings_window) |*window| window.suspendDialog();
+            defer if (self.settings_window) |*window| window.resumeDialog();
             alert(lang.text(.settings_failed));
         }
     }
@@ -547,7 +551,10 @@ const App = struct {
         switch (msg.kind) {
             .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
             .open_settings => if (!inst.closing) {
-                self.openSettings() catch |err| std.log.warn("settings window: {t}", .{err});
+                self.openSettings() catch |err| {
+                    std.log.warn("settings window: {t}", .{err});
+                    alert(lang.text(.settings_open_failed));
+                };
             },
             .event, .talk_before, .talk_after => self.deliver(a, inst, msg) catch |err| std.log.warn("peer event: {t}", .{err}),
             .surface => {
@@ -700,19 +707,19 @@ fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
 }
 
 fn alert(text: Bytes) void {
-    switch (builtin.os.tag) {
-        .linux => @import("preview_linux.zig").alert(text),
-        .windows => @import("preview_windows.zig").alert(text),
-        else => {},
+    if (ui != void) ui.preview.alert(text);
+}
+
+test "installation dialogs cannot consent to truncated or invalid terms" {
+    for ([_]Bytes{ "", "First\x00Last", "First\xffLast" }) |text| {
+        try std.testing.expectError(error.DialogUnavailable, confirmTerms(std.testing.allocator, text));
     }
 }
 
 fn confirmTerms(a: Allocator, text: Bytes) anyerror!bool {
-    return switch (builtin.os.tag) {
-        .linux => @import("terms_linux.zig").confirm(a, text),
-        .windows => @import("terms_windows.zig").confirm(a, text),
-        else => error.DialogUnavailable,
-    };
+    if (ui == void or text.len == 0 or std.mem.findScalar(u8, text, 0) != null or
+        !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
+    return ui.terms.confirm(a, text);
 }
 
 fn printTerms(text: Bytes, selector: ?Bytes) void {
@@ -784,7 +791,7 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
         };
         Io.File.stdout().writeStreamingAll(io, result) catch |err| {
             if (!positional) return err;
-            if (windows and guard != null) @import("preview_windows.zig").alert(result);
+            if (windows and guard != null) alert(result);
         };
     }
     return 0;

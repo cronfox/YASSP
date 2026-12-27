@@ -150,12 +150,9 @@ fn save(io: Io, path: Bytes, data: Bytes) !void {
 
 fn show(io: Io, gpa: Allocator, bitmap: model.Bitmap) !u8 {
     defer gpa.free(bitmap.pixels);
-    const view = switch (builtin.os.tag) {
-        .linux => @import("preview_linux.zig"),
-        .windows => @import("preview_windows.zig"),
-        else => return error.UnsupportedPlatform,
-    };
-    try view.show(io, gpa, bitmap);
+    const ui = @import("platform.zig").Native;
+    if (ui == void) return error.UnsupportedPlatform;
+    try ui.preview.show(io, gpa, bitmap);
     return 0;
 }
 

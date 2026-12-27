@@ -136,9 +136,7 @@ pub const Stage = struct {
     player: Player,
     prompt: Prompt = .{},
     ghost_menu: bool,
-    shell_scale: u32 = 100,
-    balloon_scale: u32 = 100,
-    topmost: bool = false,
+    display: relay.Display,
     dirty: bool = true,
     reset: bool = false,
     generation: u64 = 1,
@@ -149,15 +147,31 @@ pub const Stage = struct {
 
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         const info = bridge.config.identity;
+        const settings = &bridge.config.settings;
+        var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
+        player.configure(settings);
         return .{
             .bridge = bridge,
             .g = g,
-            .ghost_menu = bridge.config.settings.ghost_menu,
+            .ghost_menu = settings.ghost_menu,
+            .display = .from(settings),
             .info = info,
             .catalog = .init(bridge.gpa),
             .outfit = try Outfit.load(bridge.io, bridge.gpa, info.shell),
-            .player = Player.init(bridge.gpa, g.default_surface, g.partner_surface),
+            .player = player,
         };
+    }
+
+    pub fn applySettings(self: *Stage, update: *const relay.SettingsUpdate) void {
+        const settings = &update.settings;
+        self.ghost_menu = settings.ghost_menu;
+        self.player.configure(settings);
+        inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
+            if (@field(update.changed, field)) {
+                @field(self.display, field) = @field(settings, field);
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn deinit(self: *Stage) void {
@@ -301,10 +315,10 @@ pub const Stage = struct {
             .memory = .init(self.bridge.gpa),
             .shell = self.info.shell,
             .balloon = self.info.balloon,
-            .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.shell_scale, .balloon_scale = self.balloon_scale },
+            .scene = .{ .actors = &.{}, .shell = self.info.shell.path, .shell_revision = self.shell_revision, .balloon = self.info.balloon.path, .alpha = self.g.alpha, .paint_black = self.g.paint_black, .no_move = self.g.no_move, .shell_scale = self.display.shell_scale, .balloon_scale = self.display.balloon_scale },
             .generation = self.generation,
             .input = self.prompt.active(),
-            .topmost = self.topmost,
+            .topmost = self.display.topmost,
             .reset = self.reset,
         };
         errdefer data.memory.deinit();

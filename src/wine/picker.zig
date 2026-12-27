@@ -1,6 +1,6 @@
 const std = @import("std");
-const lang = @import("i18n.zig");
-const gtk = @import("gtk.zig");
+const lang = @import("../i18n.zig");
+const gtk = @import("../platform/gtk.zig");
 const W = gtk.Widget;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -95,7 +95,7 @@ fn displayPath(a: Allocator, out: *std.ArrayList(u8), path: Bytes) ![:0]const u8
 pub fn choose(a: Allocator, paths: []const []const u8) !?usize {
     if (paths.len == 0) return null;
     const api = try gtk.load(Api);
-    const ui = try gtk.Builder.init(@embedFile("choice_dialog.ui"));
+    const ui = try gtk.Builder.init(@embedFile("../platform/choice_dialog.ui"));
     defer ui.deinit();
     const dialog = ui.get("dialog");
     defer gtk.closeWindow(dialog);

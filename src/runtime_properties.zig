@@ -367,7 +367,7 @@ pub const Properties = struct {
             .hour = @intCast(time.hour),
             .minute = @intCast(time.minute),
             .second = @intCast(time.second),
-            .elapsed_ms = if (windows) @import("direct_win32.zig").GetTickCount64() else @intCast(@max(0, Io.Clock.boot.now(io).toMilliseconds())),
+            .elapsed_ms = if (windows) @import("platform/win32.zig").GetTickCount64() else @intCast(@max(0, Io.Clock.boot.now(io).toMilliseconds())),
         };
     }
 

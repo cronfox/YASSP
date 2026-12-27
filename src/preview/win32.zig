@@ -1,24 +1,41 @@
 //! Native per-pixel-alpha Surface preview and resident desktop window.
 const std = @import("std");
-const t = @import("live_types.zig");
-const lang = @import("i18n.zig");
-const interaction = @import("interaction.zig");
-const model = @import("surface/model.zig");
+const t = @import("../live_types.zig");
+const lang = @import("../i18n.zig");
+const interaction = @import("../interaction.zig");
+const model = @import("../surface/model.zig");
 const win = std.os.windows;
-const user = @import("direct_win32.zig");
+const user = @import("../platform/win32.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
-const Size = extern struct { width: i32, height: i32 };
-const Point = extern struct { x: i32, y: i32 };
-const Rect = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const common = @import("common.zig");
+const Size = common.Size;
+const Point = common.Point;
+const Zoom = common.Zoom;
+const FrameAnchor = common.FrameAnchor;
+const View = common.View(.exact);
+
+const NativeSize = extern struct { width: i32, height: i32 };
+const Rect = extern struct {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+
+    fn area(self: Rect) common.Rect {
+        return .{ .x = self.left, .y = self.top, .w = self.right - self.left, .h = self.bottom - self.top };
+    }
+
+    fn from(r: common.Rect) Rect {
+        return .{ .left = r.x, .top = r.y, .right = r.x + r.w, .bottom = r.y + r.h };
+    }
+};
 const MonitorInfo = extern struct {
     size: u32 = @sizeOf(MonitorInfo),
     monitor: Rect = undefined,
     work: Rect = undefined,
     flags: u32 = undefined,
 };
-const Zoom = union(enum) { steps: i32, reset };
-const native = 4; // quarter-size increments
 
 fn diagnosticHandle(handle: ?win.HANDLE) ?win.HANDLE {
     return if (handle == win.INVALID_HANDLE_VALUE) null else handle;
@@ -29,9 +46,7 @@ fn reportWindow(io: std.Io, comptime mode: []const u8, image: model.Bitmap) void
     // closed diagnostic stream tear down an already visible window.
     const handle = diagnosticHandle(GetStdHandle(0xfffffff4)) orelse return; // STD_ERROR_HANDLE
     const stderr: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
-    var buf: [64]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, mode ++ ": windows {d}x{d}\n", .{ image.width, image.height }) catch return;
-    stderr.writeStreamingAll(io, line) catch {};
+    common.announce(io, stderr, mode, "windows", Size.from(image));
 }
 
 pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
@@ -47,14 +62,16 @@ pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
     if (RegisterClassW(&class) == 0) return error.WindowClassRegistrationFailed;
     defer _ = UnregisterClassW(class.name, class.instance);
 
-    const size = Size{ .width = @intCast(image.width), .height = @intCast(image.height) };
-    const x = @divFloor(GetSystemMetrics(0) - size.width, 2);
-    const y = @divFloor(GetSystemMetrics(1) - size.height, 2);
+    const size = Size.from(image);
+    const width: i32 = @intCast(size.w);
+    const height: i32 = @intCast(size.h);
+    const x = @divFloor(GetSystemMetrics(0) - width, 2);
+    const y = @divFloor(GetSystemMetrics(1) - height, 2);
     const layered = 0x00080000;
     const popup = 0x80000000;
     const title = try std.unicode.utf8ToUtf16LeAllocZ(gpa, lang.text(.surface_title));
     defer gpa.free(title);
-    const hwnd = CreateWindowExW(layered, class.name, title.ptr, popup, x, y, size.width, size.height, 0, null, class.instance, null);
+    const hwnd = CreateWindowExW(layered, class.name, title.ptr, popup, x, y, width, height, 0, null, class.instance, null);
     if (hwnd == 0) return error.WindowCreationFailed;
     defer _ = user.DestroyWindow(hwnd);
     _ = setWindowLong(hwnd, 0, @intFromPtr(&image));
@@ -64,7 +81,7 @@ pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
     _ = ShowWindow(hwnd, 5); // SW_SHOW
     reportWindow(io, "preview", image);
 
-    var zoom: i32 = native;
+    var zoom: Zoom = .{};
     var wheel: i32 = 0;
     var msg: user.Message = undefined;
     while (true) {
@@ -73,22 +90,15 @@ pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
             0 => return,
             else => {},
         }
-        const action: ?Zoom = switch (msg.message) {
+        const action: ?Zoom.Action = switch (msg.message) {
             0x0100 => if (msg.wparam == 0x1b) return else null, // WM_KEYDOWN, Escape
-            0x0102 => switch (msg.wparam) { // WM_CHAR, including translated keypad keys
-                '+', '=' => .{ .steps = 1 },
-                '-' => .{ .steps = -1 },
-                '0' => .reset,
-                else => null,
-            },
+            0x0102 => Zoom.key(msg.wparam), // WM_CHAR, including translated keypad keys
             0x020a => wheelZoom(&wheel, signedWord(msg.wparam >> 16)), // WM_MOUSEWHEEL
             else => null,
         };
         if (action) |change| {
-            const next = nextZoom(size, zoom, change);
-            if (next == zoom) continue;
-            try present(hwnd, image, scaled(size, next));
-            zoom = next;
+            const next = zoom.resize(size, change) orelse continue;
+            try present(hwnd, image, next);
         } else {
             _ = TranslateMessage(&msg);
             _ = user.DispatchMessageW(&msg);
@@ -103,29 +113,9 @@ fn wheelSteps(remainder: *i32, delta: i16) i32 {
     return steps;
 }
 
-fn wheelZoom(remainder: *i32, delta: i16) ?Zoom {
+fn wheelZoom(remainder: *i32, delta: i16) ?Zoom.Action {
     const steps = wheelSteps(remainder, delta);
     return if (steps == 0) null else .{ .steps = steps };
-}
-
-fn scaled(size: Size, zoom: i32) Size {
-    return .{
-        .width = @max(1, @divTrunc(size.width * zoom + 2, native)),
-        .height = @max(1, @divTrunc(size.height * zoom + 2, native)),
-    };
-}
-
-fn nextZoom(size: Size, zoom: i32, action: Zoom) i32 {
-    var next = switch (action) {
-        .steps => |steps| std.math.clamp(zoom + steps, 1, 16),
-        .reset => return native,
-    };
-    // Cap a wheel burst at the largest legal DIB and present just once.
-    while (next > zoom) : (next -= 1) {
-        const out = scaled(size, next);
-        if (out.width <= 32768 and out.height <= 32768 and out.width * out.height <= 64 * 1024 * 1024) break;
-    }
-    return next;
 }
 
 fn procedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) isize {
@@ -157,56 +147,8 @@ fn hit(image: model.Bitmap, rect: Rect, packed_point: usize) bool {
     const w = rect.right - rect.left;
     const h = rect.bottom - rect.top;
     if (x < 0 or y < 0 or x >= w or y >= h) return false;
-    const sx = sample(@intCast(x), image.width, @intCast(w));
-    const sy = sample(@intCast(y), image.height, @intCast(h));
-    return image.pixels[sy * image.width + sx].a != 0;
-}
-
-fn sample(pos: usize, source: u32, destination: usize) usize {
-    return (2 * pos + 1) * source / (2 * destination);
-}
-
-fn premultiply(value: u8, alpha: u8) u32 {
-    return (@as(u32, value) * alpha + 127) / 255;
-}
-
-fn bgra(pixel: model.Pixel) u32 {
-    return @as(u32, pixel.a) << 24 | premultiply(pixel.r, pixel.a) << 16 |
-        premultiply(pixel.g, pixel.a) << 8 | premultiply(pixel.b, pixel.a);
-}
-
-fn paint(dib: [*]u32, image: model.Bitmap, size: Size) void {
-    const w: usize = @intCast(size.width);
-    const h: usize = @intCast(size.height);
-    if (w == image.width and h == image.height) {
-        for (image.pixels, 0..) |pixel, i| dib[i] = bgra(pixel);
-        return;
-    }
-    for (0..h) |y| {
-        const row = sample(y, image.height, h) * image.width;
-        for (0..w) |x| dib[y * w + x] = bgra(image.pixels[row + sample(x, image.width, w)]);
-    }
-}
-
-fn centeredPosition(rect: Rect, size: Size, work: Rect) Point {
-    const x = rect.left + @divFloor(rect.right - rect.left, 2) - @divFloor(size.width, 2);
-    const y = rect.top + @divFloor(rect.bottom - rect.top, 2) - @divFloor(size.height, 2);
-    return clampPosition(.{ .x = x, .y = y }, size, work);
-}
-
-fn framePosition(anchor: Point, origin: t.Point, size: Size, work: Rect) Point {
-    // Clamping a temporary balloon must not permanently move the actor.
-    return clampPosition(.{ .x = anchor.x +| origin.x, .y = anchor.y +| origin.y }, size, work);
-}
-
-fn clampPosition(pos: Point, size: Size, work: Rect) Point {
-    // When oversized, reverse the limits to keep the entire work area covered.
-    const right = work.right - size.width;
-    const bottom = work.bottom - size.height;
-    return .{
-        .x = std.math.clamp(pos.x, @min(work.left, right), @max(work.left, right)),
-        .y = std.math.clamp(pos.y, @min(work.top, bottom), @max(work.top, bottom)),
-    };
+    const view: View = .{ .image = image, .size = .{ .w = @intCast(w), .h = @intCast(h) } };
+    return view.hit(.{ .x = x, .y = y });
 }
 
 // Use a coarse system region for inter-process dispatch; layered alpha and
@@ -256,27 +198,13 @@ const RegionData = extern struct {
     }
 };
 
-fn nextRun(row: []const u32, cursor: *usize, y: i32) ?Rect {
-    var x = cursor.*;
-    while (x < row.len and row[x] >> 24 == 0) x += 1;
-    if (x == row.len) return null;
-    const start = x;
-    while (x < row.len and row[x] >> 24 != 0) x += 1;
-    cursor.* = x;
-    return .{ .left = @intCast(start), .top = y, .right = @intCast(x), .bottom = y + 1 };
-}
-
-fn shape(hwnd: usize, pixels: [*]const u32, size: Size) !void {
+fn shape(hwnd: usize, runs: *common.Runs) !void {
     const region = CreateRectRgn(0, 0, 0, 0) orelse return error.RegionCreationFailed;
     errdefer _ = DeleteObject(region);
     var data: RegionData = .{};
-    const w: usize = @intCast(size.width);
-    for (0..@intCast(size.height)) |y| {
-        var cursor: usize = 0;
-        while (nextRun(pixels[y * w ..][0..w], &cursor, @intCast(y))) |r| {
-            data.append(clipRun(r));
-            if (data.count == data.rects.len) try data.flush(region);
-        }
+    while (runs.next()) |r| {
+        data.append(clipRun(Rect.from(r)));
+        if (data.count == data.rects.len) try data.flush(region);
     }
     try data.flush(region);
     // Windows owns the region only after a successful SetWindowRgn.
@@ -289,13 +217,13 @@ fn present(hwnd: usize, image: model.Bitmap, size: Size) !void {
     const work = try workArea(MonitorFromWindow(hwnd, 2)); // MONITOR_DEFAULTTONEAREST
     var layer = try Layer.init();
     defer layer.deinit();
-    try layer.draw(hwnd, image, size, centeredPosition(rect, size, work));
+    try layer.draw(hwnd, image, size, work.place(rect.area().center(), size));
 }
 
-fn workArea(monitor: ?win.HANDLE) !Rect {
+fn workArea(monitor: ?win.HANDLE) !common.Rect {
     var info = MonitorInfo{};
     if (GetMonitorInfoW(monitor orelse return error.WindowPositionFailed, &info) == 0) return error.WindowPositionFailed;
-    return info.work;
+    return info.work.area();
 }
 
 // Keep one selected DIB across typewriter and animation frames. Only the
@@ -304,7 +232,7 @@ const Layer = struct {
     dc: win.HDC,
     stock: ?win.HANDLE = null,
     dib: ?win.HANDLE = null,
-    size: Size = .{ .width = 0, .height = 0 },
+    size: Size = .{ .w = 0, .h = 0 },
     pixels: [*]u32 = undefined,
 
     fn init() !Layer {
@@ -318,7 +246,7 @@ const Layer = struct {
     }
 
     fn resize(self: *Layer, size: Size) !void {
-        const header = BitmapInfoHeader{ .width = size.width, .height = -size.height };
+        const header = BitmapInfoHeader{ .width = @intCast(size.w), .height = -@as(i32, @intCast(size.h)) };
         var pixels: [*]u32 = undefined;
         const dib = CreateDIBSection(self.dc, &header, 0, &pixels, null, 0) orelse return error.BitmapCreationFailed;
         errdefer _ = DeleteObject(dib);
@@ -332,12 +260,14 @@ const Layer = struct {
     }
 
     fn draw(self: *Layer, hwnd: usize, image: model.Bitmap, size: Size, position: Point) !void {
-        if (self.size.width != size.width or self.size.height != size.height) try self.resize(size);
-        paint(self.pixels, image, size);
-        try shape(hwnd, self.pixels, size);
+        if (!std.meta.eql(self.size, size)) try self.resize(size);
+        const view: View = .{ .image = image, .size = size };
+        var runs = view.paint(self.pixels[0 .. size.w * size.h]);
+        try shape(hwnd, &runs);
+        const native = NativeSize{ .width = @intCast(size.w), .height = @intCast(size.h) };
         const origin = Point{ .x = 0, .y = 0 };
         const blend = [4]u8{ 0, 0, 255, 1 }; // AC_SRC_OVER, full opacity, AC_SRC_ALPHA
-        if (UpdateLayeredWindow(hwnd, null, &position, &size, self.dc, &origin, 0, &blend, 2) == 0)
+        if (UpdateLayeredWindow(hwnd, null, &position, &native, self.dc, &origin, 0, &blend, 2) == 0)
             return error.LayeredWindowUpdateFailed;
     }
 };
@@ -347,53 +277,22 @@ fn clientPoint(lp: usize) t.Point {
 }
 
 const Mouse = struct {
-    const Drag = struct { start: Point, anchor: Point, point: t.Point };
-    const Release = enum { ignore, up, drag_end };
-    buttons: u8 = 0,
-    doubles: u8 = 0,
-    drag: ?Drag = null,
-    dragging: bool = false,
+    buttons: common.Buttons = .{},
+    drag_anchor: FrameAnchor = undefined,
+    drag_point: t.Point = undefined,
 
-    fn mask(button: u8) u8 {
-        return @as(u8, 1) << @intCast(button);
-    }
-
-    fn press(self: *Mouse, button: u8, double: bool) void {
-        const bit = mask(button);
-        self.buttons |= bit;
-        if (double) self.doubles |= bit;
-    }
-
-    fn arm(self: *Mouse, screen: Point, anchor: Point, point: t.Point) void {
-        self.drag = .{ .start = screen, .anchor = anchor, .point = point };
-    }
-
-    fn begin(self: *Mouse, screen: Point) bool {
-        const drag = self.drag orelse return false;
-        if (self.dragging or (@abs(screen.x - drag.start.x) < 4 and @abs(screen.y - drag.start.y) < 4)) return false;
-        self.dragging = true;
-        return true;
-    }
-
-    fn movedAnchor(self: Mouse, screen: Point) Point {
-        const drag = self.drag.?;
-        return .{ .x = drag.anchor.x +| (screen.x - drag.start.x), .y = drag.anchor.y +| (screen.y - drag.start.y) };
-    }
-
-    fn release(self: *Mouse, button: u8) Release {
-        const bit = mask(button);
-        if (self.buttons & bit == 0) return .ignore;
-        self.buttons &= ~bit;
-        if (button == 0) {
-            self.drag = null;
-            if (self.dragging) {
-                self.dragging = false;
-                return .drag_end;
-            }
+    fn press(self: *Mouse, button: u8, double: bool, screen: Point, point: t.Point, anchor: ?FrameAnchor) void {
+        self.buttons.press(button, .{ .x = screen.x, .y = screen.y }, anchor != null, double);
+        if (button == 0 and self.buttons.anchor != null) {
+            self.drag_anchor = anchor.?;
+            self.drag_point = point;
         }
-        if (self.doubles & bit == 0) return .up;
-        self.doubles &= ~bit;
-        return .ignore;
+    }
+
+    fn movedAnchor(self: Mouse, screen: Point) FrameAnchor {
+        const start = self.buttons.anchor.?;
+        const p = self.drag_anchor.point;
+        return .{ .point = .{ .x = p.x +| (screen.x - start.x), .y = p.y +| (screen.y - start.y) } };
     }
 };
 
@@ -472,8 +371,8 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
                 const xy: usize = @bitCast(lp);
                 var p = Point{ .x = signedWord(xy), .y = signedWord(xy >> 16) };
                 if (ScreenToClient(hwnd, &p) == 0 or p.x < 0 or p.y < 0 or
-                    p.x >= layer.size.width or p.y >= layer.size.height) return -1;
-                const i: usize = @intCast(p.y * layer.size.width + p.x);
+                    p.x >= layer.size.w or p.y >= layer.size.h) return -1;
+                const i = @as(usize, @intCast(p.y)) * layer.size.w + @as(usize, @intCast(p.x));
                 return if (layer.pixels[i] >> 24 == 0) -1 else 1;
             },
             0x0020 => if (@as(u16, @truncate(@as(usize, @bitCast(lp)))) == 1) { // WM_SETCURSOR, HTCLIENT
@@ -507,12 +406,12 @@ const Live = struct {
     tracking: bool = false,
     wheel: i32 = 0,
     text_input: bool = false,
-    chooser: @import("file_windows.zig").Chooser = .{},
-    pending_popup: ?@import("menu.zig").Popup = null,
+    chooser: @import("../platform/file_win32.zig").Chooser = .{},
+    pending_popup: ?@import("../menu.zig").Popup = null,
     menu_keys: [256]bool = @splat(false),
     done: bool = false,
     frame: ?t.Frame = null,
-    anchor: ?Point = null,
+    anchor: ?FrameAnchor = null,
     offscreen: bool = false,
 
     fn redraw(self: *Live) !void {
@@ -521,13 +420,10 @@ const Live = struct {
         // latest borrowed frame and apply it on restore instead of moving it.
         if (self.signals.minimized) return;
         const work = try workArea(MonitorFromWindow(self.hwnd, 2));
-        const size = Size{ .width = @intCast(frame.bitmap.width), .height = @intCast(frame.bitmap.height) };
-        if (self.anchor == null) {
-            const center = centeredPosition(work, size, work);
-            self.anchor = .{ .x = center.x -| frame.origin.x, .y = center.y -| frame.origin.y };
-        }
-        const pos = framePosition(self.anchor.?, frame.origin, size, work);
-        self.offscreen = size.width > work.right - work.left or size.height > work.bottom - work.top;
+        const size = Size.from(frame.bitmap);
+        if (self.anchor == null) self.anchor = FrameAnchor.centered(work, frame.origin, size);
+        const pos = self.anchor.?.place(work, frame.origin, size);
+        self.offscreen = size.w > work.w or size.h > work.h;
         try self.layer.draw(self.hwnd, frame.bitmap, size, pos);
     }
 
@@ -582,15 +478,15 @@ const Live = struct {
     }
 
     fn drag(self: *Live, screen: Point) !void {
-        if (self.mouse.begin(screen)) {
-            _ = try self.send(.{ .kind = .drag_start, .point = self.mouse.drag.?.point });
+        if (self.mouse.buttons.move(.{ .x = screen.x, .y = screen.y })) {
+            _ = try self.send(.{ .kind = .drag_start, .point = self.mouse.drag_point });
             if (self.done) return;
         }
-        if (!self.mouse.dragging) return;
+        if (!self.mouse.buttons.dragging) return;
         const work = try workArea(MonitorFromPoint(screen, 2));
         const origin = self.frame.?.origin;
-        const pos = framePosition(self.mouse.movedAnchor(screen), origin, self.layer.size, work);
-        self.anchor = .{ .x = pos.x -| origin.x, .y = pos.y -| origin.y };
+        const pos = self.mouse.movedAnchor(screen).place(work, origin, self.layer.size);
+        self.anchor = FrameAnchor.from(pos, origin);
         if (SetWindowPos(self.hwnd, 0, pos.x, pos.y, 0, 0, 0x15) == 0) return error.WindowPositionFailed;
     }
 
@@ -599,36 +495,31 @@ const Live = struct {
         const operation = (msg - 0x0201) % 3; // down, up, double
         if (operation != 1) {
             const screen = try self.screenPoint(point);
-            if (self.mouse.buttons == 0) {
+            if (self.mouse.buttons.down == 0) {
                 _ = SetCapture(self.hwnd);
                 if (GetCapture() != self.hwnd) return error.MouseCaptureFailed;
             }
-            self.mouse.press(button, operation == 2);
             const draggable = try self.send(.{ .kind = if (operation == 2) .double_click else .down, .button = button, .point = point });
-            if (button == 0 and operation == 0 and draggable) self.mouse.arm(screen, self.anchor.?, point);
+            self.mouse.press(button, operation == 2, screen, point, if (draggable) self.anchor else null);
             return;
         }
         var end = point;
-        if (button == 0 and self.mouse.drag != null) {
+        if (button == 0 and self.mouse.buttons.anchor != null) {
             const screen = try self.screenPoint(point);
             try self.drag(screen);
             if (self.done) return;
-            if (self.mouse.dragging) end = try self.localPoint(screen);
+            if (self.mouse.buttons.dragging) end = try self.localPoint(screen);
         }
-        const release = self.mouse.release(button);
-        if (self.mouse.buttons == 0 and GetCapture() == self.hwnd) _ = ReleaseCapture();
-        switch (release) {
-            .up => _ = try self.send(.{ .kind = .up, .button = button, .point = end }),
-            .drag_end => _ = try self.send(.{ .kind = .drag_end, .point = end }),
-            .ignore => {},
-        }
+        const release = self.mouse.buttons.release(button, end);
+        if (self.mouse.buttons.down == 0 and GetCapture() == self.hwnd) _ = ReleaseCapture();
+        if (release) |input| _ = try self.send(input);
     }
 
     fn cancelMouse(self: *Live) !void {
         const mouse = self.mouse;
         self.mouse = .{};
         if (GetCapture() == self.hwnd) _ = ReleaseCapture();
-        if (mouse.dragging) _ = try self.send(.{ .kind = .drag_end, .point = mouse.drag.?.point });
+        if (mouse.buttons.dragging) _ = try self.send(.{ .kind = .drag_end, .point = mouse.drag_point });
     }
 
     fn drop(self: *Live, hdrop: usize) !void {
@@ -698,8 +589,8 @@ const Live = struct {
                     self.tracking = true;
                 }
                 const point = clientPoint(lp);
-                if (self.mouse.drag != null) try self.drag(try self.screenPoint(point));
-                if (!self.mouse.dragging and !self.done) _ = try self.send(.{ .kind = .move, .point = point });
+                if (self.mouse.buttons.anchor != null) try self.drag(try self.screenPoint(point));
+                if (!self.mouse.buttons.dragging and !self.done) _ = try self.send(.{ .kind = .move, .point = point });
             },
             0x0201...0x0209 => try self.buttonEvent(msg.message, clientPoint(lp)),
             0x020a => { // WM_MOUSEWHEEL positions are in screen coordinates.
@@ -721,8 +612,8 @@ const Live = struct {
         }
     }
 
-    fn showPopup(self: *Live, popup: @import("menu.zig").Popup) !void {
-        const selected = try @import("menu_windows.zig").choose(self.gpa, self.hwnd, popup, self.driver);
+    fn showPopup(self: *Live, popup: @import("../menu.zig").Popup) !void {
+        const selected = try @import("../menu/win32.zig").choose(self.gpa, self.hwnd, popup, self.driver);
         for (&self.menu_keys, 0..) |*key, vk| key.* = GetKeyState(@intCast(vk)) < 0;
         if (selected) |cmd| {
             if (cmd.kind == .install) {
@@ -899,12 +790,16 @@ extern "gdi32" fn CombineRgn(*anyopaque, *anyopaque, *anyopaque, i32) callconv(.
 extern "user32" fn MonitorFromWindow(usize, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn GetMonitorInfoW(win.HANDLE, *MonitorInfo) callconv(.winapi) i32;
 extern "user32" fn TranslateMessage(*const user.Message) callconv(.winapi) i32;
-extern "user32" fn UpdateLayeredWindow(usize, ?win.HDC, *const Point, *const Size, win.HDC, *const Point, u32, *const [4]u8, u32) callconv(.winapi) i32;
+extern "user32" fn UpdateLayeredWindow(usize, ?win.HDC, *const Point, *const NativeSize, win.HDC, *const Point, u32, *const [4]u8, u32) callconv(.winapi) i32;
 extern "gdi32" fn CreateCompatibleDC(?win.HDC) callconv(.winapi) ?win.HDC;
 extern "gdi32" fn DeleteDC(win.HDC) callconv(.winapi) i32;
 extern "gdi32" fn CreateDIBSection(win.HDC, *const BitmapInfoHeader, u32, *[*]u32, ?win.HANDLE, u32) callconv(.winapi) ?win.HANDLE;
 extern "gdi32" fn SelectObject(win.HDC, win.HANDLE) callconv(.winapi) ?win.HANDLE;
 extern "gdi32" fn DeleteObject(win.HANDLE) callconv(.winapi) i32;
+
+test {
+    _ = common;
+}
 
 test "GUI launch skips absent and invalid standard handles but keeps redirected stderr" {
     try std.testing.expect(diagnosticHandle(null) == null);
@@ -913,39 +808,29 @@ test "GUI launch skips absent and invalid standard handles but keeps redirected 
     try std.testing.expectEqual(redirected, diagnosticHandle(redirected) orelse return error.RedirectionLost);
 }
 
-test "opening and closing a balloon against a monitor edge does not walk the shell" {
-    const work = Rect{ .left = -1280, .top = -60, .right = 0, .bottom = 900 };
-    const shell = Size{ .width = 200, .height = 400 };
-    const anchor = Point{ .x = -1130, .y = 200 };
-    try std.testing.expectEqual(Point{ .x = -1280, .y = 160 }, framePosition(anchor, .{ .x = -280, .y = -40 }, .{ .width = 480, .height = 440 }, work));
-    try std.testing.expectEqual(Point{ .x = -1130, .y = 200 }, framePosition(anchor, .{}, shell, work));
-    try std.testing.expectEqual(Point{ .x = -1165, .y = 205 }, framePosition(anchor, .{ .x = -35, .y = 5 }, shell, work));
-}
-
 test "captured motion left of the client crosses the drag threshold only once and consumes release" {
     const start = Point{ .x = -210, .y = -45 };
     const anchor = Point{ .x = -235, .y = -100 };
     var mouse: Mouse = .{};
-    mouse.press(0, false);
-    mouse.arm(start, anchor, .{ .x = 25, .y = 55 });
-    try std.testing.expect(!mouse.begin(.{ .x = -213, .y = -46 }));
-    try std.testing.expect(mouse.begin(.{ .x = -214, .y = -46 }));
-    try std.testing.expect(!mouse.begin(.{ .x = -241, .y = -46 }));
-    try std.testing.expectEqual(Point{ .x = -266, .y = -101 }, mouse.movedAnchor(.{ .x = -241, .y = -46 }));
-    try std.testing.expectEqual(.drag_end, mouse.release(0));
-    try std.testing.expectEqual(.ignore, mouse.release(0));
+    mouse.press(0, false, start, .{ .x = 25, .y = 55 }, FrameAnchor.from(anchor, .{}));
+    try std.testing.expect(!mouse.buttons.move(.{ .x = -213, .y = -46 }));
+    try std.testing.expect(mouse.buttons.move(.{ .x = -214, .y = -46 }));
+    try std.testing.expect(!mouse.buttons.move(.{ .x = -241, .y = -46 }));
+    try std.testing.expectEqual(Point{ .x = -266, .y = -101 }, mouse.movedAnchor(.{ .x = -241, .y = -46 }).point);
+    try std.testing.expectEqual(.drag_end, mouse.buttons.release(0, .{}).?.kind);
+    try std.testing.expect(mouse.buttons.release(0, .{}) == null);
     try std.testing.expectEqual(t.Point{ .x = -6, .y = -1 }, clientPoint(0xffff_fffa));
 }
 
 test "double-click up is suppressed without losing an independent button or the next click" {
-    var mouse: Mouse = .{};
-    mouse.press(1, true);
-    mouse.press(2, false);
-    try std.testing.expectEqual(.ignore, mouse.release(1));
-    try std.testing.expectEqual(.up, mouse.release(2));
-    mouse.press(0, false);
-    try std.testing.expect(!mouse.begin(.{ .x = 200, .y = 100 }));
-    try std.testing.expectEqual(.up, mouse.release(0));
+    var buttons: common.Buttons = .{};
+    buttons.press(1, .{}, false, true);
+    buttons.press(2, .{}, false, false);
+    try std.testing.expect(buttons.release(1, .{}) == null);
+    try std.testing.expectEqual(.up, buttons.release(2, .{}).?.kind);
+    buttons.press(0, .{}, false, false);
+    try std.testing.expect(!buttons.move(.{ .x = 200, .y = 100 }));
+    try std.testing.expectEqual(.up, buttons.release(0, .{}).?.kind);
 }
 
 test "Windows key events preserve VK, count held keys independently and reset at a fresh press" {
@@ -999,20 +884,6 @@ test "file drop joins Windows paths with SOH and rejects SHIORI delimiters" {
     try std.testing.expectEqualStrings("C:\\桜.txt\x01D:\\two", paths.items);
 }
 
-test "layered DIB is top-down premultiplied BGRA with zero RGB in transparent holes" {
-    var pixels = [_]model.Pixel{
-        .{ .r = 255, .g = 127, .b = 31, .a = 128 },
-        .{ .r = 255, .g = 255, .b = 255, .a = 0 },
-        .{ .r = 0, .g = 1, .b = 2, .a = 255 },
-        .{ .r = 255, .g = 0, .b = 0, .a = 255 },
-    };
-    const image = model.Bitmap{ .width = 2, .height = 2, .pixels = &pixels };
-    var dib: [4]u32 = undefined;
-    paint(&dib, image, .{ .width = 2, .height = 2 });
-    try std.testing.expectEqualSlices(u32, &.{ 0x80804010, 0, 0xff000102, 0xffff0000 }, &dib);
-    try std.testing.expectEqual(255, pixels[0].r);
-}
-
 test "zoomed hit test follows the displayed alpha on a monitor left of the primary" {
     var pixels = [_]model.Pixel{
         .{ .r = 255, .g = 255, .b = 255, .a = 0 },
@@ -1020,7 +891,8 @@ test "zoomed hit test follows the displayed alpha on a monitor left of the prima
     };
     const image = model.Bitmap{ .width = 2, .height = 1, .pixels = &pixels };
     var dib: [3]u32 = undefined;
-    paint(&dib, image, .{ .width = 3, .height = 1 });
+    const view: View = .{ .image = image, .size = .{ .w = 3, .h = 1 } };
+    _ = view.paint(&dib);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0x01010101, 0x01010101 }, &dib);
     const rect = Rect{ .left = -4, .top = -2, .right = -1, .bottom = -1 };
     try std.testing.expect(!hit(image, rect, 0xfffe_fffc));
@@ -1031,9 +903,9 @@ test "zoomed hit test follows the displayed alpha on a monitor left of the prima
 
 test "window input region excludes clear holes but includes low-alpha edge pixels" {
     const row = [_]u32{ 0, 0x01000000, 0xff000000, 0, 0, 0x02000000 };
-    var cursor: usize = 0;
+    var runs = common.Runs{ .pixels = &row, .width = row.len, .y = 5 };
     var data: RegionData = .{};
-    while (nextRun(&row, &cursor, 5)) |r| data.append(r);
+    while (runs.next()) |r| data.append(Rect.from(r));
     try std.testing.expectEqualSlices(Rect, &.{
         .{ .left = 1, .top = 5, .right = 3, .bottom = 6 },
         .{ .left = 5, .top = 5, .right = 6, .bottom = 6 },
@@ -1054,47 +926,46 @@ test "thin balloon strokes survive byte-based system clipping without merging di
 test "reset from a mostly offscreen preview keeps it visible without moving the other axis" {
     const work = Rect{ .left = 0, .top = 0, .right = 1280, .bottom = 720 };
     const old = Rect{ .left = -650, .top = 100, .right = 150, .bottom = 500 };
-    const pos = centeredPosition(old, .{ .width = 400, .height = 200 }, work);
+    const pos = work.area().place(old.area().center(), .{ .w = 400, .h = 200 });
     try std.testing.expectEqual(Point{ .x = 0, .y = 200 }, pos);
 }
 
 test "zoom respects negative monitor work coordinates and maximizes oversized visibility" {
     const work = Rect{ .left = -1280, .top = -720, .right = -40, .bottom = -20 };
     const old = Rect{ .left = -200, .top = -140, .right = -40, .bottom = -20 };
-    const pos = centeredPosition(old, .{ .width = 320, .height = 240 }, work);
+    const pos = work.area().place(old.area().center(), .{ .w = 320, .h = 240 });
     try std.testing.expectEqual(Point{ .x = -360, .y = -260 }, pos);
-    const oversized = centeredPosition(old, .{ .width = 1600, .height = 1200 }, work);
+    const oversized = work.area().place(old.area().center(), .{ .w = 1600, .h = 1200 });
     try std.testing.expectEqual(Point{ .x = -1280, .y = -720 }, oversized);
-    const centered = centeredPosition(work, .{ .width = 1600, .height = 1200 }, work);
+    const centered = work.area().place(work.area().center(), .{ .w = 1600, .h = 1200 });
     try std.testing.expectEqual(Point{ .x = -1460, .y = -970 }, centered);
 }
 
 test "wheel consumes all ticks, carrying signed fractions through direction changes" {
-    const size = Size{ .width = 8, .height = 12 };
+    const size = Size{ .w = 8, .h = 12 };
+    var zoom: Zoom = .{};
     var wheel: i32 = 0;
-    const enlarged = nextZoom(size, 4, wheelZoom(&wheel, 270).?);
-    try std.testing.expectEqual(6, enlarged);
+    _ = zoom.resize(size, wheelZoom(&wheel, 270).?);
+    try std.testing.expectEqual(6, zoom.quarters);
     try std.testing.expect(wheelZoom(&wheel, -90) == null);
     try std.testing.expect(wheelZoom(&wheel, -30) == null);
-    try std.testing.expectEqual(4, nextZoom(size, enlarged, wheelZoom(&wheel, -150).?));
+    _ = zoom.resize(size, wheelZoom(&wheel, -150).?);
+    try std.testing.expectEqual(4, zoom.quarters);
     for (0..3) |_| try std.testing.expect(wheelZoom(&wheel, 30) == null);
-    try std.testing.expectEqual(5, nextZoom(size, 4, wheelZoom(&wheel, 30).?));
+    _ = zoom.resize(size, wheelZoom(&wheel, 30).?);
+    try std.testing.expectEqual(5, zoom.quarters);
 }
 
 test "wheel bursts stop at the last allowed zoom instead of skipping valid steps" {
-    const small = Size{ .width = 10, .height = 10 };
-    const large = Size{ .width = 4096, .height = 4096 };
+    const small = Size{ .w = 10, .h = 10 };
+    const large = Size{ .w = 4096, .h = 4096 };
     var wheel: i32 = 0;
-    try std.testing.expectEqual(8, nextZoom(large, 4, wheelZoom(&wheel, 1200).?));
-    try std.testing.expectEqual(16, nextZoom(small, 4, wheelZoom(&wheel, 32767).?));
-    try std.testing.expectEqual(1, nextZoom(small, 16, wheelZoom(&wheel, -32768).?));
-}
-
-test "zoom preserves thin surfaces and refuses a DIB above the surface pixel budget" {
-    const thin = Size{ .width = 1, .height = 40 };
-    try std.testing.expectEqual(Size{ .width = 1, .height = 10 }, scaled(thin, 1));
-    try std.testing.expectEqual(Size{ .width = 10, .height = 15 }, scaled(.{ .width = 8, .height = 12 }, 5));
-    const large = Size{ .width = 8192, .height = 8192 };
-    try std.testing.expectEqual(4, nextZoom(large, 4, .{ .steps = 1 }));
-    try std.testing.expectEqual(4, nextZoom(thin, 1, .reset));
+    var zoom: Zoom = .{};
+    _ = zoom.resize(large, wheelZoom(&wheel, 1200).?);
+    try std.testing.expectEqual(8, zoom.quarters);
+    zoom = .{};
+    _ = zoom.resize(small, wheelZoom(&wheel, 32767).?);
+    try std.testing.expectEqual(16, zoom.quarters);
+    _ = zoom.resize(small, wheelZoom(&wheel, -32768).?);
+    try std.testing.expectEqual(1, zoom.quarters);
 }

@@ -1,6 +1,6 @@
 const std = @import("std");
-const lang = @import("i18n.zig");
-const gtk = @import("gtk.zig");
+const lang = @import("../i18n.zig");
+const gtk = @import("../platform/gtk.zig");
 const W = gtk.Widget;
 const Layout = opaque {};
 const Buffer = opaque {};
@@ -36,16 +36,10 @@ test "NAR consent fails closed without a display" {
     try std.testing.expectError(error.DialogUnavailable, confirm(std.testing.allocator, "synthetic terms"));
 }
 
-test "NAR consent rejects terms GTK would silently truncate or replace" {
-    for ([_][]const u8{ "", "First\x00Last", "First\xffLast" }) |text| {
-        try std.testing.expectError(error.DialogUnavailable, confirm(std.testing.allocator, text));
-    }
-}
-
 test "NAR consent preflights missing glyphs even past a UTF-8 chunk boundary" {
     if (std.c.getenv("DISPLAY") == null and std.c.getenv("WAYLAND_DISPLAY") == null) return error.SkipZigTest;
     const api = try gtk.load(Api);
-    const ui = try gtk.Builder.init(@embedFile("choice_dialog.ui"));
+    const ui = try gtk.Builder.init(@embedFile("../platform/choice_dialog.ui"));
     defer ui.deinit();
     defer gtk.api.gtk_widget_destroy(ui.get("dialog"));
     const view = api.gtk_text_view_new();
@@ -63,7 +57,7 @@ test "NAR consent preflights missing glyphs even past a UTF-8 chunk boundary" {
 test "NAR consent preserves long localized actions differing only at the end and rejects ambiguous labels" {
     if (std.c.getenv("DISPLAY") == null and std.c.getenv("WAYLAND_DISPLAY") == null) return error.SkipZigTest;
     const api = try gtk.load(Api);
-    const ui = try gtk.Builder.init(@embedFile("choice_dialog.ui"));
+    const ui = try gtk.Builder.init(@embedFile("../platform/choice_dialog.ui"));
     defer ui.deinit();
     defer gtk.api.gtk_widget_destroy(ui.get("dialog"));
     const prefix = "Mit den Bedingungen für die Installation dieses Pakets bin ich ";
@@ -156,7 +150,7 @@ const Consent = struct {
 };
 
 fn run(api: *const Api, text: []const u8) !bool {
-    const ui = try gtk.Builder.init(@embedFile("choice_dialog.ui"));
+    const ui = try gtk.Builder.init(@embedFile("../platform/choice_dialog.ui"));
     defer ui.deinit();
     const dialog = ui.get("dialog");
     defer gtk.closeWindow(dialog);
@@ -185,7 +179,6 @@ fn run(api: *const Api, text: []const u8) !bool {
 
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     _ = a;
-    if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
     const api = try gtk.load(Api);
     return run(api, text) catch |err| switch (err) {
         error.FontUnavailable => {

@@ -8,14 +8,10 @@ const scene = @import("scene.zig");
 const menu = @import("menu.zig");
 const ghost = @import("ghost.zig");
 const Arena = std.heap.ArenaAllocator;
-const platform = switch (@import("builtin").os.tag) {
-    .linux => @import("preview_linux.zig"),
-    .windows => @import("preview_windows.zig"),
-    else => void,
-};
+const Native = @import("platform.zig").Native;
 
 pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
-    if (platform == void) return error.UnsupportedPlatform;
+    if (Native == void) return error.UnsupportedPlatform;
     const title = try std.fmt.allocPrint(bridge.gpa, "YASSP · {s}", .{g.name});
     defer bridge.gpa.free(title);
     var ui: Desktop = .{
@@ -28,7 +24,7 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     defer ui.renderer.deinit(bridge.gpa);
     defer ui.press_name.deinit(bridge.gpa);
     defer if (ui.current) |*data| data.memory.deinit();
-    try platform.live(bridge.io, bridge.gpa, .{
+    try Native.preview.live(bridge.io, bridge.gpa, .{
         .context = &ui,
         .title = title,
         .update = Desktop.update,
