@@ -5305,7 +5305,7 @@ test "speech foreground keeps the owner of retained dialogue through silent cont
     f.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Test\nsakura.name,A\n" });
     for ([_]Bytes{ "\\p[42]First", "\\p[3]Second" }) |script| {
-        try stage.reread(a, .all, .ghost, 0);
+        try stage.reread(a, .all, .{ .ghost = .{ .synthesis = false } }, 0);
         try s.play(a, .{ .id = "OnTalk" }, script, .replace, 0);
         try s.advance(stage.player.due);
         try stage.publish(&s.properties, null, 0, &.{});
@@ -13608,6 +13608,101 @@ test "package sound rejects external commands, releases failed waits, skips miss
     try std.testing.expectEqualStrings("ready", (try stage.player.actors(a))[0].text);
 }
 
+fn initReloadFixture(fixture: *ExplorerTest, a: Allocator, dir: Io.Dir) !void {
+    try fixture.init(a, dir);
+    errdefer fixture.deinit();
+    try dir.writeFile(std.testing.io, .{ .sub_path = "descript.txt", .data = "name,Test\nsakura.name,A\n" });
+}
+
+test "full Ghost reload publishes a waiting page even when the previous script reached the same revision" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try initReloadFixture(&fixture, a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.start("\\q[A,A]\\q[B,B]\\![reload,ghost]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var cleared = fixture.bridge.take().?;
+    defer cleared.memory.deinit();
+    try std.testing.expectEqualStrings("", cleared.scene.actors[0].text);
+
+    try stage.start("\\_qA\\x", false, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var page = fixture.bridge.take() orelse return error.MissingPage;
+    defer page.memory.deinit();
+    try std.testing.expectEqualStrings("A", page.scene.actors[0].text);
+    try std.testing.expect(page.scene.actors[0].wait);
+}
+
+test "full Ghost reload retires frozen surfaces and collision mode without reusing selection epochs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try initReloadFixture(&fixture, a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.start("\\s[7]\\![enter,selectmode,rect]\\![enter,collisionmode]\\![reload,descript,ghost]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var frozen = fixture.bridge.take().?;
+    defer frozen.memory.deinit();
+    try std.testing.expectEqual(7, frozen.scene.actors[0].surface);
+    try std.testing.expectEqual(.names, frozen.scene.collision_mode);
+    const epoch = frozen.scene.actors[0].selection.?.epoch;
+
+    try stage.start("\\![reload,ghost]", false, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var normal = fixture.bridge.take().?;
+    defer normal.memory.deinit();
+    try std.testing.expectEqual(0, normal.scene.actors[0].surface);
+    try std.testing.expectEqual(null, normal.scene.actors[0].selection);
+    try std.testing.expectEqual(.off, normal.scene.collision_mode);
+
+    try stage.start("\\![enter,selectmode,rect]", false, 2);
+    try session.advance(2);
+    var stale: relay.Gesture = .{ .input = .{ .kind = .down }, .hit = .{ .part = .shell, .selection = .{ .epoch = epoch, .endpoint = .{} } } };
+    try session.gesture(a, stale);
+    stale.input.kind = .up;
+    stale.hit.selection.?.endpoint = .{ .x = 4, .y = 6 };
+    try session.gesture(a, stale);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var fresh = fixture.bridge.take().?;
+    defer fresh.memory.deinit();
+    const selection = fresh.scene.actors[0].selection.?;
+    try std.testing.expect(selection.epoch > epoch);
+    try std.testing.expectEqual(null, selection.rect);
+}
+
+test "full Ghost reload keeps reading ordinary dialogue only with synthesis enabled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try initReloadFixture(&fixture, a, tmp.dir);
+    defer fixture.deinit();
+    const stage = &fixture.session.stage;
+    for ([_]bool{ true, false }) |enabled| {
+        try stage.reread(a, .all, .{ .ghost = .{ .synthesis = enabled } }, 0);
+        try stage.start("Next\\x", false, 1);
+        try fixture.session.advance(1);
+        try std.testing.expectEqualStrings(if (enabled) "Next" else "", stage.player.reading.pending.items);
+    }
+}
+
 test "resident reload scopes descriptors, keeps previous snapshots and respects external provenance" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -14770,7 +14865,11 @@ const Session = struct {
         if ((selection.shell and self.reserved(stage.info.shell.path)) or
             (selection.balloon and self.reserved(stage.info.balloon.path)) or
             (selection.ghost and self.reserved(stage.g.root))) return false;
-        try stage.reread(a, selection, if (command == .ghost) .ghost else if (command == .shell) .shell else .descriptors, now);
+        try stage.reread(a, selection, switch (command) {
+            .ghost => .{ .ghost = .{ .synthesis = self.synthesis != null } },
+            .shell => .shell,
+            else => .descriptors,
+        }, now);
         // The resident Explorer owns cached headline/plugin rows. Plugins
         // resolve their descriptors again on every dispatch, not on a timer.
         try self.bridge.signal(a, .{

@@ -391,9 +391,15 @@ pub const Stage = struct {
         self.cursor_pool.deinit();
     }
 
+    const ReloadMode = union(enum) {
+        descriptors,
+        shell,
+        ghost: struct { synthesis: bool },
+    };
+
     /// Build the replacement in separate arenas before retiring any active
     /// resources. A descriptor refresh does not reparse surfaces or reset motion.
-    pub fn reread(self: *Stage, scratch: Allocator, selection: Selection, mode: enum { descriptors, shell, ghost }, now: u64) !void {
+    pub fn reread(self: *Stage, scratch: Allocator, selection: Selection, mode: ReloadMode, now: u64) !void {
         const io = self.bridge.io;
         const gpa = self.bridge.gpa;
         const base = self.bridge.config.base;
@@ -498,12 +504,18 @@ pub const Stage = struct {
             if (mode == .ghost) {
                 self.clear();
                 self.groups = .{};
+                // A delayed drag must not match a new selection on the same scope.
+                const epoch = self.shell_modes.epoch;
+                self.shell_modes.deinit(gpa);
+                self.shell_modes = .{ .epoch = epoch };
                 const timing = self.player.preferences;
                 const speech_serial = self.player.speech.serial;
                 self.player.deinit();
                 self.player = .init(gpa, self.g.default_surface, self.g.partner_surface);
+                self.revision = self.player.revision;
                 self.player.preferences = timing;
                 self.player.speech.serial = speech_serial;
+                self.player.reading.enabled = mode.ghost.synthesis;
             }
             try self.activate(scratch, now);
         } else {
