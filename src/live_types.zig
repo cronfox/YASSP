@@ -191,6 +191,9 @@ pub const DesktopAlignment = enum { auto, bottom, top, free };
 pub const Frame = struct {
     id: WindowId,
     bitmap: ?sm.Bitmap = null,
+    // A nonzero ID names immutable pixels across scene arenas. Zero means
+    // the native adapter must upload again, even at the same address.
+    bitmap_id: u64 = 0,
     origin: Point = .{},
     alternate: ?Point = null,
     // The opposite artwork can have different scaled dimensions (width, height).

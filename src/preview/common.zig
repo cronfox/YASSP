@@ -92,6 +92,13 @@ pub const Buttons = struct {
     doubles: u8 = 0,
     anchor: ?t.Point = null,
     dragging: bool = false,
+    last_drag: bool = false,
+
+    // A second grab at the same spot on a moved bitmap can be reported
+    // as a double click. A drag isn't the first click of such a pair.
+    pub fn acceptsDouble(self: Buttons, button: u8) bool {
+        return button != 0 or !self.last_drag;
+    }
 
     fn mask(button: u8) u8 {
         return @as(u8, 1) << @intCast(button);
@@ -104,6 +111,7 @@ pub const Buttons = struct {
         if (button == 0) {
             self.anchor = if (draggable and !double) point else null;
             self.dragging = false;
+            self.last_drag = false;
         }
     }
 
@@ -122,6 +130,7 @@ pub const Buttons = struct {
             self.anchor = null;
             if (self.dragging) {
                 self.dragging = false;
+                self.last_drag = true;
                 return .{ .kind = .drag_end, .point = point };
             }
         }

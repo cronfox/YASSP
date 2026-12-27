@@ -160,7 +160,7 @@ const Picture = struct {
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
     shell_alignment: ?t.DesktopAlignment,
-    variant: ?struct { scale: u32, alpha: u8, bitmap: sm.Bitmap } = null,
+    variant: ?struct { scale: u32, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
 
     fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -194,13 +194,14 @@ const Picture = struct {
         self.pool.deinit();
     }
 
-    fn display(self: *Picture, gpa: Allocator, engine: *Engine, requested: u32, alpha: u8) !sm.Canvas {
+    fn display(self: *Picture, gpa: Allocator, renderer: *Renderer, requested: u32, alpha: u8) !sm.Canvas {
         const percent = displayScale(self.canvas.bitmap, requested);
         if (self.variant == null or self.variant.?.scale != percent or self.variant.?.alpha != alpha) {
             self.releaseVariant(gpa);
             // Do not initialize the optional's payload until its pixels exist.
-            const bitmap = try transform(engine, gpa, gpa, self.canvas.bitmap, percent, alpha);
-            self.variant = .{ .scale = percent, .alpha = alpha, .bitmap = bitmap };
+            const bitmap = try transform(&renderer.engine, gpa, gpa, self.canvas.bitmap, percent, alpha);
+            renderer.bitmap_id += 1;
+            self.variant = .{ .scale = percent, .alpha = alpha, .bitmap = bitmap, .id = renderer.bitmap_id };
         }
         return .{
             .bitmap = self.variant.?.bitmap,
@@ -454,6 +455,7 @@ pub const Renderer = struct {
     slots: std.array_hash_map.Auto(u32, Slot) = .empty,
     engine: Engine = .{},
     shell_text: ?ShellText = null,
+    bitmap_id: u64 = 0,
 
     pub fn deinit(self: *Renderer, gpa: Allocator) void {
         self.engine.deinit(gpa);
@@ -528,13 +530,16 @@ pub const Renderer = struct {
 
             // A hidden Shell can still supply the placement geometry of its Balloon.
             const character: sm.Canvas = if (slot.picture) |*picture|
-                try picture.display(gpa, &self.engine, shell_scale, actor.alpha)
+                try picture.display(gpa, self, shell_scale, actor.alpha)
             else
                 .{ .bitmap = .{ .width = 0, .height = 0, .pixels = &.{} } };
             const meta = if (slot.picture) |*picture| picture.metadata else &shell.Metadata{};
             map.metadata = meta;
             body.origin = .{ .x = character.x, .y = character.y };
-            if (visible) body.bitmap = character.bitmap;
+            if (visible) {
+                body.bitmap = character.bitmap;
+                body.bitmap_id = slot.picture.?.variant.?.id;
+            }
             var size: Size = .{
                 .scope = actor.scope,
                 .width = if (visible) meta.width else 0,
@@ -646,11 +651,14 @@ test "scene refreshes cached artwork and hits when an installation replaces the 
     try swatch(a, tmp.dir, "surface0.png", 2, 2, blue);
     const before = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(blue, before.frames[0].bitmap.?.at(0, 0).*);
+    const same = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(before.frames[0].bitmap_id, same.frames[0].bitmap_id);
     try swatch(a, tmp.dir, "surface0.png", 2, 2, red);
     try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,New\n}\n" });
     scene.shell_revision += 1;
     const after = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(red, after.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expect(before.frames[0].bitmap_id != after.frames[0].bitmap_id);
     try testing.expectEqualStrings("New", after.hit(.{}, .{}).region.name);
 }
 

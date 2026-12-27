@@ -56,6 +56,7 @@ const Event = extern union {
     mouse: Mouse,
     scroll: Scroll,
     focus: extern struct { kind: c_int, window: Handle, sent: i8, gained: i16 },
+    configure: extern struct { kind: c_int, window: Handle, sent: i8, x: c_int, y: c_int },
     state: extern struct { kind: c_int, window: Handle, sent: i8, changed: u32, current: u32 },
 };
 
@@ -297,8 +298,8 @@ const Sample = struct {
     }
 };
 
-// GTK schedules layer margins and transient child offsets for a future
-// commit. All motion events before that commit share the same local origin.
+// Keep the newest sample for one display frame. Wayland motion is local
+// to the last surface commit; X11 reports absolute root coordinates.
 const PendingDrag = struct {
     point: ?t.Point = null,
     widget: *W = undefined,
@@ -499,6 +500,17 @@ const Pump = struct {
     }
 
     fn sync(self: *Pump, frames: []const t.Frame, repaint: bool) !void {
+        if (!repaint) {
+            // No bitmap or membership changed. A Wayland subsurface still
+            // needs a new *relative* offset if its parent moved underneath it.
+            for (frames, self.order[0..frames.len], 0..) |*frame, w, i| {
+                std.debug.assert(std.meta.eql(w.id, frame.id));
+                if (!w.visible) continue;
+                if (!w.subsurface() and std.meta.eql(w.at, frame.position)) continue;
+                try w.apply(frame.*, if (w.id.part == .balloon) self.order[i - 1] else null, false, false);
+            }
+            return;
+        }
         if (!self.sameWindows(frames)) try self.reconcile(frames);
         var index: usize = 0;
         while (index < frames.len) : (index += 2) {
@@ -738,6 +750,7 @@ const Window = struct {
     widget: *W,
     size: Size = .{ .w = 0, .h = 0 },
     surface: ?Handle = null,
+    uploaded: u64 = 0,
     region: ?Handle = null,
     rects: std.ArrayList(Rect) = .empty,
     zoom: Zoom = .{},
@@ -885,7 +898,10 @@ const Window = struct {
         const image = frame.bitmap orelse return self.hide(keep_mapped);
         const size = Size.from(image);
         const resized = !std.meta.eql(self.size, size);
-        if (repaint or !self.visible) try self.present(.{ .image = image, .size = size });
+        if (!self.visible or (repaint and (frame.bitmap_id == 0 or self.uploaded != frame.bitmap_id))) {
+            try self.present(.{ .image = image, .size = size });
+            self.uploaded = frame.bitmap_id;
+        }
         if (self.subsurface()) {
             // GDK refuses to map a TEMP window when both coordinates are
             // negative. Map at the parent origin first, then set the real
@@ -1049,8 +1065,11 @@ const Window = struct {
     }
 
     fn flushDrag(self: *Window) !void {
-        const pos = self.pending.take(self.at, self.press.client) orelse return;
-        try self.reposition(pos, monitorPoint(self.rectangle(pos)));
+        const sample_point = self.pending.point orelse return;
+        const pos = self.pending.take(if (self.pump.x11) .{} else self.at, self.press.client).?;
+        if (std.meta.eql(pos, self.at)) return;
+        const pointer = if (self.pump.x11) Point{ .x = sample_point.x, .y = sample_point.y } else monitorPoint(self.rectangle(pos));
+        try self.reposition(pos, pointer);
     }
 
     fn dragTick(_: *W, _: Handle, self: *Window) callconv(.c) c_int {
@@ -1066,7 +1085,10 @@ const Window = struct {
         const current = self.sample(e);
         const point = current.client;
         const start = self.buttons.move(current.pointer());
-        if (!self.buttons.dragging) return self.send(.{ .kind = .move, .point = point });
+        if (!self.buttons.dragging) {
+            if (e.kind == .motion) try self.send(.{ .kind = .move, .point = point });
+            return;
+        }
         const anchor = self.press.client;
         if (start) {
             const id = self.id;
@@ -1078,22 +1100,19 @@ const Window = struct {
             if (start) self.api.gtk_window_begin_move_drag(self.widget, 1, point.x, point.y, e.mouse.header.time);
             return;
         }
-        if (!pump.x11) {
-            if (self.pending.stage(point)) {
-                // wl_subsurface.set_position is applied on the parent's
-                // commit; layer surfaces commit on their own frame clock.
-                const target = if (self.subsurface()) pump.find(.{ .scope = self.id.scope }).? else self;
-                self.pending.widget = target.widget;
-                self.pending.tag = self.api.gtk_widget_add_tick_callback(target.widget, dragTick, self, null);
-            }
+        if (pump.mode == .preview) {
+            const root = current.root orelse return;
+            const pos = relativePosition(root, anchor);
+            const pointer: Point = .{ .x = root.x, .y = root.y };
+            self.move(pump.bounds(try pump.monitor(pointer)).fit(.{ .x = pos.x, .y = pos.y }, self.size));
             return;
         }
-        const root = current.root orelse return;
-        const pos = relativePosition(root, anchor);
-        const pointer: Point = .{ .x = root.x, .y = root.y };
-        if (pump.mode == .preview) {
-            self.move(pump.bounds(try pump.monitor(pointer)).fit(.{ .x = pos.x, .y = pos.y }, self.size));
-        } else try self.reposition(pos, pointer);
+        if (self.pending.stage(if (pump.x11) current.root orelse return else point)) {
+            // wl_subsurface.set_position is applied on the parent's commit.
+            const target = if (self.subsurface()) pump.find(.{ .scope = self.id.scope }).? else self;
+            self.pending.widget = target.widget;
+            self.pending.tag = self.api.gtk_widget_add_tick_callback(target.widget, dragTick, self, null);
+        }
     }
 
     fn button(self: *Window, raw: *const Event) !void {
@@ -1106,6 +1125,10 @@ const Window = struct {
             else => return,
         };
         if (e.header.kind == .button_release) {
+            // X11 can compress the final motion into the release. Its root
+            // coordinates remain valid even if the window has already moved.
+            if (b == 0 and self.pump.x11 and self.buttons.anchor != null and self.pump.mode == .desktop)
+                try self.motion(raw);
             // A fast drag may finish entirely between two frame callbacks.
             if (b == 0 and self.pending.point != null) {
                 const pump = self.pump;
@@ -1114,7 +1137,11 @@ const Window = struct {
                 try self.flushDrag();
                 if (pump.done or pump.find(id) != self) return;
             }
-            if (self.buttons.release(b, local(e.x, e.y))) |input| try self.send(input);
+            const end = if (b == 0 and self.buttons.dragging and self.pump.x11)
+                relativePosition(self.sample(raw).pointer(), self.at)
+            else
+                local(e.x, e.y);
+            if (self.buttons.release(b, end)) |input| try self.send(input);
             return;
         }
         const down = self.sample(raw);
@@ -1134,7 +1161,8 @@ const Window = struct {
                     next.mouse.header.time == e.header.time and next.mouse.button == e.button) return;
             }
         }
-        try self.send(.{ .kind = if (e.header.kind == .double_press) .double_click else .down, .button = b, .point = point });
+        const double = e.header.kind == .double_press and self.buttons.acceptsDouble(b);
+        try self.send(.{ .kind = if (double) .double_click else .down, .button = b, .point = point });
     }
 
     fn clearButtons(self: *Window) void {
@@ -1156,7 +1184,7 @@ const Window = struct {
                 return true;
             },
             .configure => {
-                self.configured = true;
+                self.configured = e.configure.x != self.at.x or e.configure.y != self.at.y;
                 return false;
             },
             .focus => {
