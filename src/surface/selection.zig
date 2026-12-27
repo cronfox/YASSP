@@ -31,8 +31,9 @@ const Selection = struct {
         var memory = Arena.init(stage.bridge.gpa);
         errdefer memory.deinit();
         const a = memory.allocator();
+        const retained = stage.player.shell_lock != .unlocked and stage.bridge.selection_source.pin(stage.bridge.io, scope, epoch);
         var actor = t.Actor{ .scope = scope };
-        try stage.outfit.wardrobe.apply(a, &actor);
+        if (!retained) try stage.outfit.wardrobe.apply(a, &actor);
         return .{
             .pose = stage.player.surface(scope) orelse -1,
             .layers = .{
@@ -41,9 +42,15 @@ const Selection = struct {
                 .defaults = false,
                 .binds = actor.binds,
                 .unbinds = actor.unbinds,
-                .frames = try stage.outfit.motion.frames(a, scope),
+                .frames = if (retained) &.{} else try stage.outfit.motion.frames(a, scope),
             },
-            .view = .{ .epoch = epoch, .shell = try a.dupe(u8, stage.info.shell.path), .revision = stage.shell_revision, .render_policy = stage.outfit.render_policy },
+            .view = .{
+                .epoch = epoch,
+                .retained = retained,
+                .shell = if (retained) "" else try a.dupe(u8, stage.info.shell.path),
+                .revision = stage.shell_revision,
+                .render_policy = stage.outfit.render_policy,
+            },
             .memory = memory,
         };
     }
@@ -51,7 +58,7 @@ const Selection = struct {
     // Initial areas must be available to a leave in the very same script,
     // without waiting for a frame or retaining the render scratch arena.
     fn initial(self: *const Selection, stage: *Stage, args: []const t.Bytes) !?sm.Clip {
-        if (self.pose < 0 or (args.len != 1 and args.len != 4)) return null;
+        if ((!self.view.retained and self.pose < 0) or (args.len != 1 and args.len != 4)) return null;
         var box: ?sm.Clip = null;
         if (args.len == 4) {
             var coords: [4]i32 = undefined;
@@ -61,13 +68,14 @@ const Selection = struct {
         return stage.bridge.selection_source.initial(stage.bridge.io, stage.bridge.gpa, .{
             .actors = &.{},
             .shell = self.view.shell,
+            .shell_locked = self.view.retained or stage.player.shell_lock != .unlocked,
             .shell_revision = self.view.revision,
             .render_policy = self.view.render_policy,
             .balloon = "",
             .alpha = stage.g.alpha,
             .paint_black = stage.g.paint_black,
             .no_move = stage.g.no_move,
-        }, @intCast(self.pose), self.layers, if (box) |b| .{ .box = b } else .{ .name = args[0] });
+        }, @intCast(@max(0, self.pose)), self.layers, if (box) |b| .{ .box = b } else .{ .name = args[0] });
     }
 
     fn publish(self: *const Selection, a: Allocator, actor: *t.Actor) !void {

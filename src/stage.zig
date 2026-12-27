@@ -538,10 +538,15 @@ pub const Stage = struct {
         var memory = Arena.init(self.bridge.gpa);
         errdefer memory.deinit();
         const actors = try self.player.actors(memory.allocator());
-        for (actors) |*actor| actor.* = .{ .scope = actor.scope, .surface = -1, .balloon = -1 };
+        for (actors) |*actor| actor.* = .{
+            .scope = actor.scope,
+            .surface = -1,
+            .balloon = -1,
+            .park_shell = self.player.shell_lock != .unlocked or self.shell_modes.active.contains(actor.scope),
+        };
         self.bridge.publish(.{
             .memory = memory,
-            .scene = .{ .actors = actors, .shell = "", .balloon = "" },
+            .scene = .{ .actors = actors, .selection_epoch = self.shell_modes.epoch, .shell = "", .balloon = "" },
             .shell = empty,
             .balloon = empty,
             .generation = self.generation,
@@ -881,6 +886,7 @@ pub const Stage = struct {
         data.scene.master = self.g.master;
         data.scene.moves = try self.moves.snapshot(a);
         data.scene.collision_mode = self.shell_modes.collision_mode;
+        data.scene.selection_epoch = self.shell_modes.epoch;
         const actors = try self.player.actors(a);
         if (data.input) {
             data.editor_serial = self.prompt.serial;

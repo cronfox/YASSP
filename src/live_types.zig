@@ -252,6 +252,9 @@ pub const EditorPosition = struct { left: ?i32 = null, top: ?i32 = null };
 pub const CollisionMode = enum { off, outline, names };
 pub const ShellSelection = struct {
     epoch: u64,
+    // A selection entered under repaint lock owns the displayed picture,
+    // not the logical pose waiting behind the lock.
+    retained: bool = false,
     render_policy: sm.RenderPolicy = .{},
     rect: ?sm.Clip = null,
     shell: Bytes,
@@ -287,6 +290,7 @@ pub const Actor = struct {
     unbinds: []const u32 = &.{},
     frames: []const sm.Frame = &.{},
     selection: ?ShellSelection = null,
+    park_shell: bool = false,
     balloon_position: BalloonPosition = .{},
     scaling: @import("scaling.zig").Axes = .{},
     desktop_alignment: ?DesktopAlignment = null,
@@ -313,6 +317,7 @@ pub const DragPolicy = struct {
 };
 pub const Scene = struct {
     actors: []const Actor,
+    selection_epoch: u64 = 0,
     collision_mode: CollisionMode = .off,
     drag: DragPolicy = .{},
     moves: []const @import("window_move.zig").Request = &.{},

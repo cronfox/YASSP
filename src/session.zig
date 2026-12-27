@@ -8384,6 +8384,45 @@ test "selectmode freezes the current pose and drag across transparent pixels unt
     try stage.start("\\![enter,selectmode,rect,80,80,-80,-80]\\![leave,selectmode]", false, 11);
     try session.advance(11);
     try capture.expect("Reference2: -6,-4,26,20\r\n");
+
+    // A manual lock protects the displayed canvas, even if another unlocked
+    // snapshot is already on its way to the UI when selection takes over.
+    const larger = try sm.Bitmap.init(a, 64, 48);
+    @memset(larger.pixels, .{ .r = 255, .g = 0, .b = 0, .a = 255 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface8.png", .data = try image.encode(a, larger) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface8\n{\ncollision0,40,30,50,40,Head\n}\n" });
+    try stage.start("\\s[8]", false, 12);
+    try session.advance(12);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var queued = fixture.bridge.take().?;
+    defer queued.memory.deinit();
+    try stage.start("\\![lock,repaint,manual]\\s[8]\\![enter,selectmode,rect,Head]", false, 13);
+    try session.advance(13);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var locked = fixture.bridge.take().?;
+    defer locked.memory.deinit();
+    try std.testing.expectEqual(sm.Clip{ .left = -5, .top = 2, .right = 4, .bottom = 9 }, locked.scene.actors[0].selection.?.rect.?);
+    const source = &fixture.bridge.selection_source;
+    _ = try source.draw(&renderer, io, gpa, a, queued.scene);
+    const held = try source.draw(&renderer, io, gpa, a, locked.scene);
+    try std.testing.expectEqual(64, held.frames[0].bitmap.?.width);
+    try std.testing.expectEqual(t.Point{ .x = 26, .y = 20 }, held.capturedSelection(.{}, .{ .x = 128, .y = 96 }).selection.?.endpoint);
+    try stage.start("\\![unlock,repaint]", false, 14);
+    try session.advance(14);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var selecting = fixture.bridge.take().?;
+    defer selecting.memory.deinit();
+    const still = try source.draw(&renderer, io, gpa, a, selecting.scene);
+    try std.testing.expectEqual(64, still.frames[0].bitmap.?.width);
+    try stage.start("\\![leave,selectmode]", false, 15);
+    try session.advance(15);
+    try capture.expect("Event: OnSelectModeComplete\r\nReference0: 0\r\nReference1: rect\r\nReference2: -5,2,4,9\r\n");
+    try stage.publish(&session.properties, null, 0, &.{});
+    var unlocked = fixture.bridge.take().?;
+    defer unlocked.memory.deinit();
+    const live = try source.draw(&renderer, io, gpa, a, unlocked.scene);
+    try std.testing.expectEqual(128, live.frames[0].bitmap.?.width);
+    try std.testing.expectEqual(null, live.frames[0].select_epoch);
 }
 
 test "selectmode keeps scope and program lifetime separate and rejects stale or canceled gestures" {

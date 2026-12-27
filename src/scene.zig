@@ -513,6 +513,11 @@ const Slot = struct {
     scroll_page: u64 = 0,
     first: u32 = 0,
     seen: bool = false,
+    hold_until: u64 = 0,
+
+    fn visible(self: *const Slot) bool {
+        return self.shown and self.picture != null and self.scale.x != 0 and self.scale.y != 0;
+    }
 
     fn deinit(self: *Slot, gpa: Allocator) void {
         if (self.request) |*key| key.pool.deinit();
@@ -528,8 +533,7 @@ const Slot = struct {
     }
 
     fn update(self: *Slot, io: Io, gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !void {
-        self.seen = true;
-        if (scene.shell_locked) return;
+        if (scene.shell_locked or scene.selection_epoch < self.hold_until) return;
         self.shown = actor.surface >= 0;
         self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
         self.alpha = actor.alpha;
@@ -563,7 +567,20 @@ const Slot = struct {
 /// This lock is independent of the interpreter's input and snapshot queues.
 pub const SelectionSource = struct {
     mutex: Io.Mutex = .init,
-    current: ?*const Renderer = null,
+    current: ?*Renderer = null,
+
+    // Protect the frame from an older snapshot already taken by the UI.
+    // Once the new epoch arrives the mode in the snapshot owns the hold,
+    // or has already ended (enter and leave can share a single tick).
+    pub fn pin(self: *SelectionSource, io: Io, scope: u32, epoch: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const renderer = self.current orelse return false;
+        const slot = renderer.slots.getPtr(scope) orelse return false;
+        if (!slot.visible()) return false;
+        slot.hold_until = epoch;
+        return true;
+    }
 
     pub fn draw(self: *SelectionSource, renderer: *Renderer, io: Io, gpa: Allocator, a: Allocator, scene: t.Scene) !View {
         self.mutex.lockUncancelable(io);
@@ -600,11 +617,15 @@ pub const SelectionSource = struct {
         defer self.mutex.unlock(io);
         const renderer = self.current orelse return null;
         const slot = renderer.slots.getPtr(layers.scope) orelse return null;
+        if (scene.shell_locked) {
+            if (!slot.visible()) return null;
+            return .{ .exact = true, .area = query.area(slot.picture.?.metadata) };
+        }
         const key = if (slot.request) |*r| r else return null;
         if (!slot.canRetain(key, scene)) return null;
         const picture = if (slot.picture) |*p| p else return null;
         // Do not mutate the display when a script asks for selection
-        // geometry before the next UI tick (or under a repaint lock).
+        // geometry before the next UI tick.
         var meta = picture.metadata.*;
         _ = Picture.position(&meta, scene.render_policy.ignore_seriko_move);
         return .{
@@ -622,6 +643,7 @@ pub const SelectionSource = struct {
     pub fn initial(self: *SelectionSource, io: Io, gpa: Allocator, scene: t.Scene, id: u32, layers: sm.Selection, query: Query) !?sm.Clip {
         const old = self.retained(io, scene, id, layers, query);
         if (old) |prior| if (prior.exact) return prior.area;
+        if (scene.shell_locked) return null;
         // Match Slot.update: retry without missing frames, retain the last
         // usable picture, or resolve the primary/partner startup fallback.
         var picture = try Request.resolve(io, gpa, scene, id, layers, old != null) orelse
@@ -865,19 +887,25 @@ pub const Renderer = struct {
             const slot = entry.value_ptr;
             if (!entry.found_existing) slot.* = .{};
             if (slot.seen) return error.DuplicateScope;
-            var request_scene = scene;
-            if (actor.selection) |selection| {
-                request_scene.shell = selection.shell;
-                request_scene.shell_revision = selection.revision;
-                request_scene.render_policy = selection.render_policy;
-            }
-            try slot.update(io, gpa, request_scene, actor);
+            slot.seen = true;
 
             const body = &frames[2 * index];
             const speech = &frames[2 * index + 1];
             body.* = .{ .id = .{ .scope = actor.scope } };
             speech.* = .{ .id = .{ .scope = actor.scope, .part = .balloon } };
             map.* = .{};
+            // Publish empty windows and hits, but leave the locked picture
+            // and its visibility, transform and request intact for restore.
+            if (actor.park_shell) continue;
+            var request_scene = scene;
+            if (actor.selection) |selection| {
+                request_scene.shell_locked = scene.shell_locked or selection.retained;
+                request_scene.shell = selection.shell;
+                request_scene.shell_revision = selection.revision;
+                request_scene.render_policy = selection.render_policy;
+            }
+            try slot.update(io, gpa, request_scene, actor);
+
             // A frozen scope can still be displaying the previous Shell.
             // Its descriptor must not become another scope's fallback.
             const shared_descriptor = descriptor;
@@ -925,7 +953,7 @@ pub const Renderer = struct {
             body.default_position = actor.default_position;
             const scale = slot.scale;
             const collapsed = scale.x == 0 or scale.y == 0;
-            const visible = slot.shown and slot.picture != null and !collapsed;
+            const visible = slot.visible();
             if (!visible) {
                 if (slot.picture) |*picture| picture.clearAnnotation(gpa);
             }

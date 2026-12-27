@@ -1368,6 +1368,25 @@ test "repaint locks hold independent pixels and hits across ticks, replacement a
     try playTo(&stage, &ui, 230);
     try testing.expectEqual(1, ui.view.sizes[0].first);
     try testing.expectEqual(0, ui.view.hit(balloon, point).label.?);
+
+    // Parking must hide both windows, not replace the manually held Shell
+    // with a blank frame or resurrect the old page on restore.
+    const held_id = ui.view.frames[0].bitmap_id;
+    try stage.start("\\![lock,repaint,manual]\\s[1]", false, 240);
+    try playTo(&stage, &ui, 240);
+    stage.clear();
+    try stage.hideCached();
+    _ = try Desktop.update(&ui, .{ .kind = .tick });
+    try testing.expectEqual(null, ui.view.frames[0].bitmap);
+    try testing.expectEqual(.empty, ui.view.hit(.{}, .{}).part);
+    try testing.expectEqual(null, ui.view.frames[1].bitmap);
+    try playTo(&stage, &ui, 250);
+    try testing.expectEqual(held_id, ui.view.frames[0].bitmap_id);
+    try testing.expectEqualStrings("Head", ui.view.hit(.{}, .{}).region.name);
+    try testing.expectEqual(null, ui.view.frames[1].bitmap);
+    try stage.start("\\![unlock,repaint]", false, 260);
+    try playTo(&stage, &ui, 260);
+    try testing.expectEqualStrings("Hand", ui.view.hit(.{}, .{}).region.name);
 }
 
 test "frozen balloon tracks hover departures without repaint and protects the displayed editor until refresh" {
