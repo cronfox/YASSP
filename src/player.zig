@@ -1564,6 +1564,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             c.number = @intFromBool(is(value, "true"));
         }
         if (is(subject, "wallpaper")) c.kind = .wallpaper;
+        if (is(subject, "tasktrayicon") or is(subject, "trayballoon")) c.kind = .tray;
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
         if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;

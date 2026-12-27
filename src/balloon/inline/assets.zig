@@ -109,6 +109,12 @@ pub fn readThumbnail(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     return self.readValidated(a, path);
 }
 
+pub fn readIcon(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+    if (!std.ascii.endsWithIgnoreCase(path, ".ico")) return error.UnsafePath;
+    try validateRelative(path);
+    return self.readValidated(a, path);
+}
+
 /// The decoder receives bytes, not a filename or URI.
 pub fn readSound(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     try validateRelative(path);

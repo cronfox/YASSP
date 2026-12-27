@@ -76,7 +76,7 @@ const settings = names(.surface, &.{
     "autoscroll",     "balloonoffset", "balloonalign", "balloonmarker", "balloonnum",
     "balloontimeout", "balloonwait",   "serikotalk",
 }) ++ names(.event, &.{
-    "windowstate", "wallpaper", "tasktrayicon", "trayballoon", "otherghosttalk", "othersurfacechange",
+    "windowstate", "wallpaper", "tasktrayicon", "trayicon", "trayballoon", "otherghosttalk", "othersurfacechange",
 }) ++ names(.wait, &.{"syncobject"}) ++ names(.choice, &.{"choicetimeout"}) ++
     names(.property, &.{"property"}) ++ names(.misc, &.{"shioridebugmode"});
 

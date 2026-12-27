@@ -2099,6 +2099,83 @@ test "wallpaper fallback bypasses unencodable file events but honors the ordered
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "resident tray confines peer replies, nested raises and ValueNotify and preserves SHIORI callback headers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Capture = struct {
+        frame: Bytes = "",
+        fn call(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnTrayProbe\r\n") != null)
+                return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![set,trayicon,test.ico,--duration=100]\r\nValueNotify: \\![set,trayballoon,--text=allowed]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnTrayDeny\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValueNotify: \\![set,trayicon,denied.ico]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnOtherGhostTalk\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![raise,OnNested]\r\nValueNotify: \\![set,trayballoon,--text=peer]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnNested\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![set,tasktrayicon,nested.ico]\r\n\r\n";
+            self.frame = try arena.dupe(u8, frame);
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    session.client = .{ .context = &capture, .call = Capture.call, .charset = "UTF-8" };
+    const script = "\\![set,tasktrayicon,foo.ico,Test,--duration=80,--runcount=3]\\![set,trayballoon,--text=first,--text=second,--title=Hello,--icon=warning,--timeout=30]";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    _ = try session.handle(a, .{ .frame = .{ .kind = .value_notify, .payload = script } });
+    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnOtherGhostTalk", .sender_type = "external" } });
+    try session.advance(relay.time(session.io) + 100);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    const icon = (try relay.decode(relay.Notice, a, lines.next().?)).tray.?.icon;
+    try std.testing.expectEqual(80, icon.duration);
+    try std.testing.expectEqual(3, icon.runs.?);
+    const msg = try relay.decode(relay.Notice, a, lines.next().?);
+    const note = msg.tray.?.balloon;
+    try std.testing.expectEqualStrings("first\nsecond", note.text);
+    try std.testing.expectEqual(.warning, note.icon);
+    try std.testing.expectEqual(30, note.timeout);
+    _ = try session.fire(a, .{ .id = "OnTrayDeny" }, .replace, 3);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    _ = try session.fire(a, .{ .id = "OnTrayProbe" }, .replace, 3);
+    var notifications = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    const image = (try relay.decode(relay.Notice, a, notifications.next().?)).tray.?.icon;
+    try std.testing.expectEqualStrings("test.ico", image.path);
+    try std.testing.expectEqual(100, image.duration);
+    const allowed = try relay.decode(relay.Notice, a, notifications.next().?);
+    try std.testing.expectEqual(4, allowed.depth);
+    try std.testing.expectEqualStrings("allowed", allowed.tray.?.balloon.text);
+    try std.testing.expect(notifications.next() == null);
+    fixture.bridge.config.headless = true;
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    var pending: @import("tray.zig").Notifications = .{};
+    defer pending.clear();
+    for ([_]?Bytes{ null, "2.5" }) |legacy| {
+        session.client.legacy = legacy;
+        pending.replace(try .init(session.gpa, note, msg.depth, 0, 1));
+        try std.testing.expect(pending.capture(99, .click, 1));
+        const result = (try pending.finish(a)).?;
+        try session.notice(a, .{ .kind = .event, .event = result.event, .depth = result.depth });
+        const header = if (legacy != null) "Event: OnTrayBalloonClick\r\n" else "ID: OnTrayBalloonClick\r\n";
+        try std.testing.expect(std.mem.find(u8, capture.frame, header) != null);
+        try std.testing.expect(std.mem.endsWith(u8, capture.frame, "Reference0: Hello\r\nReference1: first\\nsecond\r\n\r\n"));
+    }
+}
+
 test "system dialogs deliver private path, custom On ID, RGB and close callbacks from local scripts only" {
     const dialogs = @import("system_dialog.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -14147,6 +14224,19 @@ const Session = struct {
         };
     }
 
+    fn tray(self: *Session, a: Allocator, args: []const Bytes, depth: u8) !void {
+        if (self.bridge.config.headless or self.close_by != null or depth >= max_depth) return;
+        const cmd = try @import("tray.zig").parse(a, args) orelse return;
+        if (cmd == .balloon) {
+            // Do not show a notification whose references could not make the
+            // round trip through this resident's negotiated charset.
+            const charset = @import("charset.zig");
+            charset.check(cmd.balloon.title, self.client.charset) catch return;
+            charset.check(cmd.balloon.text, self.client.charset) catch return;
+        }
+        try self.bridge.signal(a, .{ .kind = .tray, .tray = cmd, .depth = depth + 1 });
+    }
+
     fn restricted(self: *Session, a: Allocator, script: Bytes, external: bool, depth: u8, confidential: bool) anyerror!void {
         const prior_private = self.confidential_context;
         self.confidential_context = prior_private or confidential;
@@ -14156,6 +14246,8 @@ const Session = struct {
             if (token.kind != .command or !is(token.name, "!") or !directives.allowedNotify(token.args)) continue;
             if (try directives.parse(token.args, external)) |d| {
                 try self.issue(a, d, confidential, depth);
+            } else if (!external and is(token.args[0], "set") and (is(token.args[1], "trayicon") or is(token.args[1], "trayballoon"))) {
+                try self.tray(a, token.args, depth);
             } else if (!external and is(token.args[0], "sound")) {
                 _ = try self.sound(a, &token, depth, confidential);
             } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
@@ -15007,6 +15099,11 @@ const Session = struct {
                 const request = Wallpaper.script(c.args[2..], now) orelse return false;
                 if (!stage.player.claimWallpaper()) return false;
                 try self.bridge.signal(a, .{ .kind = .wallpaper, .wallpaper = request });
+                return true;
+            },
+            .tray => {
+                if (stage.player.external) return false;
+                try self.tray(a, c.args, self.depth);
                 return true;
             },
             .system_dialog => {
@@ -15988,8 +16085,12 @@ const Session = struct {
                 if (msg.kind == .talk_after and self.listen_talk != .after) return;
                 if (msg.kind == .surface and !self.listen_surface) return;
                 if (msg.event) |event| {
-                    const input = if (msg.kind == .event) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
-                    _ = try self.fire(a, input, .replace, msg.depth);
+                    // A peer's local script is not local authority here. Mark
+                    // it before dispatch so nested raises and ValueNotify
+                    // inherit the same boundary as the visible reply.
+                    var incoming = if (msg.kind == .event) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
+                    if (msg.kind != .event or is(std.mem.sliceTo(event.sender_type, ','), "external")) incoming.external = true;
+                    _ = try self.fire(a, incoming, .replace, msg.depth);
                 }
             },
             .activity => try self.properties.activity.replace(self.gpa, msg.activity orelse return error.InvalidHistory),

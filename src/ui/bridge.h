@@ -94,6 +94,30 @@ typedef struct {
     int max;
 } YasspWxRow;
 
+typedef struct YasspWxTray YasspWxTray;
+typedef struct { const uint8_t *data; size_t length; } YasspWxIcon;
+typedef enum {
+    YWX_TRAY_IDLE, YWX_TRAY_ACTIVATE, YWX_TRAY_EXPLORER, YWX_TRAY_CALENDAR,
+    YWX_TRAY_SETTINGS, YWX_TRAY_GHOST, YWX_TRAY_CLOSE, YWX_TRAY_QUIT,
+    YWX_TRAY_CLICK, YWX_TRAY_DISMISS
+} YasspWxTrayAction;
+typedef enum { YWX_TRAY_INFO, YWX_TRAY_WARNING, YWX_TRAY_ERROR, YWX_TRAY_NONE } YasspWxTraySymbol;
+typedef const char *(*YasspWxTrayLabel)(YasspWxTrayAction);
+typedef struct {
+    YasspWxTray *(*open)(const char *caption, YasspWxTrayLabel label);
+    void (*destroy)(YasspWxTray *);
+    // Install a whole sequence atomically. Bytes and strings are borrowed for this call only.
+    int (*icons)(YasspWxTray *, const YasspWxIcon *, size_t count, const char *tip);
+    int (*frame)(YasspWxTray *, size_t index);
+    int (*notify)(YasspWxTray *, uint64_t token, const char *title, const char *text,
+                  YasspWxTraySymbol symbol, unsigned seconds);
+    void (*hide)(YasspWxTray *);
+    // result is safe inside a modal pulse. input may synchronously run a
+    // popup during which the pulse can detach the original tray.
+    YasspWxTrayAction (*result)(YasspWxTray *, uint64_t *token);
+    YasspWxTrayAction (*input)(YasspWxTray *, YasspWxPulse pulse);
+} YasspWxTrayApi;
+
 // A zero result from any fallible operation means failure. A nullptr from
 // poll means idle. No native widget or C++ exception crosses this boundary.
 typedef struct {
@@ -154,6 +178,7 @@ typedef struct {
     // the supplied percent in [low, high]. 1 accepted, 0 cancel, -1 failure.
     int (*display_prompt)(uintptr_t owner, const char *title, size_t length, YasspLabel label,
                           int low, int high, int *percent, YasspWxPulse pulse);
+    const YasspWxTrayApi *tray;
 } YasspWxApi;
 
 #ifdef _WIN32

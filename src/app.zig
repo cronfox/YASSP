@@ -47,6 +47,7 @@ const chat = @import("ui/messenger.zig");
 const messenger = @import("messenger.zig");
 const upgrade = @import("baseware_update.zig");
 const desktop_action = @import("desktop_action.zig");
+const Tray = @import("ui/tray.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -363,6 +364,7 @@ test "resident reload reopens the requested Ghost when the cached backend discon
         .dialog_dir = null,
         .asset_queue = .{},
         .desktop_after = 0,
+        .tray = null,
         .closing = true,
         .client = try ipc.Client.spawnGhost(io, gpa, &.{
             "/bin/sh", "-c",
@@ -712,6 +714,7 @@ const Instance = struct {
     address_bar: ?relay.AddressBar = null,
     asset_queue: asset_request.Queue,
     desktop_after: u64,
+    tray: ?Tray,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -764,6 +767,11 @@ const Instance = struct {
         return !self.closing and !self.disconnected and now >= self.desktop_after;
     }
 
+    fn closeTray(self: *Instance) void {
+        if (self.tray) |*tray| tray.deinit();
+        self.tray = null;
+    }
+
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
         self.replacement = null;
@@ -781,6 +789,7 @@ const Instance = struct {
         self.asset_queue.deinit(gpa);
         self.ai_graph.close();
         self.closeInspector();
+        self.closeTray();
         if (self.dialog_dir) |path| gpa.free(path);
         if (self.recent) |*pending| pending.memory.deinit();
         if (self.names) |*names| names.deinit();
@@ -1009,6 +1018,10 @@ const App = struct {
         self.cached = null;
     }
 
+    fn openTray(self: *App, inst: *const Instance) ?Tray {
+        return if (ui == void or self.opts.headless) null else Tray.open(self.io, self.gpa, &inst.g);
+    }
+
     fn restore(self: *App, a: Allocator, path: Bytes, caller: ?model.Id, origin: ?t.GhostOrigin) !bool {
         const cached = self.cached orelse return false;
         if (!library.samePath(path, cached.g.root)) return false;
@@ -1024,6 +1037,7 @@ const App = struct {
             };
         };
         cached.closing = false;
+        cached.tray = self.openTray(cached);
         cached.playback = .{};
         cached.caller = caller;
         cached.windows_count = 0;
@@ -1218,6 +1232,7 @@ const App = struct {
         self.status_source.opening(self.io, self.gpa, self.exe);
         const started = relay.time(self.io);
         try self.start_resident(inst, self.gpa, a, self.exe, &config);
+        inst.tray = self.openTray(inst);
         self.instances[self.count] = inst;
         self.count += 1;
         self.geometry_dirty = true;
@@ -1882,9 +1897,18 @@ const App = struct {
         prompt_owner: ?model.Id = null,
         help_owner: ?model.Id = null,
         deadline: ?u64 = null,
+        pulsed: bool = false,
+
+        fn trayStop(ctx: ?*anyopaque) callconv(.c) c_int {
+            const self: *Modal = @ptrCast(@alignCast(ctx.?));
+            // Ordinary input polls do not enter a menu or disturb Settings.
+            if (!self.pulsed) self.app.beginPrompt();
+            return stop(ctx);
+        }
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
+            self.pulsed = true;
             if (self.failure != null or self.app.quitting or self.app.count == 0) return 1;
             if (self.deadline) |until| if (relay.time(self.app.io) >= until) return 1;
             var pool = Arena.init(self.app.gpa);
@@ -1901,6 +1925,11 @@ const App = struct {
             }
             if (self.prompt_owner != null and self.app.residentIndex(self.prompt_owner) == null) return 1;
             if (self.help_owner) |id| if (self.app.helpRecipient(id) == null) return 1;
+            // Advance every tray without recursively tracking another menu.
+            self.app.tickTrays(a) catch |err| {
+                self.failure = err;
+                return 1;
+            };
             self.app.playback(a) catch |err| {
                 self.failure = err;
                 return 1;
@@ -2368,6 +2397,10 @@ const App = struct {
                 window.request(action, msg.depth);
             },
             .explorer_changed => self.manager.dirty = true,
+            .tray => if (!inst.closing and !inst.disconnected and !self.quitting and !self.opts.headless) {
+                if (inst.tray) |*tray| tray.apply(self.io, self.gpa, &inst.g, msg.tray orelse return false, msg.depth) catch |err|
+                    std.log.warn("tray: {t}", .{err});
+            },
             .system_dialog => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 const cmd = msg.dialog orelse return false;
                 self.pickers.submit(self.gpa, inst.id, cmd) catch |err| switch (err) {
@@ -2564,6 +2597,7 @@ const App = struct {
                     // endpoint (503), not silently send the next packet to a peer.
                     self.activity.stop(inst.g.root, relay.time(self.io));
                     inst.disconnected = true;
+                    inst.closeTray();
                     self.windowsChanged(inst);
                     return false;
                 }
@@ -2632,6 +2666,7 @@ const App = struct {
                     if (self.chat) |*window| window.forget(inst.id);
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
+                    inst.closeTray();
                 } else self.remove(i);
                 // Leave the old slot available until open() can restore it.
                 defer if (keep) {
@@ -2690,7 +2725,10 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .desktop_action or msg.kind == .wallpaper or msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                switch (msg.kind) {
+                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger => if (relay.endedReport(report)) continue,
+                    else => {},
+                }
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -3516,6 +3554,53 @@ const App = struct {
         self.finishAll(a, request.scope, null, .upgrade);
     }
 
+    fn tickTrays(self: *App, a: Allocator) !void {
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const tray = if (inst.tray) |*view| view else continue;
+            const event = try tray.tick(self.io, a) orelse continue;
+            // Reply to this very pipe, never broadcast the callback or
+            // follow a replacement into the same slot.
+            inst.send(a, event) catch |err| std.log.warn("tray callback: {t}", .{err});
+        }
+    }
+
+    fn pumpTrayInput(self: *App, net: *Network, a: Allocator) !void {
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const tray = if (inst.tray) |*view| view else continue;
+            var modal = Modal{ .app = self, .net = net, .owner = inst.id };
+            const selected = blk: {
+                defer if (modal.pulsed) self.endPrompt();
+                break :blk tray.input(.{ .context = &modal, .stop = Modal.trayStop });
+            };
+            // The menu may have outlived its Instance. Discard stale selections
+            // and stop iterating a roster that the modal pulse could change.
+            if (modal.failure) |err| return err;
+            if (self.quitting) return;
+            if (selected) |action| {
+                const i = self.residentIndex(modal.owner) orelse return;
+                if (action.kind == .activate) {
+                    self.instances[i].send(a, action) catch |err| std.log.warn("tray activation: {t}", .{err});
+                } else {
+                    _ = try self.message(net, a, i, action);
+                }
+                return;
+            }
+            if (modal.pulsed) return;
+        }
+    }
+
+    fn idleDelay(self: *App) i64 {
+        if (self.quitting) return 70;
+        var next: u64 = std.math.maxInt(u64);
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            if (inst.tray) |*tray| next = @min(next, tray.animation.next orelse continue);
+        }
+        return if (next == std.math.maxInt(u64)) 70 else @intCast(@min(70, next -| relay.time(self.io)));
+    }
+
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         // Settings, Ghost options and Explorer already pump wx. Standalone
         // readers, charts and inspectors share one bounded pump.
@@ -3554,6 +3639,10 @@ const App = struct {
                 error.PackageBusy, error.DialogUnavailable => self.explorerError(a, err),
                 else => return err,
             };
+        if (!self.quitting and !self.opts.headless) {
+            try self.tickTrays(a);
+            try self.pumpTrayInput(net, a);
+        }
     }
 
     fn drive(self: *App) !void {
@@ -3593,7 +3682,7 @@ const App = struct {
             }
             if (!active) {
                 if (!self.windowsVisible() or self.quitting) {
-                    try self.io.sleep(.fromMilliseconds(70), .awake);
+                    try self.io.sleep(.fromMilliseconds(self.idleDelay()), .awake);
                 } else {
                     // Keep UI latency independent of the cross-process polling rate.
                     for (0..4) |_| {
@@ -3768,6 +3857,8 @@ test "package menu releases only a parked resident and tolerates an empty cache"
         .display_epoch = .{},
         .dialog_dir = null,
         .asset_queue = .{},
+        .desktop_after = 0,
+        .tray = null,
         .closing = true,
         .client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true, .closing = true },
     };
@@ -4367,6 +4458,131 @@ test "desktop actions start eligible when App opens a fresh Ghost, even on a reu
     defer app.manager.deinit();
     defer app.catalog.deinit();
     for (0..2) |_| try std.testing.expectError(error.ChildInitializationFailed, app.open(.{ .name = "Test", .path = root }, null, null, false));
+}
+
+test "tray menu pulses deliver completed modal clicks across replacement and stop on exit before selection" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const c = ui.wx.c;
+    const Native = struct {
+        clicked: bool = true,
+
+        fn result(view: ?*c.YasspWxTray, token: [*c]u64) callconv(.c) c.YasspWxTrayAction {
+            const self: *@This() = @ptrCast(@alignCast(view.?));
+            if (!self.clicked) return c.YWX_TRAY_IDLE;
+            token.* = 1;
+            self.clicked = false;
+            return c.YWX_TRAY_CLICK;
+        }
+
+        fn notify(view: ?*c.YasspWxTray, _: u64, _: [*c]const u8, _: [*c]const u8, _: c.YasspWxTraySymbol, _: c_uint) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(view.?));
+            self.clicked = false;
+            return 1;
+        }
+
+        fn hide(view: ?*c.YasspWxTray) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(view.?));
+            self.clicked = false;
+        }
+
+        fn input(_: ?*c.YasspWxTray, pulse: c.YasspWxPulse) callconv(.c) c.YasspWxTrayAction {
+            // No real display: a replacement arrives on the first tick
+            // while the user has left the menu open; exit arrives on the next.
+            for (0..2) |_| if (pulse.stop.?(pulse.context) != 0) return c.YWX_TRAY_IDLE;
+            return c.YWX_TRAY_ACTIVATE;
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const replacement = relay.Notice{ .kind = .tray, .tray = .{ .balloon = .{ .title = "new", .text = "second" } }, .depth = 8 };
+    {
+        const file = try tmp.dir.createFile(io, "replies", .{});
+        defer file.close(io);
+        try ipc.send(io, file, .ready, "");
+        try ipc.send(io, file, .response, try relay.encode(a, replacement));
+        try ipc.send(io, file, .response, "");
+        try ipc.send(io, file, .response, "{\"kind\":\"quit\"}\n");
+        try ipc.send(io, file, .response, "normal");
+        try ipc.send(io, file, .response, "");
+    }
+    var app: App = undefined;
+    app.io = io;
+    app.gpa = gpa;
+    app.opts = .{};
+    app.quitting = false;
+    app.manager.raise = false;
+    app.geometry_dirty = false;
+    app.settings_window = null;
+    app.prompt_depth = 0;
+    app.activity = .{};
+    app.bin = .{ .next = std.math.maxInt(u64) };
+    app.monitor = .{};
+    app.pickers = .{};
+    app.guard = (try Guard.acquire(io, a, dir)).?;
+    defer app.guard.close(io);
+    var net = Network.init(io, gpa, null, true, .off, null);
+    defer net.shutdown();
+    var native: Native = .{};
+    const api: c.YasspWxTrayApi = .{ .result = Native.result, .input = Native.input, .notify = Native.notify, .hide = Native.hide };
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.replacement = null;
+    inst.replacement_key = null;
+    inst.tray = .{ .view = @ptrCast(&native), .api = &api, .serial = 1 };
+    defer inst.tray.?.notes.clear();
+    inst.tray.?.notes.replace(try .init(gpa, .{ .title = "old", .text = "first" }, 4, relay.time(io), 1));
+    inst.client = try ipc.Client.spawnGhost(io, gpa, &.{ "/bin/sh", "-c", "cat \"$1/replies\"; exec cat > \"$1/events\"", "tray", dir });
+    defer inst.client.close(io);
+    app.instances[0] = &inst;
+    app.count = 1;
+    try app.pumpTrayInput(&net, a);
+    try std.testing.expect(app.quitting and inst.closing);
+    inst.client.close(io);
+    const file = try tmp.dir.openFile(io, "events", .{});
+    defer file.close(io);
+    try std.testing.expectEqual(.poll, (try ipc.receive(io, a, file)).?.kind);
+    const click = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, file)).?.payload);
+    try std.testing.expectEqualStrings("OnTrayBalloonClick", click.event.?.id);
+    try std.testing.expectEqualStrings("old", click.event.?.refs[0].?);
+    try std.testing.expectEqualStrings("first", click.event.?.refs[1].?);
+    try std.testing.expectEqual(4, click.depth);
+    try std.testing.expectEqual(.poll, (try ipc.receive(io, a, file)).?.kind);
+    const query = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, file)).?.payload);
+    try std.testing.expectEqual(.query_dialogue_mode, query.explorer.?.kind);
+    try std.testing.expectEqual(.quit, (try relay.decode(relay.Notice, a, (try ipc.receive(io, a, file)).?.payload)).kind);
+    try std.testing.expectEqual(.shutdown, (try ipc.receive(io, a, file)).?.kind);
+}
+
+test "tray deadlines only wake the live owner and never require a tray service" {
+    var app: App = undefined;
+    app.io = std.testing.io;
+    app.quitting = false;
+    app.opts = .{};
+    var live: Instance = undefined;
+    live.closing = false;
+    live.disconnected = false;
+    live.tray = null;
+    app.instances[0] = &live;
+    app.count = 1;
+    var net: Network = undefined;
+    const msg = relay.Notice{ .kind = .tray, .tray = .{ .balloon = .{ .text = "missing provider" } } };
+    try std.testing.expect(!try app.message(&net, std.testing.allocator, 0, msg));
+    try app.tickTrays(std.testing.allocator);
+    try app.pumpTrayInput(&net, std.testing.allocator);
+    try std.testing.expectEqual(70, app.idleDelay());
+    live.tray = .{ .api = undefined, .view = undefined, .animation = .{ .next = 0 } };
+    try std.testing.expectEqual(0, app.idleDelay());
+    live.closing = true;
+    try std.testing.expectEqual(70, app.idleDelay());
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {
