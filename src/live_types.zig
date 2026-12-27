@@ -5,7 +5,34 @@ const sm = @import("surface/model.zig");
 pub const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
-pub const Pack = struct { name: Bytes, path: Bytes, folder: Bytes = "", sakura: Bytes = "", kero: Bytes = "" };
+pub const Pack = struct { name: Bytes, path: Bytes, folder: Bytes = "", sakura: Bytes = "", kero: Bytes = "", plugin_id: Bytes = "" };
+
+pub const PackagePaths = struct {
+    ghost: []const Bytes = &.{},
+    balloon: []const Bytes = &.{},
+    headline: []const Bytes = &.{},
+    plugin: []const Bytes = &.{},
+    calendarskin: []const Bytes = &.{},
+    calendarplugin: []const Bytes = &.{},
+};
+
+pub const Inventory = struct {
+    ghosts: []const Pack = &.{},
+    balloons: []const Pack = &.{},
+    headlines: []const Pack = &.{},
+    plugins: []const Pack = &.{},
+    paths: PackagePaths = .{},
+
+    pub fn apply(self: *const Inventory, info: *Identity) void {
+        info.installed = self.ghosts;
+        info.balloons = self.balloons;
+        info.headlines = self.headlines;
+        info.plugins = self.plugins;
+        info.paths = self.paths;
+    }
+};
+
+pub const SurfaceLists = struct { all: Bytes = "", defined: Bytes = "" };
 pub const Event = struct {
     id: Bytes,
     refs: []const ?Bytes = &.{},
@@ -299,6 +326,11 @@ pub const Identity = struct {
     installed: []const Pack = &.{},
     shells: []const Pack = &.{},
     balloons: []const Pack = &.{},
+    headlines: []const Pack = &.{},
+    plugins: []const Pack = &.{},
+    paths: PackagePaths = .{},
+    surfaces: SurfaceLists = .{},
+    balloon_ids: Bytes = "",
     others: []const Bytes = &.{},
     first: bool = false,
     legacy: bool = false,

@@ -123,17 +123,25 @@ fn reversible(page: Page, wire: Bytes, utf8: Bytes) bool {
 /// A dry run for editable input and optional fields. Do not allocate a second
 /// full-size frame or lose the user's draft when a character is unrepresentable.
 pub fn check(utf8: Bytes, label: Bytes) !void {
+    _ = try encodedLength(utf8, label);
+}
+
+/// Measure the same reversible conversion used by encode, without retaining
+/// output. A non-UTF-8 wire representation can be larger than the source.
+pub fn encodedLength(utf8: Bytes, label: Bytes) !usize {
     const page = try Page.parse(label);
     if (!std.unicode.utf8ValidateSlice(utf8)) return error.InvalidUtf8;
-    if (page == .utf8 or ascii(utf8)) return;
+    if (page == .utf8 or ascii(utf8)) return utf8.len;
     if (page == .ascii) return error.UnrepresentableCharacter;
     var e = Encoder.init(page.encoding(), .{ .mode = .fatal });
     var buf: [1024]u8 = undefined;
     var input = utf8;
+    var len: usize = 0;
     while (true) {
         const r = e.encodeFromUtf8(input, &buf, true);
         if (r.status == .unmappable or !reversible(page, buf[0..r.written], input[0..r.read])) return error.UnrepresentableCharacter;
-        if (r.status == .input_empty) return;
+        len += r.written;
+        if (r.status == .input_empty) return len;
         input = input[r.read..];
     }
 }
@@ -185,6 +193,7 @@ test "code page aliases preserve exact wire bytes, extensions and embedded NULs"
     }) |case| {
         try std.testing.expectEqualStrings(case.utf8, try decode(a, case.wire, case.label));
         try std.testing.expectEqualStrings(case.wire, try encode(a, case.utf8, case.label));
+        try std.testing.expectEqual(case.wire.len, try encodedLength(case.utf8, case.label));
     }
 }
 

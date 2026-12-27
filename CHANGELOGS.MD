@@ -18,6 +18,7 @@
 - Windows 上的本地 Ghost 脚本可用 `\![wait,syncobject]` 等待已有的命名事件、互斥量或信号量，支持超时和中断
 - Ghost 可预载、播放和循环包内音效，调节音量、声道平衡和速度，等待结束或暂停、恢复、停止播放；播放结束和出错时通知 Ghost
 - Ghost 可在自己的 `ghost/master/data` 内用 `compressarchive`、`extractarchive` 打包和解压 ZIP，支持 AES 密码、等待完成或异步事件，不会覆盖现有文件
+- Ghost 启动和安装资源后会收到插件、新闻订阅及存放目录清单，也可查询已安装的插件和订阅。切换外壳或气球时会更新可用的表面编号
 
 ## 0.3.0
 

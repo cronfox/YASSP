@@ -23,6 +23,7 @@ pub const Config = struct {
     base: Bytes,
     wine_prefix: ?Bytes = null,
     identity: t.Identity,
+    discover_inventory: bool = false,
     headless: bool,
     trace: bool,
 };
@@ -39,6 +40,7 @@ pub const Notice = struct {
     settings: ?Settings = null,
     reload_language: bool = false,
     result: ?@import("nar/types.zig").Result = null,
+    inventory: ?*const t.Inventory = null,
     item: ?@import("nar/types.zig").Item = null,
     reason: Bytes = "",
     target: Bytes = "",
@@ -65,8 +67,34 @@ pub fn dialogResult(a: Allocator, item: *const dialogs.Entry, selection: dialogs
     return .{ .kind = .event, .event = event, .depth = item.command.callback_depth };
 }
 
+const json_options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+
+// Measure the escaped frame, not just the raw descriptor bytes. If the shared
+// snapshot won't fit, let the resident discover the same profile locally;
+// never cut a list in the middle or drop unrelated packages.
+fn encodeInventory(a: Allocator, value: anytype) !Bytes {
+    var message = value;
+    var len = std.fmt.count("{f}", .{std.json.fmt(message, json_options)});
+    if (len > ipc.max_payload) {
+        if (@TypeOf(value) == Config) {
+            const empty: t.Inventory = .{};
+            empty.apply(&message.identity);
+            message.identity.shells = &.{};
+            message.discover_inventory = true;
+        } else {
+            message.inventory = null;
+        }
+        len = std.fmt.count("{f}", .{std.json.fmt(message, json_options)});
+        if (len > ipc.max_payload) return error.FrameTooLarge;
+    }
+    const out = try a.alloc(u8, @intCast(len));
+    return std.fmt.bufPrint(out, "{f}", .{std.json.fmt(message, json_options)}) catch unreachable;
+}
+
 pub fn encode(a: Allocator, value: anytype) !Bytes {
-    const json = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });
+    if (@TypeOf(value) == Config) return encodeInventory(a, value);
+    if (@TypeOf(value) == Notice and value.inventory != null) return encodeInventory(a, value);
+    const json = try std.json.Stringify.valueAlloc(a, value, json_options);
     if (json.len > ipc.max_payload) return error.FrameTooLarge;
     return json;
 }

@@ -1398,7 +1398,7 @@ test "appearance user shell switch waits for the old shell to finish speaking be
     var peer = AppearancePeer{ .turns = &.{
         .{ .id = "OnShellChanging", .refs = &.{ "Night", "Day", night }, .reply = "wait\\_w[500]\\xBefore\\xAfter" },
         .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
-        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night } },
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night, "" } },
         .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
     } };
     peer.attach(s);
@@ -1443,7 +1443,7 @@ test "appearance checked menu choices save transient shell and balloon without r
     try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
     const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
     const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
-    try s.stage.refresh(.{ .items = &.{} });
+    try s.stage.refresh(null, .{ .items = &.{} });
     try s.stage.start("\\![change,shell,Night]\\![change,balloon,Cloud]", false, 0);
     try s.advance(0);
     try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try f.bridge.poll(a))).kind);
@@ -1516,9 +1516,10 @@ test "appearance shell change honors options, cancellation and installed-only se
     var peer = AppearancePeer{ .turns = &.{
         .{ .id = "OnShellChanging", .refs = &.{ "Night", "Day", night }, .reply = "wait\\_w[500]" },
         .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "", "" } },
-        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night } },
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "Night", night, "" } },
         .{ .id = "OnShellChanged", .refs = &.{ "Night", "Test", night } },
-        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "Cloud", cloud } },
+        .{ .id = "OnNotifySelfInfo", .notify = true, .refs = &.{ "Test", "A", "", "Night", night, "Cloud", cloud } },
+        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "Cloud", cloud, "" } },
         .{ .id = "OnBalloonChange", .refs = &.{ "Cloud", cloud } },
     } };
     peer.attach(s);
@@ -1932,6 +1933,294 @@ test "resident archive malformed detached reply leaves replacement playback runn
     try std.testing.expectEqualStrings("replacement complete", (try s.stage.player.actors(pool.allocator()))[0].text);
 }
 
+const InventoryTrace = struct {
+    arena: Allocator,
+    frames: std.ArrayList(Bytes) = .empty,
+
+    fn capture(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        try self.frames.append(self.arena, try self.arena.dupe(u8, frame));
+        return "SHIORI/3.0 204 No Content\r\n\r\n";
+    }
+
+    fn expect(self: *@This(), id: Bytes, refs_want: []const ?Bytes) !void {
+        for (self.frames.items, 0..) |frame, i| {
+            const msg = try @import("protocol.zig").parse(self.arena, frame);
+            if (!is(msg.get("ID") orelse continue, id)) continue;
+            if (!is(id, "OnInventory"))
+                try std.testing.expect(std.mem.startsWith(u8, frame, "NOTIFY SHIORI/3.0\r\n"));
+            for (refs_want, 0..) |want, j| {
+                const key = try self.arena.print("Reference{d}", .{j});
+                try std.testing.expectEqualDeep(want, msg.get(key));
+            }
+            try std.testing.expect(msg.get(try self.arena.print("Reference{d}", .{refs_want.len})) == null);
+            _ = self.frames.orderedRemove(i);
+            return;
+        }
+        std.debug.print("missing {s}\n", .{id});
+        return error.MissingInventoryEvent;
+    }
+};
+
+test "resident inventory shares boot directories and descriptors with properties and clears removed packages" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]Bytes{ "Ghost", "Balloon", "Headline/news", "plugin/a", "groups/B/Plugin/b", "groups/B/ghost", "Calendar/Skin", "Calendar/Plugin" }) |dir|
+        try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Headline/news/descript.txt", .data = "name,News\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/a/descript.txt", .data = "name,Clock\nid,C1\n" });
+    try tmp.dir.createDirPath(io, "plugin/bad");
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/bad/descript.txt", .data = "name,Split\nid,a\x01b\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "groups/B/Plugin/b/descript.txt", .data = "name,Weather\nID,W2\n" });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var trace = InventoryTrace{ .arena = a };
+    session.client.context = &trace;
+    session.client.call = InventoryTrace.capture;
+    try session.stage.refresh(null, .{ .items = &.{} });
+    try session.startup();
+    try trace.expect("installedheadlinename", &.{"News"});
+    try trace.expect("installedplugin", &.{ "Clock\x01C1", "Weather\x01W2" });
+    try trace.expect("configuredbiffname", &.{});
+    try trace.expect("ghostpathlist", &.{ try tmp.dir.realPathFileAlloc(io, "Ghost", a), try tmp.dir.realPathFileAlloc(io, "groups/B/ghost", a) });
+    try trace.expect("balloonpathlist", &.{try tmp.dir.realPathFileAlloc(io, "Balloon", a)});
+    try trace.expect("headlinepathlist", &.{try tmp.dir.realPathFileAlloc(io, "Headline", a)});
+    try trace.expect("pluginpathlist", &.{ try tmp.dir.realPathFileAlloc(io, "plugin", a), try tmp.dir.realPathFileAlloc(io, "groups/B/Plugin", a) });
+    try trace.expect("calendarskinpathlist", &.{try tmp.dir.realPathFileAlloc(io, "Calendar/Skin", a)});
+    try trace.expect("calendarpluginpathlist", &.{try tmp.dir.realPathFileAlloc(io, "Calendar/Plugin", a)});
+    const path = try tmp.dir.realPathFileAlloc(io, "groups/B/Plugin/b", a);
+    const news = try tmp.dir.realPathFileAlloc(io, "Headline/news", a);
+    try tmp.dir.deleteFile(io, "groups/B/Plugin/b/descript.txt");
+    try tmp.dir.deleteFile(io, "Headline/news/descript.txt");
+    const query: t.Control = .{ .kind = .get_property, .args = &.{
+        "get",                                         "property",             "OnInventory",        "pluginlist.count",           "pluginlist(W2).name",                           "pluginlist.index(1).path",
+        try a.print("pluginlist({s}).index", .{path}), "pluginlist(Clock).id", "headlinelist.count", "headlinelist.index(0).name", try a.print("headlinelist({s}).index", .{news}), "headlinelist(News).path",
+        "pluginlist.index(2).name",
+    } };
+    _ = try session.control(a, query);
+    try trace.expect("OnInventory", &.{ "2", "Weather", path, "1", "C1", "1", "News", "0", news, null });
+    try std.testing.expectEqualStrings("News/Weather", try translate.expand(a, "%property[headlinelist.index(0).name]/%property[pluginlist(W2).name]", try session.variables(a)));
+    {
+        var incoming = Arena.init(std.testing.allocator);
+        defer incoming.deinit();
+        const inventory = try library.inventory(io, incoming.allocator(), fixture.ghost.root);
+        const msg: relay.Notice = .{ .kind = .refresh, .result = .{ .items = &.{} }, .inventory = &inventory };
+        try session.notice(a, try relay.decode(relay.Notice, incoming.allocator(), try relay.encode(incoming.allocator(), msg)));
+    }
+    try trace.expect("installedplugin", &.{"Clock\x01C1"});
+    try trace.expect("installedheadlinename", &.{});
+    _ = try session.control(a, query);
+    try trace.expect("OnInventory", &.{ "1", null, null, null, "C1", "0", null, null, null, null });
+}
+
+test "resident inventory rejects oversized optional fields without losing other packages at launch or refresh" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]Bytes{ "plugin/a", "plugin/b", "headline/news" }) |dir| try tmp.dir.createDirPath(io, dir);
+    const oversized: [8192]u8 = @splat('x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/a/descript.txt", .data = "name,Clock\nid," ++ &oversized ++ "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/b/descript.txt", .data = "name,Weather\nid,W2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/news/descript.txt", .data = "name,News\n" });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var inventory = try library.inventory(io, a, fixture.ghost.root);
+    // A large catalogue of valid individual fields can still overflow the
+    // frame after JSON escaping. Do not allocate the full frame before sizing.
+    const label: [4096]u8 = @splat(3);
+    const entries = try a.alloc(t.Pack, 700);
+    @memset(entries, .{ .name = &label, .path = "/plugin/example" });
+    inventory.plugins = entries;
+    var config = fixture.bridge.config;
+    inventory.apply(&config.identity);
+    var buffer: [128 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    fixture.bridge.config = try relay.decode(relay.Config, a, try relay.encode(fixed.allocator(), config));
+    const fresh = try Stage.init(&fixture.bridge, &fixture.ghost);
+    session.stage.deinit();
+    session.stage = fresh;
+    var trace = InventoryTrace{ .arena = a };
+    session.client = .{ .charset = fixture.ghost.charset, .context = &trace, .call = InventoryTrace.capture };
+    try session.startup();
+    try trace.expect("installedplugin", &.{ "Clock\x01", "Weather\x01W2" });
+    try trace.expect("installedheadlinename", &.{"News"});
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/b/descript.txt", .data = "name,Forecast\nid,W2\n" });
+    const msg: relay.Notice = .{ .kind = .refresh, .result = .{ .items = &.{} }, .inventory = &inventory };
+    try session.notice(a, try relay.decode(relay.Notice, a, try relay.encode(fixed.allocator(), msg)));
+    try trace.expect("installedplugin", &.{ "Clock\x01", "Forecast\x01W2" });
+    try trace.expect("installedheadlinename", &.{"News"});
+    try std.testing.expectEqualStrings("2/Forecast", try translate.expand(a, "%property[pluginlist.count]/%property[pluginlist(W2).name]", try session.variables(a)));
+}
+
+test "resident inventory bounds actual SHIORI frames after discovery and retains plugin IDs and property indices" {
+    // The relay's local rediscovery fallback can still produce a catalogue
+    // too large for a single SHIORI request. Check bytes at the backend.
+    const Capture = struct {
+        plugins: bool = false,
+        headlines: bool = false,
+        boot: bool = false,
+
+        fn receive(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(raw.len <= ipc.max_payload);
+            const msg = try @import("protocol.zig").parse(a, raw);
+            try std.testing.expect(msg.headers.len <= std.math.maxInt(u16));
+            const id = msg.get("ID") orelse return error.MissingID;
+            if (is(id, "installedplugin")) {
+                try std.testing.expect(!self.plugins);
+                self.plugins = true;
+                const first = msg.get("Reference0") orelse return error.MissingReference;
+                try std.testing.expectEqualStrings("Clock\x01C1", first);
+                const full = msg.get("Reference1") orelse return error.MissingReference;
+                try std.testing.expectEqual(4096 + 3, full.len);
+                try std.testing.expectEqualStrings("\x01C2", msg.get("Reference4096").?);
+            } else if (is(id, "installedheadlinename")) {
+                self.headlines = true;
+                try std.testing.expectEqualStrings("Daily", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("Daily", msg.get("Reference60000").?);
+                try std.testing.expect(msg.get("Reference65536") == null);
+            } else if (is(id, "OnBoot")) {
+                self.boot = true;
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const long: [4096]u8 = @splat('x');
+    const plugins = try a.alloc(t.Pack, 4097);
+    plugins[0] = .{ .name = "Clock", .plugin_id = "C1", .path = "/clock" };
+    @memset(plugins[1..], .{ .name = &long, .plugin_id = "C2", .path = "/large" });
+    const headlines = try a.alloc(t.Pack, 65537);
+    @memset(headlines, .{ .name = "Daily", .path = "/daily" });
+    session.stage.info.plugins = plugins;
+    session.stage.info.headlines = headlines;
+    var capture: Capture = .{};
+    session.client = .{ .charset = "UTF-8", .context = &capture, .call = Capture.receive };
+    try session.startup();
+    try std.testing.expect(capture.plugins and capture.headlines and capture.boot);
+    const vars = try session.variables(a);
+    try std.testing.expectEqualStrings("Daily", try translate.expand(a, "%property[headlinelist.index(65536).name]", vars));
+    try std.testing.expectEqualStrings(&long, try translate.expand(a, "%property[pluginlist.index(4096).name]", vars));
+}
+
+test "resident inventory keeps indices and plugin IDs when a descriptor exceeds the Ghost charset" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]Bytes{ "plugin/clock", "headline/a", "headline/b", "balloon/start" }) |dir|
+        try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "plugin/clock/descript.txt", .data = "name,時計\nid,C1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/a/descript.txt", .data = "name,新聞\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "headline/b/descript.txt", .data = "name,News\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/start/descript.txt", .data = "name,Start\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/start/balloons4.png", .data = "" });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const inventory = try library.inventory(io, a, fixture.ghost.root);
+    var config = fixture.bridge.config;
+    inventory.apply(&config.identity);
+    config.identity.balloon = inventory.balloons[0];
+    fixture.bridge.config = try relay.decode(relay.Config, a, try relay.encode(a, config));
+    fixture.ghost.charset = "ASCII";
+    const fresh = try Stage.init(&fixture.bridge, &fixture.ghost);
+    session.stage.deinit();
+    session.stage = fresh;
+    var trace = InventoryTrace{ .arena = a };
+    session.client = .{ .charset = fixture.ghost.charset, .context = &trace, .call = InventoryTrace.capture };
+    try session.startup();
+    try trace.expect("installedplugin", &.{"\x01C1"});
+    try trace.expect("installedheadlinename", &.{ "", "News" });
+    try trace.expect("OnNotifyBalloonInfo", &.{ "Start", inventory.balloons[0].path, "0:4" });
+    _ = try session.control(a, .{ .kind = .get_property, .args = &.{
+        "get", "property", "OnInventory", "pluginlist(C1).name", "pluginlist(C1).id", "headlinelist.index(0).name", "headlinelist.index(1).name", "currentghost.keroname",
+    } });
+    try trace.expect("OnInventory", &.{ null, "C1", null, "News", "" });
+}
+
+test "resident inventory refreshes sparse shell and balloon IDs on switch and replacement" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Night\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/cloud/descript.txt", .data = "name,Cloud\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface42,2-4,!3\n{\n}\nsurface.append10,88\n{\n}\n" });
+    for ([_]Bytes{ "balloons07.png", "balloonk00.png", "balloonp05def7.png", "balloonp23def02.png" }) |file|
+        try tmp.dir.writeFile(io, .{ .sub_path = try a.print("balloon/cloud/{s}", .{file}), .data = "" });
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(io, "surface10.png", "surface99.png", .{});
+        try tmp.dir.symLink(io, "surface10.png", "surface98.png", .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = "surface098.png", .data = "" });
+    }
+    for ([_]Bytes{ "surface10.png", "surface02.png", "SURFACE0.PNG", "surface7.pna", "shell/night/surface91.png", "balloon/cloud/balloons10.png", "balloon/cloud/BALLOONS2.PNG", "balloon/cloud/balloonk4.png", "balloon/cloud/balloonp23def3.png", "balloon/cloud/balloonp5def1.png", "balloon/cloud/balloonc0.png", "balloon/cloud/balloons2s.txt" }) |file|
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "" });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var trace = InventoryTrace{ .arena = a };
+    const session = &fixture.session;
+    session.client.context = &trace;
+    session.client.call = InventoryTrace.capture;
+    try session.stage.refresh(null, .{ .items = &.{} });
+    try session.startup();
+    const root = fixture.ghost.root;
+    const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
+    const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
+    try trace.expect("OnNotifyShellInfo", &.{ "Day", root, "0,2,4,10,42" });
+    try trace.expect("OnNotifyBalloonInfo", &.{ "", "", "" });
+    try trace.expect("OnNotifySelfInfo", &.{ "Test", "A", "", "Day", root, "", "" });
+    const query: t.Control = .{ .kind = .get_property, .args = &.{ "get", "property", "OnInventory", "currentghost.seriko.surfacelist.all", "currentghost.seriko.surfacelist.defined" } };
+    _ = try session.control(a, query);
+    try trace.expect("OnInventory", &.{ "0,2,4,10,42", "2,4,10,42" });
+    _ = try session.control(a, .{ .kind = .shell, .value = "Night" });
+    try trace.expect("OnNotifyShellInfo", &.{ "Night", night, "91" });
+    try trace.expect("OnNotifySelfInfo", &.{ "Test", "A", "", "Night", night, "", "" });
+    _ = try session.control(a, query);
+    try trace.expect("OnInventory", &.{ "91", "" });
+    _ = try session.control(a, .{ .kind = .balloon, .value = "Cloud" });
+    try trace.expect("OnNotifyBalloonInfo", &.{ "Cloud", cloud, "0:2,10 1:4 5:1 23:3" });
+    try trace.expect("OnNotifySelfInfo", &.{ "Test", "A", "", "Night", night, "Cloud", cloud });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/surfaces2.txt", .data = "surface3\n{\n}\n" });
+    try tmp.dir.deleteFile(io, "balloon/cloud/balloonk4.png");
+    const inventory = try library.inventory(io, a, root);
+    try session.notice(a, .{ .kind = .refresh, .inventory = &inventory, .result = .{ .items = &.{
+        .{ .kind = .shell, .name = "Night", .path = night, .replaced = true },
+        .{ .kind = .balloon, .name = "Cloud", .path = cloud, .replaced = true },
+    } } });
+    try trace.expect("OnNotifyShellInfo", &.{ "Night", night, "3,91" });
+    try trace.expect("OnNotifyBalloonInfo", &.{ "Cloud", cloud, "0:2,10 5:1 23:3" });
+    _ = try session.control(a, query);
+    try trace.expect("OnInventory", &.{ "3,91", "3" });
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2106,7 +2395,7 @@ test "resident Explorer reservations cover boot, popup and script choices until 
     const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
     const cloud = try tmp.dir.realPathFileAlloc(io, "balloon/cloud", a);
     fixture.bridge.config.reserved_packages = &.{night};
-    try session.stage.refresh(.{ .items = &.{} });
+    try session.stage.refresh(null, .{ .items = &.{} });
     try session.startup();
     try std.testing.expect(!try session.control(a, .{ .kind = .shell, .value = "Night" }));
     try std.testing.expectEqualStrings(fixture.ghost.shell, session.stage.info.shell.path);
@@ -3116,10 +3405,9 @@ const Session = struct {
         }
         if (!shell) {
             self.explorerChanged();
-            info.balloon = pack;
-            self.stage.dirty = true;
+            try self.stage.changeBalloon(pack);
             if (user) try self.persist(a, .{ .balloon = pack.path });
-            _ = try self.send(a, .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ pack.name, pack.path } });
+            try lifecycle.balloonChanged(a, self.dispatcher(), info.*);
             _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
             return true;
         }
@@ -3646,13 +3934,16 @@ const Session = struct {
             },
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
-                try self.stage.refresh(installed);
+                try self.stage.refresh(msg.inventory, installed);
                 for (installed.items) |item| {
-                    if (item.kind != .shell or !library.samePath(item.path, self.stage.info.shell.path)) continue;
-                    try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
-                    self.explorerChanged();
-                    try lifecycle.changed(a, self.dispatcher(), self.stage.info);
-                    break;
+                    if (item.kind == .shell and library.samePath(item.path, self.stage.info.shell.path)) {
+                        try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
+                        self.explorerChanged();
+                        try lifecycle.changed(a, self.dispatcher(), self.stage.info);
+                    } else if (item.kind == .balloon and library.samePath(item.path, self.stage.info.balloon.path)) {
+                        try self.stage.changeBalloon(self.stage.info.balloon);
+                        try lifecycle.balloonChanged(a, self.dispatcher(), self.stage.info);
+                    }
                 }
                 if (!self.stage.info.legacy) try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
             },
@@ -3824,7 +4115,7 @@ const Session = struct {
                 if (self.reserved(cmd.path)) return error.PackageInUse;
                 // A package can be moved between displaying a row and acting
                 // on it. Never allow the name/folder fallback used by scripts.
-                try stage.refresh(.{ .items = &.{} });
+                try stage.refresh(null, .{ .items = &.{} });
                 const packs = if (cmd.kind == .shell) stage.info.shells else stage.info.balloons;
                 const pack = library.match(packs, cmd.path) orelse return error.StaleSelection;
                 if (!is(pack.path, cmd.path)) return error.StaleSelection;

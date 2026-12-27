@@ -55,27 +55,104 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     if (info.legacy) return;
     try catalog(a, d, info);
     try shellInfo(a, d, info);
-    try notify(a, d, "OnNotifyBalloonInfo", &.{ info.balloon.name, info.balloon.path });
+    try balloonInfo(a, d, info);
 }
+
+// SHIORI has no catalogue continuation. Keep the index-aligned prefix that
+// fits the header count, and leave excess values empty, never partially
+// encoded. Properties still address the entire installed inventory.
+const CatalogFrame = struct {
+    // Charset, Sender, SenderType, SecurityLevel, Status and ID.
+    const max_refs = std.math.maxInt(u16) - 6;
+
+    encoding: Bytes,
+    remaining: usize,
+
+    fn init(count: usize, encoding: Bytes) CatalogFrame {
+        // Reserve the request line, fixed headers, status flags and each
+        // scope's longest "4294967295=2147483647/" entry. Reference reserve
+        // includes the SOH for an installedplugin pair, even for empty names.
+        const envelope = 512 + t.max_scopes * "4294967295=2147483647/".len;
+        const headers = count * "Reference65535: \x01\r\n".len;
+        return .{
+            .encoding = encoding,
+            .remaining = @import("ipc.zig").max_payload - envelope - headers -| encoding.len,
+        };
+    }
+
+    fn field(self: *CatalogFrame, value: Bytes) Bytes {
+        if (value.len > self.remaining or std.mem.findAny(u8, value, "\r\n\x00") != null) return "";
+        const size = if (std.ascii.eqlIgnoreCase(self.encoding, "UTF-8"))
+            value.len
+        else
+            @import("charset.zig").encodedLength(value, self.encoding) catch return "";
+        if (size > self.remaining) return "";
+        self.remaining -= @max(size, value.len);
+        return value;
+    }
+};
 
 pub fn catalog(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    const refs = try a.alloc(?Bytes, @max(info.installed.len, info.shells.len, info.balloons.len));
+    var count = @max(info.installed.len, info.shells.len, info.balloons.len, info.headlines.len, info.plugins.len);
+    inline for (comptime std.meta.fieldNames(t.PackagePaths)) |key| count = @max(count, @field(info.paths, key).len);
+    const refs = try a.alloc(?Bytes, @min(count, CatalogFrame.max_refs));
     defer a.free(refs);
+    const installed = info.installed[0..@min(info.installed.len, refs.len)];
     inline for (.{ "sakura", "kero", "name" }, .{ "installedsakuraname", "installedkeroname", "installedghostname" }) |field, id| {
-        for (info.installed, 0..) |pack, i| refs[i] = @field(pack, field);
-        try notify(a, d, id, refs[0..info.installed.len]);
+        var frame = CatalogFrame.init(installed.len, info.charset);
+        for (installed, 0..) |pack, i| refs[i] = frame.field(@field(pack, field));
+        try notify(a, d, id, refs[0..installed.len]);
     }
-    for (info.shells, 0..) |pack, i| refs[i] = pack.name;
-    try notify(a, d, "installedshellname", refs[0..info.shells.len]);
-    for (info.balloons, 0..) |pack, i| refs[i] = pack.name;
-    try notify(a, d, "installedballoonname", refs[0..info.balloons.len]);
+    inline for (.{ "shell", "balloon", "headline" }) |kind| {
+        const packs = @field(info, kind ++ "s");
+        const n = @min(packs.len, refs.len);
+        var frame = CatalogFrame.init(n, info.charset);
+        for (packs[0..n], 0..) |pack, i| refs[i] = frame.field(pack.name);
+        try notify(a, d, "installed" ++ kind ++ "name", refs[0..n]);
+    }
+    {
+        const plugins = info.plugins[0..@min(info.plugins.len, refs.len)];
+        var frame = CatalogFrame.init(plugins.len, info.charset);
+        // Give the short, stable IDs priority over potentially large labels.
+        for (plugins, 0..) |pack, i| refs[i] = frame.field(pack.plugin_id);
+        var used: usize = 0;
+        defer for (refs[0..used]) |value| a.free(value.?);
+        for (plugins) |pack| {
+            refs[used] = try std.mem.concat(a, u8, &.{ frame.field(pack.name), "\x01", refs[used].? });
+            used += 1;
+        }
+        try notify(a, d, "installedplugin", refs[0..used]);
+    }
+    // There are no configured mail accounts in a YASSP profile.
+    try notify(a, d, "configuredbiffname", &.{});
+    inline for (comptime std.meta.fieldNames(t.PackagePaths)) |key| {
+        const paths = @field(info.paths, key);
+        const n = @min(paths.len, refs.len);
+        var frame = CatalogFrame.init(n, info.charset);
+        for (paths[0..n], 0..) |path, i| refs[i] = frame.field(path);
+        try notify(a, d, key ++ "pathlist", refs[0..n]);
+    }
 }
 
-fn shellInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+fn selfInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     try notify(a, d, "OnNotifySelfInfo", &.{
         info.name, info.sakura, info.kero, info.shell.name, info.shell.path, info.balloon.name, info.balloon.path,
     });
-    try notify(a, d, "OnNotifyShellInfo", &.{ info.shell.name, info.shell.path });
+}
+
+fn shellInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    try selfInfo(a, d, info);
+    try notify(a, d, "OnNotifyShellInfo", &.{ info.shell.name, info.shell.path, info.surfaces.all });
+}
+
+fn balloonInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    try notify(a, d, "OnNotifyBalloonInfo", &.{ info.balloon.name, info.balloon.path, info.balloon_ids });
+}
+
+pub fn balloonChanged(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    if (info.legacy) return;
+    try selfInfo(a, d, info);
+    try balloonInfo(a, d, info);
 }
 
 pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
@@ -200,7 +277,7 @@ const self_info: t.Event = .{
     .notify = true,
     .refs = &.{ "Sun and Moon", "Sun", "Moon", "summer", "/ghost/shell/1", "cloud", "/balloon/cloud" },
 };
-const shell_info: t.Event = .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "summer", "/ghost/shell/1" } };
+const shell_info: t.Event = .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "summer", "/ghost/shell/1", "" } };
 
 test "startup sends resources before notifications and keeps installed identities aligned even for a missing partner" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -229,9 +306,18 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "installedghostname", .notify = true, .refs = &.{ "Solo", "Sun and Moon" } },
         .{ .id = "installedshellname", .notify = true, .refs = &.{"summer"} },
         .{ .id = "installedballoonname", .notify = true, .refs = &.{"cloud"} },
+        .{ .id = "installedheadlinename", .notify = true },
+        .{ .id = "installedplugin", .notify = true },
+        .{ .id = "configuredbiffname", .notify = true },
+        .{ .id = "ghostpathlist", .notify = true },
+        .{ .id = "balloonpathlist", .notify = true },
+        .{ .id = "headlinepathlist", .notify = true },
+        .{ .id = "pluginpathlist", .notify = true },
+        .{ .id = "calendarskinpathlist", .notify = true },
+        .{ .id = "calendarpluginpathlist", .notify = true },
         self_info,
         shell_info,
-        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "/balloon/cloud" } },
+        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "/balloon/cloud", "" } },
     } };
     try initialize(arena.allocator(), trace.dispatcher(), info);
     try trace.end();

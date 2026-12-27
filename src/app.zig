@@ -231,8 +231,7 @@ const App = struct {
     inbox: mail.Inbox,
     catalog: Arena,
     last_installed: @import("appearance.zig").Installed = .{},
-    ghosts: []const t.Pack,
-    balloons: []const t.Pack,
+    inventory: t.Inventory,
     selected: ?t.Pack,
     env: *const std.process.Environ.Map,
     ghost_window: ?GhostOptions = null,
@@ -290,10 +289,11 @@ const App = struct {
         const shell = remembered(shells, choices.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
         const first = try library.first(self.io, a, self.base, g.root);
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
-        const preferred = if (declared) |name| library.match(self.balloons, name) else null;
-        const balloon = self.selected orelse remembered(self.balloons, choices.balloon) orelse preferred orelse
-            remembered(self.balloons, self.manager.store.data.balloon) orelse
-            if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        const balloons = self.inventory.balloons;
+        const preferred = if (declared) |name| library.match(balloons, name) else null;
+        const balloon = self.selected orelse remembered(balloons, choices.balloon) orelse preferred orelse
+            remembered(balloons, self.manager.store.data.balloon) orelse
+            if (balloons.len > 0) balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
         if (self.manager.reserved(balloon.path)) return error.PackageBusy;
         inst.pins = choices.pinned;
         inst.display_epoch = .{};
@@ -313,7 +313,7 @@ const App = struct {
             if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
                 inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        const config = relay.Config{ .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        var config = relay.Config{ .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
@@ -322,9 +322,7 @@ const App = struct {
             .id = &inst.id,
             .shell = shell,
             .balloon = balloon,
-            .installed = self.ghosts,
             .shells = shells,
-            .balloons = self.balloons,
             .first = first,
             .legacy = g.legacy != null,
             .others = try self.peers(a, null),
@@ -332,6 +330,7 @@ const App = struct {
             .caller = caller,
             .reload = reload,
         } };
+        self.inventory.apply(&config.identity);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
         errdefer inst.client.close(self.io);
         _ = try inst.call(a, .configure, try relay.encode(a, config));
@@ -417,20 +416,23 @@ const App = struct {
     fn refresh(self: *App, a: Allocator, result: n.Result) !void {
         var fresh = Arena.init(self.gpa);
         errdefer fresh.deinit();
-        const ghosts = try library.list(self.io, fresh.allocator(), self.base, .ghost);
-        const balloons = try library.list(self.io, fresh.allocator(), self.base, .balloon);
+        const inventory = try library.inventory(self.io, fresh.allocator(), self.base);
+        const frame = if (self.count == 0) "" else try relay.encode(a, relay.Notice{ .kind = .refresh, .result = result, .inventory = &inventory });
         self.last_installed = try self.last_installed.updated(fresh.allocator(), result);
         self.catalog.deinit();
         self.catalog = fresh;
-        self.ghosts = ghosts;
-        self.balloons = balloons;
+        self.inventory = inventory;
         self.manager.dirty = true;
         for (result.items) |item| if (item.kind == .language) {
             lang.rescan(self.io, self.lifetime, self.exe, self.base) catch |err| std.log.warn("language catalog: {t}", .{err});
             break;
         };
         for (self.instances[0..self.count]) |inst| {
-            if (!inst.closing and !inst.disconnected) inst.send(a, .{ .kind = .refresh, .result = result }) catch |err| std.log.warn("refresh {s}: {t}", .{ inst.g.name, err });
+            if (inst.closing or inst.disconnected) continue;
+            _ = inst.call(a, .signal, frame) catch |err| {
+                std.log.warn("refresh {s}: {t}", .{ inst.g.name, err });
+                continue;
+            };
         }
     }
 
@@ -842,7 +844,7 @@ const App = struct {
                 const next = if (msg.kind == .reload)
                     t.Pack{ .path = inst.g.root, .name = inst.g.name }
                 else
-                    library.match(self.ghosts, msg.target) orelse return false;
+                    library.match(self.inventory.ghosts, msg.target) orelse return false;
                 if (self.manager.reserved(next.path)) return false;
                 if (msg.kind == .call_ghost) {
                     const before = self.count;
@@ -1122,7 +1124,7 @@ const App = struct {
                 const caller = if (effect == .call) self.instances[index orelse return error.GhostStopped].g.sakura else null;
                 const before = self.count;
                 for (paths) |path| {
-                    const pack = remembered(self.ghosts, path) orelse return error.StaleSelection;
+                    const pack = remembered(self.inventory.ghosts, path) orelse return error.StaleSelection;
                     self.open(pack, caller, null, false) catch |err| {
                         self.explorerError(a, err);
                         continue;
@@ -1191,7 +1193,7 @@ const App = struct {
         if (!manager.visible()) return;
         if (manager.view != null and manager.dirty) {
             const active = try self.currentResidents(manager.beginPage());
-            manager.draw(a, active, self.settings.developer, self.ghosts) catch |err| {
+            manager.draw(a, active, self.settings.developer, self.inventory.ghosts) catch |err| {
                 manager.close();
                 return err;
             };
@@ -1458,8 +1460,8 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     };
     defer guard.close(io);
     if (ui != void and !opts.headless) _ = try ui.wx.get();
-    const ghosts = try library.list(io, a, base, .ghost);
-    const balloons = try library.list(io, a, base, .balloon);
+    const inventory = try library.inventory(io, a, base);
+    const ghosts = inventory.ghosts;
     var inbox = try mail.Inbox.open(io, a, base);
     defer inbox.close(io);
     var app = App{
@@ -1473,11 +1475,10 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .guard = guard,
         .inbox = inbox,
         .catalog = .init(gpa),
-        .ghosts = ghosts,
-        .balloons = balloons,
+        .inventory = inventory,
         .saved = saved,
         .settings = saved.forLaunch(opts.share_media),
-        .selected = if (opts.balloon) |b| try library.resolve(io, a, balloons, b) else null,
+        .selected = if (opts.balloon) |b| try library.resolve(io, a, inventory.balloons, b) else null,
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();

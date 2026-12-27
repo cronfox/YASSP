@@ -343,17 +343,14 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
     defer loader.close();
     var best: ?u32 = null;
     var distance: u64 = std.math.maxInt(u64);
-    for (loader.entries) |entry| {
-        if (entry.kind != .file and entry.kind != .unknown) continue;
+    for (loader.entries) |*entry| {
         if (!std.ascii.endsWithIgnoreCase(entry.name, ".png")) continue;
+        if (!try loader.regularImage(entry)) continue;
         const stem = entry.name[0 .. entry.name.len - 4];
         for (defaults) |name| {
             const prefix = name[0 .. name.len - "0.png".len];
             if (!std.ascii.startsWithIgnoreCase(stem, prefix)) continue;
-            const digits = stem[prefix.len..];
-            if (digits.len == 0 or digits.len > 10 or (digits.len > 1 and digits[0] == '0')) continue;
-            if (std.mem.findNone(u8, digits, "0123456789") != null) continue;
-            const id = std.fmt.parseUnsigned(u32, digits, 10) catch continue;
+            const id = balloon.names.bodyNumber(stem[prefix.len..]) orelse continue;
             if (id == requested) continue;
             if (id == 0) return 0;
             const delta = @abs(@as(i64, id) - requested);

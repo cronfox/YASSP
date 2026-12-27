@@ -9,6 +9,14 @@ fn actorStem(buf: *[32]u8, prefix: Bytes, scope: u32) Bytes {
     return std.fmt.bufPrint(buf, "{s}p{d}def", .{ prefix, scope }) catch unreachable;
 }
 
+/// backgrounds() emits canonical decimal scope and body IDs. Unlike Shell
+/// assets, a zero-padded spelling is never tried as an alternative.
+pub fn bodyNumber(digits: Bytes) ?u32 {
+    if (digits.len == 0 or digits.len > 10 or (digits.len > 1 and digits[0] == '0')) return null;
+    if (std.mem.findNone(u8, digits, "0123456789") != null) return null;
+    return std.fmt.parseUnsigned(u32, digits, 10) catch null;
+}
+
 /// IDs are actual image numbers, including odd (right-facing) images.
 pub fn backgrounds(arena: Allocator, scope: u32, id: u32, input: bool) ![]const Bytes {
     if (input) switch (id) {

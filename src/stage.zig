@@ -15,6 +15,7 @@ const Prompt = @import("prompt.zig").Prompt;
 const Ghost = @import("ghost.zig").Ghost;
 const sm = @import("surface/model.zig");
 const surface = @import("surface.zig");
+const lists = @import("surface_lists.zig");
 const charset = @import("charset.zig");
 const library = @import("library.zig");
 const Arena = std.heap.ArenaAllocator;
@@ -25,6 +26,7 @@ const Bytes = t.Bytes;
 const Outfit = struct {
     pool: Arena,
     definitions: sm.Shell,
+    ids: t.SurfaceLists,
     wardrobe: Wardrobe,
     motion: Motion = .{},
     poses: std.AutoHashMapUnmanaged(u32, i32) = .empty,
@@ -44,7 +46,8 @@ const Outfit = struct {
         // Finish all allocations before moving the arena: its head can change
         // while decoding the descriptor or parsing a large bind menu.
         const wardrobe = try Wardrobe.init(a, try charset.text(a, data));
-        return .{ .pool = pool, .definitions = defs, .wardrobe = wardrobe };
+        const ids = try lists.shell(gpa, a, &defs);
+        return .{ .pool = pool, .definitions = defs, .ids = ids, .wardrobe = wardrobe };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
@@ -233,6 +236,14 @@ pub const Stage = struct {
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         var info = bridge.config.identity;
         info.charset = g.charset;
+        var catalog = Arena.init(bridge.gpa);
+        errdefer catalog.deinit();
+        if (bridge.config.discover_inventory) {
+            const a = catalog.allocator();
+            const data = try library.inventory(bridge.io, a, bridge.config.base);
+            data.apply(&info);
+            info.shells = try library.list(bridge.io, a, g.root, .shell);
+        }
         const settings = &bridge.config.settings;
         const personal = &bridge.config.personal;
         var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell) catch |err| fallback: {
@@ -243,6 +254,9 @@ pub const Stage = struct {
             info.shell = defaultShell(g, info.shells);
             break :fallback try Outfit.load(bridge.io, bridge.gpa, info.shell);
         };
+        errdefer outfit.deinit(bridge.gpa);
+        info.surfaces = outfit.ids;
+        info.balloon_ids = try lists.balloon(bridge.io, bridge.gpa, info.balloon.path);
         outfit.wardrobe.restore(info.shell.path, personal.dress);
         var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
         player.configure(settings);
@@ -255,7 +269,7 @@ pub const Stage = struct {
             .pinned = personal.pinned,
             .display_revision = settings.display_revision,
             .info = info,
-            .catalog = .init(bridge.gpa),
+            .catalog = catalog,
             .last_installed = bridge.config.last_installed,
             .dress_pool = .init(bridge.gpa),
             .outfit = outfit,
@@ -298,19 +312,34 @@ pub const Stage = struct {
         self.prompt.deinit(self.bridge.gpa);
         self.player.deinit();
         self.outfit.deinit(self.bridge.gpa);
+        self.bridge.gpa.free(self.info.balloon_ids);
         self.catalog.deinit();
         self.dress_pool.deinit();
     }
 
-    pub fn refresh(self: *Stage, installed: @import("nar/types.zig").Result) !void {
+    pub fn refresh(self: *Stage, snapshot: ?*const t.Inventory, installed: @import("nar/types.zig").Result) !void {
         var next = Arena.init(self.bridge.gpa);
         errdefer next.deinit();
         const a = next.allocator();
         const io = self.bridge.io;
         const base = self.bridge.config.base;
         var info = self.info;
-        info.installed = try library.list(io, a, base, .ghost);
-        info.balloons = try library.list(io, a, base, .balloon);
+        // Supervisor refreshes borrow the IPC frame. A live Explorer choice
+        // instead needs fresh disk data to reject a stale selection.
+        if (snapshot) |data| {
+            info.installed = try copyList(a, data.ghosts);
+            info.balloons = try copyList(a, data.balloons);
+            info.headlines = try copyList(a, data.headlines);
+            info.plugins = try copyList(a, data.plugins);
+            inline for (comptime std.meta.fieldNames(t.PackagePaths)) |key| {
+                const values = try a.dupe(Bytes, @field(data.paths, key));
+                for (values) |*value| value.* = try a.dupe(u8, value.*);
+                @field(info.paths, key) = values;
+            }
+        } else {
+            const data = try library.inventory(io, a, base);
+            data.apply(&info);
+        }
         info.shells = try library.list(io, a, self.g.root, .shell);
         info.shell = library.match(info.shells, info.shell.path) orelse try copyPack(a, info.shell);
         info.balloon = library.match(info.balloons, info.balloon.path) orelse try copyPack(a, info.balloon);
@@ -350,12 +379,21 @@ pub const Stage = struct {
         try self.dress.append(a, saved);
     }
 
+    pub fn changeBalloon(self: *Stage, pack: t.Pack) !void {
+        const ids = try lists.balloon(self.bridge.io, self.bridge.gpa, pack.path);
+        self.bridge.gpa.free(self.info.balloon_ids);
+        self.info.balloon_ids = ids;
+        self.info.balloon = pack;
+        self.dirty = true;
+    }
+
     pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
         var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack);
         fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
         self.info.shell = pack;
+        self.info.surfaces = fresh.ids;
         self.shell_revision +%= 1;
         self.moves.discard(self.bridge.gpa);
         self.waiting = null;

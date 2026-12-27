@@ -84,7 +84,7 @@ pub fn renderWithOptions(io: Io, arena: Allocator, dir: Bytes, id: u32, selectio
             try bindings.read(arena, selection.scope, key, value);
         }
     }
-    const definitions = try loader.definitions(false);
+    const definitions = try loader.definitions(.render);
     const dressed = try bindings.select(arena, selection);
     const snapshot = if (selection.defaults) try startup.select(arena, &definitions, id, dressed) else dressed;
     var layout: Layout = .{};
@@ -116,7 +116,7 @@ pub fn renderWithOptions(io: Io, arena: Allocator, dir: Bytes, id: u32, selectio
 pub fn readDefinitions(io: Io, arena: Allocator, dir: Bytes) !model.Shell {
     var loader = try Loader.open(io, arena, dir);
     defer loader.close();
-    return loader.definitions(true);
+    return loader.definitions(.catalog);
 }
 
 /// Resolve explicit aliases without decoding any images. Repeated entries
@@ -257,13 +257,22 @@ pub const Loader = struct {
         return null;
     }
 
-    fn definitions(self: *Loader, legacy_aliases: bool) !model.Shell {
+    pub fn regularImage(self: *const Loader, entry: *const Entry) !bool {
+        if (entry.kind != .unknown) return entry.kind == .file;
+        const stat = self.root.statFile(self.io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.AccessDenied, error.PermissionDenied => return false,
+            else => return err,
+        };
+        return stat.kind == .file;
+    }
+
+    fn definitions(self: *Loader, mode: enum { render, catalog }) !model.Shell {
         var files: std.ArrayList(model.File) = .empty;
         for (self.entries) |*entry| {
             if (entry.kind == .directory) continue;
             const name = entry.name;
             if ((std.ascii.startsWithIgnoreCase(name, "surfaces") and std.ascii.endsWithIgnoreCase(name, ".txt")) or
-                (legacy_aliases and std.ascii.eqlIgnoreCase(name, "alias.txt")))
+                (mode == .catalog and std.ascii.eqlIgnoreCase(name, "alias.txt")))
             {
                 if (files.items.len >= 4096) return error.TooManyShellFiles;
                 try files.append(self.arena, .{ .name = name, .text = try self.readText(entry) });
@@ -272,6 +281,16 @@ pub const Loader = struct {
                 const slot = try index.getOrPut(self.arena, number);
                 // Prefer the canonical spelling over a zero-padded alias.
                 if (!slot.found_existing or name.len < slot.value_ptr.*.name.len) slot.value_ptr.* = entry;
+            }
+        }
+        if (mode == .catalog) {
+            // Check the winning spelling, not a padded alias shadowed by an
+            // unsafe canonical entry. Rendering still reports UnsafeShellPath
+            // on explicit requests instead of treating them as missing.
+            var i = self.images.count();
+            while (i > 0) {
+                i -= 1;
+                if (!try self.regularImage(self.images.values()[i])) self.images.swapRemoveAt(i);
             }
         }
         return shell.parse(self.arena, files.items, self.images.keys());

@@ -159,6 +159,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var name: ?Bytes = null;
     var sakura: ?Bytes = null;
     var kero: ?Bytes = null;
+    var plugin_id: Bytes = "";
     while (lines.next()) |line| {
         const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
         const field = std.mem.trim(u8, key, " \t");
@@ -168,9 +169,20 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         if (std.ascii.eqlIgnoreCase(field, "name")) name = value;
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "type") and !std.ascii.eqlIgnoreCase(value, "plugin"))
             return error.InvalidDescriptor;
+        if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "id")) plugin_id = value;
         if (is_ghost and std.ascii.eqlIgnoreCase(field, "sakura.name")) sakura = value;
         if (is_ghost and std.ascii.eqlIgnoreCase(field, "kero.name")) kero = value;
     }
+    // Discovery retains only selector-sized labels. An overlong optional
+    // plugin ID is not a usable ID (descript.txt limits it to 63 bytes);
+    // keep the package addressable by name and path rather than truncating.
+    for ([_]?Bytes{ name, sakura, kero }) |label| {
+        if (label != null and label.?.len > 4096) return error.InvalidDescriptor;
+    }
+    // These two fields share a single SOH-delimited installedplugin reference.
+    if (kind == .plugin and (std.mem.findScalar(u8, name orelse "", 1) != null or std.mem.findScalar(u8, plugin_id, 1) != null))
+        return error.InvalidDescriptor;
+    if (plugin_id.len > 63) plugin_id = "";
     const title = if (name) |value| try display(a, value) else if (kind == .plugin) path.basename(root) else return error.InvalidDescriptor;
     return .{
         .text = text,
@@ -180,6 +192,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
             .folder = path.basename(root),
             .sakura = if (sakura) |s| try display(a, s) else if (is_ghost) title else "",
             .kero = if (kero) |s| try display(a, s) else "",
+            .plugin_id = if (plugin_id.len == 0) "" else try a.dupe(u8, plugin_id),
         },
     };
 }
@@ -311,6 +324,10 @@ fn scan(comptime Record: type, io: Io, a: Allocator, scope: Scope, group: Bytes,
         else => @tagName(kind),
     }) orelse return;
     defer parent.dir.close(io);
+    try scanPackages(Record, io, a, temp, parent, group, kind, rows);
+}
+
+fn scanPackages(comptime Record: type, io: Io, a: Allocator, temp: Allocator, parent: Scope, group: Bytes, kind: n.Kind, rows: *std.ArrayList(Record)) !void {
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     for (try directories(io, temp, parent.dir)) |name| {
@@ -342,6 +359,72 @@ fn scan(comptime Record: type, io: Io, a: Allocator, scope: Scope, group: Bytes,
         const record = if (Record == t.Pack) data.pack else try Record.fromDescriptor(io, a, scratch.allocator(), child, kind, data.pack, group, data.text);
         try rows.append(a, record);
     }
+}
+
+const InventoryBuilder = struct {
+    const Section = struct {
+        packs: std.ArrayList(t.Pack) = .empty,
+        paths: std.ArrayList(Bytes) = .empty,
+    };
+
+    ghost: Section = .{},
+    balloon: Section = .{},
+    headline: Section = .{},
+    plugin: Section = .{},
+
+    // A storage directory is part of the path list even without any valid
+    // descriptors. Keep actual spelling and the same ordering as discovery.
+    fn collect(self: *InventoryBuilder, io: Io, a: Allocator, scope: Scope) !void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        roots: for (try directories(io, temp, scope.dir)) |name| {
+            inline for (comptime std.meta.fieldNames(InventoryBuilder)) |field| {
+                if (std.ascii.eqlIgnoreCase(field, name)) {
+                    const dir = try openChild(io, scope.dir, name) orelse continue :roots;
+                    defer dir.close(io);
+                    const root = try path.join(a, &.{ scope.root, name });
+                    const section = &@field(self, field);
+                    try section.paths.append(a, root);
+                    try scanPackages(t.Pack, io, a, temp, .{ .dir = dir, .root = root }, "", @field(n.Kind, field), &section.packs);
+                }
+            }
+        }
+    }
+};
+
+/// One descriptor walk per profile snapshot, shared by resident Ghosts.
+pub fn inventory(io: Io, a: Allocator, base: Bytes) !t.Inventory {
+    const profile = try profileRoot(io, base) orelse return .{};
+    defer profile.dir.close(io);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var builder: InventoryBuilder = .{};
+    try builder.collect(io, a, profile);
+    if (try profile.child(io, temp, "groups")) |parent| {
+        defer parent.dir.close(io);
+        for (try directories(io, temp, parent.dir)) |name| {
+            const dir = try openChild(io, parent.dir, name) orelse continue;
+            defer dir.close(io);
+            try builder.collect(io, a, .{ .dir = dir, .root = try path.join(temp, &.{ parent.root, name }) });
+        }
+    }
+    var result: t.Inventory = .{};
+    inline for (comptime std.meta.fieldNames(InventoryBuilder)) |field| {
+        @field(result, field ++ "s") = @field(builder, field).packs.items;
+        @field(result.paths, field) = @field(builder, field).paths.items;
+    }
+    if (try profile.child(io, temp, "calendar")) |calendar| {
+        defer calendar.dir.close(io);
+        inline for (.{ "skin", "plugin" }) |field| {
+            if (try calendar.child(io, temp, field)) |child| {
+                defer child.dir.close(io);
+                @field(result.paths, "calendar" ++ field) = try a.dupe(Bytes, &.{try a.dupe(u8, child.root)});
+            }
+        }
+    }
+    return result;
 }
 
 /// Shared walk for launch selectors and detailed Explorer rows. The launch

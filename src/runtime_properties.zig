@@ -94,7 +94,8 @@ fn keyFor(pack: t.Pack) Bytes {
 }
 
 fn matches(pack: t.Pack, name: Bytes, ghost: bool) bool {
-    return is(name, pack.name) or is(name, pack.path) or (ghost and is(name, pack.sakura));
+    return is(name, pack.name) or is(name, pack.path) or (ghost and is(name, pack.sakura)) or
+        (pack.plugin_id.len != 0 and std.ascii.eqlIgnoreCase(name, pack.plugin_id));
 }
 
 const Target = struct {
@@ -221,6 +222,17 @@ const Snapshot = struct {
         if (after(key, "system.")) |field| return s.owner.system.?.lookup(field, buf);
         if (is(key, "ghostlist.count")) return decimal(buf, info.installed.len);
         if (is(key, "activeghostlist.count")) return decimal(buf, info.others.len + 1);
+        inline for (.{ "headline", "plugin" }) |kind| {
+            const packs = @field(info, kind ++ "s");
+            if (is(key, kind ++ "list.count")) return decimal(buf, packs.len);
+            if (Selector.parse(key, kind ++ "list")) |sel| {
+                const target = sel.select(packs, null, false) orelse return null;
+                if (comptime is(kind, "plugin")) {
+                    if (is(target.field, "id")) return target.pack.plugin_id;
+                }
+                return target.read(packs, true, buf);
+            }
+        }
         if (is(key, "balloonlist.count")) return decimal(buf, info.balloons.len);
         if (Selector.parse(key, "balloonlist")) |sel| {
             const target = sel.select(info.balloons, null, false) orelse return null;
@@ -235,6 +247,8 @@ const Snapshot = struct {
         if (is(field, "scope(1).name")) return info.kero;
         if (is(field, "scope(0).surface.num")) return decimal(buf, s.ids[0]);
         if (is(field, "scope(1).surface.num")) return decimal(buf, s.ids[1]);
+        if (is(field, "seriko.surfacelist.all")) return info.surfaces.all;
+        if (is(field, "seriko.surfacelist.defined")) return info.surfaces.defined;
         if (is(field, "shelllist.count")) return decimal(buf, info.shells.len);
         if (after(field, "balloon.")) |name| {
             const balloon = Target{ .field = name, .pack = info.balloon };

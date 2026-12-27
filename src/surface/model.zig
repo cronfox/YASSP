@@ -88,6 +88,7 @@ pub const BalloonOffset = struct {
 };
 pub const Surface = struct {
     id: u32,
+    defined: bool = false,
     name: ?Bytes = null,
     elements: []const Element = &.{},
     animations: []const Animation = &.{},

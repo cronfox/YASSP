@@ -68,6 +68,7 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
         if (group.result == null) group.result = try draft.compile(group);
         var surface = group.result.?;
         surface.id = entry.key_ptr.*;
+        surface.defined = group.patch != null;
         shell.surfaces.putAssumeCapacityNoClobber(surface.id, surface);
         if (surface.name) |name| {
             const named = try shell.names.getOrPut(allocator, name);
