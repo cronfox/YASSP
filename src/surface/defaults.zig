@@ -23,6 +23,34 @@ fn matchesScope(name: Bytes, scope: u32) bool {
     };
 }
 
+/// A missing key inherits the lower-priority descriptor. An explicit
+/// unsupported mode (including osuwari with options) instead selects auto.
+pub fn desktopAlignment(descriptor: Bytes, scope: u32, source: enum { ghost, shell }) ?@import("../live_types.zig").DesktopAlignment {
+    const field = "seriko.alignmenttodesktop";
+    const text = std.mem.cutPrefix(u8, descriptor, "\xef\xbb\xbf") orelse descriptor;
+    var global: ?Bytes = null;
+    var scoped: ?Bytes = null;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        const raw, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+        const key = trim(raw);
+        if (eq(key, field)) {
+            global = value;
+            // A Shell-wide declaration replaces earlier per-character
+            // declarations, including those inherited from the Ghost.
+            if (source == .shell) scoped = null;
+        } else {
+            const prefix, const rest = std.mem.cutScalar(u8, key, '.') orelse continue;
+            if (eq(rest, field) and matchesScope(prefix, scope)) scoped = value;
+        }
+    }
+    const mode = trim(scoped orelse global orelse return null);
+    if (eq(mode, "top")) return .top;
+    if (eq(mode, "bottom")) return .bottom;
+    if (eq(mode, "free")) return .free;
+    return .auto;
+}
+
 const Group = struct {
     category: ?Bytes = null,
     enabled: bool = false,

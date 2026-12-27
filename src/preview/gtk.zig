@@ -90,8 +90,9 @@ const Api = struct {
     gtk_widget_remove_tick_callback: *const fn (*W, c_uint) callconv(.c) void,
     g_type_name_from_instance: *const fn (Handle) callconv(.c) [*:0]const u8,
     gdk_screen_get_rgba_visual: *const fn (Handle) callconv(.c) ?Handle,
-    gdk_screen_get_width: *const fn (Handle) callconv(.c) c_int,
-    gdk_screen_get_height: *const fn (Handle) callconv(.c) c_int,
+    gdk_screen_get_root_window: *const fn (Handle) callconv(.c) Handle,
+    gdk_window_get_width: *const fn (Handle) callconv(.c) c_int,
+    gdk_window_get_height: *const fn (Handle) callconv(.c) c_int,
     gdk_display_get_primary_monitor: *const fn (Handle) callconv(.c) ?Handle,
     gdk_display_get_monitor: *const fn (Handle, c_int) callconv(.c) ?Handle,
     gdk_display_get_monitor_at_window: *const fn (Handle, Handle) callconv(.c) ?Handle,
@@ -266,6 +267,15 @@ fn workArea(rect: Rect) t.Area {
     return .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h };
 }
 
+fn layerMargins(work: Rect, rect: t.Area, top: bool) t.Point {
+    // Both parts of a pair use the same reference edge, even when the
+    // Balloon is on the opposite half of the output.
+    return .{
+        .x = rect.x -| work.x,
+        .y = if (top) rect.y -| work.y else work.y +| work.h -| rect.y -| rect.h,
+    };
+}
+
 fn monitorPoint(bounds: t.Area) Point {
     return .{ .x = bounds.x +| @divFloor(bounds.w, 2), .y = bounds.y +| @divFloor(bounds.h, 2) };
 }
@@ -321,6 +331,9 @@ const Pump = struct {
     screen: Handle,
     x11: bool,
     layer: ?*const Layer,
+    // Querying the X11 work area can make multiple server round trips.
+    // Reuse a monitor's answer across the tick, layout and drag callbacks.
+    work: ?struct { monitor: Handle, area: Rect } = null,
     // Only this pointer array changes order. Signal data stays at a fixed
     // address until the corresponding GtkWindow is destroyed.
     slots: [2 * t.max_scopes]?Window = @splat(null),
@@ -400,11 +413,15 @@ const Pump = struct {
         return self.primaryMonitor();
     }
 
-    fn bounds(self: *const Pump, monitor_handle: Handle) Rect {
+    fn bounds(self: *Pump, monitor_handle: Handle) Rect {
+        if (self.work) |work| if (work.monitor == monitor_handle) return work.area;
         var area: Rect = undefined;
         self.api.gdk_monitor_get_workarea(monitor_handle, &area);
         if (!self.x11) return area;
-        return onScreen(area, self.api.gdk_screen_get_width(self.screen), self.api.gdk_screen_get_height(self.screen));
+        const root = self.api.gdk_screen_get_root_window(self.screen);
+        const clipped = onScreen(area, self.api.gdk_window_get_width(root), self.api.gdk_window_get_height(root));
+        if (self.mode == .desktop) self.work = .{ .monitor = monitor_handle, .area = clipped };
+        return clipped;
     }
 
     fn monitorArea(context: *anyopaque, rect: t.Area) ?t.Area {
@@ -595,8 +612,12 @@ const Pump = struct {
 
     fn tick(self: *Pump) !void {
         if (self.x11) {
-            for (self.order[0..self.count]) |w| {
+            self.work = null;
+            for (self.order[0..self.count], 0..) |w, i| {
                 if (!w.configured or !w.visible) continue;
+                // Do not feed an asynchronous WM acknowledgement back into
+                // the active grab as another (older) pointer position.
+                if (w.buttons.dragging or (w.id.part == .balloon and self.order[i - 1].buttons.dragging)) continue;
                 w.configured = false;
                 // A queued ConfigureNotify may describe an earlier move.
                 // Query the server only after a configure, not on every tick.
@@ -608,7 +629,8 @@ const Pump = struct {
                 if (self.done) return;
             }
         }
-        const current = try self.monitor(null);
+        const front_window = if (self.x11) self.front() else null;
+        const current = try self.monitor(if (front_window) |w| monitorPoint(w.rectangle(w.at)) else null);
         const primary = try self.primaryMonitor();
         var area: Rect = undefined;
         self.api.gdk_monitor_get_geometry(current, &area);
@@ -721,6 +743,7 @@ const Window = struct {
     zoom: Zoom = .{},
     wheel: f32 = 0,
     at: t.Point = .{},
+    layer_top: bool = false,
     relative: t.Point = .{},
     buttons: Buttons = .{},
     press: Sample = .{},
@@ -876,15 +899,16 @@ const Window = struct {
                 self.move(.{ .x = offset.x, .y = offset.y });
                 self.relative = offset;
             }
-        } else if (moved or (resized and self.pump.layer != null)) {
-            if (self.pump.layer) |layer| {
-                const monitor = try self.pump.monitor(monitorPoint(self.rectangle(self.at)));
-                var geometry: Rect = undefined;
-                self.api.gdk_monitor_get_geometry(monitor, &geometry);
-                layer.place(self.widget, monitor, relativePosition(self.at, .{ .x = geometry.x, .y = geometry.y }));
-            } else if (self.pump.x11) {
-                self.move(.{ .x = self.at.x, .y = self.at.y });
+        } else if (self.pump.layer) |layer| {
+            const top = if (parent) |shell| shell.layer_top else frame.desktop_alignment == .top;
+            if (moved or resized or top != self.layer_top) {
+                self.layer_top = top;
+                const rect = self.rectangle(self.at);
+                const monitor = try self.pump.monitor(monitorPoint(rect));
+                layer.place(self.widget, monitor, layerMargins(self.pump.bounds(monitor), rect, top), top);
             }
+        } else if (moved and self.pump.x11) {
+            self.move(.{ .x = self.at.x, .y = self.at.y });
         }
         self.show();
         self.visible = true;
@@ -1222,6 +1246,15 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
 
 test {
     _ = common;
+}
+
+test "panel-relative layer margins keep a pair together on a secondary output" {
+    const area: Rect = .{ .x = -1920, .y = 28, .w = 1920, .h = 1004 };
+    const body: t.Area = .{ .x = -410, .y = 532, .w = 300, .h = 500 };
+    const speech: t.Area = .{ .x = -735, .y = 540, .w = 320, .h = 160 };
+    try std.testing.expectEqual(t.Point{ .x = 1510, .y = 0 }, layerMargins(area, body, false));
+    try std.testing.expectEqual(t.Point{ .x = 1185, .y = 332 }, layerMargins(area, speech, false));
+    try std.testing.expectEqual(t.Point{ .x = 1510, .y = 504 }, layerMargins(area, body, true));
 }
 
 test "X11 drag threshold ignores script motion under a held pointer" {

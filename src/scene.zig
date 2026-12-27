@@ -3,6 +3,7 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const shell = @import("surface.zig");
 const sm = @import("surface/model.zig");
+const desktopAlignment = @import("surface/defaults.zig").desktopAlignment;
 const image = @import("surface/image.zig");
 const Engine = @import("gpu.zig").Engine;
 const balloon = @import("balloon.zig");
@@ -158,6 +159,7 @@ const Picture = struct {
     pool: std.heap.ArenaAllocator,
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
+    shell_alignment: ?t.DesktopAlignment,
     variant: ?struct { scale: u32, alpha: u8, bitmap: sm.Bitmap } = null,
 
     fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
@@ -172,7 +174,12 @@ const Picture = struct {
             .no_move = scene.no_move,
             .metadata = metadata,
         });
-        return .{ .pool = pool, .metadata = metadata, .canvas = canvas };
+        return .{
+            .pool = pool,
+            .metadata = metadata,
+            .canvas = canvas,
+            .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
+        };
     }
 
     fn releaseVariant(self: *Picture, gpa: Allocator) void {
@@ -510,6 +517,12 @@ pub const Renderer = struct {
                     else => return err,
                 };
             }
+            // A Shell global outranks even a scope-specific Ghost preference.
+            const shell_alignment = if (slot.picture) |*picture|
+                picture.shell_alignment
+            else
+                desktopAlignment(descriptor orelse "", actor.scope, .shell);
+            body.desktop_alignment = shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
             const visible = actor.surface >= 0 and slot.picture != null;
             if (!visible and bubble == null) continue;
 
@@ -568,6 +581,55 @@ fn swatch(a: Allocator, dir: Io.Dir, name: t.Bytes, w: u32, h: u32, color: sm.Pi
     const bitmap = try sm.Bitmap.init(a, w, h);
     @memset(bitmap.pixels, color);
     try dir.writeFile(testing.io, .{ .sub_path = name, .data = try image.encode(a, bitmap) });
+}
+
+test "scene resolves desktop alignment by scope, with Shell globals above Ghost overrides" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "surface0.png", 2, 3, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var scene: t.Scene = .{
+        .actors = &.{ .{}, .{ .scope = 1 }, .{ .scope = 2 }, .{ .scope = 12 } },
+        .shell = try tmp.dir.realPathFileAlloc(io, ".", a),
+        .balloon = "",
+        .alpha = "full",
+        .ghost_descriptor =
+        \\sakura.seriko.alignmenttodesktop,free
+        \\kero.seriko.alignmenttodesktop,bottom
+        \\char12.seriko.alignmenttodesktop,osuwari,--target=active
+        \\seriko.alignmenttodesktop,top
+        ,
+    };
+    const ghost = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(.free, ghost.frames[0].desktop_alignment);
+    try testing.expectEqual(.bottom, ghost.frames[2].desktop_alignment);
+    try testing.expectEqual(.top, ghost.frames[4].desktop_alignment);
+    try testing.expectEqual(.auto, ghost.frames[6].desktop_alignment);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data =
+        \\sakura.seriko.alignmenttodesktop,free
+        \\seriko.alignmenttodesktop,bottom
+        \\char12.seriko.alignmenttodesktop, TOP
+        \\kero.seriko.alignmenttodesktop,free
+        \\char2.seriko.alignmenttodesktop,default
+    });
+    scene.shell_revision += 1;
+    const skin = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(.bottom, skin.frames[0].desktop_alignment);
+    try testing.expectEqual(.free, skin.frames[2].desktop_alignment);
+    try testing.expectEqual(.auto, skin.frames[4].desktop_alignment);
+    try testing.expectEqual(.top, skin.frames[6].desktop_alignment);
+
+    try tmp.dir.deleteFile(io, "descript.txt");
+    scene.shell_revision += 1;
+    scene.ghost_descriptor = "";
+    const cleared = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(.auto, cleared.frames[0].desktop_alignment);
 }
 
 test "scene refreshes cached artwork and hits when an installation replaces the current shell" {

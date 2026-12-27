@@ -4,7 +4,7 @@ const std = @import("std");
 const W = @import("../platform/gtk.zig").Widget;
 const Point = @import("../live_types.zig").Point;
 const Layer = @This();
-const Edge = enum(c_int) { left = 0, top = 2 };
+const Edge = enum(c_int) { left = 0, top = 2, bottom = 3 };
 
 // GTK keeps the library's registered types and callbacks for process life.
 var library: ?std.DynLib = null;
@@ -40,18 +40,20 @@ pub fn configure(self: *const Layer, widget: *W, title: [*:0]const u8) void {
     self.gtk_layer_set_namespace(widget, title);
     self.gtk_layer_set_keyboard_mode(widget, 2); // ON_DEMAND
     self.gtk_layer_set_anchor(widget, .left, 1);
-    self.gtk_layer_set_anchor(widget, .top, 1);
-    // Positions already include the work area's inset. Use output-relative
-    // coordinates and do not reserve space or apply panel margins twice.
-    self.gtk_layer_set_exclusive_zone(widget, -1);
+    self.gtk_layer_set_anchor(widget, .bottom, 1);
+    // GDK Wayland normally only knows the whole output. Let the compositor
+    // subtract exclusive panels from the anchor instead of covering them.
+    self.gtk_layer_set_exclusive_zone(widget, 0);
 }
 
 pub fn topmost(self: *const Layer, widget: *W, enabled: bool) void {
     self.gtk_layer_set_layer(widget, if (enabled) 2 else 1); // TOP / BOTTOM
 }
 
-pub fn place(self: *const Layer, widget: *W, monitor: *anyopaque, relative: Point) void {
+pub fn place(self: *const Layer, widget: *W, monitor: *anyopaque, margin: Point, top: bool) void {
     self.gtk_layer_set_monitor(widget, monitor);
-    self.gtk_layer_set_margin(widget, .left, relative.x);
-    self.gtk_layer_set_margin(widget, .top, relative.y);
+    self.gtk_layer_set_anchor(widget, .bottom, @intFromBool(!top));
+    self.gtk_layer_set_anchor(widget, .top, @intFromBool(top));
+    self.gtk_layer_set_margin(widget, .left, margin.x);
+    self.gtk_layer_set_margin(widget, if (top) .top else .bottom, margin.y);
 }

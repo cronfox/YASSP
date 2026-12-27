@@ -183,6 +183,8 @@ pub fn windowTitle(a: Allocator, title: Bytes, id: WindowId) ![:0]u8 {
     }, 0);
 }
 
+pub const DesktopAlignment = enum { auto, bottom, top, free };
+
 /// A frame describes one native window. A hidden part retains its identity.
 /// origin and alternate are bitmap top-left offsets from the scope's logical
 /// anchor. position is the final desktop top-left after placement and drag.
@@ -195,6 +197,7 @@ pub const Frame = struct {
     alternate_size: ?Point = null,
     right: bool = false,
     position: Point = .{},
+    desktop_alignment: DesktopAlignment = .auto,
     locked: bool = false,
 };
 pub const Input = struct {
