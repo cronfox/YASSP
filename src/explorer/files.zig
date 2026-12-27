@@ -267,14 +267,18 @@ pub fn move(io: Io, a: Allocator, base: Bytes, kind: nar.Kind, path: Bytes, inod
     }
 }
 
-pub fn trash(io: Io, a: Allocator, base: Bytes, kind: nar.Kind, path: Bytes, inode: u64) !void {
-    const src = try Entry.source(io, a, base, kind, path, inode);
-    defer src.parent.close(io);
-    const home = if (builtin.os.tag == .linux) try @import("trash_linux.zig").dataHome(a) else "";
-    if (std.mem.eql(u8, home, path) or std.mem.startsWith(u8, home, path) and home[path.len] == fs.sep)
-        return error.UnsafePath;
-    try transfer(io, a, src, inode, .{ .recycle = .{ .path = path, .home = home } });
-}
+pub const Trash = struct {
+    home: ?Bytes = null,
+
+    pub fn put(self: Trash, io: Io, a: Allocator, base: Bytes, kind: nar.Kind, path: Bytes, inode: u64) !void {
+        const src = try Entry.source(io, a, base, kind, path, inode);
+        defer src.parent.close(io);
+        const home = if (builtin.os.tag == .linux) self.home orelse try @import("trash_linux.zig").dataHome(a) else "";
+        if (std.mem.eql(u8, home, path) or std.mem.startsWith(u8, home, path) and home[path.len] == fs.sep)
+            return error.UnsafePath;
+        try transfer(io, a, src, inode, .{ .recycle = .{ .path = path, .home = home } });
+    }
+};
 
 pub fn readme(io: Io, a: Allocator, path: Bytes, filename: Bytes, encoding: Bytes) !Bytes {
     const entry = try Entry.resolve(io, a, path, try below(path, filename));
@@ -394,7 +398,7 @@ test "Explorer creates a new group and rejects a replaced shell before recycling
     const dir = "groups/Shelf/ghost/book/shell/";
     try tmp.dir.renamePreserve(dir ++ "extra", tmp.dir, dir ++ "old", io);
     try tmp.dir.createDir(io, dir ++ "extra", .default_dir);
-    try testing.expectError(error.StaleEntry, trash(io, a, base, .shell, shell, original));
+    try testing.expectError(error.StaleEntry, (Trash{}).put(io, a, base, .shell, shell, original));
     try testing.expect(inodeOf(try tmp.dir.statFile(io, shell, .{})) != original);
 }
 

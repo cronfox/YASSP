@@ -251,9 +251,10 @@ const Module = struct {
         return module;
     }
 
-    fn close(self: Module) void {
-        if (self.unload) |unload| _ = unload();
-        self.library.close();
+    fn close(self: Module) !void {
+        const ok = if (self.unload) |unload| unload() != 0 else true;
+        try self.library.unload();
+        if (!ok) return error.UnloadFailed;
     }
 
     fn call(self: Module, payload: Bytes) !Bytes {
@@ -307,7 +308,12 @@ pub fn run(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !void {
 fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !void {
     const module = Module.open(io, allocator, kind, dll_path) catch |err|
         return ipc.send(io, output, .failure, @errorName(err));
-    defer module.close();
+    const result = requests(io, allocator, module, input, output);
+    try module.close();
+    try result;
+}
+
+fn requests(io: Io, allocator: Allocator, module: Module, input: Io.File, output: Io.File) !void {
     try ipc.send(io, output, .ready, "");
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();

@@ -22,6 +22,7 @@ const GhostOptions = @import("settings/ghost.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
+const vanish = @import("vanish.zig");
 const jobs = @import("explorer/jobs.zig");
 const headline = @import("explorer/headline.zig");
 const sensing = @import("explorer/headline/request.zig");
@@ -374,6 +375,8 @@ const Instance = struct {
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     caller: ?model.Id = null,
+    installed: ?vanish.Bound = null,
+    ticket: ?vanish.Ticket = null,
     playback: media.History,
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
@@ -390,12 +393,18 @@ const Instance = struct {
         self.replacement = null;
     }
 
-    fn destroy(self: *Instance, gpa: Allocator) void {
+    fn destroy(self: *Instance, gpa: Allocator) !void {
+        defer gpa.destroy(self);
+        defer self.arena.deinit();
         self.clearReplacement(gpa);
-        self.client.close(self.io);
         if (self.dialog_dir) |path| gpa.free(path);
-        self.arena.deinit();
-        gpa.destroy(self);
+        self.cancelVanish();
+        try self.client.shutdown(self.io);
+    }
+
+    fn cancelVanish(self: *Instance) void {
+        if (self.ticket) |*ticket| ticket.deinit();
+        self.ticket = null;
     }
 
     fn call(self: *Instance, a: Allocator, kind: ipc.Kind, data: Bytes) !Bytes {
@@ -635,6 +644,10 @@ const App = struct {
     }
 
     fn open(self: *App, pack: t.Pack, caller: ?model.Id, origin: ?t.GhostOrigin, reload: bool) !void {
+        return self.openWithVanish(pack, caller, origin, reload, null);
+    }
+
+    fn openWithVanish(self: *App, pack: t.Pack, caller: ?model.Id, origin: ?t.GhostOrigin, reload: bool, vanished: ?t.Vanished) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -657,6 +670,8 @@ const App = struct {
         inst.geometry_pending = self.count != 0;
         inst.replacement = null;
         inst.caller = caller;
+        inst.ticket = null;
+        inst.installed = if (self.opts.headless) null else vanish.Bound.capture(self.io, self.inventory.ghosts, g.root) catch null;
         inst.closing = false;
         inst.disconnected = false;
         const shells = try library.list(self.io, a, g.root, .shell);
@@ -708,6 +723,11 @@ const App = struct {
             .balloon = balloon,
             .shells = shells,
             .first = first,
+            .vanish_count = if (first and vanished == null) library.vanishCount(self.io, a, self.base, g.name) catch |err| blk: {
+                std.log.warn("vanish history: {t}", .{err});
+                break :blk 0;
+            } else 0,
+            .vanished = vanished,
             .legacy = g.legacy != null,
             .others = try self.peers(a, null),
             .active = try self.activeGhosts(a, null),
@@ -737,12 +757,17 @@ const App = struct {
     }
 
     fn remove(self: *App, i: usize) void {
+        self.removeChecked(i) catch |err| std.log.warn("resident teardown: {t}", .{err});
+    }
+
+    fn removeChecked(self: *App, i: usize) !void {
         self.windowsChanged(self.instances[i]);
         self.manager.dirty = true;
         self.pickers.forget(self.instances[i].id);
-        self.instances[i].destroy(self.gpa);
+        const result = self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
+        try result;
     }
 
     // A move may leave both relation sets unchanged. Only other residents
@@ -1218,9 +1243,81 @@ const App = struct {
         }
     }
 
+    fn askVanish(self: *App, a: Allocator, inst: *Instance, id: u64, target: Bytes) !?vanish.Ticket {
+        if (ui == void or self.opts.headless or self.quitting or inst.closing or inst.disconnected) return null;
+        const source = inst.installed orelse return error.StaleSelection;
+        if (self.manager.reserved(source.path)) return error.PackageBusy;
+        const packs = try library.list(self.io, a, self.base, .ghost);
+        try source.verify(self.io, packs);
+        const candidate = vanish.replacement(packs, source.path, target, try self.currentResidents(a));
+        const next = if (candidate) |p| try vanish.Bound.capture(self.io, packs, p.path) else null;
+        if (next) |dest| if (self.manager.reserved(dest.path)) return error.PackageBusy;
+        return vanish.Ticket.ask(self.gpa, a, id, source, next, inst.g.name, inst.g.sakura, ui.dialogs.confirmVanish);
+    }
+
+    fn startAfterVanish(self: *App, a: Allocator, ticket: *const vanish.Ticket, attached: bool) !Bytes {
+        const dest = ticket.next orelse return "";
+        try dest.verify(self.io, self.inventory.ghosts);
+        for (self.instances[0..self.count]) |peer| {
+            if (library.samePath(dest.path, peer.g.root)) return error.PackageInUse;
+            if (peer.replacement) |next| if (library.samePath(next.path, dest.path)) return error.PackageInUse;
+        }
+        try self.openWithVanish(.{ .name = "", .path = dest.path }, null, null, false, ticket.old);
+        const replacement = self.instances[self.count - 1];
+        if (attached) self.manager.owner = replacement.id;
+        // Stage may have fallen back from an unreadable remembered Shell.
+        return replacement.call(a, .signal, try relay.encode(a, relay.Notice{ .kind = .vanish_shell }));
+    }
+
+    /// The owner has already been unpublished and its IPC client reaped.
+    fn finishVanish(self: *App, a: Allocator, ticket: *vanish.Ticket, attached: bool) !void {
+        if (self.manager.reserved(ticket.source.path)) return error.PackageBusy;
+        try ticket.recycle(self.io, a, self.base, .{}, .stopped, try self.currentResidents(a));
+        ticket.record(self.io, a, self.base) catch |err| self.explorerError(a, err);
+        var draft = self.manager.store.data;
+        draft.forget(ticket.source.path);
+        self.manager.store.save(draft) catch |err| self.explorerError(a, err);
+        const observers = self.count;
+        const shell: Bytes = if (self.refresh(a, .{ .items = &.{} })) |_|
+            self.startAfterVanish(a, ticket, attached) catch |err| blk: {
+                self.explorerError(a, err);
+                break :blk "";
+            }
+        else |err| blk: {
+            self.manager.rescan = true;
+            self.explorerError(a, err);
+            break :blk "";
+        };
+        for (self.instances[0..observers]) |peer| {
+            if (peer.closing or peer.disconnected) continue;
+            peer.send(a, .{ .kind = .other_ghost_vanished, .vanished = ticket.old, .target = shell }) catch |err|
+                std.log.warn("OnOtherGhostVanished: {t}", .{err});
+        }
+    }
+
     fn message(self: *App, net: *Network, a: Allocator, i: usize, msg: relay.Notice) !bool {
         const inst = self.instances[i];
         switch (msg.kind) {
+            .vanish_query => {
+                if (inst.closing or self.quitting or self.opts.headless) return false;
+                const id = msg.vanish_id orelse return false;
+                inst.cancelVanish();
+                inst.ticket = self.askVanish(a, inst, id, msg.target) catch |err| blk: {
+                    self.explorerError(a, err);
+                    break :blk null;
+                };
+                inst.send(a, .{ .kind = if (inst.ticket != null) .vanish_accepted else .vanish_declined, .vanish_id = id }) catch |err| {
+                    inst.cancelVanish();
+                    self.explorerError(a, err);
+                };
+            },
+            .vanish_abort => if (inst.ticket) |ticket| {
+                if (ticket.id == msg.vanish_id) inst.cancelVanish();
+            },
+            .vanish_ready => if (inst.ticket) |*ticket| {
+                if (!inst.closing and !self.quitting and try ticket.ready(msg.vanish_id orelse return false, msg.reason))
+                    inst.closing = true;
+            },
             .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
             .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
@@ -1398,6 +1495,21 @@ const App = struct {
                 // failure report must not change the result of that service.
                 if (msg.kind == .failed and !self.quitting) self.failed = true;
                 if (!self.quitting) try self.publish(net, inst);
+                const attached = self.manager.owner != null and is(&self.manager.owner.?, &inst.id);
+                if (inst.ticket) |pending| {
+                    if (msg.kind == .stopped and !self.quitting and pending.completed) {
+                        var ticket = pending;
+                        inst.ticket = null;
+                        defer ticket.deinit();
+                        if (self.removeChecked(i)) |_| {
+                            self.finishVanish(a, &ticket, attached) catch |err| self.explorerError(a, err);
+                        } else |err| self.explorerError(a, err);
+                        try self.publish(net, null);
+                        try self.sendPeers(a);
+                        return true;
+                    }
+                    if (msg.kind == .failed and !self.quitting) self.explorerError(a, error.GhostStopped);
+                }
                 const next = inst.replacement;
                 var prev: ?t.GhostOrigin = null;
                 var reload = false;
@@ -1417,7 +1529,6 @@ const App = struct {
                     const event = try ghost_peers.closed(a, inst.g.sakura, inst.g.name, msg);
                     ghost_peers.announce(a, self.instances[0..self.count], inst.id, null, event) catch |err| std.log.warn("Ghost close notification: {t}", .{err});
                 }
-                const attached = self.manager.owner != null and is(&self.manager.owner.?, &inst.id);
                 self.remove(i);
                 if (next != null) {
                     self.open(.{ .name = "", .path = path }, null, prev, reload) catch |err| {
@@ -1990,6 +2101,39 @@ test "web consent reply to a stopped resident does not interrupt a second reside
     try std.testing.expect(!try app.message(&net, a, 0, .{ .kind = .web_permission, .scope = 12 }));
     _ = try app.message(&net, a, 1, .{ .kind = .explorer_changed });
     try std.testing.expect(app.manager.dirty and app.count == 2 and !app.quitting);
+}
+
+test "vanish supervisor revokes a cancelled ticket and ignores delayed or forged completion" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/demo/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/demo/ghost/master/descript.txt", .data = "name,Local Ghost\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const packs = try library.list(io, a, base, .ghost);
+    const path = packs[0].path;
+    var child: Instance = undefined;
+    child.closing = false;
+    child.ticket = try vanish.Ticket.ask(std.testing.allocator, a, 2, try vanish.Bound.capture(io, packs, path), null, "Local Ghost", "Local", struct {
+        fn confirm(_: Bytes) !bool {
+            return true;
+        }
+    }.confirm);
+    defer child.cancelVanish();
+    var app: App = undefined;
+    app.instances[0] = &child;
+    app.quitting = false;
+    var net = Network.init(io, std.testing.allocator, null, false, .off, null);
+    defer net.shutdown();
+    _ = try app.message(&net, a, 0, .{ .kind = .vanish_ready, .vanish_id = 1 });
+    try std.testing.expect(!child.closing);
+    _ = try app.message(&net, a, 0, .{ .kind = .vanish_abort, .vanish_id = 2 });
+    _ = try app.message(&net, a, 0, .{ .kind = .vanish_ready, .vanish_id = 2 });
+    try std.testing.expect(child.ticket == null and !child.closing);
+    try tmp.dir.access(io, "ghost/demo/ghost/master/descript.txt", .{});
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {

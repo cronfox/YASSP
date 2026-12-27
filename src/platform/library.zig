@@ -30,7 +30,12 @@ pub fn lookup(self: Library, comptime T: type, name: [*:0]const u8) ?T {
 }
 
 pub fn close(self: Library) void {
-    if (windows) _ = FreeLibrary(self.handle) else _ = std.c.dlclose(self.handle);
+    self.unload() catch {};
+}
+
+pub fn unload(self: Library) !void {
+    const ok = if (windows) FreeLibrary(self.handle) != 0 else std.c.dlclose(self.handle) == 0;
+    if (!ok) return error.LibraryUnloadFailed;
 }
 
 extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?Handle, u32) callconv(.winapi) ?Handle;

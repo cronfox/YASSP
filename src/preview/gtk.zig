@@ -90,6 +90,8 @@ const Api = struct {
     gtk_widget_set_size_request: *const fn (*W, c_int, c_int) callconv(.c) void,
     gtk_widget_get_allocated_width: *const fn (*W) callconv(.c) c_int,
     gtk_widget_get_allocated_height: *const fn (*W) callconv(.c) c_int,
+    gtk_widget_get_settings: *const fn (*W) callconv(.c) Handle,
+    g_object_get: *const fn (Handle, [*:0]const u8, ...) callconv(.c) void,
     gtk_widget_set_opacity: *const fn (*W, f64) callconv(.c) void,
     gtk_widget_input_shape_combine_region: *const fn (*W, Handle) callconv(.c) void,
     gtk_widget_set_visual: *const fn (*W, Handle) callconv(.c) void,
@@ -1327,6 +1329,11 @@ const Window = struct {
         switch (input.kind) {
             .move, .down, .up, .double_click, .wheel, .drag_start, .drag_end => event_input.touch = self.touch,
             else => {},
+        }
+        if (input.kind == .up and input.button == 0 and self.id.part == .balloon) {
+            var ms: c_int = 0;
+            self.api.g_object_get(self.api.gtk_widget_get_settings(self.widget), "gtk-double-click-time", &ms, @as(?[*:0]const u8, null));
+            event_input.double_click_ms = @intCast(ms);
         }
         event_input.can_position = !self.compositorMoved();
         try self.pump.send(event_input);

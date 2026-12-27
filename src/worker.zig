@@ -200,12 +200,21 @@ pub const Backend = union(enum) {
     }
 
     pub fn close(self: *Backend, io: Io) void {
+        self.shutdown(io) catch |err| std.log.warn("SHIORI shutdown: {t}", .{err});
+    }
+
+    pub fn shutdown(self: *Backend, io: Io) !void {
         switch (self.*) {
             .dll => |*module| {
-                module.client.close(io);
-                if (linux) if (module.view) |*v| v.close(io);
+                defer if (linux) {
+                    if (module.view) |*v| v.close(io);
+                };
+                try module.client.shutdown(io);
             },
-            .direct => |*client| client.close(io),
+            .direct => |*client| {
+                if (client.child.id == null) return error.ChildDisconnected;
+                try client.shutdown(io);
+            },
         }
     }
 };

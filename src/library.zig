@@ -625,6 +625,10 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
         if (!absolute(root, builtin.os.tag) or std.mem.findScalar(u8, root, 0) != null) return error.InvalidPath;
     }
     if (std.mem.eql(u8, source, destination)) return;
+    try rewriteHistory(io, a, base, source, destination);
+}
+
+fn rewriteHistory(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Bytes) !void {
     const dir = try Io.Dir.openDirAbsolute(io, base, .{});
     defer dir.close(io);
     const bytes = try history(io, a, dir);
@@ -637,14 +641,14 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
     var paths = std.mem.tokenizeScalar(u8, bytes, 0);
     var start: usize = 0;
     var offset: usize = 0;
-    var retained: usize = if (previous != null) destination.len + 1 else 0;
+    var retained: usize = if (previous != null and destination.len != 0) destination.len + 1 else 0;
     while (paths.next()) |entry| {
         defer offset += entry.len + 1;
         if (!std.mem.eql(u8, entry, source) and !std.mem.eql(u8, entry, destination)) continue;
         // Copy runs of unrelated records in bulk, preserving their order.
         try file.file.writeStreamingAll(io, bytes[start..offset]);
         retained += offset - start;
-        if (offset == previous) {
+        if (offset == previous and destination.len != 0) {
             try file.file.writeStreamingAll(io, destination);
             try file.file.writeStreamingAll(io, "\x00");
         }
@@ -652,6 +656,42 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
     }
     if (retained + (bytes.len - start) > file_limit) return error.FileTooBig;
     try file.file.writeStreamingAll(io, bytes[start..]);
+    try file.replace(io);
+}
+
+// Count by Ghost name rather than directory: reinstalling into a different
+// group must not reset OnFirstBoot's Reference0.
+fn vanishFile(a: Allocator, name: Bytes) !Bytes {
+    const Hash = std.crypto.hash.sha2.Sha256;
+    var digest: [Hash.digest_length]u8 = undefined;
+    Hash.hash(name, &digest, .{});
+    return a.print(".yassp-vanish-{x}", .{&digest});
+}
+
+pub fn vanishCount(io: Io, a: Allocator, base: Bytes, name: Bytes) !u32 {
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    const key = try vanishFile(a, name);
+    defer a.free(key);
+    const data = readRegular(io, a, dir, key) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer a.free(data);
+    return std.fmt.parseUnsigned(u32, data, 10);
+}
+
+pub fn recordVanish(io: Io, a: Allocator, base: Bytes, root: Bytes, name: Bytes) !void {
+    try rewriteHistory(io, a, base, root, "");
+    const n_vanished = try vanishCount(io, a, base, name);
+    const key = try vanishFile(a, name);
+    defer a.free(key);
+    const dir = try Io.Dir.openDirAbsolute(io, base, .{});
+    defer dir.close(io);
+    var file = try dir.createFileAtomic(io, key, .{ .replace = true });
+    defer file.deinit(io);
+    var buf: [10]u8 = undefined;
+    try file.file.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "{d}", .{n_vanished +| 1}));
     try file.replace(io);
 }
 

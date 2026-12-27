@@ -319,7 +319,9 @@ pub fn main(init: std.process.Init) !void {
 
     defer Outbox.finish();
     var engine: ?abi.Engine = null;
-    defer if (engine) |*active| active.close();
+    defer if (engine) |*active| {
+        _ = active.close();
+    };
     var pending: Pending = .{};
     defer pending.clear();
     while (true) {
@@ -339,9 +341,9 @@ pub fn main(init: std.process.Init) !void {
             .request => try request(io, a, w, &(engine orelse return error.InvalidFrame), &pending, frame.body),
             .unload => {
                 if (engine == null or !mem.eql(u8, frame.body, "\r\n")) return error.InvalidFrame;
-                engine.?.close();
+                const ok = engine.?.close();
                 engine = null;
-                return reply(w, "unload", "1\r\n\r\n");
+                return reply(w, "unload", if (ok) "1\r\n\r\n" else "0\r\n\r\n");
             },
         }
     }

@@ -106,6 +106,7 @@ pub const Answer = struct {
     external: bool = false,
 };
 pub const Dispatcher = struct {
+    charset: Bytes = "UTF-8",
     context: *anyopaque,
     call: *const fn (*anyopaque, Allocator, Event) anyerror!Answer,
     pub fn send(self: Dispatcher, arena: Allocator, event: Event) !Answer {
@@ -368,6 +369,7 @@ pub const Input = struct {
     button: u8 = 0,
     // Touchscreen-promoted pointer input only; a touchpad is a mouse.
     touch: bool = false,
+    double_click_ms: u32 = 0,
     wheel: i32 = 0,
     key: Bytes = "",
     vk: u32 = 0,
@@ -436,7 +438,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost },
     scope: u32 = 0,
     menu_scope: ?u32 = null,
     number: u32 = 0,
@@ -454,6 +456,7 @@ pub const GhostOrigin = struct {
     shell: Bytes = "",
     script: Bytes = "",
 };
+pub const Vanished = struct { name: Bytes, sakura: Bytes, script: Bytes };
 pub const Identity = struct {
     charset: Bytes = "UTF-8",
     root: Bytes = "",
@@ -478,6 +481,8 @@ pub const Identity = struct {
     updates: []const @import("explorer/profile.zig").Result = &.{},
     metadata: ?*const @import("property_metadata.zig").Metadata = null,
     first: bool = false,
+    vanish_count: u32 = 0,
+    vanished: ?Vanished = null,
     legacy: bool = false,
     reload: bool = false,
     origin: ?GhostOrigin = null,

@@ -161,9 +161,13 @@ pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
 pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
     var refs: [8]?Bytes = @splat(null);
     var special: ?t.Event = null;
-    if (info.first) {
-        // Reference0 counts vanishes, not launches. YASSP has no vanish action.
-        special = .{ .id = "OnFirstBoot", .refs = &.{"0"} };
+    var count: [10]u8 = undefined;
+    if (info.vanished) |old| {
+        refs = try @import("vanish.zig").references(old, info.shell.name, d.charset);
+        special = .{ .id = "OnVanished", .refs = &refs };
+    } else if (info.first) {
+        refs[0] = try std.fmt.bufPrint(&count, "{d}", .{info.vanish_count});
+        special = .{ .id = "OnFirstBoot", .refs = refs[0..1] };
     } else if (info.origin) |sender| {
         refs = .{ sender.sakura, sender.script, sender.name, sender.path, null, null, null, info.shell.name };
         special = .{ .id = if (sender.kind == .change) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
@@ -172,7 +176,8 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         event.base = "OnBoot";
         if ((try d.send(a, event.*)).status != 204) return;
     }
-    _ = try d.send(a, .{ .id = "OnBoot", .refs = if (info.halted) |name| &.{ info.shell.name, null, null, null, null, null, "halt", name } else &.{info.shell.name} });
+    const shell = if (info.vanished != null) refs[7] else info.shell.name;
+    _ = try d.send(a, .{ .id = "OnBoot", .refs = if (info.halted) |name| &.{ shell, null, null, null, null, null, "halt", name } else &.{shell} });
 }
 
 pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, menu_scope: ?u32, reason: Bytes) !void {
@@ -190,7 +195,8 @@ pub fn close(a: Allocator, d: t.Dispatcher, all: bool, scope: u32, menu_scope: ?
 }
 
 pub fn destroy(a: Allocator, d: t.Dispatcher, reload: bool) !void {
-    try notify(a, d, "OnDestroy", if (reload) &.{"reload"} else &.{});
+    const answer = try d.send(a, .{ .id = "OnDestroy", .notify = true, .refs = if (reload) &.{"reload"} else &.{} });
+    if (answer.status < 200 or answer.status >= 300) return error.DestroyFailed;
 }
 
 fn flag(value: bool) Bytes {
@@ -335,6 +341,57 @@ test "a shell switch refreshes current shell before the script-bearing event" {
         .{ .id = "OnShellChanged", .refs = &.{ "summer", "Sun and Moon", "/ghost/shell/1" } },
     } };
     try changed(std.testing.allocator, trace.dispatcher(), example);
+    try trace.end();
+}
+
+test "vanish gives the replacement OnVanished then OnBoot only on 204 and never boots observers" {
+    var info = example;
+    info.first = true;
+    info.vanished = .{ .name = "Solo", .sakura = "Star", .script = "\\0Bye" };
+    const refs = &[_]?Bytes{ "Star", "\\0Bye", "Solo", null, null, null, null, "summer" };
+    const replacement = [_]t.Event{
+        .{ .id = "OnVanished", .base = "OnBoot", .refs = refs },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+    };
+    const observer = [_]t.Event{
+        .{ .id = "OnOtherGhostVanished", .base = "OnVanished", .refs = refs },
+        .{ .id = "OnVanished", .refs = refs },
+    };
+    for ([_]u16{ 204, 200, 400 }) |status| {
+        const n: usize = if (status == 204) 2 else 1;
+        var trace = Trace{ .expected = replacement[0..n], .status = status };
+        try boot(std.testing.allocator, trace.dispatcher(), info);
+        try trace.end();
+        trace.expected = observer[0..n];
+        try @import("vanish.zig").observe(std.testing.allocator, trace.dispatcher(), info.vanished.?, "summer");
+        try trace.end();
+    }
+}
+
+test "vanish replacement and observers omit only references outside the recipient charset" {
+    var info = example;
+    info.legacy = true;
+    info.vanished = .{ .sakura = "Star", .name = "Solo", .script = "\\0Bye\\n\u{20000}" };
+    const refs = &[_]?Bytes{ "Star", null, "Solo", null, null, null, null, "summer" };
+    var trace: Trace = .{ .expected = &.{
+        .{ .id = "OnVanished", .base = "OnBoot", .refs = refs },
+        .{ .id = "OnBoot", .refs = &.{"summer"} },
+        .{ .id = "OnOtherGhostVanished", .base = "OnVanished", .refs = refs },
+        .{ .id = "OnVanished", .refs = refs },
+    } };
+    var recipient = trace.dispatcher();
+    recipient.charset = "Shift_JIS";
+    try boot(std.testing.allocator, recipient, info);
+    try @import("vanish.zig").observe(std.testing.allocator, recipient, info.vanished.?, "summer");
+    try trace.end();
+}
+
+test "a reinstalled Ghost receives its prior vanish count instead of a launch count" {
+    var info = example;
+    info.first = true;
+    info.vanish_count = 12;
+    var trace: Trace = .{ .status = 200, .expected = &.{.{ .id = "OnFirstBoot", .base = "OnBoot", .refs = &.{"12"} }} };
+    try boot(std.testing.allocator, trace.dispatcher(), info);
     try trace.end();
 }
 

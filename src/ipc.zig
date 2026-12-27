@@ -89,6 +89,7 @@ pub const Client = struct {
     shiori_pending: bool = false,
     closing: bool = false,
     aborted: bool = false,
+    exited_cleanly: bool = false,
 
     // The outer deadlines include the nested load + OnBoot, request, or
     // OnClose + unload respectively, plus time for worker-side processing.
@@ -149,13 +150,21 @@ pub const Client = struct {
     }
 
     pub fn close(self: *Client, io: Io) void {
+        self.shutdown(io) catch {};
+    }
+
+    /// Like close, always release the startup payload. Removal also needs
+    /// proof the child acknowledged shutdown by exiting successfully.
+    pub fn shutdown(self: *Client, io: Io) !void {
         const limit: Io.Duration = .fromSeconds(unload_seconds + if (self.ghost) timeouts.ghost_request_s else 0);
         const stop: Frame = .{ .kind = .shutdown, .payload = "" };
-        _ = self.transact(io, self.allocator, stop, limit) catch {};
+        const result = self.transact(io, self.allocator, stop, limit);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.allocator.free(self.ready);
         self.ready = "";
+        _ = try result;
+        if (!self.exited_cleanly) return error.ChildExitFailed;
     }
 
     // Assign tickets in wire order. A wrapper admits just one operation.
@@ -316,7 +325,11 @@ pub const Client = struct {
                 self.job = null;
             }
         }
-        _ = self.child.wait(io) catch self.child.kill(io);
+        const term = self.child.wait(io) catch {
+            self.child.kill(io);
+            return;
+        };
+        self.exited_cleanly = term.success();
     }
 };
 
@@ -604,6 +617,27 @@ test "client preserves ready and per-request failure, then sends shutdown before
     try testing.expectEqualStrings("boot", client.ready);
     client.close(io);
     try testing.expectEqualSlices(u8, "YSP1\x05\x00\x00\x00\x00", try tmp.dir.readFile(io, "stop", &buf));
+}
+
+test "vanish checked IPC shutdown distinguishes clean exit from a failed wrapper or resident" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |ghost| {
+        for ([_]Bytes{ "0", "8" }) |code| {
+            const argv = &[_]Bytes{
+                "/bin/sh", "-c",
+                \\printf 'YSP1\001\000\000\000\000'
+                \\IFS= read -r stop
+                \\exit "$1"
+                ,
+                "fixture", code,
+            };
+            var client = if (ghost) try Client.spawnGhost(testing.io, testing.allocator, argv) else try Client.spawn(testing.io, testing.allocator, argv);
+            if (code[0] == '0') {
+                try client.shutdown(testing.io);
+            } else try testing.expectError(error.ChildExitFailed, client.shutdown(testing.io));
+            try testing.expect(client.child.id == null);
+        }
+    }
 }
 
 test "client distinguishes startup failure, unexpected handshake and child exit" {

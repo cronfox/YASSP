@@ -6454,6 +6454,237 @@ test "site menus fetch char2 resources and apply bind ownership to rows and chan
         } else return error.MissingDress;
     }
 }
+
+test "vanish never forwards a private farewell as a peer script" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.stage.info.installed = &.{.{ .name = "Test", .path = fixture.ghost.root }};
+    var probe: CallProbe = .{};
+    probe.attach(s);
+    try s.userControl(a, .{ .kind = .vanish_ghost });
+    const query = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    probe.answer = "SHIORI/3.0 200 OK\r\nValue: --password=private\\e\r\n\r\n";
+    try s.notice(a, .{ .kind = .vanish_accepted, .vanish_id = query.vanish_id });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.done);
+    try s.vanish.report(&fixture.bridge, a);
+    const ready = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.vanish_ready, ready.kind);
+    try std.testing.expectEqualStrings("", ready.reason);
+}
+
+test "dialogue mode emergency exit overrides a pending Ghost switch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: \\![enter,passivemode]held\\x\r\n\r\n" };
+    probe.attach(s);
+    try s.notice(a, .{ .kind = .switch_ghost, .destination = .{ .path = "/next", .name = "Next", .sakura = "B" } });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.switching and s.stage.player.waiting);
+    try s.userControl(a, .{ .kind = .force_quit, .scope = 3, .menu_scope = 1 });
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.force_quit, request.kind);
+    try std.testing.expectEqual(1, request.menu_scope.?);
+    probe.answer = "SHIORI/3.0 204 No Content\r\n\r\n";
+    try s.notice(a, .{ .kind = .quit, .scope = request.scope, .menu_scope = request.menu_scope });
+    try std.testing.expect(s.done and !s.switching);
+}
+
+test "vanish is local and cancellable; a balloon double click reports the raw Unicode position before shutdown" {
+    const Peer = struct {
+        const selected = "\\_q\\0あ\\\\b\\xrest";
+        const turns = [_]Bytes{ "OnVanishSelecting", "OnVanishCancel", "OnVanishSelecting", "OnVanishSelected", "OnVanishButtonHold", "OnVanishSelecting", "OnVanishSelected" };
+        index: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const peer: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = try @import("protocol.zig").parse(a, raw);
+            const id = frame.get("ID") orelse return error.MissingEvent;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate")) return empty;
+            if (peer.index >= turns.len) return error.UnexpectedEvent;
+            try std.testing.expectEqualStrings(turns[peer.index], id);
+            peer.index += 1;
+            if (is(id, "OnVanishSelected")) return "SHIORI/3.0 200 OK\r\nValue: " ++ selected ++ "\r\n\r\n";
+            if (is(id, "OnVanishButtonHold")) {
+                try std.testing.expectEqualStrings(selected, frame.get("Reference0").?);
+                try std.testing.expectEqualStrings("3", frame.get("Reference1").?);
+                try std.testing.expectEqualStrings("11", frame.get("Reference2").?);
+            }
+            return empty;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    s.stage.info.installed = &.{.{ .name = "Test", .path = fixture.ghost.root }};
+    const script = "\\![vanishbymyself,Next,--option=query]";
+    try s.stage.start(script, true, 0);
+    try s.advance(0);
+    fixture.bridge.config.headless = true;
+    try s.stage.start(script, false, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(0, peer.index);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    fixture.bridge.config.headless = false;
+    try s.stage.start(script, false, 0);
+    try s.advance(0);
+    const query = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.vanish_query, query.kind);
+    try std.testing.expectEqualStrings("Next", query.target);
+    try s.notice(a, .{ .kind = .vanish_declined, .vanish_id = query.vanish_id });
+    try std.testing.expect(!s.done);
+    try std.testing.expectEqual(2, peer.index);
+
+    for (0..2) |attempt| {
+        try s.userControl(a, .{ .kind = .vanish_ghost });
+        const menu_query = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try s.notice(a, .{ .kind = .vanish_accepted, .vanish_id = query.vanish_id });
+        try std.testing.expect(!s.done and !s.stage.player.busy);
+        try s.notice(a, .{ .kind = .vanish_accepted, .vanish_id = menu_query.vanish_id });
+        try s.advance(s.stage.player.due);
+        try std.testing.expect(s.stage.player.waiting and !s.done);
+        if (attempt == 0) {
+            const hit: t.Hit = .{ .part = .balloon, .scope = 3 };
+            const gen = s.stage.generation;
+            const first_release = relay.time(s.io);
+            try s.gesture(a, .{ .input = .{ .kind = .up, .double_click_ms = 800 }, .hit = hit, .generation = gen });
+            try std.testing.expect(s.vanish.turn_due.? >= first_release + 800);
+            try s.gesture(a, .{ .input = .{ .kind = .double_click }, .hit = hit, .generation = gen });
+            try std.testing.expect(!s.done);
+            const abort = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+            try std.testing.expectEqual(.vanish_abort, abort.kind);
+            try std.testing.expectEqual(menu_query.vanish_id, abort.vanish_id);
+            try std.testing.expectEqual(5, peer.index);
+        } else {
+            s.turnPage(0);
+            try s.advance(0);
+            try std.testing.expect(s.done);
+            try s.vanish.report(&fixture.bridge, a);
+            const ready = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+            try std.testing.expectEqual(.vanish_ready, ready.kind);
+            try std.testing.expectEqual(menu_query.vanish_id, ready.vanish_id);
+            try std.testing.expectEqualStrings(Peer.selected, ready.reason);
+        }
+    }
+    try std.testing.expectEqual(Peer.turns.len, peer.index);
+}
+
+test "vanish readiness requires successful OnDestroy, SHIORI-EXE unload acknowledgement and clean exit" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const Peer = struct {
+        fn failedDestroy(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnDestroy\r\n") == null) return error.UnexpectedEvent;
+            return "SHIORI/3.0 500 Internal Server Error\r\n\r\n";
+        }
+    };
+    for ([_]struct { ack: Bytes, exit: Bytes, failure: ?anyerror }{
+        .{ .ack = "1", .exit = "0", .failure = error.DestroyFailed },
+        .{ .ack = "0", .exit = "0", .failure = error.UnloadFailed },
+        .{ .ack = "1", .exit = "7", .failure = error.ChildExitFailed },
+        .{ .ack = "1", .exit = "0", .failure = null },
+    }) |case| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        const peer =
+            \\IFS= read -r load && IFS= read -r path && IFS= read -r blank || exit 1
+            \\printf 'load:5\r\n1\r\n\r\n'
+            \\IFS= read -r unload && IFS= read -r blank || exit 1
+            \\printf 'unload:5\r\n%s\r\n\r\n' "$1"
+            \\exit "$2"
+        ;
+        var channel = Channel{ .io = io, .backend = .{ .direct = try @import("shiori_transport").Client.spawn(io, std.testing.allocator, .shiori_exe, &.{ "/bin/sh", "-c", peer, "fixture", case.ack, case.exit }, fixture.ghost.root) } };
+        s.channel = &channel;
+        s.vanish.phase = .finished;
+        s.done = true;
+        if (case.failure) |err| {
+            if (err == error.DestroyFailed) s.client.call = Peer.failedDestroy;
+        }
+        const result = s.teardown(a);
+        try std.testing.expect(channel.backend.disconnected());
+        if (case.failure) |err| {
+            try std.testing.expectError(err, result);
+            try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+        } else {
+            try result;
+            const ready = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+            try std.testing.expectEqual(.vanish_ready, ready.kind);
+        }
+    }
+}
+
+test "vanish legacy selecting waits for its script and a failed selected callback cannot finish a ticket" {
+    const Peer = struct {
+        n: usize = 0,
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = try @import("protocol.zig").parse(a, raw);
+            try std.testing.expectEqualStrings("GET Sentence", frame.method.?);
+            const id = frame.get("Event").?;
+            self.n += 1;
+            if (is(id, "OnVanishSelecting")) return "SHIORI/2.5 200 OK\r\nSentence: wait\\xconfirm\r\n\r\n";
+            if (is(id, "OnVanishSelected")) return "SHIORI/2.5 500 Internal Server Error\r\n\r\n";
+            return error.UnexpectedEvent;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .legacy = "2.5", .context = &peer, .call = Peer.call };
+    s.stage.info.legacy = true;
+    try s.userControl(a, .{ .kind = .vanish_ghost });
+    try std.testing.expectEqual(0, peer.n);
+    s.stage.info.installed = &.{.{ .name = "Test", .path = fixture.ghost.root }};
+    try s.userControl(a, .{ .kind = .vanish_ghost });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.player.waiting);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    s.turnPage(0);
+    try s.advance(0);
+    const query = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectError(error.VanishEventFailed, s.notice(a, .{ .kind = .vanish_accepted, .vanish_id = query.vanish_id }));
+    try s.vanish.report(&fixture.bridge, a);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expect(!s.done);
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7325,7 +7556,8 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         bridge.failure = err;
         return;
     } };
-    defer channel.backend.close(bridge.io);
+    var startup_owns_backend = true;
+    defer if (startup_owns_backend) channel.backend.close(bridge.io);
     var self: Session = .{
         .io = bridge.io,
         .gpa = bridge.gpa,
@@ -7355,11 +7587,16 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
     bridge.booted.set(bridge.io);
     self.loop() catch |err| {
+        self.vanish.reset(self.gpa);
         std.log.err("{s} session: {t}", .{ g.name, err });
         bridge.signal(lifetime, .{ .kind = .failed }) catch {};
     };
-    self.reportDeparture() catch |err| std.log.warn("Ghost departure: {t}", .{err});
-    if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
+    if (self.vanish.phase != .finished) self.reportDeparture() catch |err| std.log.warn("Ghost departure: {t}", .{err});
+    startup_owns_backend = false;
+    self.teardown(lifetime) catch |err| {
+        std.log.warn("SHIORI teardown: {t}", .{err});
+        if (self.vanish.phase == .finished) bridge.signal(lifetime, .{ .kind = .failed }) catch {};
+    };
 }
 
 const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false };
@@ -7432,6 +7669,7 @@ const Session = struct {
     switch_script: ?Bytes = null,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
+    vanish: @import("vanish.zig").Dialogue = .{},
     done: bool = false,
     reload: bool = false,
     // The synchronous nesting cap covers ValueNotify. The causal cap crosses
@@ -7454,6 +7692,7 @@ const Session = struct {
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
         self.web.deinit();
+        self.vanish.reset(self.gpa);
         self.cancelHeadlines();
         self.cancelBiff();
         self.releasePackages();
@@ -7472,8 +7711,22 @@ const Session = struct {
         self.stroke.name.deinit(self.gpa);
     }
 
+    /// Always unload, even if OnDestroy failed. A normal-ended bridge alone
+    /// is not permission to recycle; only successful teardown emits readiness.
+    fn teardown(self: *Session, a: Allocator) !void {
+        const destroyed: anyerror!void = if (self.channel.disconnection) |err|
+            err
+        else if (self.client.legacy == null)
+            lifecycle.destroy(a, self.dispatcher(), self.reload)
+        else {};
+        const unloaded = self.channel.backend.shutdown(self.io);
+        try destroyed;
+        try unloaded;
+        try self.vanish.report(self.bridge, a);
+    }
+
     fn dispatcher(self: *Session) t.Dispatcher {
-        return .{ .context = self, .call = dispatch };
+        return .{ .context = self, .call = dispatch, .charset = self.client.charset };
     }
 
     fn dispatch(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
@@ -7529,7 +7782,7 @@ const Session = struct {
         // Layout consumes defaults once, at the first visible Shell. Run
         // the ordinary bounded playback pass before exposing that frame,
         // so leading OnBoot commands apply even on a fast display thread.
-        if (!self.bridge.config.headless and self.stage.player.busy) self.playback();
+        if (!self.bridge.config.headless and self.stage.player.busy) self.playback(a);
         try self.publish(a, null, 0, &.{});
     }
 
@@ -7764,6 +8017,7 @@ const Session = struct {
         try self.finishTalk(a, true);
         if (external or confidential) try self.savePublic();
         try self.stage.start(script, external, relay.time(self.io));
+        self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.sstp_talk = false;
         self.hover = null;
@@ -8218,6 +8472,50 @@ const Session = struct {
         });
     }
 
+    fn abortVanish(self: *Session, a: Allocator) void {
+        if (self.vanish.phase == .idle) return;
+        defer self.vanish.reset(self.gpa);
+        if (self.vanish.phase == .asking or self.vanish.phase == .selected) {
+            self.bridge.signal(a, .{ .kind = .vanish_abort, .vanish_id = self.vanish.id }) catch |err|
+                std.log.warn("vanish cancellation: {t}", .{err});
+        }
+    }
+
+    fn beginVanish(self: *Session, a: Allocator, target: Bytes) !bool {
+        if (self.bridge.config.headless or self.done or self.close_by != null or self.vanish.phase != .idle) return false;
+        if (library.match(self.stage.info.installed, self.stage.g.root) == null) return false;
+        // Copy before interrupting the program containing the selector.
+        {
+            const requested = try self.gpa.dupe(u8, target);
+            errdefer self.gpa.free(requested);
+            try self.interrupt(a);
+            const answer = try self.send(a, .{ .id = "OnVanishSelecting" });
+            if (answer.status < 200 or answer.status >= 300) return error.VanishEventFailed;
+            self.restore_at = null;
+            self.vanish = .{ .phase = .selecting, .id = self.vanish.id +% 1, .depth = self.cause, .payload = requested };
+        }
+        if (!self.stage.player.busy) self.done = try self.vanish.complete(self.bridge, a);
+        return true;
+    }
+
+    fn decideVanish(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        if (self.vanish.phase != .asking or self.vanish.id != msg.vanish_id or self.done or self.close_by != null) return;
+        const depth = self.vanish.depth;
+        self.vanish.reset(self.gpa);
+        if (msg.kind == .vanish_declined) {
+            try self.interrupt(a);
+            _ = try self.fire(a, .{ .id = "OnVanishCancel" }, .replace, depth);
+            return;
+        }
+        const answer = try self.fire(a, .{ .id = "OnVanishSelected" }, .replace, depth);
+        if (answer.status < 200 or answer.status >= 300) return error.VanishEventFailed;
+        const farewell = answer.script orelse "";
+        if (self.publicScript().len != 0 and !privateScript(farewell))
+            self.vanish.payload = try self.gpa.dupe(u8, farewell);
+        self.vanish.phase = .selected;
+        if (!self.stage.player.busy) self.done = try self.vanish.complete(self.bridge, a);
+    }
+
     fn control(self: *Session, a: Allocator, c: t.Control) anyerror!bool {
         const stage = &self.stage;
         const now = relay.time(self.io);
@@ -8248,6 +8546,7 @@ const Session = struct {
                 }
                 return true;
             },
+            .vanish_ghost => return self.beginVanish(a, c.value),
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
@@ -8275,7 +8574,7 @@ const Session = struct {
                 try self.requestGhost(a, c, false);
             },
             .close, .quit, .force_quit, .reload => {
-                if (self.close_by != null) return false;
+                if (self.close_by != null and !(self.switching and (c.kind == .quit or c.kind == .force_quit))) return false;
                 try self.bridge.signal(a, .{ .kind = switch (c.kind) {
                     .close => .close,
                     .quit => .quit,
@@ -8403,6 +8702,7 @@ const Session = struct {
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
+        self.abortVanish(a);
         if (self.switching) {
             try self.bridge.signal(a, .{ .kind = .switch_cancelled });
             self.switching = false;
@@ -8476,6 +8776,7 @@ const Session = struct {
     }
 
     fn turnPage(self: *Session, now: u64) void {
+        self.vanish.turn_due = null;
         self.hover = null;
         // A page turn invalidates old gestures but continues the same talk.
         const previous = self.stage.generation;
@@ -8668,6 +8969,26 @@ const Session = struct {
         };
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
         if (interaction.shortcut(&input)) |cmd| return self.userControl(a, cmd);
+        if (self.vanish.playing() and hit.part == .balloon and input.button == 0) {
+            if (g.moved or g.generation != self.stage.generation) return;
+            if (input.kind == .double_click) {
+                const at = self.stage.player.interruption();
+                const script = try a.dupe(u8, at.script);
+                const external = self.stage.player.external;
+                const confidential = self.stage.player.confidential;
+                try self.interrupt(a);
+                _ = try self.send(a, .{ .id = "OnVanishButtonHold", .external = external, .confidential = confidential, .refs = &.{
+                    script, try a.print("{d}", .{hit.scope}), try a.print("{d}", .{at.position}),
+                } });
+                return;
+            }
+            // Don't let the first release of a double click finish a page.
+            if (input.kind == .up and hit.label == null) {
+                if (self.stage.player.waiting) self.vanish.turn_due = now +| input.double_click_ms +| 1;
+                return;
+            }
+            if (input.kind == .move) return;
+        }
         if (input.kind == .key or input.kind == .text) {
             // A prompt can outlive several scripts. Accept only input for
             // that instance, never an older editor or an ordinary key.
@@ -8943,6 +9264,10 @@ const Session = struct {
         switch (msg.kind) {
             .activate => self.bridge.activate.set(self.io),
             .web_decision => if (self.close_by == null) self.web.decide(self.exe, self.stage.generation, msg.scope, msg.web_allowed orelse false),
+            .vanish_accepted, .vanish_declined => try self.decideVanish(a, msg),
+            .other_ghost_vanished => if (self.close_by == null) {
+                try @import("vanish.zig").observe(a, self.dispatcher(), msg.vanished orelse return error.InvalidWorkerCommand, msg.target);
+            },
             .recover_shell => {
                 const stage = &self.stage;
                 if (stage.shell_revision != 0 or !library.samePath(stage.info.shell.path, self.bridge.config.personal.shell) or
@@ -9047,6 +9372,7 @@ const Session = struct {
         self.switching = false;
         self.awaiting_peer = false;
         self.bridge.revokeSites();
+        self.abortVanish(a);
         self.close_by = relay.time(self.io) +| 10000;
         errdefer self.close_by = null;
         if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);
@@ -9276,6 +9602,7 @@ const Session = struct {
                     return if (speaks(answer)) try a.dupe(u8, self.publicScript()) else "";
                 }
                 if (msg.kind == .other_call) return self.otherCall(a, msg.*);
+                if (msg.kind == .vanish_shell) return a.dupe(u8, self.stage.info.shell.name);
                 try self.notice(a, msg.*);
                 return "";
             },
@@ -9301,7 +9628,7 @@ const Session = struct {
 
     fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        return !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
+        return self.vanish.phase == .idle and !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
     }
 
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
@@ -9406,6 +9733,7 @@ const Session = struct {
     }
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
+        if (self.vanish.turn_due) |due| if (now >= due) self.turnPage(now);
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
             defer delivery.finish();
             if (delivery.sync) self.stage.player.due = @max(now, self.stage.player.due);
@@ -9503,6 +9831,10 @@ const Session = struct {
                     try self.finishTalk(a, false);
                     try self.finishShell(a);
                     if (stage.player.busy) continue;
+                    if (self.vanish.playing()) {
+                        self.done = try self.vanish.complete(self.bridge, a);
+                        break;
+                    }
                     const choices = stage.player.choices();
                     const duration = if (choices) stage.player.choice_timeout else stage.player.balloon_timeout;
                     const visible = stage.player.hasBalloon();
@@ -9524,7 +9856,7 @@ const Session = struct {
                 },
                 .close => {
                     try self.finishTalk(a, false);
-                    self.done = true;
+                    self.done = if (self.vanish.playing()) try self.vanish.complete(self.bridge, a) else true;
                 },
                 .sound => |token| {
                     if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
@@ -9549,6 +9881,7 @@ const Session = struct {
                 .control => |c| {
                     self.cause = self.depth + 1;
                     defer self.cause = 0;
+                    if (c.kind == .vanish_ghost and (stage.player.external or stage.player.confidential)) continue;
                     if (c.kind == .shell_scale) {
                         try self.scriptScale(a, c.args[2..], now);
                     } else if (c.kind != .explorer or !stage.player.external) _ = try self.control(a, c);
@@ -9567,7 +9900,7 @@ const Session = struct {
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
         const biff_at: ?u64 = if (self.pending_biff) |pending| pending.due else null;
-        for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
+        for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by, self.vanish.turn_due }) |at| if (at) |due| {
             next = @min(next, due);
         };
         if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, self.pointer_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
@@ -9577,10 +9910,11 @@ const Session = struct {
         if (ms != 0) self.bridge.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } }) catch {};
     }
 
-    fn playback(self: *Session) void {
+    fn playback(self: *Session, a: Allocator) void {
         self.advance(relay.time(self.io)) catch |err| {
             std.log.warn("playback: {t}", .{err});
             self.boot_pending = false;
+            self.abortVanish(a);
             self.cancelHeadlines();
             self.cancelBiff();
             self.stage.player.stop();
@@ -9619,7 +9953,7 @@ const Session = struct {
             if (self.close_by) |deadline| {
                 if (now >= deadline or !self.stage.player.busy) break;
             } else self.scheduled(a, now) catch |err| std.log.warn("scheduled: {t}", .{err});
-            self.playback();
+            self.playback(a);
             if (self.channel.disconnection) |err| return err;
             try self.publish(a, null, 0, &.{});
             if (!self.done and job == null) self.wait(relay.time(self.io));

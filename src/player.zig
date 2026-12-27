@@ -909,6 +909,26 @@ pub const Player = struct {
         }
     }
 
+    /// SHIORI counts source characters, including tags and escapes. The
+    /// playback cursor instead addresses decoded bytes inside a text token.
+    pub fn interruption(p: *const Player) struct { script: Bytes, position: usize } {
+        const program = &p.programs[p.depth - 1];
+        var end = program.source.len;
+        if (program.pc < program.tokens.len) {
+            const token = program.tokens[program.pc];
+            end = token.offset;
+            if (token.text.len == token.raw.len) {
+                end += program.byte;
+            } else {
+                for (0..program.byte) |_| {
+                    if (program.source[end] == '\\') end += 1;
+                    end += 1;
+                }
+            }
+        }
+        return .{ .script = program.source, .position = std.unicode.utf8CountCodepoints(program.source[0..end]) catch unreachable };
+    }
+
     pub fn stop(p: *Player) void {
         p.sync_wait.cancel();
         p.releaseScriptLocks();
@@ -1353,6 +1373,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     const subject = arg(args, 1);
     const value = arg(args, 2);
     var c: t.Control = .{ .kind = .none, .args = args, .scope = scope, .value = value };
+    if (is(verb, "vanishbymyself")) return @import("vanish.zig").parse(args, scope);
     if (is(verb, "move") or is(verb, "moveasync")) {
         c.kind = .move;
     } else if ((is(verb, "set") or is(verb, "reset")) and (is(subject, "zorder") or is(subject, "sticky-window"))) {
@@ -1874,6 +1895,22 @@ test "player yields surface transitions and scoped controls in execution order" 
     try testing.expectEqualStrings("Ask", input.value);
     try expectStep(&p, 10, .close);
     try testing.expect(!p.busy);
+}
+
+test "vanish break counts raw tags and escaped characters before the current glyph" {
+    var p = Player.init(testing.allocator, 2, null);
+    defer p.deinit();
+    try p.start("\\s[2]あい\\\\う", false, 0);
+    p.glyph_ms = 50;
+    while (try p.step(0) != null) {}
+    try testing.expectEqual(6, p.interruption().position);
+    _ = try p.step(100);
+    try testing.expectEqual(9, p.interruption().position);
+    try p.start("\\![vanishbymyself,--option=force]\\![vanishbymyself]", false, 0);
+    const c = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.vanish_ghost, c.kind);
+    try testing.expectEqualStrings("", c.value);
+    try expectStep(&p, 0, .finished);
 }
 
 test "player opens only named Explorer lists and Calendar from trusted scripts in the current scope" {

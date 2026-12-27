@@ -50,6 +50,15 @@ pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }
 
+/// Reuse the read-only, full-text native prompt with Cancel as the default.
+pub fn confirmVanish(text: []const u8) !bool {
+    var labels = try termsLabels(lang.text(.cancel), lang.text(.vanish_accept));
+    labels.title = "YASSP";
+    labels.heading = lang.text(.vanish_question).ptr;
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, text.ptr, text.len));
+}
+
 test "NAR consent fails closed without a display" {
     if (builtin.os.tag != .linux or std.c.getenv("DISPLAY") != null or std.c.getenv("WAYLAND_DISPLAY") != null)
         return error.SkipZigTest;

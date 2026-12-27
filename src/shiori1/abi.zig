@@ -154,10 +154,11 @@ pub const Engine = struct {
         return engine;
     }
 
-    pub fn close(self: *Engine) void {
-        _ = self.unload();
-        _ = FreeLibrary(self.lib);
+    pub fn close(self: *Engine) bool {
+        const unloaded = self.unload() != 0;
+        const released = FreeLibrary(self.lib) != 0;
         self.* = undefined;
+        return unloaded and released;
     }
 
     pub fn version(self: *const Engine) Bytes {

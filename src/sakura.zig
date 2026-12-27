@@ -28,7 +28,7 @@ pub const Token = struct {
         if (!is(self.name, "!")) return null;
         const verb = a[0];
         const subject = a[1];
-        if (oneOf(verb, &.{ "move", "moveasync", "updateother" })) return 1;
+        if (oneOf(verb, &.{ "move", "moveasync", "updateother", "vanishbymyself" })) return 1;
         if (is(verb, "set")) {
             if (oneOf(subject, &.{ "wallpaper", "trayballoon" })) return 2;
             if (is(subject, "tasktrayicon")) return if (a.len > 2 and is(a[2], "--reset")) 2 else 3;

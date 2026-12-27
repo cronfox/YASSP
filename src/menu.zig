@@ -75,8 +75,7 @@ const items = [_]Item{
     .{ .kind = .shell, .id = button("shellrootbutton"), .label = .menu_shell, .group = .packages },
     .{ .kind = .dress, .id = button("dressuprootbutton"), .label = .menu_dress, .group = .packages, .brief = true },
     .{ .kind = .balloon, .id = button("balloonrootbutton"), .label = .menu_balloon, .group = .packages },
-    // A Ghost can request the caption, never authorize uninstalling itself.
-    .{ .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit, .opt_in = true },
+    .{ .kind = .vanish_ghost, .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
     .{ .kind = .quit, .id = button("quitbutton"), .label = .menu_quit, .group = .exit, .brief = true },
 };
@@ -335,7 +334,7 @@ fn caption(o: *const Options, item: Item) ?Bytes {
     if (item.label == .menu_vanish and visible.len == 0) visible = resource(r, "vanishbuttonvisible");
     if (eq(u8, visible, "0")) return null;
     if (label.len == 0 and item.legacy_caption.len != 0) label = resource(r, item.legacy_caption);
-    if (item.opt_in and !eq(u8, visible, "1") and (label.len == 0 or item.label == .menu_vanish)) return null;
+    if (item.opt_in and !eq(u8, visible, "1") and label.len == 0) return null;
     return if (label.len != 0) label else lang.text(item.label);
 }
 
@@ -351,6 +350,11 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if ((item.kind == .settings or item.kind == .ghost_options) and o.scope != 0) continue;
         if (item.kind == .portal and o.scope != 0) continue;
         const label = caption(o, item) orelse continue;
+        if (item.kind == .vanish_ghost) {
+            for (o.ghosts) |pack| {
+                if (@import("library.zig").samePath(pack.path, o.ghost.path)) break;
+            } else continue;
+        }
         const submenu = if (item.children.len != 0)
             commandList(storage, space, o, item.children, false)
         else
@@ -494,7 +498,7 @@ test "site menus use scoped titles before shared defaults and route optional com
     try std.testing.expectEqual(.leave_dialogue, byLabel(rootList(&rows, &o), "Resume").?.action.kind);
 }
 
-test "site menus resolve modern and legacy Ghost commands without allowing removal" {
+test "site menus resolve modern and legacy commands including the confirmed removal action" {
     var rows: Rows = undefined;
     var o = test_options;
     o.resources = &.{
@@ -506,7 +510,9 @@ test "site menus resolve modern and legacy Ghost commands without allowing remov
     const main = rootList(&rows, &o);
     try std.testing.expectEqualStrings("readme", byLabel(main, "About me").?.action.value);
     try std.testing.expectEqualStrings("check_update", byLabel(main, "Check").?.action.value);
-    try std.testing.expect(!byLabel(main, "Remove").?.enabled);
+    const remove = byLabel(main, "Remove").?;
+    try std.testing.expect(remove.enabled);
+    try std.testing.expectEqual(.vanish_ghost, remove.action.kind);
     o.resources = &.{
         .{ .id = "readmebuttoncaption", .value = "About me" },
         .{ .id = "readmebutton.visible", .value = "0" },
@@ -517,6 +523,23 @@ test "site menus resolve modern and legacy Ghost commands without allowing remov
     const hidden = rootList(&rows, &o);
     try std.testing.expect(byLabel(hidden, "About me") == null);
     try std.testing.expect(byLabel(hidden, "Remove") == null);
+}
+
+test "vanish menu respects legacy and owner-draw resources and never targets a loose Ghost" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{.{ .id = "vanishbuttoncaption", .value = "Farewell" }};
+    try std.testing.expectEqualStrings("Farewell", find(rootList(&rows, &o), .vanish_ghost).?.label);
+    o.resources = &.{
+        .{ .id = "vanishbuttoncaption", .value = "Farewell" },
+        .{ .id = "vanishbutton.caption", .value = "Goodbye" },
+    };
+    try std.testing.expectEqualStrings("Goodbye", find(rootList(&rows, &o), .vanish_ghost).?.label);
+    o.resources = &.{.{ .id = "vanishbuttonvisible", .value = "0" }};
+    try std.testing.expect(find(rootList(&rows, &o), .vanish_ghost) == null);
+    o.resources = &.{};
+    o.ghost.path = "/outside/current";
+    try std.testing.expect(find(rootList(&rows, &o), .vanish_ghost) == null);
 }
 
 test "native menu keeps Ghost mnemonics on command submenus but not on package names" {

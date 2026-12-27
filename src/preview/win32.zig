@@ -823,6 +823,8 @@ const Part = struct {
     fn send(self: *Part, event: t.Input) !bool {
         var input = event;
         input.window = self.frame.id;
+        if (input.kind == .up and input.button == 0 and input.window.part == .balloon)
+            input.double_click_ms = GetDoubleClickTime();
         return self.app.send(input, self);
     }
 
@@ -1507,6 +1509,7 @@ const TrackMouse = extern struct {
 extern "user32" fn PostMessageW(usize, u32, usize, isize) callconv(.winapi) i32;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn GetMessageExtraInfo() callconv(.winapi) usize;
+extern "user32" fn GetDoubleClickTime() callconv(.winapi) u32;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) usize;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;

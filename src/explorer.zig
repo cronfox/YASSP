@@ -572,7 +572,7 @@ pub const Manager = struct {
                 if (kind == .plugin) try live.setPlugin(self.io, a, self.base, destination, !row.disabled, row.logging);
                 try draft.rekey(a, path, destination);
             } else {
-                try files.trash(self.io, a, self.base, kind, path, item.inode);
+                try (files.Trash{}).put(self.io, a, self.base, kind, path, item.inode);
                 self.rescan = true;
                 draft.forget(path);
             }
