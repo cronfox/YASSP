@@ -95,6 +95,29 @@ const Runtime = struct {
     }
 };
 
+// Ask Pango's Fontconfig backend for installed families, not virtual Pango
+// aliases or a Ghost's private fonts. This works without an X or Wayland display.
+pub fn families(catalog: *@import("font_info.zig")) !void {
+    _ = Runtime.get() catch return;
+    const Config = opaque {};
+    const Pattern = opaque {};
+    const FontSet = extern struct { count: c_int, capacity: c_int, fonts: [*]*Pattern };
+    const lib = &Runtime.lib;
+    const reference = lib.lookup(*const fn (?*Config) callconv(.c) ?*Config, "FcConfigReference") orelse return;
+    const destroy = lib.lookup(*const fn (*Config) callconv(.c) void, "FcConfigDestroy") orelse return;
+    const fonts = lib.lookup(*const fn (*Config, c_int) callconv(.c) ?*const FontSet, "FcConfigGetFonts") orelse return;
+    const string = lib.lookup(*const fn (*Pattern, [*:0]const u8, c_int, *[*:0]const u8) callconv(.c) c_int, "FcPatternGetString") orelse return;
+    const config = reference(null) orelse return;
+    defer destroy(config);
+    const set = fonts(config, 0) orelse return; // FcSetSystem
+    for (set.fonts[0..@intCast(set.count)]) |pattern| {
+        var name: [*:0]const u8 = undefined;
+        var index: c_int = 0;
+        while (string(pattern, "family", index, &name) == 0) : (index += 1)
+            try catalog.add(std.mem.span(name));
+    }
+}
+
 fn pixelsFromPango(units: c_int) f64 {
     return @as(f64, @floatFromInt(units)) / pango_scale;
 }

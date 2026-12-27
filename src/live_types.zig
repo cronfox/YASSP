@@ -151,6 +151,7 @@ pub const Style = struct {
     italic: ?bool = null,
     underline: ?bool = null,
     strike: ?bool = null,
+    effects: @import("balloon/effects.zig") = .{},
     baseline: enum { normal, sub, sup } = .normal,
     no_wrap: bool = false,
     local_fonts: bool = false,
@@ -161,7 +162,6 @@ pub const Style = struct {
         italic: bool = false,
         strike: bool = false,
         underline: bool = false,
-        effects: bool = false,
     } = .{},
 
     pub fn lineStep(self: *const Style, body: u32, disabled_height: u16) u32 {

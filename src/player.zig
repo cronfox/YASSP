@@ -428,6 +428,7 @@ const Scope = struct {
             if (is(key, "disable")) {
                 inline for (comptime std.meta.fieldNames(@TypeOf(s.style.disabled))) |name| @field(s.style.disabled, name) = true;
                 s.style.color = .disable;
+                s.style.effects = .disabled;
             }
             try s.alignText(gpa, .{});
         } else if (is(key, "name")) {
@@ -474,6 +475,7 @@ const Scope = struct {
                     @field(s.style.disabled, attribute) = disabled;
                 }
             }
+            s.style.effects.set(key, args[1..]);
         }
     }
 

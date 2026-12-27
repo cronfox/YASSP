@@ -2564,6 +2564,50 @@ test "resident Explorer rejects a pre-reinstall dress row even if the replacemen
     try std.testing.expect(changed.dress[0].enabled);
 }
 
+test "headless startup notifies installed font families once before boot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const Capture = struct {
+        notified: bool = false,
+        booted: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, frame);
+            const id = msg.get("ID") orelse "";
+            if (is(id, "OnNotifyFontInfo")) {
+                try std.testing.expect(!self.booted and !self.notified);
+                try std.testing.expectEqualStrings("NOTIFY", msg.method.?);
+                const first = msg.get("Reference0") orelse return error.MissingFontName;
+                try std.testing.expect(first.len > 0);
+                self.notified = true;
+            }
+            if (is(id, "OnBoot")) self.booted = true;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    fixture.bridge.config.headless = true;
+    fixture.session.client.context = &capture;
+    fixture.session.client.call = Capture.exchange;
+    try fixture.session.startup();
+    try fixture.session.advance(relay.time(std.testing.io));
+    try std.testing.expect(capture.booted);
+    if (!capture.notified) {
+        var face = @import("balloon/font.zig").Face.init(pool.allocator(), .{}) catch |err| switch (@as(anyerror, err)) {
+            error.FileNotFound, error.FontUnavailable, error.DeviceContextFailed => return error.SkipZigTest,
+            else => return err,
+        };
+        defer face.deinit();
+        try std.testing.expect(capture.notified);
+    }
+}
+
 test "resident Explorer reservations cover boot, popup and script choices until replaced or released" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3204,6 +3248,7 @@ const Session = struct {
             try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
             try self.languageChanged(a, true);
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
+            if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
         }
         const name = try self.send(a, .{ .id = "username" });
         if (name.value) |value| {

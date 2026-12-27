@@ -143,11 +143,6 @@ const BodyFonts = struct {
         }
         const step = style.lineStep(@as(u32, self.base.height) + 2, disabled.height);
         result.height = @intCast(style.glyphStep(step) - 2);
-        if (style.disabled.effects) {
-            result.outline = disabled.outline;
-            result.shadow = disabled.shadow;
-            result.shadow_style = disabled.shadow_style;
-        }
         if (style.color) |color| switch (color) {
             .@"default.cursor", .@"default.cursornotselect", .@"default.plain" => if (span.label != null) {
                 result.color = color.resolve(self.theme);
@@ -250,10 +245,8 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         const raster = if (style) |s| paint.usesRasterOp(s) else false;
         if (!raster) if (style) |s| {
             if (run.span == null or opt.spans[run.span.?].style.color == null) font.color = s.font.color;
-            if (run.span == null or !opt.spans[run.span.?].style.disabled.effects) {
-                font.shadow = s.font.shadow;
-                font.shadow_style = s.font.shadow_style;
-            }
+            font.shadow = s.font.shadow;
+            font.shadow_style = s.font.shadow_style;
         };
         var cell = run.bounds;
         if (vertical) {
@@ -264,6 +257,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
             cell.right = cell.left + step;
         }
         if (style) |s| if (!raster) paint.decorate(dst, cell, clip, s, vertical);
+        if (run.span) |index| opt.spans[index].style.effects.apply(&font, theme, run.label != null);
         paint.text(dst, mask, pos, clip, font);
         if (vertical and font.underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
         if (style) |s| if (raster) paint.decorate(dst, cell, clip, s, vertical);
@@ -599,6 +593,69 @@ test "inline styled text uses the same native metrics and ink as an equivalent b
     try std.testing.expectEqual(1, ref.runs.len);
     try std.testing.expectEqual(ref.runs[0].bounds, page.runs[0].bounds);
     try std.testing.expectEqualSlices(sm.Pixel, expected.pixels, actual.pixels);
+}
+
+test "script font effects reach clipped native glyphs and reset independently" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var player = @import("player.zig").Player.init(std.testing.allocator, 0, null);
+    defer player.deinit();
+    var geo = try geometry.resolve(&.{}, 80, 64, null);
+    geo.valid.right = geo.origin.x + 13;
+    geo.valid.bottom = geo.origin.y + 19;
+    const dst = try sm.Bitmap.init(a, 80, 64);
+    const ref = try sm.Bitmap.init(a, 80, 64);
+    const clear = sm.Pixel{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    const red: model.Color = .{ .r = 255 };
+    const theme: model.Styles = .{
+        .body = .{ .height = 24, .shadow = red, .outline = true },
+        .disabled = .{ .height = 24, .shadow = .{ .g = 128 }, .shadow_style = .outline },
+    };
+    const Case = struct { script: Bytes, want: model.Font };
+    for ([_]Case{
+        .{ .script = "\\f[shadowcolor,#1aE]\\f[shadowstyle,outline]\\f[outline,1]", .want = .{
+            .height = 24,
+            .shadow = .{ .r = 17, .g = 170, .b = 238 },
+            .shadow_style = .outline,
+            .outline = true,
+        } },
+        .{ .script = "\\f[shadowcolor,50%,100%,0%]\\f[shadowcolor,300,5,0]\\f[outline,false]", .want = .{
+            .height = 24,
+            .shadow = .{ .r = 128, .g = 255 },
+        } },
+        .{ .script = "\\f[shadowcolor,none]\\f[outline,disable]", .want = .{ .height = 24 } },
+        .{ .script = "\\f[disable]\\f[shadowstyle,offset]\\f[outline,default]", .want = .{
+            .height = 24,
+            .shadow = .{ .g = 128 },
+            .outline = true,
+        } },
+        .{ .script = "\\f[shadowcolor,none]\\f[shadowstyle,outline]\\f[outline,0]\\f[shadowstyle,default]\\f[shadowcolor,default]", .want = .{
+            .height = 24,
+            .shadow = red,
+        } },
+        .{ .script = "\\f[shadowcolor,blue]\\f[outline,0]\\f[default]", .want = theme.body },
+    }) |case| {
+        @memset(dst.pixels, clear);
+        @memset(ref.pixels, clear);
+        try player.start(try std.fmt.allocPrint(a, "\\_q{s}W", .{case.script}), false, 0);
+        try std.testing.expect((try player.step(0)).? == .finished);
+        const actor = (try player.actors(a))[0];
+        const page = drawBody(a, dst, geo, .{ .text = actor.text, .spans = actor.spans }, &theme, 0) catch |err| switch (@as(anyerror, err)) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return err,
+        };
+        const expected = try drawBody(a, ref, geo, .{ .text = "W" }, &.{ .body = case.want }, 0);
+        try std.testing.expectEqual(expected.runs[0].bounds, page.runs[0].bounds);
+        try std.testing.expectEqualSlices(sm.Pixel, ref.pixels, dst.pixels);
+        var ink = false;
+        for (dst.pixels, 0..) |pixel, i| {
+            if (pixel.a == 0) continue;
+            ink = true;
+            try std.testing.expect(i % dst.width < geo.valid.right and i / dst.width < geo.valid.bottom);
+        }
+        try std.testing.expect(ink);
+    }
 }
 
 test "inline plain balloon highlights the selected anchor without moving surrounding text" {

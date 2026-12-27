@@ -168,8 +168,8 @@ const LogFont = extern struct {
     }
 
     fn firstFamily(self: *LogFont, dc: win.HDC, names: Bytes, local: ?*const @import("font_files.zig")) !bool {
-        var families = std.mem.splitScalar(u8, names, ',');
-        while (families.next()) |raw| {
+        var candidates = std.mem.splitScalar(u8, names, ',');
+        while (candidates.next()) |raw| {
             const family = std.mem.trim(u8, raw, " \t");
             if (family.len == 0 or try std.unicode.calcUtf16LeLen(family) >= self.name.len) continue;
             self.name[try std.unicode.utf8ToUtf16Le(&self.name, family)] = 0;
@@ -185,11 +185,37 @@ const LogFont = extern struct {
         return false;
     }
 
-    fn familyFound(_: *const LogFont, _: *const anyopaque, _: u32, found: *bool) callconv(.winapi) i32 {
+    fn familyFound(_: *const LogFont, _: *const anyopaque, _: u32, ctx: *anyopaque) callconv(.winapi) i32 {
+        const found: *bool = @ptrCast(ctx);
         found.* = true;
         return 0;
     }
 };
+
+pub fn families(catalog: *@import("font_info.zig")) !void {
+    const dc = CreateCompatibleDC(null) orelse return;
+    defer _ = DeleteDC(dc);
+    const Enumeration = struct {
+        names: *@import("font_info.zig"),
+        failed: bool = false,
+
+        fn collect(font: *const LogFont, _: *const anyopaque, _: u32, ctx: *anyopaque) callconv(.winapi) i32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            var buf: [32 * 3]u8 = undefined;
+            const len = std.unicode.utf16LeToUtf8(&buf, std.mem.sliceTo(&font.name, 0)) catch return 1;
+            self.names.add(buf[0..len]) catch {
+                self.failed = true;
+                return 0;
+            };
+            return 1;
+        }
+    };
+    var state = Enumeration{ .names = catalog };
+    var query = std.mem.zeroes(LogFont);
+    query.charset = 1; // DEFAULT_CHARSET with an empty family lists every family.
+    _ = EnumFontFamiliesExW(dc, &query, Enumeration.collect, &state, 0);
+    if (state.failed) return error.OutOfMemory;
+}
 
 const Size = extern struct { width: i32, height: i32 };
 const BitmapInfoHeader = extern struct {
@@ -212,7 +238,7 @@ extern "gdi32" fn CreateDIBSection(win.HDC, *const BitmapInfoHeader, u32, *[*]u3
 extern "gdi32" fn SelectObject(win.HDC, win.HANDLE) callconv(.winapi) ?win.HANDLE;
 extern "gdi32" fn DeleteObject(win.HANDLE) callconv(.winapi) i32;
 extern "gdi32" fn CreateFontIndirectW(*const LogFont) callconv(.winapi) ?win.HANDLE;
-extern "gdi32" fn EnumFontFamiliesExW(win.HDC, *LogFont, *const @TypeOf(LogFont.familyFound), *bool, u32) callconv(.winapi) i32;
+extern "gdi32" fn EnumFontFamiliesExW(win.HDC, *LogFont, *const @TypeOf(LogFont.familyFound), *anyopaque, u32) callconv(.winapi) i32;
 extern "gdi32" fn SetTextColor(win.HDC, u32) callconv(.winapi) u32;
 extern "gdi32" fn SetBkMode(win.HDC, i32) callconv(.winapi) i32;
 extern "gdi32" fn GetTextExtentPoint32W(win.HDC, [*]const u16, i32, *Size) callconv(.winapi) i32;
