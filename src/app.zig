@@ -469,7 +469,7 @@ test "Ghost lifecycle lastinstalled survives a real catalog refresh but not remo
     controller.last_installed_ghost = "";
     const installed = try tmp.dir.realPathFileAlloc(io, "ghost/new", a);
     try controller.refresh(a, .{ .items = &.{.{ .kind = .ghost, .name = "Newest", .path = installed, .replaced = false }} });
-    try controller.readCatalog(.{ .ghost = true });
+    _ = try controller.readCatalog(.{ .ghost = true });
     try controller.refresh(a, .{ .items = &.{} });
     var source: Instance = undefined;
     source.g.root = "/other";
@@ -560,7 +560,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
     defer app.purgeCache();
     defer app.activity.deinit(gpa);
     defer while (app.count != 0) app.remove(app.count - 1);
-    try app.readCatalog(.{ .ghost = true });
+    _ = try app.readCatalog(.{ .ghost = true });
     try app.open(app.inventory.ghosts[0], .{});
     const cached = app.instances[0];
     const original = cached.id;
@@ -832,6 +832,98 @@ test "property metadata survives an absolute launch, peer transfer and path-only
     }
 }
 
+test "live roster delivers installed author edits and public username changes to another resident only on change" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = "ghost/a/ghost/master/descript.txt";
+    try tmp.dir.createDirPath(io, "ghost/a/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,A\nsakura.name,One\ncraftmanw,Old\n" });
+    {
+        const replies = try tmp.dir.createFile(io, "replies", .{});
+        defer replies.close(io);
+        for (0..12) |_| try ipc.send(io, replies, .response, "");
+    }
+    const replies = try tmp.dir.openFile(io, "replies", .{});
+    defer replies.close(io);
+    const first = try tmp.dir.createFile(io, "first", .{});
+    defer first.close(io);
+    const second = try tmp.dir.createFile(io, "second", .{});
+    defer second.close(io);
+    const inbox = try tmp.dir.openFile(io, "second", .{});
+    defer inbox.close(io);
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.gpa = a;
+    app.catalog = .init(a);
+    defer app.catalog.deinit();
+    app.inventory = try library.inventory(io, app.catalog.allocator(), base);
+    app.last_installed = .{};
+    app.last_installed_ghost = "";
+    app.quitting = false;
+    app.cached = null;
+    app.count = 2;
+    var residents: [2]Instance = undefined;
+    const root = try tmp.dir.realPathFileAlloc(io, "ghost/a", a);
+    for (&residents, [_]Io.File{ first, second }, 0..) |*inst, input, i| {
+        inst.io = io;
+        inst.id = @splat(@intCast(i));
+        inst.g = .{ .root = if (i == 0) root else base, .name = if (i == 0) "A" else "B", .sakura = if (i == 0) "One" else "Two", .kero = "", .dll = "", .shell = "", .default_surface = 0, .charset = "UTF-8", .alpha = null };
+        inst.ids = .{ 0, -1 };
+        inst.metadata = null;
+        inst.username = if (i == 0) try a.dupe(u8, "First") else null;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+        inst.client.child.id = null;
+        inst.client.child.stdin = input;
+        inst.client.child.stdout = replies;
+        app.instances[i] = inst;
+    }
+    var net: Network = undefined;
+    const descriptor = relay.Notice{ .kind = .descriptors_changed, .descriptors = .{ .ghost = true }, .others = &.{ "A", "One", "", "" } };
+    try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "name,A\nsakura.name,One\ncraftmanw,Changed\n" });
+    _ = try app.message(&net, a, 0, descriptor);
+    _ = try app.message(&net, a, 0, descriptor);
+    // Full Ghost reloads also report the reset surfaces, even if identical.
+    _ = try app.message(&net, a, 0, .{ .kind = .surface, .ids = .{ 0, -1 } });
+    const frame = try ipc.receive(io, a, inbox) orelse return error.MissingCatalogRefresh;
+    const update = try relay.decode(relay.Notice, a, frame.payload);
+    try std.testing.expectEqual(.refresh, update.kind);
+    var info: t.Identity = .{ .name = "B", .sakura = "Two", .root = base, .id = "id", .shell = .{ .name = "", .path = "" }, .balloon = .{ .name = "", .path = "" }, .active = try app.activeGhosts(a, &residents[1]) };
+    update.inventory.?.apply(&info);
+    var player = @import("player.zig").Player.init(a, 0, null);
+    defer player.deinit();
+    var props: @import("runtime_properties.zig").Properties = .{};
+    defer props.deinit(a);
+    const vars = try props.variables(io, a, info, .{}, "", .{ .player = &player });
+    try std.testing.expectEqualStrings("Changed", try @import("translate.zig").expand(a, "%property[activeghostlist(A).craftmanw]", vars));
+    try std.testing.expect(try ipc.receive(io, a, inbox) == null);
+    for ([_]Bytes{ "表", "" }) |name| {
+        const msg = relay.Notice{ .kind = .public_username, .target = name };
+        _ = try app.message(&net, a, 0, msg);
+        _ = try app.message(&net, a, 0, msg);
+        const peer_frame = try ipc.receive(io, a, inbox) orelse return error.MissingPeerUpdate;
+        const peers = try relay.decode(relay.Notice, a, peer_frame.payload);
+        try std.testing.expectEqual(.peers, peers.kind);
+        if (name.len != 0) {
+            try std.testing.expectEqualStrings("表", peers.active[0].username.?);
+        } else try std.testing.expect(peers.active[0].username == null);
+        try std.testing.expect(try ipc.receive(io, a, inbox) == null);
+    }
+    var save = App.GhostSave{ .app = &app, .root = root, .count = 1 };
+    save.recipients[0] = &residents[0];
+    App.GhostSave.committed(&save, a, null, .{ .owner = user.Owner.init(1, "A") });
+    _ = try app.message(&net, a, 0, .{ .kind = .public_username, .target = "Stale" });
+    try std.testing.expect(try ipc.receive(io, a, inbox) == null);
+    try std.testing.expect((try app.activeGhosts(a, &residents[1]))[0].username == null);
+}
+
 const property_metadata = @import("property_metadata.zig");
 
 fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, pack: t.Pack, g: *const ghost.Ghost) !?*const property_metadata.Metadata {
@@ -931,6 +1023,8 @@ const Instance = struct {
     id: [32]u8,
     client: ipc.Client,
     ids: [2]i32,
+    // Null locks publication for this resident (even for queued reports
+    // predating a profile edit). Empty means a public engine had no name.
     username: ?Bytes = null,
     profile_owner: ?user.Owner = null,
     metadata: ?*const property_metadata.Metadata = null,
@@ -1013,7 +1107,22 @@ const Instance = struct {
         self.client = try ipc.Client.spawnGhost(self.io, gpa, &.{ exe, "__live", self.g.root });
         errdefer self.client.close(self.io);
         const public_name = try self.call(a, .configure, try relay.encode(a, config.*));
-        self.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, self.arena.allocator(), public_name, .{ .allocate = .alloc_always });
+        self.username = if (config.personal.user_info != null or config.preferences_unavailable)
+            null
+        else if (public_name.len == 0)
+            ""
+        else
+            try gpa.dupe(u8, try relay.decode(Bytes, a, public_name));
+    }
+
+    fn publicUsername(self: *const Instance) ?Bytes {
+        const name = self.username orelse return null;
+        return if (name.len == 0) null else name;
+    }
+
+    fn retireUsername(self: *Instance, gpa: Allocator) void {
+        if (self.username) |name| gpa.free(name);
+        self.username = null;
     }
 
     fn desktopReady(self: *const Instance, now: u64) bool {
@@ -1046,6 +1155,7 @@ const Instance = struct {
         if (self.dialog_dir) |path| gpa.free(path);
         if (self.recent) |*pending| pending.memory.deinit();
         if (self.names) |*names| names.deinit();
+        self.retireUsername(gpa);
         self.cancelVanish();
         try self.client.shutdown(self.io);
     }
@@ -1258,7 +1368,7 @@ const App = struct {
         var index: usize = 0;
         for (self.instances[0..self.count]) |peer| {
             if (peer == except) continue;
-            profiles[index] = .{ .path = peer.g.root, .name = peer.g.name, .sakura = peer.g.sakura, .kero = peer.g.kero, .username = peer.username, .metadata = peer.metadata };
+            profiles[index] = .{ .path = peer.g.root, .name = peer.g.name, .sakura = peer.g.sakura, .kero = peer.g.kero, .username = peer.publicUsername(), .metadata = peer.metadata };
             index += 1;
         }
         return profiles;
@@ -1641,10 +1751,12 @@ const App = struct {
     }
 
     fn sendPeers(self: *App, a: Allocator) !void {
-        for (self.instances[0..self.count]) |peer| {
-            const others = try self.peers(a, peer);
-            peer.send(a, .{ .kind = .peers, .others = others, .active = try self.activeGhosts(a, peer) }) catch |err| std.log.warn("{s}: {t}", .{ peer.g.name, err });
-        }
+        for (self.instances[0..self.count]) |peer| try self.sendRoster(a, peer);
+    }
+
+    fn sendRoster(self: *App, a: Allocator, peer: *Instance) !void {
+        const others = try self.peers(a, peer);
+        peer.send(a, .{ .kind = .peers, .others = others, .active = try self.activeGhosts(a, peer) }) catch |err| std.log.warn("{s}: {t}", .{ peer.g.name, err });
     }
 
     fn deliver(self: *App, a: Allocator, source: *Instance, msg: relay.Notice) !void {
@@ -1708,17 +1820,36 @@ const App = struct {
         try net.publish(targets[0..count]);
     }
 
-    fn readCatalog(self: *App, selection: @import("reload.zig").Selection) !void {
+    fn sameMetadata(left: ?*const property_metadata.Metadata, right: ?*const property_metadata.Metadata) bool {
+        if (left) |data| return data.same((right orelse return false).*);
+        return right == null;
+    }
+
+    fn sameGhosts(old: []const t.Pack, new: []const t.Pack) bool {
+        if (old.len != new.len) return false;
+        for (old, new) |left, right| {
+            inline for (.{ "path", "folder", "name", "sakura", "kero" }) |field| {
+                if (!is(@field(left, field), @field(right, field))) return false;
+            }
+            if (!sameMetadata(left.metadata, right.metadata)) return false;
+        }
+        return true;
+    }
+
+    fn readCatalog(self: *App, selection: @import("reload.zig").Selection) !bool {
+        var ghosts_changed = false;
         var fresh = Arena.init(self.gpa);
         defer fresh.deinit();
         if (selection.ghost or selection.balloon or selection.headline or selection.plugin) {
             const inventory = try library.reloadInventory(self.io, fresh.allocator(), self.base, selection, self.inventory);
+            ghosts_changed = selection.ghost and !sameGhosts(self.inventory.ghosts, inventory.ghosts);
             self.last_installed = try self.last_installed.updated(fresh.allocator(), .{ .items = &.{} });
             self.last_installed_ghost = if (remembered(inventory.ghosts, self.last_installed_ghost)) |pack| pack.path else "";
             std.mem.swap(Arena, &fresh, &self.catalog);
             self.inventory = inventory;
         }
         self.manager.dirty = true;
+        return ghosts_changed;
     }
 
     fn refresh(self: *App, a: Allocator, result: n.Result) !void {
@@ -1752,8 +1883,12 @@ const App = struct {
             lang.rescan(self.io, self.lifetime, self.exe, self.base) catch |err| std.log.warn("language catalog: {t}", .{err});
             break;
         };
+        self.sendRefresh(a, frame, null);
+    }
+
+    fn sendRefresh(self: *App, a: Allocator, frame: Bytes, except: ?*Instance) void {
         for (self.instances[0..self.count]) |inst| {
-            if (inst.closing or inst.disconnected) continue;
+            if (inst == except or inst.closing or inst.disconnected) continue;
             _ = inst.call(a, .signal, frame) catch |err| {
                 std.log.warn("refresh {s}: {t}", .{ inst.g.name, err });
                 continue;
@@ -2162,8 +2297,8 @@ const App = struct {
                         self.profile_failed = true;
                         break;
                     }
-                    const published = inst.username != null;
-                    inst.username = null;
+                    const published = inst.publicUsername() != null;
+                    inst.retireUsername(self.app.gpa);
                     inst.send(a, .{ .kind = .user_info, .user_info = grant }) catch |err| {
                         std.log.warn("user info notification: {t}", .{err});
                         self.profile_failed = true;
@@ -2784,15 +2919,36 @@ const App = struct {
                     _ = inst.manage(a, .{ .kind = .headline, .headline_depth = msg.depth, .events = try headline.failure(a, false, error.PackageBusy) }) catch |err| std.log.warn("headline: {t}", .{err});
                 }
             },
+            .public_username => {
+                if (inst.disconnected or self.quitting) return false;
+                const old = inst.username orelse return false;
+                if (is(old, msg.target)) return false;
+                inst.username = try self.gpa.dupe(u8, msg.target);
+                self.gpa.free(old);
+                for (self.instances[0..self.count]) |peer| {
+                    if (peer == inst or peer.closing or peer.disconnected) continue;
+                    try self.sendRoster(a, peer);
+                }
+            },
             .descriptors_changed => {
                 const names = msg.others;
                 if (inst.closing or self.quitting or names.len != 4) return false;
                 if (msg.cache_enabled) |enabled| inst.cache_enabled = enabled;
                 inst.g.package_uuid = msg.package_uuid;
-                if (msg.descriptors) |selection| self.readCatalog(selection) catch |err| std.log.warn("descriptors: {t}", .{err});
+                if (msg.descriptors) |selection| {
+                    const changed = self.readCatalog(selection) catch |err| blk: {
+                        std.log.warn("descriptors: {t}", .{err});
+                        break :blk false;
+                    };
+                    // Installed Ghosts borrow their metadata from the catalog,
+                    // not the roster. The sender already refreshed its own copy.
+                    if (changed and self.count > 1) {
+                        const frame = try relay.encode(a, relay.Notice{ .kind = .refresh, .descriptors = selection, .result = .{ .items = &.{} }, .inventory = &self.inventory });
+                        self.sendRefresh(a, frame, inst);
+                    }
+                }
                 const same_names = is(inst.g.name, names[0]) and is(inst.g.sakura, names[1]) and is(inst.g.kero, names[2]) and is(inst.g.descriptor_sakura, names[3]);
-                const same_metadata = if (inst.metadata) |meta| msg.metadata != null and meta.same(msg.metadata.?.*) else msg.metadata == null;
-                if (same_names and same_metadata) return false;
+                if (same_names and sameMetadata(inst.metadata, msg.metadata)) return false;
                 {
                     var next = Arena.init(self.gpa);
                     errdefer next.deinit();
@@ -2864,10 +3020,11 @@ const App = struct {
                 self.windowsChanged(inst);
             },
             .surface => {
+                const changed = !std.meta.eql(inst.ids, msg.ids);
                 inst.ids = msg.ids;
                 if (self.count > 1) {
                     try self.deliver(a, inst, msg);
-                    try self.sendPeers(a);
+                    if (changed) try self.sendPeers(a);
                 }
             },
             .kept_temporary => {

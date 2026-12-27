@@ -11566,6 +11566,52 @@ test "user profile protects startup ValueNotify greetings and cached names even 
     }
 }
 
+test "live roster publishes reloaded public usernames in UTF-8 and withdraws a missing resource" {
+    const Engine = struct {
+        value: Bytes = "First",
+
+        fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.value.len != 0 and std.mem.find(u8, frame, "ID: username\r\n") != null)
+                return a.print("SHIORI/3.0 200 OK\r\nCharset: CP932\r\nValue: {s}\r\n\r\n", .{self.value});
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var engine: Engine = .{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "CP932", .context = &engine, .call = Engine.exchange };
+    try s.startup();
+    try std.testing.expectEqualStrings("\"First\"", fixture.bridge.public_username_json);
+    _ = try fixture.bridge.poll(a);
+    for ([_]Bytes{ "Second", "\x95\x5c", "" }, [_]Bytes{ "Second", "表", "" }) |wire, name| {
+        engine.value = wire;
+        s.exchanges_left = 128; // Each reload is a separate interpreter turn.
+        try s.initializeEngine(a, true, false, relay.time(s.io));
+        var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+        while (lines.next()) |line| {
+            const msg = try relay.decode(relay.Notice, a, line);
+            if (msg.kind != .public_username) continue;
+            try std.testing.expectEqualStrings(name, msg.target);
+            break;
+        } else return error.MissingUsernameUpdate;
+    }
+    const owner = try profile_data.Owner.current(std.testing.io, &fixture.ghost);
+    engine.value = "Secret";
+    s.exchanges_left = 128;
+    try s.notice(a, .{ .kind = .user_info, .user_info = .{ .owner = owner, .info = .{ .nickname = "Private" } } });
+    try s.initializeEngine(a, true, false, relay.time(s.io));
+    try std.testing.expectEqualStrings("Secret", s.username);
+    try std.testing.expect(std.mem.find(u8, try fixture.bridge.poll(a), "Secret") == null);
+}
+
 test "user profile notifies before username and boot, remains private on edit and clears on revoke" {
     const Capture = struct {
         notices: usize = 0,
@@ -14218,8 +14264,14 @@ const Session = struct {
             if (grant.info != null) grant.info = grant.authorized(try profile_data.Owner.current(self.io, self.stage.g));
         };
         try self.userInfo(a, self.user_grant);
-        if (startup_name and !self.private_username and self.username.len != 0)
-            self.bridge.public_username_json = try relay.encode(self.lifetime, self.username);
+        if (self.private_username) return;
+        if (startup_name) {
+            if (self.username.len != 0) self.bridge.public_username_json = try relay.encode(self.lifetime, self.username);
+        } else {
+            // The configure reply belongs to startup. An empty live update
+            // retires the previous engine's name (including a 204 response).
+            try self.bridge.signal(a, .{ .kind = .public_username, .target = self.username });
+        }
     }
 
     fn inspectorAllocator(self: *Session) Allocator {
@@ -14233,17 +14285,24 @@ const Session = struct {
 
     fn engineControl(self: *Session, a: Allocator, op: reloads.Operation) !bool {
         const channel = self.channel orelse return false;
+        const published = !self.private_username and self.username.len != 0;
+        errdefer if (published and !channel.loaded) {
+            self.bridge.signal(a, .{ .kind = .public_username }) catch |err| std.log.warn("username withdrawal: {t}", .{err});
+        };
         if (channel.loaded) {
             if (op == .load) return false;
             self.inspector.reset(a, self.inspectorDispatcher());
             try lifecycle.destroy(a, self.dispatcher(), true);
+            self.gpa.free(self.username);
+            self.username = "";
             try channel.unload(a, self.stage.g);
             self.inspector.clearScripts();
             self.inspector = .{ .unlocked = self.inspector.unlocked };
             if (self.inspector_memory) |*memory| _ = memory.reset(.free_all);
-            self.gpa.free(self.username);
-            self.username = "";
-            if (op == .unload) return true;
+            if (op == .unload) {
+                if (published) try self.bridge.signal(a, .{ .kind = .public_username });
+                return true;
+            }
         } else if (op == .unload) return false;
         // SHIOLINK always goes through Backend.spawn, which checks its
         // executable both here and on the very first launch.
@@ -16744,6 +16803,8 @@ const Session = struct {
                 defer self.capturing_install = false;
                 self.revokeMenuActions();
                 try self.stage.refresh(msg.inventory, installed);
+                // Peer descriptor changes only update the shared catalog.
+                if (msg.descriptors != null) return;
                 try self.replaceUpdates(msg);
                 for (installed.items) |item| {
                     if (item.kind == .shell and library.samePath(item.path, self.stage.info.shell.path)) {
