@@ -36,6 +36,22 @@ fn alias(name: Bytes, encoding: Bytes) bool {
     return true;
 }
 
+/// Generate a candidate grant without contacting the provider or authorizing it.
+pub fn writeConfig(io: Io, g: *const Ghost, provider: Bytes, id: Bytes, name: Bytes, out: *Io.Writer) !void {
+    if (!safeId(provider) or !safeId(id) or !alias(name, g.charset) or g.name.len == 0) return error.InvalidMailAccount;
+    const config: Config = .{ .provider = provider, .accounts = &.{.{
+        .ghost = g.root,
+        .ghost_name = g.name,
+        .package_uuid = if (g.package_uuid) |*uuid| uuid else null,
+        .owner = try Owner.current(io, g),
+        .name = name,
+        .id = id,
+    }} };
+    var json: std.json.Stringify = .{ .writer = out };
+    try json.write(config);
+    try out.writeByte('\n');
+}
+
 // The provider is a local snapshot producer, not a command, mailbox or URL.
 // Neither its identifier nor its per-account keys come from SakuraScript.
 fn read(comptime T: type, io: Io, a: Allocator, dir: Io.Dir, file_name: Bytes, limit: usize) !T {

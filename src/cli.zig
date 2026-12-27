@@ -46,6 +46,7 @@ const help =
     \\  request GHOST [FILE|-]              send a SHIORI/2.x or 3.0 request after OnBoot
     \\  snapshot GHOST ID -o PNG             render in the Ghost process
     \\  module TYPE PATH [FILE|-]           call an isolated shiori, plugin, headline or saori
+    \\  biff-config GHOST PROVIDER ID ALIAS  print a mail grant as JSON without loading SHIORI
     \\  wine-prefixes                       list usable Linux Wine prefixes without running Wine
     \\  stdio MODE FILE PROGRAM [ARG]...    direct shiolink or shiori-exe exchange
     \\  send PORT [FILE|-]                  loopback SSTP or SSTP over HTTP
@@ -70,6 +71,7 @@ const Command = enum {
     request,
     snapshot,
     module,
+    @"biff-config",
     @"wine-prefixes",
     stdio,
     send,
@@ -370,6 +372,12 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *
                 if (std.ascii.eqlIgnoreCase(name, "updates.txt")) format = "parse-updates.txt";
             }
             try inspect.write(arena, format, try input(io, arena, args), out);
+        },
+        .@"biff-config" => {
+            if (args.len < 4) return error.MissingArgument;
+            if (args.len > 4) return error.UnexpectedArgument;
+            const ghost = try @import("ghost.zig").load(io, arena, args[0]);
+            try @import("biff.zig").writeConfig(io, &ghost, args[1], args[2], args[3], out);
         },
         .@"wine-prefixes" => {
             if (builtin.os.tag != .linux) return error.UnsupportedPlatform;

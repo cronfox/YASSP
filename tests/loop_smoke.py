@@ -107,6 +107,38 @@ def properties(exe, root):
     check(events, "OnCheckReset", SenderType="internal,property", Reference0="", Reference1="Loop")
 
 
+def mailbox(exe, root):
+    """Only a reviewed template for this installation may release PIM counts."""
+    from host_smoke import TIMEOUT, expect
+
+    master = install(root, {
+        **SSTP_REPLIES,
+        "OnBoot": r"\![biff,Work]\![notify,OnCheckReady]\e",
+        "OnCloseAll": FAREWELL,
+    })
+    config = root / ".yassp-biff.json"
+    command = [exe, "biff-config", master.parents[1], "pim", "work", "Work"]
+    env = dict(os.environ, YASSP_HOME=str(root), HOME=str(root.parent))
+    template = subprocess.check_output(command, env=env, timeout=TIMEOUT)
+    if config.exists() or read_events(master):
+        raise AssertionError("printing the grant must not authorize or boot the Ghost")
+    expect("selected installation", json.loads(template)["accounts"][0]["ghost_name"], "Loop")
+    config.write_bytes(template)
+    (root / ".yassp-biff-pim.work.json").write_text('{"count":12,"bytes":43820,"new":2}', encoding="utf-8")
+    events = session(exe, root, master)
+    check(events, "configuredbiffname", "NOTIFY", Reference0="Work")
+    check(events, "OnBIFFComplete", Reference0="12", Reference1="43820", Reference2="Work", Reference3="2")
+
+    # A replacement can use the same public name and path, not the old grant.
+    with (master / "descript.txt").open("a", encoding="utf-8") as desc:
+        desc.write("craftmanw,Another publisher\n")
+    replaced = session(exe, root, master)
+    check(replaced, "OnBIFFFailure", Reference0="not configured")
+    if "Reference0" in check(replaced, "configuredbiffname", "NOTIFY") or any(
+            e["ID"] == "OnBIFFComplete" for e in replaced):
+        raise AssertionError("an altered package inherited its predecessor's mailbox grant")
+
+
 def guarded(exe, root):
     from host_smoke import expect
 
@@ -359,7 +391,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, properties, guarded, peers, cached_switch):
+        for case in (playback, properties, mailbox, guarded, peers, cached_switch):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")
