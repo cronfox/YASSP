@@ -32,6 +32,19 @@ pub fn scriptInspector() ?*const c.YasspInspectorApi {
     return script_inspector;
 }
 
+pub const Wallpaper = extern struct {
+    available: *const fn () callconv(.c) c_int,
+    jpeg: *const fn ([*]const u8, usize, u32, u32, [*]u8) callconv(.c) c_int,
+    apply: *const fn (?[*:0]const u8, [*:0]const u8, u32, u32) callconv(.c) c_int,
+};
+var wallpaper_api: ?*const Wallpaper = null;
+
+pub fn wallpaper() ?*const Wallpaper {
+    if (builtin.is_test) return null;
+    _ = get() catch return null;
+    return wallpaper_api;
+}
+
 pub fn soundWindow() ?SoundWindow {
     _ = get() catch return null;
     return sound_window;
@@ -83,6 +96,7 @@ fn load(dir: []const u8) !Api {
     diagnostics_dialog = library.lookup(Diagnostics, "yassp_wx_diagnostics_v1");
     if (library.lookup(*const fn () callconv(.c) ?*const c.YasspInspectorApi, "yassp_wx_inspector_v2")) |inspector|
         script_inspector = inspector();
+    wallpaper_api = library.lookup(*const Wallpaper, "yassp_wx_wallpaper_v1");
     return api;
 }
 

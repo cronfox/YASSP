@@ -70,6 +70,14 @@ pub fn confirmRecycleBin(a: std.mem.Allocator, name: []const u8, snapshot: @impo
     return decision(api.confirm.?(&labels, body.ptr, body.len));
 }
 
+pub fn confirmWallpaper(text: []const u8, drop: bool, reset: bool) !bool {
+    var labels = try termsLabels(lang.text(.decline), lang.text(.wallpaper_apply));
+    labels.title = lang.text(.wallpaper_title).ptr;
+    labels.heading = lang.text(if (drop) .wallpaper_drop else if (reset) .wallpaper_reset else .wallpaper_set).ptr;
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, text.ptr, text.len));
+}
+
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     _ = a; // The modal call borrows the complete byte slice, not a C string.
     const labels = try termsLabels(lang.text(.decline), lang.text(.accept));

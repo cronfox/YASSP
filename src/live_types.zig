@@ -237,6 +237,7 @@ pub const Link = struct {
     suppress_log: bool = false,
     voice_generation: ?u64 = null,
     desktop_allowed: bool = false,
+    wallpaper_script: bool = false,
 };
 pub const max_ghosts = @import("peer_calls.zig").max_peers;
 pub const max_scopes = 16;
@@ -537,7 +538,7 @@ pub const RecentKey = struct {
 
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move, talk_window, package_update, request_upgrade, query_sntp, correct_sntp },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move, talk_window, package_update, request_upgrade, query_sntp, correct_sntp, wallpaper },
     recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,

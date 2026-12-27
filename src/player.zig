@@ -727,6 +727,8 @@ pub const Player = struct {
     confidential: bool = false,
     clock_access: enum { none, query, compare, restricted } = .none,
     desktop_allowed: bool = false,
+    wallpaper_script: bool = false,
+    wallpaper_requested: bool = false,
 
     speech: t.Speech = .{},
     revision: u64 = 0,
@@ -1061,6 +1063,8 @@ pub const Player = struct {
         p.confidential = false;
         p.voice_generation = null;
         p.desktop_allowed = false;
+        p.wallpaper_script = false;
+        p.wallpaper_requested = false;
         p.due = now;
         p.epoch = now;
         p.timing = p.preferences;
@@ -1068,6 +1072,14 @@ pub const Player = struct {
         p.choice_timeout = timeout(p.timing.choice_seconds);
         p.balloon_timeout = timeout(p.timing.balloon_seconds);
         p.keep_balloon = false;
+    }
+
+    // Only the current talk spends its request. Its later links still carry
+    // the original eligibility into a new user-initiated talk.
+    pub fn claimWallpaper(p: *Player) bool {
+        if (!p.wallpaper_script or p.wallpaper_requested or p.external or p.biff) return false;
+        p.wallpaper_requested = true;
+        return true;
     }
 
     /// A web callback is its own reply: its terminator must not discard the
@@ -1139,6 +1151,7 @@ pub const Player = struct {
                 link_item.suppress_log = link_item.suppress_log or p.suppress_log;
                 link_item.external = link_item.external or p.external;
                 link_item.desktop_allowed = link_item.desktop_allowed and p.desktop_allowed;
+                link_item.wallpaper_script = link_item.wallpaper_script and p.wallpaper_script;
             }
             try s.append(p.gpa, bytes, layout, false, p.speech);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
@@ -1187,6 +1200,7 @@ pub const Player = struct {
                 .suppress_log = p.suppress_log,
                 .voice_generation = p.voice_generation,
                 .desktop_allowed = p.desktop_allowed and !p.external,
+                .wallpaper_script = p.wallpaper_script,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1549,6 +1563,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             c.kind = .shiori_debug;
             c.number = @intFromBool(is(value, "true"));
         }
+        if (is(subject, "wallpaper")) c.kind = .wallpaper;
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
         if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;
@@ -2355,6 +2370,25 @@ test "player keeps UTF-8 spans and labels aligned through text edits" {
     try testing.expectEqual(4, a.spans[1].start);
     try testing.expectEqual(7, a.spans[1].end);
     try testing.expect(p.link(0, 1) == null);
+}
+
+test "wallpaper eligibility follows each link, not the spent talk allowance" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_q\\![set,wallpaper,ghost/Test/art.png]\\q[Restore,OnRestore]", false, 0);
+    p.wallpaper_script = true;
+    try testing.expectEqual(.wallpaper, (try expectStep(&p, 0, .control)).kind);
+    try testing.expect(p.claimWallpaper());
+    try testing.expect(!p.claimWallpaper());
+    try expectStep(&p, 0, .finished);
+    try p.start("\\C\\_q\\q[Peer,OnPeer]", false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expect((try present(p.link(0, 0))).wallpaper_script);
+    try testing.expect(!(try present(p.link(0, 1))).wallpaper_script);
+    try testing.expect(!p.claimWallpaper());
+    try p.start("\\![set,wallpaper]", false, 0);
+    p.wallpaper_script = true;
+    try testing.expect(p.claimWallpaper());
 }
 
 test "web reply restores only the caller and retains external link and timer provenance" {

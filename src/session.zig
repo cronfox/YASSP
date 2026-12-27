@@ -41,14 +41,21 @@ const Stage = @import("stage.zig").Stage;
 const appearance = @import("appearance.zig");
 const scaling = @import("scaling.zig");
 const window_move = @import("window_move.zig");
+const Wallpaper = @import("wallpaper.zig").Request;
 const Plugins = @import("plugin_events.zig").Plugins;
 const Properties = @import("runtime_properties.zig").Properties;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply };
+const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply, restricted_link };
 const DialogueMode = @import("dialogue_mode.zig").Mode;
+
+// A retained link belongs to its original talk, not to a later \C continuation.
+// Do not change SHIORI security headers just to restrict this desktop effect.
+fn linkMode(link: t.Link) Mode {
+    return if (link.wallpaper_script) .replace else .restricted_link;
+}
 const max_depth = 64;
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -1931,6 +1938,165 @@ test "desktop actions keep prompt origin across submit, cancel and timeout fallb
             } else try std.testing.expectEqualStrings("", report);
         }
     }
+}
+
+test "wallpaper routes a local root request or a single unhandled image drop, never peer, nested or external replies" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const script = "\\![set,wallpaper,ghost/Test/picture.png,stretch-y]";
+    for ([_]t.Event{ .{ .id = "OnBoot", .external = true }, .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, .{ .id = "OnPrivate", .confidential = true } }) |ev| {
+        try s.play(a, ev, script, .replace, 0);
+        try s.advance(s.stage.player.due);
+    }
+    try s.play(a, .{ .id = "OnRaised" }, script, .replace, 1);
+    try s.advance(s.stage.player.due);
+    try s.restricted(a, script, false, 0, false);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.advance(s.stage.player.due);
+    const request = (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).wallpaper.?;
+    try std.testing.expect(!request.drop);
+    try std.testing.expectEqual(.@"stretch-y", request.mode);
+    try std.testing.expectEqualStrings("ghost/Test/picture.png", request.path);
+    const path = try std.fs.path.join(a, &.{ fixture.ghost.root, "picture.png" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "picture.png", .data = "" });
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = try std.mem.join(a, "\x01", &.{ path, path }) } });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = path } });
+    const drop = (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).wallpaper.?;
+    try std.testing.expect(drop.drop);
+    try std.testing.expectEqualStrings(path, drop.path);
+}
+
+test "wallpaper script choices keep their own authority across opposite continuations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const peer: t.Event = .{ .id = "OnOtherGhostTalk", .sender_type = "external" };
+    const normal: t.Event = .{ .id = "OnBoot" };
+    const choice =
+        \\\q[Continue,"script:\![set,wallpaper]chosen"]
+    ;
+    for ([_]bool{ false, true }) |allowed| {
+        try s.play(a, if (allowed) normal else peer, choice, .replace, if (allowed) 0 else 1);
+        try s.advance(s.stage.player.due);
+        try s.play(a, if (allowed) peer else normal, "\\Cnext", .replace, if (allowed) 1 else 0);
+        try s.advance(s.stage.player.due);
+        try s.gesture(a, .{
+            .input = .{ .kind = .up },
+            .hit = .{ .part = .balloon, .label = 0 },
+            .generation = s.stage.generation,
+        });
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("chosen", (try s.stage.player.actors(a))[0].text);
+        const messages = try fixture.bridge.poll(a);
+        if (allowed) {
+            const request = (try relay.decode(relay.Notice, a, messages)).wallpaper.?;
+            try std.testing.expect(!request.drop and request.path.len == 0);
+        } else try std.testing.expectEqualStrings("", messages);
+    }
+}
+
+test "wallpaper choice starts a fresh restore after one authorized request but never elevates a peer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnRestore\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![set,wallpaper]clicked\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    const script = "\\![set,wallpaper,ghost/Test/picture.png]\\![set,wallpaper]\\q[Restore,OnRestore]";
+    for ([_]t.Event{ .{ .id = "OnBoot" }, .{ .id = "OnOtherGhostTalk", .sender_type = "external" } }, 0..) |event, depth| {
+        try s.play(a, event, script, .replace, @intCast(depth));
+        try s.advance(s.stage.player.due);
+        const initial = try fixture.bridge.poll(a);
+        if (depth == 0) {
+            const set = (try relay.decode(relay.Notice, a, initial)).wallpaper.?;
+            try std.testing.expectEqualStrings("ghost/Test/picture.png", set.path);
+        } else try std.testing.expectEqualStrings("", initial);
+        try s.gesture(a, .{
+            .input = .{ .kind = .up },
+            .hit = .{ .part = .balloon, .label = 0 },
+            .generation = s.stage.generation,
+        });
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("clicked", (try s.stage.player.actors(a))[0].text);
+        const messages = try fixture.bridge.poll(a);
+        if (depth == 0) {
+            const restore = (try relay.decode(relay.Notice, a, messages)).wallpaper.?;
+            try std.testing.expect(!restore.drop and restore.path.len == 0);
+        } else try std.testing.expectEqualStrings("", messages);
+    }
+}
+
+test "wallpaper fallback bypasses unencodable file events but honors the ordered SHIORI handlers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Receiver = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            self.calls += 1;
+            if (self.calls == 1) {
+                try std.testing.expect(std.mem.find(u8, frame, "ID: OnFileDropEx\r\n") != null);
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            }
+            if (self.calls == 2) {
+                try std.testing.expect(std.mem.find(u8, frame, "ID: OnFileDrop2\r\n") != null);
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            }
+            try std.testing.expect(std.mem.find(u8, frame, "ID: OnFileDrop\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: handled\r\n\r\n";
+        }
+    };
+    var receiver: Receiver = .{};
+    s.client.context = &receiver;
+    s.client.call = Receiver.exchange;
+    s.client.charset = "ASCII";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "夏.png", .data = "" });
+    const path = try std.fs.path.join(a, &.{ fixture.ghost.root, "夏.png" });
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = path } });
+    const drop = (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).wallpaper.?;
+    try std.testing.expect(drop.drop);
+    try std.testing.expectEqualStrings(path, drop.path);
+    try std.testing.expect(try drop.result(a, true, s.client.charset) == null);
+    try std.testing.expectEqual(0, receiver.calls);
+    s.client.charset = "UTF-8";
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = path } });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqual(3, receiver.calls);
+    try std.testing.expectEqualStrings("handled", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
 test "system dialogs deliver private path, custom On ID, RGB and close callbacks from local scripts only" {
@@ -13083,7 +13249,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null, mode: Mode = .restricted_link };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -13807,7 +13973,8 @@ const Session = struct {
         // variables, references, inspector input, or a remote script.
         if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
             try self.inspector.record(self.gpa, text);
-        if (mode == .replace or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
+        self.stage.player.wallpaper_script = false;
+        if (mode == .replace or mode == .restricted_link or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
             var event = ev;
@@ -13827,6 +13994,7 @@ const Session = struct {
                 .kind = switch (mode) {
                     .sntp_reply => .sntp,
                     .web_reply => .web,
+                    .restricted_link => .restricted_link,
                     else => .dialogue,
                 },
             });
@@ -13864,7 +14032,7 @@ const Session = struct {
         external: bool,
         depth: u8 = 0,
         voice_generation: ?u64 = null,
-        kind: enum { dialogue, web, sntp } = .dialogue,
+        kind: enum { dialogue, restricted_link, web, sntp } = .dialogue,
     };
 
     fn replaceTalk(self: *Session, a: Allocator, talk: Playback) !void {
@@ -13888,10 +14056,11 @@ const Session = struct {
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
         // A locally trusted peer response is not this Ghost's own request.
-        const direct_local = talk.kind == .dialogue and !confidential and !talk.external and talk.depth == 0 and !self.desktop_blocked and
+        const direct_local = (talk.kind == .dialogue or talk.kind == .restricted_link) and !confidential and !talk.external and talk.depth == 0 and !self.desktop_blocked and
             talk.event != null and is(talk.event.?.sender_type, "internal") and !biff.privateEvent(talk.event.?);
         self.stage.player.programs[0].direct_local = direct_local;
         self.stage.player.desktop_allowed = direct_local and !self.bridge.config.headless;
+        self.stage.player.wallpaper_script = direct_local and talk.kind == .dialogue and self.nesting <= 1;
         self.desktop_remaining = 4;
         self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
         self.upgrade_generation = if (direct_local) self.stage.generation else null;
@@ -14833,6 +15002,13 @@ const Session = struct {
                 try self.bridge.signal(a, .{ .kind = if (is(c.value, "calendar")) .open_calendar else .open_explorer, .target = c.value, .scope = c.scope });
                 return true;
             },
+            .wallpaper => {
+                if (self.depth != 0 or self.bridge.config.headless or self.close_by != null) return false;
+                const request = Wallpaper.script(c.args[2..], now) orelse return false;
+                if (!stage.player.claimWallpaper()) return false;
+                try self.bridge.signal(a, .{ .kind = .wallpaper, .wallpaper = request });
+                return true;
+            },
             .system_dialog => {
                 if (stage.player.external or self.bridge.config.headless or self.close_by != null) return false;
                 var cmd = @import("system_dialog.zig").Command.parse(c.args) orelse return false;
@@ -14954,7 +15130,7 @@ const Session = struct {
         // must not acquire authority by waiting for a gesture.
         prompt.desktop_allowed = self.cause == 0 or self.desktopCurrent();
         // No borrowed program arguments survive a possibly replacing SHIORI call.
-        if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed);
+        if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed, .replace);
         const name = @tagName(kind);
         inline for (.{ "left", "top" }) |axis| {
             var buf: [40]u8 = undefined;
@@ -15062,14 +15238,15 @@ const Session = struct {
         self.desktop_blocked = blocked or !link.desktop_allowed;
         defer self.desktop_blocked = blocked;
         const private = link.biff;
+        const mode = linkMode(link);
         if (target.script) |script| {
-            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), mode, 0);
             return true;
         }
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
             var event = try detached(a, candidate orelse continue);
             event.confidential = confidential;
-            if (speaks(try self.send(a, biff.protect(event, private))) or !self.currentBalloon(g)) return true;
+            if (speaks(try self.fire(a, biff.protect(event, private), mode, self.cause)) or !self.currentBalloon(g)) return true;
         }
         return false;
     }
@@ -15393,7 +15570,7 @@ const Session = struct {
                 if (!speaks(response) and input.vk == 27 and can_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
             },
             .drop => {
-                if (player.dialogue_mode != .normal) return;
+                if (player.dialogue_mode != .normal or self.close_by != null) return;
                 if (self.plugins.developer and !self.bridge.config.headless and self.close_by == null and drops.singlePath(input) and
                     (library.samePath(input.text, self.stage.g.root) or library.match(self.stage.info.installed, input.text) != null))
                 {
@@ -15508,11 +15685,11 @@ const Session = struct {
         }
     }
 
-    fn linkedEvent(self: *Session, a: Allocator, ev: t.Event, allowed: bool) !void {
+    fn linkedEvent(self: *Session, a: Allocator, ev: t.Event, allowed: bool, mode: Mode) !void {
         const blocked = self.desktop_blocked;
         self.desktop_blocked = blocked or !allowed;
         defer self.desktop_blocked = blocked;
-        _ = try self.send(a, ev);
+        _ = try self.fire(a, ev, mode, self.cause);
     }
 
     fn move(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
@@ -15528,17 +15705,17 @@ const Session = struct {
             leave.suppress_log = h.suppress_log;
             self.voice_origin = h.voice_generation;
             defer self.voice_origin = null;
-            try self.linkedEvent(a, biff.protect(leave, h.biff), h.desktop_allowed);
+            try self.linkedEvent(a, biff.protect(leave, h.biff), h.desktop_allowed, h.mode);
         };
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed, .mode = linkMode(link) };
                     self.voice_origin = link.voice_generation;
                     defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = link.confidential;
-                    try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed);
+                    try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed, linkMode(link));
                 } else self.hover.?.at = now +| 500;
             }
         };
@@ -16322,7 +16499,7 @@ const Session = struct {
             .external = external,
             .confidential = confidential,
             .suppress_log = suppress_log,
-        }, private), desktop_allowed);
+        }, private), desktop_allowed, .replace);
     }
 
     fn invalidateStaleHover(self: *Session) void {
@@ -16349,7 +16526,7 @@ const Session = struct {
         defer self.voice_origin = null;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
         event.confidential = link.confidential;
-        try self.linkedEvent(a, try detached(a, biff.protect(event, link.biff)), link.desktop_allowed);
+        try self.linkedEvent(a, try detached(a, biff.protect(event, link.biff)), link.desktop_allowed, linkMode(link));
     }
 
     fn resumeCalendar(self: *Session, a: Allocator, now: u64) !void {

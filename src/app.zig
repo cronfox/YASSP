@@ -975,6 +975,7 @@ const App = struct {
     chat_serial: u64 = 0,
     chat_pending: ?struct { id: model.Id, serial: u64, expires: u64 } = null,
     start_resident: *const fn (*Instance, Allocator, Allocator, Bytes, *const relay.Config) anyerror!void = Instance.start,
+    wallpaper_after: u64 = 0,
     instances: [max_ghosts]*Instance = undefined,
     cached: ?*Instance = null,
     count: usize = 0,
@@ -2237,6 +2238,30 @@ const App = struct {
                 error.OpenFailed, error.ShortcutFailed, error.StaleSelection => self.explorerError(a, err),
                 else => std.log.warn("desktop action: {t}", .{err}),
             },
+            .wallpaper => if (ui != void and !self.opts.headless and !inst.closing and !inst.disconnected and !self.quitting) {
+                const request = msg.wallpaper orelse return false;
+                const now = relay.time(self.io);
+                if (request.at < self.wallpaper_after or request.at > now or now - request.at > 10_000) return false;
+                var pool = Arena.init(self.gpa);
+                defer pool.deinit();
+                self.beginPrompt();
+                defer self.endPrompt();
+                // Discard requests accumulated during the modal loop as well.
+                defer self.wallpaper_after = relay.time(self.io) +| 5_000;
+                const changed = request.apply(self.io, pool.allocator(), .{
+                    .base = self.base,
+                    .exe = self.exe,
+                    .root = inst.g.root,
+                    .installed = self.inventory.ghosts,
+                }) catch |err| {
+                    std.log.warn("wallpaper: {t}", .{err});
+                    return false;
+                };
+                if (try request.result(a, changed, inst.g.charset)) |event| {
+                    inst.send(a, .{ .kind = .event, .event = event, .depth = 1 }) catch |err|
+                        std.log.warn("wallpaper event: {t}", .{err});
+                }
+            },
             .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
                     if (self.settings_window) |*window| window.suspendDialog();
@@ -2665,7 +2690,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .desktop_action or msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                if ((msg.kind == .desktop_action or msg.kind == .wallpaper or msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .request_upgrade or msg.kind == .sntp_query or msg.kind == .sntp_correct or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;

@@ -69,6 +69,9 @@ const Action = struct {
     kind: enum { url, text, directory, hovering, objects, files, legacy },
     value: Bytes,
     ids: Bytes = "",
+    // Only one committed, regular local image is a candidate. Borrow the
+    // original path from value, even when this Ghost cannot encode it.
+    image: ?struct { at: u64, encodable: bool } = null,
 };
 
 pub const Pending = struct {
@@ -193,6 +196,7 @@ const Receiver = struct {
                 .hovering => try self.send("OnFileDropping", refs),
                 .objects => try self.send(if (self.entering) "OnOtherObjectDropping" else "OnOtherObjectDropped", &.{ self.scope, action.value, action.ids }),
                 .files, .legacy => blk: {
+                    if (action.image) |image| if (!image.encodable) break :blk false;
                     if (action.kind == .files and (try self.send("OnFileDropEx", refs) or try self.send("OnFileDrop2", refs))) break :blk true;
                     var names = std.mem.splitScalar(u8, action.value, 1);
                     while (names.next()) |name| {
@@ -207,6 +211,10 @@ const Receiver = struct {
                 },
             };
             if (spoke) return actions[i + 1 ..];
+            if (action.image) |image| try self.bridge.signal(self.a, .{
+                .kind = .wallpaper,
+                .wallpaper = .{ .path = action.value, .drop = true, .at = image.at },
+            });
         }
         return null;
     }
@@ -303,9 +311,17 @@ pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, i
                 files.items[kept] = file;
                 kept += 1;
             }
-            if (kept != 0) {
-                const names = if (kept == 1) files.items[0] else try std.mem.join(a, "\x01", files.items[0..kept]);
-                try actions.append(a, .{ .kind = .files, .value = names });
+            const image = if (!bridge.config.headless and files.items.len == 1 and singlePath(input))
+                @import("wallpaper.zig").Request.dropped(text, relay.time(bridge.io))
+            else
+                null;
+            if (kept != 0 or image != null) {
+                const names = if (kept <= 1) files.items[0] else try std.mem.join(a, "\x01", files.items[0..kept]);
+                try actions.append(a, .{
+                    .kind = .files,
+                    .value = names,
+                    .image = if (image) |request| .{ .at = request.at, .encodable = kept != 0 } else null,
+                });
             }
             try receiver.deliver(slot, input.drop_id, actions.items);
         },
