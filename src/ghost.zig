@@ -112,7 +112,7 @@ const Descriptor = struct {
 
 // Only display names have literal escapes. Backslashes in module and shell
 // paths remain separators and no SakuraScript or variable is evaluated.
-fn displayName(arena: Allocator, value: Bytes) !Bytes {
+pub fn displayName(arena: Allocator, value: Bytes) !Bytes {
     const first = std.mem.findScalar(u8, value, '\\') orelse return value;
     const result = try arena.alloc(u8, value.len);
     @memcpy(result[0..first], value[0..first]);
@@ -159,7 +159,7 @@ fn foldedChild(io: Io, parent: Bytes, name: Bytes, out: *[Io.Dir.max_name_bytes]
 
 // Only the user-supplied root is unrestricted. Check every component below
 // it, including intermediate links and Windows drive/stream syntax on Unix.
-fn child(io: Io, arena: Allocator, base: Bytes, relative: Bytes, expected: Io.File.Kind) !Bytes {
+pub fn child(io: Io, arena: Allocator, base: Bytes, relative: Bytes, expected: Io.File.Kind) !Bytes {
     if (relative.len == 0 or relative[0] == '/' or relative[0] == '\\' or
         std.mem.findAny(u8, relative, ":\x00") != null) return error.UnsafePath;
     if (relative.len > Io.Dir.max_path_bytes) return error.NameTooLong;

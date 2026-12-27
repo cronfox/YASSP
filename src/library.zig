@@ -128,8 +128,7 @@ fn ghostDescriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
     return descriptor(io, scratch, master);
 }
 
-// Preserve literal name escapes just as the full Ghost loader does. Only
-// names survive the scratch arena, not whole descriptors or transcoded files.
+// Preserve literal name escapes just as the full Ghost loader does.
 fn display(a: Allocator, value: Bytes) !Bytes {
     const text = try a.dupe(u8, value);
     var i = std.mem.findScalar(u8, value, '\\') orelse return text;
@@ -160,6 +159,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var sakura: ?Bytes = null;
     var kero: ?Bytes = null;
     var plugin_id: Bytes = "";
+    var metadata: @import("property_metadata.zig").Descriptor = .{};
     while (lines.next()) |line| {
         const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
         const field = std.mem.trim(u8, key, " \t");
@@ -167,6 +167,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         if (value.len == 0) continue;
         if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidDescriptor;
         if (std.ascii.eqlIgnoreCase(field, "name")) name = value;
+        metadata.field(field, value);
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "type") and !std.ascii.eqlIgnoreCase(value, "plugin"))
             return error.InvalidDescriptor;
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "id")) plugin_id = value;
@@ -193,6 +194,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
             .sakura = if (sakura) |s| try display(a, s) else if (is_ghost) title else "",
             .kero = if (kero) |s| try display(a, s) else "",
             .plugin_id = if (plugin_id.len == 0) "" else try a.dupe(u8, plugin_id),
+            .metadata = try metadata.finish(io, a, scratch, root, is_ghost),
         },
     };
 }

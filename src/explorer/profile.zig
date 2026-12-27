@@ -13,6 +13,7 @@ const limit = 4 * 1024 * 1024;
 pub const Result = struct {
     path: Bytes,
     status: enum { checked, updated, failed },
+    time: ?i64 = null,
     count: usize = 0,
     reason: Bytes = "",
 };

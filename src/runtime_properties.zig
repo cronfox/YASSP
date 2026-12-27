@@ -2,6 +2,9 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const platform = @import("platform/system.zig");
 const Monitor = @import("system_monitor.zig").Monitor;
+const Player = @import("player.zig").Player;
+const metadata = @import("property_metadata.zig");
+const samePath = @import("library.zig").samePath;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
@@ -79,9 +82,18 @@ const Selector = struct {
             return .{ .field = s.field, .pack = packs[i], .index = i };
         }
         if (s.name) |name| {
+            // A canonical path is unambiguous even if another package uses
+            // that path as its title. Never pick one of two identical titles.
+            var found: ?Target = null;
             for (packs, 0..) |pack, i| {
-                if (matches(pack, name, ghost)) return .{ .field = s.field, .pack = pack, .index = i };
+                if (samePath(pack.path, name)) return .{ .field = s.field, .pack = pack, .index = i };
             }
+            for (packs, 0..) |pack, i| {
+                if (!matches(pack, name, ghost)) continue;
+                if (found != null) return null;
+                found = .{ .field = s.field, .pack = pack, .index = i };
+            }
+            if (found) |item| return item;
             if (current == null or !matches(current.?, name, ghost)) return null;
         }
         const pack = current orelse return null;
@@ -94,8 +106,10 @@ fn keyFor(pack: t.Pack) Bytes {
 }
 
 fn matches(pack: t.Pack, name: Bytes, ghost: bool) bool {
-    return is(name, pack.name) or is(name, pack.path) or (ghost and is(name, pack.sakura)) or
-        (pack.plugin_id.len != 0 and std.ascii.eqlIgnoreCase(name, pack.plugin_id));
+    if (samePath(name, pack.path)) return true;
+    if (pack.plugin_id.len != 0 and std.ascii.eqlIgnoreCase(name, pack.plugin_id)) return true;
+    if (std.fs.path.isAbsolute(name)) return false;
+    return is(name, pack.name) or is(name, pack.folder) or (ghost and is(name, pack.sakura));
 }
 
 const Target = struct {
@@ -108,12 +122,17 @@ const Target = struct {
         const pack = target.pack;
         const field = target.field;
         if (is(field, "name")) return pack.name;
+        if (pack.metadata) |data| {
+            inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |key| {
+                if (is(field, key)) return @field(data, key);
+            }
+        }
         if (is(field, "path")) return if (pack.path.len != 0) pack.path else null;
         if (!balloon and is(field, "sakuraname")) return pack.sakura;
         if (!balloon and is(field, "keroname")) return pack.kero;
         if (is(field, "index")) {
             if (target.index) |i| return decimal(buf, i);
-            for (packs, 0..) |p, i| if (is(keyFor(p), keyFor(pack))) return decimal(buf, i);
+            for (packs, 0..) |p, i| if (pack.path.len != 0 and samePath(p.path, pack.path)) return decimal(buf, i);
         }
         return null;
     }
@@ -136,12 +155,28 @@ const Mode = enum {
 };
 const Menu = struct { key: MenuKey, mode: Mode };
 
+pub const View = struct {
+    player: *const Player,
+    characters: *const metadata.Characters = &.{},
+    status: Bytes = "",
+    external: bool = false,
+    extensions: ?t.Dispatcher = null,
+    confidential: ?*bool = null,
+};
+
+fn atPath(packs: []const t.Pack, path: Bytes) ?t.Pack {
+    if (path.len != 0) for (packs) |pack| {
+        if (samePath(pack.path, path)) return pack;
+    };
+    return null;
+}
+
 /// A lookup context borrows a single event's identity. Resolve selectors on
 /// demand instead of formatting keys for every installed package every tick.
 const Snapshot = struct {
     owner: *const Properties,
     info: t.Identity,
-    ids: [2]i32,
+    live: View,
     username: Bytes,
     unix: i64,
     millisecond: u16,
@@ -159,7 +194,7 @@ const Snapshot = struct {
     }
 
     fn current(s: *const Snapshot) t.Pack {
-        return .{ .name = s.info.name, .path = s.info.root, .sakura = s.info.sakura, .kero = s.info.kero };
+        return .{ .name = s.info.name, .path = s.info.root, .sakura = s.info.sakura, .kero = s.info.kero, .metadata = s.info.metadata };
     }
 
     fn ghost(s: *const Snapshot, key: Bytes) ?Target {
@@ -167,7 +202,7 @@ const Snapshot = struct {
         if (after(key, "currentghost.")) |field| return .{ .field = field, .pack = pack, .local = true };
         if (Selector.parse(key, "ghostlist")) |sel| {
             var target = sel.select(s.info.installed, pack, true) orelse return null;
-            if (is(keyFor(pack), keyFor(target.pack))) {
+            if ((sel.name == null and sel.index == null) or (pack.path.len != 0 and samePath(pack.path, target.pack.path))) {
                 target.local = true;
                 target.pack = pack;
             }
@@ -177,17 +212,19 @@ const Snapshot = struct {
         // Each resident receives the other active Ghosts in controller order.
         // Its own active list starts with itself.
         const local = if (sel.name) |name| matches(pack, name, true) or is(name, s.info.id) else (sel.index orelse 0) == 0;
-        if (local) return .{ .field = sel.field, .pack = pack, .index = 0, .local = true };
-        for (s.info.others, 1..) |peer, index| {
+        var found: ?Target = if (local) .{ .field = sel.field, .pack = pack, .index = 0, .local = true } else null;
+        if (sel.name == null and local) return found;
+        for (s.info.active, 1..) |peer, index| {
             if (sel.index != null and sel.index.? != index) continue;
-            const sakura = std.mem.sliceTo(peer, '\x01');
-            for (s.info.installed) |p| {
-                if (!is(p.sakura, sakura)) continue;
-                if (sel.name) |name| if (!matches(p, name, true)) continue;
-                return .{ .field = sel.field, .pack = p, .index = index };
-            }
+            var p = atPath(s.info.installed, peer.path) orelse t.Pack{ .name = peer.name, .path = peer.path, .metadata = peer.metadata };
+            p.name = peer.name;
+            p.sakura = peer.sakura;
+            p.kero = peer.kero;
+            if (sel.name) |name| if (!matches(p, name, true)) continue;
+            if (found != null) return null;
+            found = .{ .field = sel.field, .pack = p, .index = index };
         }
-        return null;
+        return found;
     }
 
     fn shell(s: *const Snapshot, field: Bytes) ?Target {
@@ -197,18 +234,58 @@ const Snapshot = struct {
 
     fn menu(s: *const Snapshot, field: Bytes) ?MenuKey {
         if (s.shell(field)) |target| {
-            if (!is(target.field, "menu")) return null;
-            return .{ .shell = keyFor(target.pack) };
+            if (!is(target.field, "menu") or target.pack.path.len == 0) return null;
+            return .{ .shell = target.pack.path };
         }
-        const scope: u32 = if (is(field, "sakura.bind.menu")) 0 else if (is(field, "kero.bind.menu")) 1 else blk: {
-            const tail = after(field, "char") orelse return null;
-            const suffix = ".bind.menu";
-            if (!std.mem.endsWith(u8, tail, suffix)) return null;
-            const n = unsigned(u32, tail[0 .. tail.len - suffix.len]) orelse return null;
-            if (n < 2) return null;
-            break :blk n;
+        const prefix = std.mem.cutSuffix(u8, field, ".bind.menu") orelse return null;
+        if (s.info.shell.path.len == 0) return null;
+        return .{ .shell = s.info.shell.path, .scope = metadata.scopeId(prefix) orelse return null };
+    }
+
+    fn readTarget(s: *const Snapshot, target: Target, packs: []const t.Pack, non_ghost: bool, buf: *[32]u8) ?Bytes {
+        if (is(target.field, "update_time") or is(target.field, "update_result")) {
+            if (target.pack.path.len == 0) return null;
+            for (s.info.updates) |result| {
+                if (!samePath(result.path, target.pack.path)) continue;
+                if (is(target.field, "update_result")) return @tagName(result.status);
+                return decimal(buf, result.time orelse return null);
+            }
+            return null;
+        }
+        if (s.live.external and (is(target.field, "path") or is(target.field, "icon") or is(target.field, "thumbnail"))) return null;
+        return target.read(packs, non_ghost, buf);
+    }
+
+    fn scope(s: *const Snapshot, field: Bytes, buf: *[32]u8) ?Bytes {
+        const p = s.live.player;
+        if (is(field, "scope.count")) {
+            var maximum: u32 = 0;
+            for (p.scopes[0..p.count]) |*actor| maximum = @max(actor.id, maximum);
+            return decimal(buf, @as(u64, maximum) + 1);
+        }
+        const rest = after(field, "scope(") orelse return null;
+        const raw, const tag = std.mem.cut(u8, rest, ").") orelse return null;
+        const id = unsigned(u32, raw) orelse return null;
+        if (is(tag, "surface.num")) return decimal(buf, p.surface(id) orelse return null);
+        const character = s.live.characters.get(id);
+        if (is(tag, "name")) return character.name orelse switch (id) {
+            0 => s.info.sakura,
+            1 => s.info.kero,
+            else => null,
         };
-        return .{ .shell = keyFor(s.info.shell), .scope = scope };
+        if (is(tag, "seriko.defaultsurface")) {
+            if (character.surface) |value| return decimal(buf, value);
+            if (p.surface(id) == null) return null;
+            // Player.defaults belongs to the launch shell, not necessarily
+            // the shell whose descriptors are active now.
+            const fallback: i32 = switch (id) {
+                0 => 0,
+                1 => if ((character.name orelse s.info.kero).len != 0) 10 else -1,
+                else => -1,
+            };
+            return decimal(buf, fallback);
+        }
+        return null;
     }
 
     fn lookup(ptr: *const anyopaque, key: Bytes, buf: *[32]u8) ?Bytes {
@@ -230,37 +307,39 @@ const Snapshot = struct {
                 if (comptime is(kind, "plugin")) {
                     if (is(target.field, "id")) return target.pack.plugin_id;
                 }
-                return target.read(packs, true, buf);
+                return s.readTarget(target, packs, true, buf);
             }
         }
         if (is(key, "balloonlist.count")) return decimal(buf, info.balloons.len);
         if (Selector.parse(key, "balloonlist")) |sel| {
             const target = sel.select(info.balloons, null, false) orelse return null;
-            return target.read(info.balloons, true, buf);
+            return s.readTarget(target, info.balloons, true, buf);
         }
         const target = s.ghost(key) orelse return null;
-        if (target.read(info.installed, false, buf)) |value| return value;
-        if (!target.local) return null;
+        if (s.readTarget(target, info.installed, false, buf)) |value| return value;
         const field = target.field;
-        if (is(field, "username")) return s.username;
-        if (is(field, "scope(0).name")) return info.sakura;
-        if (is(field, "scope(1).name")) return info.kero;
-        if (is(field, "scope(0).surface.num")) return decimal(buf, s.ids[0]);
-        if (is(field, "scope(1).surface.num")) return decimal(buf, s.ids[1]);
+        if (is(field, "username") and !s.live.external) {
+            if (s.live.confidential) |flag| flag.* = true;
+            if (target.local) return s.username;
+            for (info.active) |peer| if (samePath(peer.path, target.pack.path)) return peer.username;
+        }
+        if (!target.local) return null;
+        if (is(field, "status")) return s.live.status;
+        if (std.mem.startsWith(u8, field, "scope")) return s.scope(field, buf);
         if (is(field, "seriko.surfacelist.all")) return info.surfaces.all;
         if (is(field, "seriko.surfacelist.defined")) return info.surfaces.defined;
         if (is(field, "shelllist.count")) return decimal(buf, info.shells.len);
         if (after(field, "balloon.")) |name| {
             const balloon = Target{ .field = name, .pack = info.balloon };
-            return balloon.read(info.balloons, true, buf);
+            return s.readTarget(balloon, info.balloons, true, buf);
         }
-        if (std.mem.endsWith(u8, field, ".menu")) {
+        if (std.mem.endsWith(u8, field, ".bind.menu")) {
             const k = s.menu(field) orelse return null;
-            const mode = s.owner.mode(k) orelse return null;
-            return if (mode == .shown) "" else @tagName(mode);
+            return @tagName(s.owner.dressMode(info.shell, k.scope.?, s.live.characters));
         }
         const item = s.shell(field) orelse return null;
-        return item.read(info.shells, false, buf);
+        if (is(item.field, "menu")) return if (s.owner.shellVisible(item.pack)) "" else "hidden";
+        return s.readTarget(item, info.shells, true, buf);
     }
 
     fn from(vars: t.Variables) ?*const Snapshot {
@@ -293,10 +372,29 @@ fn readValue(vars: t.Variables, key: Bytes, buf: *[32]u8) ?Bytes {
     return null;
 }
 
+fn extensionValue(d: t.Dispatcher, a: Allocator, name: Bytes, limit: usize) !?Bytes {
+    const response = try d.send(a, .{ .id = "property.get", .refs = &.{name} });
+    if (response.status != 200) return null;
+    const value = response.value orelse return null;
+    return if (value.len <= limit and safe(value)) value else null;
+}
+
+/// Text expansion is a read, not permission to turn arbitrary property
+/// names into events. Only a trusted resident supplies the extension hook.
+pub fn expandValue(a: Allocator, vars: t.Variables, key: Bytes, buf: *[32]u8) !?Bytes {
+    if (readValue(vars, key, buf)) |value| return value;
+    const s = Snapshot.from(vars) orelse return null;
+    if (s.live.external or key.len > 4096 or !safe(key)) return null;
+    const d = s.live.extensions orelse return null;
+    const name = after(s.localField(key) orelse return null, "ext.") orelse return null;
+    if (name.len == 0) return null;
+    if (s.live.confidential) |flag| flag.* = true;
+    return extensionValue(d, a, name, 1024 * 1024);
+}
+
 pub const Properties = struct {
     system: ?Monitor = null,
     menus: std.ArrayList(Menu) = .empty,
-    active_shell: ?Bytes = null,
 
     pub fn deinit(self: *Properties, gpa: Allocator) void {
         for (self.menus.items) |item| gpa.free(item.key.shell);
@@ -312,12 +410,18 @@ pub const Properties = struct {
     }
 
     pub fn shellVisible(self: *const Properties, pack: t.Pack) bool {
-        return self.mode(.{ .shell = keyFor(pack) }) != .hidden;
+        if (self.mode(.{ .shell = keyFor(pack) })) |value| return value != .hidden;
+        return if (pack.metadata) |data| !data.hidden else true;
     }
 
-    pub fn dressVisible(self: *const Properties, scope: u32, id: u32) bool {
-        _ = id; // bind.menu covers the entire scope, not one item.
-        return self.mode(.{ .shell = self.active_shell orelse return true, .scope = scope }) != .hidden;
+    pub fn dressMode(self: *const Properties, shell: t.Pack, scope_id: u32, characters: *const metadata.Characters) metadata.Dress {
+        const value = self.mode(.{ .shell = keyFor(shell), .scope = scope_id }) orelse return characters.get(scope_id).dress;
+        return switch (value) {
+            .hidden => .hidden,
+            .auto => .auto,
+            .none => .none,
+            .shown => unreachable,
+        };
     }
 
     fn setMenu(self: *Properties, gpa: Allocator, key: MenuKey, value: Bytes) !void {
@@ -332,7 +436,6 @@ pub const Properties = struct {
         const owned = try gpa.dupe(u8, key.shell);
         errdefer gpa.free(owned);
         try self.menus.append(gpa, .{ .key = .{ .shell = owned, .scope = key.scope }, .mode = m });
-        if (key.scope != null) self.active_shell = owned;
     }
 
     pub fn monitor(self: *Properties, io: Io) *Monitor {
@@ -340,7 +443,7 @@ pub const Properties = struct {
         return &self.system.?;
     }
 
-    pub fn variables(self: *Properties, io: Io, a: Allocator, info: t.Identity, screen: t.Point, username: Bytes, ids: [2]i32) !t.Variables {
+    pub fn variables(self: *Properties, io: Io, a: Allocator, info: t.Identity, screen: t.Point, username: Bytes, live: View) !t.Variables {
         const ms = Io.Clock.real.now(io).toMilliseconds();
         const time = try calendar(ms);
         _ = self.monitor(io);
@@ -348,23 +451,25 @@ pub const Properties = struct {
         snap.* = .{
             .owner = self,
             .info = info,
-            .ids = ids,
+            .live = live,
             .username = username,
             .unix = @divFloor(ms, std.time.ms_per_s),
             .millisecond = time.millisecond,
             .weekday = time.weekday,
         };
         snap.info.root = Snapshot.root(info);
-        self.active_shell = for (self.menus.items) |item| {
-            if (is(item.key.shell, keyFor(info.shell))) break item.key.shell;
-        } else null;
+        if (atPath(info.installed, snap.info.root)) |pack| snap.info.metadata = pack.metadata;
+        if (atPath(info.shells, info.shell.path)) |pack| snap.info.shell = pack;
+        if (atPath(info.balloons, info.balloon.path)) |pack| snap.info.balloon = pack;
         return .{
             .context = snap,
             .lookup = Snapshot.lookup,
-            .username = username,
-            .selfname = info.sakura,
+            .username = if (live.external) "" else username,
+            // Display names follow the outfit. Keep the selector identity in
+            // snap.info identical to the supervisor's active Ghost roster.
+            .selfname = live.characters.get(0).name orelse info.sakura,
             .selfname2 = info.selfname2,
-            .keroname = info.kero,
+            .keroname = live.characters.get(1).name orelse info.kero,
             .screen_width = @intCast(@max(0, screen.x)),
             .screen_height = @intCast(@max(0, screen.y)),
             .year = time.year,
@@ -390,6 +495,7 @@ pub const Properties = struct {
             if (arg.len > @as(usize, if (set and i == 3) 64 * 1024 else 4096) or !safe(arg)) return null;
         }
         const snap = Snapshot.from(vars);
+        if (snap) |s| if (s.live.external) return null;
         const encoding = if (snap) |s| s.info.charset else "UTF-8";
         if (set) {
             const s = snap orelse return null;
@@ -412,12 +518,14 @@ pub const Properties = struct {
         var pending: [256]u8 = undefined;
         var count: usize = 0;
         var remaining: usize = 1024 * 1024;
+        var confidential = false;
         for (args[3..], refs, 0..) |key, *out, i| {
             if (key.len == 0) continue;
             var buf: [32]u8 = undefined;
             if (readValue(vars, key, &buf)) |value| {
                 if (value.len > remaining or !safe(value)) continue;
                 if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("charset.zig").check(value, encoding) catch continue;
+                if (std.mem.endsWith(u8, key, ".username")) confidential = true;
                 remaining -= value.len;
                 out.* = try a.dupe(u8, value);
                 continue;
@@ -438,15 +546,12 @@ pub const Properties = struct {
             // Keep only Value; release the rest before the next property.
             var scratch = std.heap.ArenaAllocator.init(gpa);
             defer scratch.deinit();
-            const response = try d.send(scratch.allocator(), .{ .id = "property.get", .refs = &.{name} });
-            if (response.status != 200) continue;
-            const value = response.value orelse continue;
-            if (value.len > remaining or !safe(value)) continue;
+            const value = try extensionValue(d, scratch.allocator(), name, remaining) orelse continue;
             if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("charset.zig").check(value, encoding) catch continue;
             remaining -= value.len;
             out.* = try a.dupe(u8, value);
         }
-        return .{ .id = callback, .refs = refs };
+        return .{ .id = callback, .refs = refs, .confidential = confidential or count != 0 };
     }
 };
 
@@ -466,6 +571,7 @@ const sample: t.Identity = .{
     .shells = &.{ .{ .name = "昼", .path = "/g/shell/day" }, .{ .name = "夜", .path = "/g/shell/night" } },
     .balloons = &.{.{ .name = "Blue", .path = "/b" }},
     .others = &.{"C\x015\x0110"},
+    .active = &.{.{ .name = "Other", .sakura = "C", .path = "/h" }},
 };
 
 const Peer = struct {
@@ -501,7 +607,10 @@ test "runtime properties expand from the live local clock, scopes and package al
     const a = arena.allocator();
     var p: Properties = .{};
     defer p.deinit(testing.allocator);
-    const v = try p.variables(testing.io, a, sample, .{ .x = 1280, .y = 720 }, "U", .{ 7, -1 });
+    var player = Player.init(testing.allocator, 7, 10);
+    defer player.deinit();
+    try player.setSurface(1, -1);
+    const v = try p.variables(testing.io, a, sample, .{ .x = 1280, .y = 720 }, "U", .{ .player = &player });
     try testing.expect(v.year >= 1970 and v.month >= 1 and v.month <= 12 and v.day >= 1 and v.day <= 31);
     try testing.expect(v.hour < 24 and v.minute < 60 and v.second <= 60);
     try testing.expect(v.elapsed_ms > 0);
@@ -524,7 +633,9 @@ test "system samples give script and callback the same averaged loads and physic
     monitor.machine.cpu_name.set("Model A");
     monitor.machine.clock = 3100;
     monitor.sample(.{ .ticks = .{ .total = 900, .idle = 200 } });
-    const v = try p.variables(testing.io, a, sample, .{}, "", .{ 0, 10 });
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, sample, .{}, "", .{ .player = &player });
     const get: t.Control = .{ .kind = .get_property, .args = &.{
         "get", "property", "OnRead", "system.cpu.load", "system.memory.phyt", "system.memory.phya", "system.memory.load", "system.cpu.clock", "system.os.parenttype", "system.cpu.unknown",
     } };
@@ -533,7 +644,7 @@ test "system samples give script and callback the same averaged loads and physic
     try testing.expectEqual(null, first.refs[6]);
     monitor.sample(.{ .ticks = .{ .total = 1000, .idle = 210 }, .memory = .{ .total_kb = 8192, .available_kb = 2048 } });
     monitor.sample(.{ .ticks = .{ .total = 1100, .idle = 270 }, .memory = .{ .total_kb = 8192, .available_kb = 6144 } });
-    const current = try p.variables(testing.io, a, sample, .{}, "", .{ 0, 10 });
+    const current = try p.variables(testing.io, a, sample, .{}, "", .{ .player = &player });
     const result = (try p.command(testing.allocator, a, get, current, peer.dispatcher())).?;
     for (result.refs[0..6], [_]Bytes{ "65", "8", "6", "50", "3100", "" }) |value, expected| try testing.expectEqualStrings(expected, value.?);
     try testing.expectEqualStrings("YASSP " ++ @import("release").version ++ " Model A 65/50", try @import("translate.zig").expand(a, "%property[baseware.name] %property[baseware.version] %property[system.cpu.name] %property[system.cpu.load]/%property[system.memory.load]", current));
@@ -547,7 +658,9 @@ test "runtime properties preserve sparse get slots and delegate only local named
     var p: Properties = .{};
     defer p.deinit(testing.allocator);
     var peer: Peer = .{};
-    const v = try p.variables(testing.io, a, sample, .{}, "", .{ 0, 10 });
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, sample, .{}, "", .{ .player = &player });
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{
         "get",                                  "property",                           "OnResult",                "currentghost.keroname", "",                      "unknown",                 "activeghostlist(Pair).ext.profile.key",
         "activeghostlist.index(0).ext.missing", "activeghostlist(C).ext.profile.key", "currentghost.ext.unsafe", "system.year",           "activeghostlist.count", "ghostlist.index(8).name",
@@ -592,7 +705,9 @@ test "runtime properties survive program replacement during extension dispatch" 
     };
     var program: Program = .{};
     program.args = .{ "get", "property", &program.callback, "currentghost.username", "currentghost.ext.first", &program.key, "currentghost.name" };
-    const v = try p.variables(testing.io, a, sample, .{}, &program.user, .{ 0, 10 });
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, sample, .{}, &program.user, .{ .player = &player });
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &program.args }, v, .{
         .context = &program,
         .call = Program.dispatch,
@@ -610,7 +725,9 @@ test "runtime properties isolate mutable shell and dress menus and ignore read-o
     var p: Properties = .{};
     defer p.deinit(testing.allocator);
     var peer: Peer = .{};
-    const v = try p.variables(testing.io, a, sample, .{}, "U", .{ 0, 10 });
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, sample, .{}, "U", .{ .player = &player });
     for ([_][]const Bytes{
         &.{ "set", "property", "currentghost.shelllist(夜).menu", "hidden" },
         &.{ "set", "property", "currentghost.sakura.bind.menu", "hidden" },
@@ -618,17 +735,14 @@ test "runtime properties isolate mutable shell and dress menus and ignore read-o
         &.{ "set", "property", "currentghost.shelllist.index(1).menu", "invalid" },
     }) |args| _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = args }, v, peer.dispatcher());
     try testing.expect(!p.shellVisible(sample.shells[1]) and p.shellVisible(sample.shell));
-    try testing.expect(!p.dressVisible(0, 5) and p.dressVisible(1, 5));
-    const v2 = try p.variables(testing.io, a, sample, .{}, "U", .{ 0, 10 });
+    try testing.expect(p.dressMode(sample.shell, 0, &.{}) == .hidden and p.dressMode(sample.shell, 1, &.{}) == .none);
+    const v2 = try p.variables(testing.io, a, sample, .{}, "U", .{ .player = &player });
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnRead", "currentghost.shelllist.index(1).menu", "currentghost.username" } }, v2, peer.dispatcher())).?;
     try testing.expectEqualStrings("hidden", result.refs[0].?);
     try testing.expectEqualStrings("U", result.refs[1].?);
     _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.shelllist(夜).menu", "" } }, v2, peer.dispatcher());
     try testing.expect(p.shellVisible(sample.shells[1]));
-    var night = sample;
-    night.shell = sample.shells[1];
-    _ = try p.variables(testing.io, a, night, .{}, "U", .{ 0, 10 });
-    try testing.expect(p.dressVisible(0, 5));
+    try testing.expectEqual(.none, p.dressMode(sample.shells[1], 0, &.{}));
     try testing.expectEqual(0, peer.calls);
 }
 
@@ -644,15 +758,76 @@ test "runtime properties match a missing root only to a unique installed identit
     const get: t.Control = .{ .kind = .get_property, .args = &.{
         "get", "property", "OnIdentity", "currentghost.path", "ghostlist.index(1).scope(0).surface.num",
     } };
-    const v = try p.variables(testing.io, a, info, .{}, "", .{ 3, -1 });
+    var player = Player.init(testing.allocator, 3, null);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player });
     const found = (try p.command(testing.allocator, a, get, v, peer.dispatcher())).?;
     try testing.expectEqualStrings("/g", found.refs[0] orelse return error.MissingPath);
     try testing.expectEqualStrings("3", found.refs[1] orelse return error.MissingSurface);
     info.installed = &.{ sample.installed[1], .{ .name = "Pair", .sakura = "A", .kero = "B", .path = "/copy" } };
-    const ambiguous = try p.variables(testing.io, a, info, .{}, "", .{ 3, -1 });
+    const ambiguous = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player });
     const unresolved = (try p.command(testing.allocator, a, get, ambiguous, peer.dispatcher())).?;
     try testing.expectEqual(null, unresolved.refs[0]);
     try testing.expectEqual(null, unresolved.refs[1]);
+}
+
+test "runtime properties round trip actual package descriptors and keep identical names isolated" {
+    const library = @import("library.zig");
+    const relay = @import("relay.zig");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { Bytes, Bytes }{
+        .{ "ghost/a/ghost/master", "name,Pair\nsakura.name,A\ncraftman,First\nicon,../outside.ico\n" },
+        .{ "ghost/b/ghost/master", "name,Pair\nsakura.name,A\ncraftman,Other\ncraftmanw,Second\ncraftmanurl,https://author/\nhomeurl,https://update/\nicon,face.ico\n" },
+        .{ "ghost/b/shell/day", "name,Same\nmenu,hidden\ncraftman,Sun\n" },
+        .{ "ghost/b/shell/night", "name,Same\ncraftmanw,Moon\n" },
+        .{ "balloon/b", "name,Blue\ncraftmanw,Cloud\n" },
+    }) |pair| {
+        try tmp.dir.createDirPath(io, pair[0]);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ pair[0], "descript.txt" }), .data = pair[1] });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/ghost/master/face.ico", .data = "icon" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/ghost/master/Thumbnail.PNG", .data = "thumbnail" });
+    const ghosts = try library.list(io, a, root, .ghost);
+    const shells = try library.list(io, a, ghosts[1].path, .shell);
+    const balloons = try library.list(io, a, root, .balloon);
+    var info = sample;
+    info.installed = ghosts;
+    info.root = ghosts[1].path;
+    info.shells = shells;
+    info.shell = shells[1];
+    info.balloons = balloons;
+    info.balloon = balloons[0];
+    info.others = &.{"A\x015\x0110"};
+    info.active = &.{.{ .path = ghosts[0].path, .name = "Pair", .sakura = "A", .username = "Peer" }};
+    info.updates = &.{.{ .path = ghosts[1].path, .status = .updated, .time = 1700000001 }};
+    var p: Properties = .{};
+    defer p.deinit(testing.allocator);
+    var player = Player.init(testing.allocator, 7, null);
+    defer player.deinit();
+    var peer: Peer = .{};
+    const v = try p.variables(io, a, try relay.decode(t.Identity, a, try relay.encode(a, info)), .{}, "Local", .{ .player = &player, .extensions = peer.dispatcher() });
+    const key = try std.fmt.allocPrint(a, "ghostlist({s}).craftmanw", .{ghosts[1].path});
+    const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{
+        "get",                                "property",                    "OnMeta",                  "currentghost.craftmanw", key,                            "ghostlist.index(1).craftmanw",             "ghostlist.current.craftmanurl",  "activeghostlist.current.homeurl",
+        "activeghostlist.index(1).craftmanw", "ghostlist.index(0).username", "ghostlist.index(0).icon", "currentghost.icon",      "ghostlist.index(1).thumbnail", "currentghost.shelllist.current.craftmanw", "currentghost.balloon.craftmanw", "balloonlist(Blue).index",
+        "currentghost.update_result",         "currentghost.update_time",
+    } }, v, peer.dispatcher())).?;
+    for ([_]?Bytes{ "Second", "Second", "Second", "https://author/", "https://update/", "First", "Peer", null, try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "face.ico" }), try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "Thumbnail.PNG" }), "Moon", "Cloud", "0", "updated", "1700000001" }, result.refs) |expected, actual| {
+        if (expected) |want| try testing.expectEqualStrings(want, actual orelse return error.MissingValue) else try testing.expectEqual(null, actual);
+    }
+    for ([_]Bytes{ "activeghostlist.index(1).ext.profile.key", "ghostlist.index(0).ext.profile.key", "ghostlist(Pair).ext.profile.key", "currentghost.shelllist(Same).menu", "currentghost.shelllist.current.menu" }) |field|
+        _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = &.{ "set", "property", field, "hidden" } }, v, peer.dispatcher());
+    _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.shelllist(day).menu", "" } }, v, peer.dispatcher());
+    try testing.expect(p.shellVisible(shells[0]) and !p.shellVisible(shells[1]));
+    try testing.expectEqual(0, peer.calls);
+    try testing.expectEqualStrings("Cloud/plain \\\\s[7]", try @import("translate.zig").expand(a, "%property[balloonlist.index(0).craftmanw]/%property[currentghost.ext.profile.key]", v));
+    try testing.expectEqual(1, peer.calls);
 }
 
 test "runtime properties reject malformed controls and header injection before any dispatch" {
@@ -662,7 +837,9 @@ test "runtime properties reject malformed controls and header injection before a
     var p: Properties = .{};
     defer p.deinit(testing.allocator);
     var peer: Peer = .{};
-    const v = try p.variables(testing.io, a, sample, .{}, "U\r\nID: bad", .{ 0, 10 });
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const v = try p.variables(testing.io, a, sample, .{}, "U\r\nID: bad", .{ .player = &player });
     for ([_][]const Bytes{
         &.{ "get", "property", "OnRead" },
         &.{ "get", "property", "", "currentghost.name" },

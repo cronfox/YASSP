@@ -28,11 +28,12 @@ const Outfit = struct {
     definitions: sm.Shell,
     ids: t.SurfaceLists,
     wardrobe: Wardrobe,
+    characters: @import("property_metadata.zig").Characters,
     motion: Motion = .{},
     poses: std.AutoHashMapUnmanaged(u32, i32) = .empty,
     dimensions: std.AutoHashMapUnmanaged(u64, t.Point) = .empty,
 
-    fn load(io: Io, gpa: Allocator, shell: t.Pack) !Outfit {
+    fn load(io: Io, gpa: Allocator, shell: t.Pack, owner: Bytes) !Outfit {
         var pool = Arena.init(gpa);
         errdefer pool.deinit();
         const a = pool.allocator();
@@ -45,9 +46,11 @@ const Outfit = struct {
         };
         // Finish all allocations before moving the arena: its head can change
         // while decoding the descriptor or parsing a large bind menu.
-        const wardrobe = try Wardrobe.init(a, try charset.text(a, data));
+        const text = try charset.text(a, data);
+        const wardrobe = try Wardrobe.init(a, text);
+        const characters = try @import("property_metadata.zig").Characters.init(a, owner, text);
         const ids = try lists.shell(gpa, a, &defs);
-        return .{ .pool = pool, .definitions = defs, .ids = ids, .wardrobe = wardrobe };
+        return .{ .pool = pool, .definitions = defs, .wardrobe = wardrobe, .characters = characters, .ids = ids };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
@@ -68,7 +71,7 @@ test "an outfit owns large converted descriptors through the last wardrobe alloc
         .sub_path = "descript.txt",
         .data = "charset,Shift_JIS\n//" ++ &comment ++ "\nsakura.bindgroup0.name,hat,\x95\x5c\n",
     });
-    var outfit = try Outfit.load(io, gpa, .{ .name = "Test", .path = path });
+    var outfit = try Outfit.load(io, gpa, .{ .name = "Test", .path = path }, "");
     defer outfit.deinit(gpa);
     var scratch = Arena.init(gpa);
     defer scratch.deinit();
@@ -156,7 +159,7 @@ test "disabling Ghost menus shows hidden shells and clothes without clearing Gho
     defer stage.deinit();
     var props: @import("runtime_properties.zig").Properties = .{};
     defer props.deinit(gpa);
-    const vars = try props.variables(io, a, stage.info, .{}, "", .{ 0, -1 });
+    const vars = try props.variables(io, a, stage.info, .{}, "", .{ .player = &stage.player });
     for ([_]Bytes{ "currentghost.shelllist(Day).menu", "currentghost.sakura.bind.menu" }) |key| {
         _ = try props.command(gpa, a, .{ .kind = .set_property, .args = &.{ "set", "property", key, "hidden" } }, vars, undefined);
     }
@@ -174,7 +177,9 @@ test "disabling Ghost menus shows hidden shells and clothes without clearing Gho
 fn copyPack(a: Allocator, pack: t.Pack) !t.Pack {
     var result: t.Pack = undefined;
     inline for (comptime std.meta.fieldNames(t.Pack)) |key| {
-        @field(result, key) = try a.dupe(u8, @field(pack, key));
+        if (comptime std.mem.eql(u8, key, "metadata")) {
+            result.metadata = if (pack.metadata) |data| try data.copy(a) else null;
+        } else @field(result, key) = try a.dupe(u8, @field(pack, key));
     }
     return result;
 }
@@ -246,13 +251,13 @@ pub const Stage = struct {
         }
         const settings = &bridge.config.settings;
         const personal = &bridge.config.personal;
-        var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell) catch |err| fallback: {
+        var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell, g.balloon_descriptor) catch |err| fallback: {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
             // A valid catalog descriptor doesn't guarantee readable resources.
             // Only undo an actual preference; never open a stored path directly.
             if (!library.samePath(info.shell.path, personal.shell) or library.samePath(info.shell.path, g.shell)) return err;
             info.shell = defaultShell(g, info.shells);
-            break :fallback try Outfit.load(bridge.io, bridge.gpa, info.shell);
+            break :fallback try Outfit.load(bridge.io, bridge.gpa, info.shell, g.balloon_descriptor);
         };
         errdefer outfit.deinit(bridge.gpa);
         info.surfaces = outfit.ids;
@@ -388,7 +393,7 @@ pub const Stage = struct {
     }
 
     pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
-        var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack);
+        var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack, self.g.balloon_descriptor);
         fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
@@ -556,8 +561,9 @@ pub const Stage = struct {
             data.balloons = try copyList(a, self.info.balloons);
             data.shells = shells.items;
             var dress: std.ArrayList(Menu.Dress) = .empty;
-            for (try self.outfit.wardrobe.entries(a, scope)) |item| {
-                if (self.ghost_menu and !properties.dressVisible(scope, item.id)) continue;
+            const mode = properties.dressMode(self.info.shell, scope, &self.outfit.characters);
+            const entries = if (self.ghost_menu and mode == .hidden) &.{} else try self.outfit.wardrobe.menuEntries(a, scope, self.ghost_menu and mode == .auto);
+            for (entries) |item| {
                 try dress.append(a, .{
                     .id = item.id,
                     .name = try a.dupe(u8, item.name),

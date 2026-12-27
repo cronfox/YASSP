@@ -596,6 +596,8 @@ pub const Manager = struct {
             .check, .update => {
                 if (job.action == .update) self.rescan = true;
                 var draft = self.store.data;
+                const completed = std.Io.Clock.real.now(self.io).toSeconds();
+                for (job.results) |*result| result.time = completed;
                 try draft.record(a, job.results);
                 try self.store.save(draft);
             },

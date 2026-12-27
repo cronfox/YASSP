@@ -62,7 +62,7 @@ fn desktopPipe(bridge: *relay.Bridge) void {
         ipc.send(io, .stdout(), .failure, @errorName(err)) catch {};
         return;
     }
-    ipc.send(io, .stdout(), .response, "") catch return bridge.shutdown();
+    ipc.send(io, .stdout(), .response, bridge.public_username_json) catch return bridge.shutdown();
     pipeLoop(bridge);
 }
 
@@ -96,7 +96,7 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     bridge.booted.waitUncancelable(io);
     if (bridge.failure) |err| return err;
     if (config.headless or bridge.ended.isSet()) {
-        try ipc.send(io, .stdout(), .response, "");
+        try ipc.send(io, .stdout(), .response, bridge.public_username_json);
         return pipeLoop(&bridge);
     }
     const pipes = try std.Thread.spawn(.{}, desktopPipe, .{&bridge});

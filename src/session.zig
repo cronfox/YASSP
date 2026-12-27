@@ -2005,7 +2005,7 @@ test "resident inventory shares boot directories and descriptors with properties
     } };
     _ = try session.control(a, query);
     try trace.expect("OnInventory", &.{ "2", "Weather", path, "1", "C1", "1", "News", "0", news, null });
-    try std.testing.expectEqualStrings("News/Weather", try translate.expand(a, "%property[headlinelist.index(0).name]/%property[pluginlist(W2).name]", try session.variables(a)));
+    try std.testing.expectEqualStrings("News/Weather", try translate.expand(a, "%property[headlinelist.index(0).name]/%property[pluginlist(W2).name]", try session.variables(a, false, null)));
     {
         var incoming = Arena.init(std.testing.allocator);
         defer incoming.deinit();
@@ -2060,7 +2060,7 @@ test "resident inventory rejects oversized optional fields without losing other 
     try session.notice(a, try relay.decode(relay.Notice, a, try relay.encode(fixed.allocator(), msg)));
     try trace.expect("installedplugin", &.{ "Clock\x01", "Forecast\x01W2" });
     try trace.expect("installedheadlinename", &.{"News"});
-    try std.testing.expectEqualStrings("2/Forecast", try translate.expand(a, "%property[pluginlist.count]/%property[pluginlist(W2).name]", try session.variables(a)));
+    try std.testing.expectEqualStrings("2/Forecast", try translate.expand(a, "%property[pluginlist.count]/%property[pluginlist(W2).name]", try session.variables(a, false, null)));
 }
 
 test "resident inventory bounds actual SHIORI frames after discovery and retains plugin IDs and property indices" {
@@ -2117,7 +2117,7 @@ test "resident inventory bounds actual SHIORI frames after discovery and retains
     session.client = .{ .charset = "UTF-8", .context = &capture, .call = Capture.receive };
     try session.startup();
     try std.testing.expect(capture.plugins and capture.headlines and capture.boot);
-    const vars = try session.variables(a);
+    const vars = try session.variables(a, false, null);
     try std.testing.expectEqualStrings("Daily", try translate.expand(a, "%property[headlinelist.index(65536).name]", vars));
     try std.testing.expectEqualStrings(&long, try translate.expand(a, "%property[pluginlist.index(4096).name]", vars));
 }
@@ -2219,6 +2219,193 @@ test "resident inventory refreshes sparse shell and balloon IDs on switch and re
     try trace.expect("OnNotifyBalloonInfo", &.{ "Cloud", cloud, "0:2,10 5:1 23:3" });
     _ = try session.control(a, query);
     try trace.expect("OnInventory", &.{ "3,91", "3" });
+}
+
+test "resident properties report live sparse scopes, shell defaults and SHIORI status to both consumers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.balloon_descriptor = "char42.name,Green\nchar42.seriko.defaultsurface,15\n";
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/master/descript.txt", .data = "name,Default\nmenu,hidden\nsakura.menu,hidden\nkero.menu,auto\nchar42.menu,hidden\nchar42.seriko.defaultsurface,19\n" ++
+        "char42.bindgroup4.name,Cap,Green\nchar42.bindgroup5.name,Cap,Blue\nchar42.menuitem0,4\n" });
+    const s = &fixture.session;
+    try s.stage.refresh(null, .{ .items = &.{} });
+    try s.stage.changeShell(a, s.stage.info.shells[0], 0);
+    try s.stage.player.setSurface(42, 88);
+    s.passive = true;
+    const vars = try s.variables(a, false, null);
+    try std.testing.expectEqualStrings("passive/43/Green/88/19//0/hidden/auto", try translate.expand(a, "%property[currentghost.status]/%property[currentghost.scope.count]/%property[currentghost.scope(42).name]/" ++
+        "%property[currentghost.scope(42).surface.num]/%property[currentghost.scope(42).seriko.defaultsurface]/" ++
+        "%property[currentghost.keroname]/%property[currentghost.scope(0).seriko.defaultsurface]/" ++
+        "%property[currentghost.sakura.bind.menu]/%property[currentghost.kero.bind.menu]", vars));
+    s.stage.ghost_menu = true;
+    try s.stage.publish(&s.properties, .{}, 42, &.{});
+    var before = fixture.bridge.take() orelse return error.MissingPopup;
+    defer before.memory.deinit();
+    try std.testing.expectEqual(0, before.shells.len);
+    try std.testing.expectEqual(0, before.dress.len);
+    const Wire = struct {
+        read: bool = false,
+        fn exchange(ptr: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.find(u8, frame, "ID: OnProperties\r\n") != null) {
+                self.read = true;
+                for ([_]Bytes{ "Reference0: Green", "Reference1: 88", "Reference2: 19", "Reference4: ", "Reference5: auto", "Reference6: talking,passive" }) |ref|
+                    try std.testing.expect(std.mem.find(u8, frame, ref) != null);
+                try std.testing.expect(std.mem.find(u8, frame, "Reference3:") == null);
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var wire: Wire = .{};
+    s.client.context = &wire;
+    s.client.call = Wire.exchange;
+    try s.stage.start("\\![set,property,currentghost.shelllist(master).menu,]\\![set,property,currentghost.char42.bind.menu,auto]" ++
+        "\\![get,property,OnProperties,currentghost.scope(42).name,currentghost.scope(42).surface.num,currentghost.scope(42).seriko.defaultsurface," ++
+        "currentghost.scope(41).surface.num,currentghost.shelllist.current.menu,currentghost.char42.bind.menu,currentghost.status]", false, 0);
+    try s.advance(1);
+    try std.testing.expect(wire.read);
+    try s.stage.publish(&s.properties, .{}, 42, &.{});
+    var after = fixture.bridge.take() orelse return error.MissingPopup;
+    defer after.memory.deinit();
+    try std.testing.expectEqual(1, after.shells.len);
+    try std.testing.expectEqual(2, after.dress.len);
+}
+
+test "resident properties switch both character names and defaults without inheriting the launch shell" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    fixture.ghost.balloon_descriptor = "name,Pair\nkero.name,Partner\n";
+    s.stage.info.sakura = "Day";
+    s.stage.info.kero = "Sun";
+    var peer_dir = std.testing.tmpDir(.{});
+    defer peer_dir.cleanup();
+    var peer: ExplorerTest = undefined;
+    try peer.init(a, peer_dir.dir);
+    defer peer.deinit();
+    const roster = relay.Notice{
+        .kind = .peers,
+        .others = &.{"Day\x017\x0117"},
+        .active = &.{.{ .path = fixture.ghost.root, .name = s.stage.info.name, .sakura = "Day", .kero = "Sun" }},
+    };
+    _ = try peer.session.handle(a, .{ .signal = &roster });
+    s.stage.player.defaults = .{ 7, 17 };
+    try s.stage.player.setSurface(1, 17);
+    try tmp.dir.createDirPath(io, "shell/day");
+    try tmp.dir.createDirPath(io, "shell/night");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/day/descript.txt", .data = "name,Primary\nsakura.name,Day\nkero.name,Sun\nsakura.seriko.defaultsurface,7\nkero.seriko.defaultsurface,17\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "name,Other\nsakura.name,Night\n" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    for ([_]struct { usize, Bytes, Bytes, Bytes, Bytes }{
+        .{ 0, "Day", "Sun", "7", "17" },
+        .{ 1, "Night", "Partner", "0", "10" },
+        .{ 0, "Day", "Sun", "7", "17" },
+    }) |expect| {
+        try s.stage.changeShell(a, s.stage.info.shells[expect[0]], 0);
+        const vars = try s.variables(a, false, null);
+        const got = (try s.properties.command(s.gpa, a, .{ .kind = .get_property, .args = &.{
+            "get",                                         "property",                                    "OnPair", "currentghost.scope(0).name", "currentghost.scope(1).name",
+            "currentghost.scope(0).seriko.defaultsurface", "currentghost.scope(1).seriko.defaultsurface",
+        } }, vars, s.dispatcher())).?;
+        for ([_]Bytes{ expect[1], expect[2], expect[3], expect[4] }, got.refs) |want, ref|
+            try std.testing.expectEqualStrings(want, ref orelse return error.NoCharacter);
+        try std.testing.expectEqualStrings(expect[1], try translate.expand(a, "%property[currentghost.scope(0).name]", vars));
+        try std.testing.expectEqualStrings(expect[4], try translate.expand(a, "%property[currentghost.scope(1).seriko.defaultsurface]", vars));
+        // The peer addresses this Ghost by the original SHIORI identity,
+        // never by an outfit's display name, including during the night shell.
+        const remote = try peer.session.variables(a, false, null);
+        try std.testing.expectEqualStrings("Day:Sun", try translate.expand(a, "%property[activeghostlist.current.sakuraname]:%property[currentghost.keroname]", vars));
+        try std.testing.expectEqualStrings("Day:Sun", try translate.expand(a, "%property[activeghostlist.index(1).sakuraname]:%property[activeghostlist(Day).keroname]", remote));
+        for ([_]t.Variables{ vars, remote }, [_]*Session{ s, &peer.session }) |view, owner| {
+            const names = (try owner.properties.command(owner.gpa, a, .{ .kind = .get_property, .args = &.{
+                "get", "property", "OnNames", "activeghostlist(Day).sakuraname", "activeghostlist(Night).sakuraname",
+            } }, view, owner.dispatcher())).?;
+            try std.testing.expectEqualStrings("Day", names.refs[0] orelse return error.MissingIdentity);
+            try std.testing.expectEqual(null, names.refs[1]);
+        }
+    }
+    fixture.ghost.balloon_descriptor = "name,Pair\nname.allowoverride,0\nkero.name,Partner\nsakura.seriko.defaultsurface,3\n";
+    try s.stage.changeShell(a, s.stage.info.shells[1], 0);
+    try std.testing.expectEqualStrings("Pair:3", try translate.expand(a, "%property[currentghost.scope(0).name]:%property[currentghost.scope(0).seriko.defaultsurface]", try s.variables(a, false, null)));
+}
+
+test "resident properties follow checked Explorer packages into another group during refresh" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try tmp.dir.createDirPath(io, "ghost/away/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/away/ghost/master/descript.txt", .data = "name,Away\n" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    const before = s.stage.info.installed[0].path;
+    var draft: @import("explorer/profile.zig").Data = .{ .results = &.{.{ .path = before, .status = .checked, .time = 1234567 }} };
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .update_results, .updates = draft.results } });
+    const inode: u64 = @bitCast((try tmp.dir.statFile(io, before, .{})).inode);
+    const moved = try @import("explorer/files.zig").move(io, a, fixture.bridge.config.base, .ghost, before, inode, "Summer");
+    try draft.rekey(a, before, moved);
+    {
+        var packet = Arena.init(std.testing.allocator);
+        defer packet.deinit();
+        const temp = packet.allocator();
+        const notice = relay.Notice{ .kind = .refresh, .result = .{ .items = &.{} }, .updates = draft.results };
+        const event = try relay.decode(relay.Notice, temp, try relay.encode(temp, notice));
+        _ = try s.handle(temp, .{ .signal = &event });
+    }
+    try std.testing.expectEqualStrings(moved, s.stage.info.installed[0].path);
+    try std.testing.expectEqualStrings("checked:1234567", try translate.expand(a, "%property[ghostlist(Away).update_result]:%property[ghostlist.index(0).update_time]", try s.variables(a, false, null)));
+}
+
+test "resident properties replace same-named peers and preserve private values across supervisor bursts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    for ([_]Bytes{ "/old", "/new" }) |root| {
+        var scratch = Arena.init(std.testing.allocator);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        const msg: relay.Notice = .{
+            .kind = .peers,
+            .others = &.{"Same\x010\x0110"},
+            .active = &.{.{ .name = "Pair", .sakura = "Same", .path = root, .username = "Friend" }},
+        };
+        const peers = try relay.decode(relay.Notice, temp, try relay.encode(temp, msg));
+        _ = try s.handle(temp, .{ .signal = &peers });
+        _ = try s.handle(temp, .{ .signal = &.{ .kind = .update_results, .updates = &.{.{ .path = try temp.dupe(u8, root), .status = .checked, .time = 500 }} } });
+    }
+    const line = "%property[activeghostlist.index(1).path]/%property[activeghostlist(Same).username]/%property[activeghostlist(/new).update_time]";
+    try std.testing.expectEqualStrings("/new/Friend/500", try translate.expand(a, line, try s.variables(a, false, null)));
+    const external = "%property[activeghostlist(Same).username]/%property[currentghost.ext.no]";
+    try std.testing.expectEqualStrings(external, try translate.expand(a, external, try s.variables(a, true, null)));
+    try s.play(a, .{ .id = "OnTalk", .notranslate = true }, line, .replace, 0);
+    try std.testing.expect(s.talk == null);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
@@ -2927,6 +3114,7 @@ const Session = struct {
     client: events.Client,
     stage: Stage,
     properties: Properties = .{},
+    update_memory: ?Arena = null,
     plugins: Plugins = .{},
     timers: directives.Timers = .{},
     archives: @import("script_archive.zig").Queue = .{},
@@ -2980,6 +3168,7 @@ const Session = struct {
         self.timers.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
         self.properties.deinit(self.gpa);
+        if (self.update_memory) |*mem| mem.deinit();
         self.stage.deinit();
         self.peers.deinit();
         self.observer.deinit();
@@ -3017,7 +3206,13 @@ const Session = struct {
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
         }
         const name = try self.send(a, .{ .id = "username" });
-        if (name.value) |value| self.username = try self.gpa.dupe(u8, value);
+        if (name.value) |value| {
+            self.username = try self.gpa.dupe(u8, value);
+            // Only the explicit SHIORI resource is shareable, never an input
+            // box, OS username or a response marked as external.
+            if (name.status == 200 and !name.external and value.len <= 4096 and std.mem.findAny(u8, value, "\r\n\x00") == null)
+                self.bridge.public_username_json = try relay.encode(self.lifetime, value);
+        }
         try lifecycle.boot(a, self.dispatcher(), self.stage.info);
         // Layout consumes defaults once, at the first visible Shell. Run
         // the ordinary bounded playback pass before exposing that frame,
@@ -3052,8 +3247,30 @@ const Session = struct {
         _ = try self.send(a, .{ .id = "OnLanguageChange", .notify = initial, .refs = &.{ name, code.slice(), folder, "" } });
     }
 
-    fn variables(self: *Session, a: Allocator) !t.Variables {
-        return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, self.stage.player.surfaces());
+    fn replaceUpdates(self: *Session, msg: relay.Notice) !void {
+        const updates = msg.updates orelse return;
+        var next = Arena.init(self.gpa);
+        errdefer next.deinit();
+        const owner = next.allocator();
+        const results = try owner.dupe(@import("explorer/profile.zig").Result, updates);
+        for (results) |*result| {
+            result.path = try owner.dupe(u8, result.path);
+            result.reason = "";
+        }
+        if (self.update_memory) |*old| old.deinit();
+        self.update_memory = next;
+        self.stage.info.updates = results;
+    }
+
+    fn variables(self: *Session, a: Allocator, external: bool, confidential: ?*bool) !t.Variables {
+        return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
+            .player = &self.stage.player,
+            .characters = &self.stage.outfit.characters,
+            .status = try self.status(a),
+            .external = external,
+            .extensions = if (external) null else self.dispatcher(),
+            .confidential = confidential,
+        });
     }
 
     fn status(self: *Session, a: Allocator) !Bytes {
@@ -3149,7 +3366,7 @@ const Session = struct {
         if (text.len == 0) return;
         if (text.len > 256 * 1024) return error.ScriptLimit;
         var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = ev.confidential };
-        const vars = try self.variables(a);
+        const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
         const script = if (self.stage.info.legacy)
             try translate.expandWithWords(a, text, vars, if (!ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
                 .{ .context = &state, .call = Translation.word }
@@ -3158,7 +3375,7 @@ const Session = struct {
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         const now = relay.time(self.io);
-        const private = ev.confidential or std.mem.find(u8, script, "--password") != null or privateReferences(ev.refs);
+        const private = state.confidential or std.mem.find(u8, script, "--password") != null or privateReferences(ev.refs);
         if (mode == .replace) {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
@@ -3274,6 +3491,7 @@ const Session = struct {
     fn property(self: *Session, a: Allocator, c: t.Control, depth: u8) !void {
         if (c.args.len < 4 or depth >= max_depth) return;
         if (c.kind == .set_property) {
+            if (c.args.len != 4 or !is(c.args[0], "set") or !is(c.args[1], "property")) return;
             const key = c.args[2];
             const balloon = std.mem.startsWith(u8, key, "currentghost.balloon.scope(");
             const rest = std.mem.cutPrefix(u8, key, if (balloon) "currentghost.balloon.scope(" else "currentghost.scope(");
@@ -3296,8 +3514,8 @@ const Session = struct {
                 }
             };
         }
-        const vars = try self.variables(a);
-        if (try self.properties.command(self.gpa, a, c, vars, self.dispatcher())) |ev| _ = try self.fire(a, try detached(a, ev), .replace, depth + 1);
+        const vars = try self.variables(a, false, null);
+        if (try self.properties.command(self.gpa, a, c, vars, self.dispatcher())) |ev| _ = try self.fire(a, ev, .replace, depth + 1);
     }
 
     fn pose(self: *Session, a: Allocator, scope: u32) !void {
@@ -3660,7 +3878,6 @@ const Session = struct {
             const answer = try self.send(a, .{ .id = id });
             if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
         };
-        _ = try self.variables(a);
         try self.publish(a, point, scope, resources.items);
     }
 
@@ -3935,6 +4152,7 @@ const Session = struct {
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
                 try self.stage.refresh(msg.inventory, installed);
+                try self.replaceUpdates(msg);
                 for (installed.items) |item| {
                     if (item.kind == .shell and library.samePath(item.path, self.stage.info.shell.path)) {
                         try self.stage.changeShell(a, self.stage.info.shell, relay.time(self.io));
@@ -3948,6 +4166,7 @@ const Session = struct {
                 if (!self.stage.info.legacy) try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
             },
             .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
+            .update_results => try self.replaceUpdates(msg),
             .event, .talk_before, .talk_after, .surface => {
                 if (msg.kind == .talk_before and self.listen_talk != .before) return;
                 if (msg.kind == .talk_after and self.listen_talk != .after) return;
@@ -3955,17 +4174,28 @@ const Session = struct {
                 if (msg.event) |event| _ = try self.fire(a, event, .replace, msg.depth);
             },
             .peers => {
-                if (self.stage.info.others.len == msg.others.len) {
-                    for (msg.others, self.stage.info.others) |left, right| {
-                        if (!is(left, right)) break;
+                const old = self.stage.info;
+                const unchanged = old.others.len == msg.others.len and for (msg.others, old.others) |left, right| {
+                    if (!is(left, right)) break false;
+                } else true;
+                if (unchanged and msg.active.len == old.active.len) {
+                    for (msg.active, old.active) |left, right| {
+                        if (!left.same(right)) break;
                     } else return;
                 }
-                _ = self.peers.reset(.free_all);
-                self.stage.info.others = &.{};
-                const owner = self.peers.allocator();
+                var next = Arena.init(self.gpa);
+                errdefer next.deinit();
+                const owner = next.allocator();
                 const names = try owner.alloc(Bytes, msg.others.len);
                 for (names, msg.others) |*dst, src| dst.* = try owner.dupe(u8, src);
+                const active = try owner.alloc(t.ActiveGhost, msg.active.len);
+                for (active, msg.active) |*dst, src| dst.* = try src.copy(owner);
+                self.peers.deinit();
+                self.peers = next;
+                next = .init(self.gpa);
+                self.stage.info.active = active;
                 self.stage.info.others = names;
+                if (unchanged) return;
                 _ = try self.send(a, .{ .id = "otherghostname", .notify = true, .refs = try refs(a, names) });
             },
             .close, .quit, .switch_ghost, .reload => try self.close(a, msg),

@@ -30,7 +30,7 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results },
     dialog: ?dialogs.Command = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
@@ -46,6 +46,8 @@ pub const Notice = struct {
     target: Bytes = "",
     event: ?t.Event = null,
     others: []const Bytes = &.{},
+    active: []const t.ActiveGhost = &.{},
+    updates: ?[]const @import("explorer/profile.zig").Result = null,
     ids: [2]i32 = .{ -1, -1 },
     scope: u32 = 0,
     depth: u8 = 0,
@@ -290,6 +292,7 @@ pub const Bridge = struct {
     movement_count: usize = 0,
     wake: Io.Event = .unset,
     booted: Io.Event = .unset,
+    public_username_json: Bytes = "",
     presented: Io.Event = .unset,
     window_error: ?anyerror = null,
     failure: ?anyerror = null,

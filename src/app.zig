@@ -147,6 +147,69 @@ const Options = struct {
     }
 };
 
+test "property metadata survives an absolute launch, peer transfer and path-only reload" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var player = @import("player.zig").Player.init(gpa, 0, null);
+    defer player.deinit();
+    var props: @import("runtime_properties.zig").Properties = .{};
+    defer props.deinit(gpa);
+    var info: t.Identity = .{ .name = "Away", .sakura = "A", .root = root, .id = "id", .shell = .{ .name = "", .path = "" }, .balloon = .{ .name = "", .path = "" } };
+    for ([_]Bytes{ "Author", "Reloaded" }, 0..) |author, i| {
+        const descriptor = try std.fmt.allocPrint(a, "name,Away\nsakura.name,A\ncraftmanw,{s}\nhomeurl,https://name:private@example.org/\n", .{author});
+        try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = descriptor });
+        var peer: t.ActiveGhost = undefined;
+        {
+            var temp = Arena.init(gpa);
+            defer temp.deinit();
+            const scratch = temp.allocator();
+            const pack = if (i == 0) try library.resolve(io, scratch, &.{}, root) else t.Pack{ .name = "", .path = root };
+            const g = try ghost.load(io, scratch, pack.path);
+            info.metadata = try launchMetadata(io, a, scratch, &.{}, pack, &g);
+            const active = t.ActiveGhost{ .name = g.name, .path = g.root, .sakura = g.sakura, .metadata = info.metadata };
+            const bytes = try relay.encode(scratch, active);
+            try std.testing.expect(std.mem.find(u8, bytes, "private") == null);
+            peer = try (try relay.decode(t.ActiveGhost, scratch, bytes)).copy(a);
+        }
+        const local = try props.variables(io, a, info, .{}, "", .{ .player = &player });
+        try std.testing.expectEqualStrings(author, try @import("translate.zig").expand(a, "%property[currentghost.craftmanw]", local));
+        var other = info;
+        other.name = "Other";
+        other.sakura = "Other";
+        other.root = "/other";
+        other.metadata = null;
+        other.active = &.{peer};
+        const remote = try props.variables(io, a, other, .{}, "", .{ .player = &player });
+        try std.testing.expectEqualStrings(author, try @import("translate.zig").expand(a, "%property[activeghostlist.index(1).craftmanw]", remote));
+    }
+}
+
+const property_metadata = @import("property_metadata.zig");
+
+fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, pack: t.Pack, g: *const ghost.Ghost) !?*const property_metadata.Metadata {
+    if (App.remembered(catalog, g.root) != null) return null;
+    if (pack.metadata) |data| return try data.copy(owner);
+    if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
+    // Reloads and switch rollbacks retain only the authorized path. Reuse the
+    // loader's already-decoded descriptor rather than reopening the package.
+    var descriptor: property_metadata.Descriptor = .{};
+    var lines = std.mem.tokenizeAny(u8, g.balloon_descriptor, "\r\n");
+    while (lines.next()) |line| {
+        const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+        descriptor.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
+    }
+    return descriptor.finish(io, owner, scratch, g.root, true);
+}
+
 const Instance = struct {
     arena: Arena,
     io: Io,
@@ -154,6 +217,8 @@ const Instance = struct {
     id: [32]u8,
     client: ipc.Client,
     ids: [2]i32,
+    username: ?Bytes = null,
+    metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     playback: media.History,
     dialog_dir: ?Bytes,
@@ -258,6 +323,17 @@ const App = struct {
         return others.items;
     }
 
+    fn activeGhosts(self: *App, a: Allocator, except: ?*Instance) ![]const t.ActiveGhost {
+        const profiles = try a.alloc(t.ActiveGhost, self.count - @as(usize, @intFromBool(except != null)));
+        var index: usize = 0;
+        for (self.instances[0..self.count]) |peer| {
+            if (peer == except) continue;
+            profiles[index] = .{ .path = peer.g.root, .name = peer.g.name, .sakura = peer.g.sakura, .kero = peer.g.kero, .username = peer.username, .metadata = peer.metadata };
+            index += 1;
+        }
+        return profiles;
+    }
+
     fn open(self: *App, pack: t.Pack, caller: ?Bytes, previous: ?Bytes, reload: bool) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
@@ -272,6 +348,7 @@ const App = struct {
         inst.io = self.io;
         inst.g = try ghost.load(self.io, inst.arena.allocator(), pack.path);
         const g = inst.g;
+        inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
@@ -286,7 +363,7 @@ const App = struct {
         };
         // Saved paths never go through resolve(): missing or moved choices
         // must not select a different item by name or open an external path.
-        const shell = remembered(shells, choices.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
+        const shell = remembered(shells, choices.shell) orelse remembered(shells, g.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
         const first = try library.first(self.io, a, self.base, g.root);
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
         const balloons = self.inventory.balloons;
@@ -326,6 +403,9 @@ const App = struct {
             .first = first,
             .legacy = g.legacy != null,
             .others = try self.peers(a, null),
+            .active = try self.activeGhosts(a, null),
+            .updates = self.manager.store.data.results,
+            .metadata = inst.metadata,
             .previous = previous,
             .caller = caller,
             .reload = reload,
@@ -333,7 +413,8 @@ const App = struct {
         self.inventory.apply(&config.identity);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
         errdefer inst.client.close(self.io);
-        _ = try inst.call(a, .configure, try relay.encode(a, config));
+        const public_name = try inst.call(a, .configure, try relay.encode(a, config));
+        inst.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, inst.arena.allocator(), public_name, .{ .allocate = .alloc_always });
         self.instances[self.count] = inst;
         self.count += 1;
         self.manager.dirty = true;
@@ -357,7 +438,7 @@ const App = struct {
     fn sendPeers(self: *App, a: Allocator) !void {
         for (self.instances[0..self.count]) |peer| {
             const others = try self.peers(a, peer);
-            peer.send(a, .{ .kind = .peers, .others = others }) catch |err| std.log.warn("{s}: {t}", .{ peer.g.name, err });
+            peer.send(a, .{ .kind = .peers, .others = others, .active = try self.activeGhosts(a, peer) }) catch |err| std.log.warn("{s}: {t}", .{ peer.g.name, err });
         }
     }
 
@@ -416,8 +497,10 @@ const App = struct {
     fn refresh(self: *App, a: Allocator, result: n.Result) !void {
         var fresh = Arena.init(self.gpa);
         errdefer fresh.deinit();
+        // Explorer moves rekey existing results without changing their count.
+        // Publish paths and outcomes together before any catalog notifications.
         const inventory = try library.inventory(self.io, fresh.allocator(), self.base);
-        const frame = if (self.count == 0) "" else try relay.encode(a, relay.Notice{ .kind = .refresh, .result = result, .inventory = &inventory });
+        const frame = if (self.count == 0) "" else try relay.encode(a, relay.Notice{ .kind = .refresh, .result = result, .inventory = &inventory, .updates = self.manager.store.data.results });
         self.last_installed = try self.last_installed.updated(fresh.allocator(), result);
         self.catalog.deinit();
         self.catalog = fresh;
@@ -1142,12 +1225,22 @@ const App = struct {
         }
     }
 
+    fn sendUpdates(self: *App, a: Allocator) !void {
+        if (self.count == 0) return;
+        const frame = try relay.encode(a, relay.Notice{ .kind = .update_results, .updates = self.manager.store.data.results });
+        for (self.instances[0..self.count]) |peer| {
+            if (peer.closing or peer.disconnected) continue;
+            _ = peer.call(a, .signal, frame) catch |err| std.log.warn("update properties: {t}", .{err});
+        }
+    }
+
     fn completed(self: *App, a: Allocator, job: *jobs.Job) !void {
         job.join();
         self.manager.job = null;
         if (self.reserved_packages.len != 0) self.releasePackages(a);
         defer job.destroy();
         self.manager.finish(a, job) catch |err| self.explorerError(a, err);
+        if (job.action == .check or job.action == .update) try self.sendUpdates(a);
         const inst = self.instances[self.residentIndex(job.owner) orelse return];
         switch (job.action) {
             .headline => |sensor| {
@@ -1199,6 +1292,7 @@ const App = struct {
             };
         }
         modal.owner = manager.owner;
+        const had_results = manager.store.data.results.len != 0;
         const pending = manager.poll(a, .{
             .context = self,
             .owner_name = if (self.residentIndex(manager.owner)) |index| self.instances[index].g.name else "",
@@ -1212,6 +1306,7 @@ const App = struct {
             return;
         };
         if (modal.failure) |err| return err;
+        if (had_results and manager.store.data.results.len == 0) try self.sendUpdates(a);
         const request = pending orelse return;
         self.applyExplorer(net, a, request.effect) catch |err| {
             manager.dirty = true;

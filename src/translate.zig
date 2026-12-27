@@ -12,7 +12,7 @@ fn decimal(buf: *[32]u8, number: u64) Bytes {
     return std.fmt.bufPrint(buf, "{d}", .{number}) catch unreachable;
 }
 
-fn valueOf(token: sakura.Token, ctx: t.Variables, buf: *[32]u8) ?Bytes {
+fn valueOf(a: Allocator, token: sakura.Token, ctx: t.Variables, buf: *[32]u8) !?Bytes {
     const name = token.name;
     inline for (.{ "username", "selfname", "selfname2", "keroname", "lastghostname", "lastobjectname" }) |key| {
         if (eql(u8, name, key)) return @field(ctx, key);
@@ -28,19 +28,7 @@ fn valueOf(token: sakura.Token, ctx: t.Variables, buf: *[32]u8) ?Bytes {
     if (eql(u8, name, "et")) return std.fmt.bufPrint(buf, "{d}時間", .{ctx.elapsed_ms / std.time.ms_per_hour + 1}) catch unreachable;
 
     if (!eql(u8, name, "property") or token.args.len != 1) return null;
-    const key = token.args[0];
-    for (ctx.properties) |property| if (eql(u8, key, property.name)) return property.value;
-    if (ctx.lookup) |get| if (ctx.context) |context| {
-        if (get(context, key, buf)) |value| return value;
-    };
-    inline for (.{ "year", "month", "day", "hour", "minute", "second" }) |field| {
-        if (eql(u8, key, "system." ++ field)) return decimal(buf, @field(ctx, field));
-    }
-    if (eql(u8, key, "system.os.uptime")) return decimal(buf, ctx.elapsed_ms / std.time.ms_per_s);
-    if (eql(u8, key, "currentghost.username")) return ctx.username;
-    if (eql(u8, key, "currentghost.scope(0).name")) return ctx.selfname;
-    if (eql(u8, key, "currentghost.scope(1).name")) return ctx.keroname;
-    return null;
+    return @import("runtime_properties.zig").expandValue(a, ctx, token.args[0], buf);
 }
 
 fn append(a: Allocator, out: *std.ArrayList(u8), bytes: Bytes) !void {
@@ -123,7 +111,7 @@ pub fn expandWithWords(a: Allocator, script: Bytes, ctx: t.Variables, words: ?Wo
         else if (marker)
             "\\![*]"
         else
-            valueOf(token, ctx, &buf) orelse {
+            try valueOf(a, token, ctx, &buf) orelse {
                 after_command = false;
                 continue;
             };

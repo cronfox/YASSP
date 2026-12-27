@@ -18,13 +18,7 @@ fn number(s: Bytes) ?u32 {
     return std.fmt.parseUnsigned(u32, s, 10) catch null;
 }
 
-fn scopeId(prefix: Bytes) ?u32 {
-    if (eq(prefix, "sakura")) return 0;
-    if (eq(prefix, "kero")) return 1;
-    if (!std.ascii.startsWithIgnoreCase(prefix, "char")) return null;
-    const id = number(prefix[4..]) orelse return null;
-    return if (id >= 2) id else null;
-}
+const scopeId = @import("property_metadata.zig").scopeId;
 
 const Part = struct {
     category: Bytes = "",
@@ -331,8 +325,12 @@ pub const Wardrobe = struct {
     }
 
     pub fn entries(self: *const Wardrobe, a: Allocator, scope: u32) ![]const Entry {
+        return self.menuEntries(a, scope, false);
+    }
+
+    pub fn menuEntries(self: *const Wardrobe, a: Allocator, scope: u32, automatic: bool) ![]const Entry {
         const s = self.scopes.getPtr(scope) orelse return &.{};
-        if (s.menu) |menu| {
+        if (if (automatic) null else s.menu) |menu| {
             var rows: std.ArrayList(Entry) = .empty;
             for (menu) |item| {
                 const id = item.id orelse continue;

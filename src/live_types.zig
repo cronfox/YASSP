@@ -5,7 +5,47 @@ const sm = @import("surface/model.zig");
 pub const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 
-pub const Pack = struct { name: Bytes, path: Bytes, folder: Bytes = "", sakura: Bytes = "", kero: Bytes = "", plugin_id: Bytes = "" };
+pub const Pack = struct {
+    name: Bytes,
+    path: Bytes,
+    folder: Bytes = "",
+    sakura: Bytes = "",
+    kero: Bytes = "",
+    plugin_id: Bytes = "",
+    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+};
+
+/// Separate from the public otherghostname wire records, which contain only
+/// the Sakura name and two surface IDs and cannot identify duplicate names.
+pub const ActiveGhost = struct {
+    path: Bytes,
+    name: Bytes,
+    sakura: Bytes,
+    kero: Bytes = "",
+    username: ?Bytes = null,
+    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+
+    pub fn same(self: ActiveGhost, other: ActiveGhost) bool {
+        inline for (.{ "path", "name", "sakura", "kero" }) |key| {
+            if (!std.mem.eql(u8, @field(self, key), @field(other, key))) return false;
+        }
+        if ((self.username == null) != (other.username == null)) return false;
+        if (self.username) |name| if (!std.mem.eql(u8, name, other.username.?)) return false;
+        if (self.metadata) |data| return data.same((other.metadata orelse return false).*);
+        return other.metadata == null;
+    }
+
+    pub fn copy(self: ActiveGhost, a: Allocator) !ActiveGhost {
+        return .{
+            .path = try a.dupe(u8, self.path),
+            .name = try a.dupe(u8, self.name),
+            .sakura = try a.dupe(u8, self.sakura),
+            .kero = try a.dupe(u8, self.kero),
+            .username = if (self.username) |name| try a.dupe(u8, name) else null,
+            .metadata = if (self.metadata) |data| try data.copy(a) else null,
+        };
+    }
+};
 
 pub const PackagePaths = struct {
     ghost: []const Bytes = &.{},
@@ -332,6 +372,9 @@ pub const Identity = struct {
     surfaces: SurfaceLists = .{},
     balloon_ids: Bytes = "",
     others: []const Bytes = &.{},
+    active: []const ActiveGhost = &.{},
+    updates: []const @import("explorer/profile.zig").Result = &.{},
+    metadata: ?*const @import("property_metadata.zig").Metadata = null,
     first: bool = false,
     legacy: bool = false,
     reload: bool = false,
