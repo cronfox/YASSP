@@ -64,7 +64,7 @@
 | `minimizing` | 已最小化 | 支持。桌面收到最小化通知后置位，还原时清除 | 否（SSP 扩展） |
 | `induction` | 已进入 `inductionmode` | 未实现。仅解析，不生成 | 否（SSP 扩展） |
 | `passive` | 已进入 `passivemode` | 支持。随本地脚本进入、离开被动模式而切换 | 否（SSP 扩展） |
-| `timecritical` | 在 `\t` 临界段内 | 支持。根据播放器的临界状态报告 | 否（SSP 扩展） |
+| `timecritical` | 在 `\t` 临界段内 | 支持。临界段内不发送鼠标和悬停通知，但仍可点击当前气球的选项或继续 `\x` 等待 | 否（SSP 扩展） |
 | `nouserbreak` | 禁止用户打断，规范示例为 `\![enter,nouserbreak]` | 部分。可报告此状态；播放器切换状态用的是 `nouserbreakmode`，不是示例中的 `nouserbreak` | 否（SSP 扩展） |
 | `online` | 正在网络通信 | 未实现。仅解析，不从网络活动生成 | 否（SSP 扩展） |
 | `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 支持前三类，密码框与普通输入框都报告 `opening(input)`；可与 `choosing` 同时出现。不报告 `dialog` 或多个并行输入框 | 否（SSP 扩展） |

@@ -370,7 +370,9 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
             script: ?Bytes = null,
         };
         const turns = [_]Turn{
-            .{ .id = "OnFirstBoot", .fields = "BaseID: OnBoot\r\n", .script = "Welcome" },
+            .{ .id = "OnFirstBoot", .fields = "BaseID: OnBoot\r\n", .script = "\\q[First,OnWrong]\\_w[250]\\t\\xWelcome\\x\\q[Next,OnNextPage]\\xWrong" },
+            .{ .id = "OnChoiceEnter", .fields = "Reference0: First\r\nReference1: OnWrong\r\n" },
+            .{ .id = "OnNextPage", .script = "Ready" },
             .{ .id = "OnSecondChange", .fields = "Reference3: 1\r\n", .script = "Name?\\q[Skip,skip]\\![set,choicetimeout,0]\\![open,inputbox,OnAlias,-1]" },
             .{ .id = "OnSecondChange", .notify = true, .opening = "opening(input)", .fields = "Reference3: 0\r\n", .script = "Ignored" },
             .{ .id = "OnAlias", .fields = "Reference0: 青\r\nReference1: \r\n", .script = "Saved" },
@@ -453,6 +455,30 @@ test "first-run prompts share the balloon with choices and F2 follows the Ghost'
     const type_code: relay.Gesture = .{ .input = .{ .kind = .text, .text = "星" } };
     try lifecycle.boot(a, s.dispatcher(), stage.info);
     try s.advance(stage.player.due);
+    // A delayed hover armed before \t must not fire inside the critical
+    // section. A release from the old page must not select a reused index.
+    const first_page = stage.generation;
+    const first_link = t.Hit{ .part = .balloon, .label = 0 };
+    try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = first_link, .generation = first_page });
+    const hover_due = s.hover.?.at.?;
+    try s.advance(stage.player.due);
+    try std.testing.expect(stage.player.waiting and stage.player.critical);
+    try s.fireHover(a, hover_due);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .shell }, .generation = first_page });
+    try s.gesture(a, .{ .input = enter.input, .generation = first_page });
+    try s.advance(stage.player.due);
+    const turn = relay.Gesture{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon }, .generation = stage.generation };
+    try std.testing.expectEqualStrings("Welcome", (try stage.player.actors(a))[0].text);
+    try s.gesture(a, .{ .input = enter.input, .generation = first_page });
+    try std.testing.expect(stage.player.waiting);
+    try s.gesture(a, turn);
+    try s.advance(stage.player.due);
+    try s.gesture(a, turn);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = first_link, .generation = first_page });
+    try std.testing.expect(stage.player.waiting and stage.player.choices());
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0 }, .generation = stage.generation });
+    try s.advance(stage.player.due);
+    try std.testing.expectEqualStrings("Ready", (try stage.player.actors(a))[0].text);
     try s.timeEvent(a, stage.player.due, "OnSecondChange");
     try s.advance(stage.player.due);
     try std.testing.expect(stage.prompt.active() and stage.player.choices() and s.timeout_at == null);
@@ -1686,6 +1712,12 @@ const Session = struct {
             _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs, .confidential = ev.confidential });
     }
 
+    fn turnPage(self: *Session, now: u64) void {
+        self.hover = null;
+        self.stage.generation +%= 1;
+        self.stage.player.advance(now);
+    }
+
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
         const input = g.input;
         const hit = g.hit;
@@ -1715,7 +1747,7 @@ const Session = struct {
                 if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
                 if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset });
                 if (player.waiting and (input.vk == 13 or input.vk == 32)) {
-                    player.advance(now);
+                    if (g.generation == self.stage.generation) self.turnPage(now);
                     return;
                 }
                 const response = try self.send(a, try interaction.key(a, input, input.window.scope));
@@ -1739,7 +1771,11 @@ const Session = struct {
             },
             .move, .leave, .focus_lost => if (!player.critical) try self.move(a, g, now),
             .down, .up, .double_click, .wheel, .drag_start, .drag_end => {
-                if (player.critical or hit.part == .empty) return;
+                if (hit.part == .empty) return;
+                // A critical section suppresses mouse events but may itself
+                // require an explicit choice or page advance to finish.
+                if (player.critical and !(hit.part == .balloon and input.button == 0 and
+                    (hit.label != null or player.waiting))) return;
                 if (hit.part == .balloon) {
                     if (input.kind != .up or g.moved or g.generation != self.stage.generation) return;
                     if (input.button == 1) {
@@ -1749,7 +1785,7 @@ const Session = struct {
                             if (player.link(hit.scope, index)) |link| {
                                 if (!try self.choose(a, try interaction.select(a, link), link.external) and !link.anchor) try self.interrupt(a);
                             }
-                        } else if (player.waiting) player.advance(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
+                        } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
                     }
                     return;
                 }
@@ -2123,13 +2159,19 @@ const Session = struct {
         });
     }
 
+    fn fireHover(self: *Session, a: Allocator, now: u64) !void {
+        const hover = self.hover orelse return;
+        if (now < (hover.at orelse return)) return;
+        self.hover.?.at = null;
+        if (self.stage.player.critical) return;
+        const link = self.stage.player.link(hover.scope, hover.label) orelse return;
+        _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, true)));
+    }
+
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         try self.resumeHeadlines(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
-        if (self.hover) |*hover| if (hover.at) |due| if (now >= due) {
-            hover.at = null;
-            if (self.stage.player.link(hover.scope, hover.label)) |link| _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, true)));
-        };
+        try self.fireHover(a, now);
         if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
         if (self.restore_at) |due| if (now >= due) {
             self.restore_at = null;
