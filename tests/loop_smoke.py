@@ -71,6 +71,40 @@ def playback(exe, root):
         check(events, "OnClose", Reference0="user")
 
 
+def properties(exe, root):
+    """Exercise text resources, a sparse actor and both property paths on one live engine."""
+    username = r"雪\![notify,OnCheckForbidden]"
+    master = install(root, {
+        **SSTP_REPLIES,
+        "username": username,
+        "OnBoot": (r"\_q%username\p[7]\s[0]\![set,property,currentghost.shelllist.current.menu,hidden]"
+                   r"\![get,property,OnCheckRead,currentghost.scope(7).name,currentghost.scope(7).surface.num,"
+                   r"currentghost.scope(6).surface.num,ghostlist.current.shelllist.current.menu,"
+                   r"currentghost.username,currentghost.seriko.surfacelist.all,baseware.name]"),
+        "OnCheckRead": (r"\_q%property[currentghost.scope(7).name]:%property[currentghost.shelllist.current.menu]"
+                        r"\![set,property,currentghost.shelllist.current.menu,]"
+                        r"\![get,property,OnCheckReset,currentghost.shelllist.current.menu,currentghost.name]"),
+        "OnCheckReset": r"\![notify,OnCheckReady]",
+        "OnCloseAll": FAREWELL,
+    })
+    with (master / "descript.txt").open("a", encoding="utf-8") as desc:
+        desc.write("char7.name,雪鳥\nchar7.seriko.defaultsurface,0\n")
+    events = session(exe, root, master)
+    info = check(events, "OnNotifyShellInfo", "NOTIFY")
+    numbers = info["Reference2"].split(",")
+    if "0" not in numbers or numbers != sorted(set(numbers), key=int):
+        raise AssertionError(f"invalid Shell inventory: {numbers!r}")
+    result = check(events, "OnCheckRead", Reference0="雪鳥", Reference1="0", Reference3="hidden",
+                   Reference4=username, Reference5=info["Reference2"], Reference6="YASSP")
+    if "Reference2" in result:
+        raise AssertionError(f"unknown scope inherited another actor's surface: {result!r}")
+    translated = check(events, "OnTranslate", source="OnCheckRead")
+    if not translated["Reference0"].startswith(r"\_q雪鳥:hidden\!"):
+        raise AssertionError(f"property expansion disagreed with get,property: {translated!r}")
+    # Reset is a known empty property, not a missing one.
+    check(events, "OnCheckReset", Reference0="", Reference1="Loop")
+
+
 def guarded(exe, root):
     from host_smoke import expect
 
@@ -280,7 +314,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, guarded, peers):
+        for case in (playback, properties, guarded, peers):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")
