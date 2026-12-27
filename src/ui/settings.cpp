@@ -662,6 +662,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
         yassp::explorerApi(),
         yassp::ghostOptions(),
         yassp::addressBar,
+        yassp::statistics(),
     };
     return &api;
 }

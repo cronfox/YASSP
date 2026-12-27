@@ -22,6 +22,7 @@ const Download = @import("nar/download.zig").Job;
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
 const GhostOptions = @import("settings/ghost.zig");
+const GraphWindow = @import("ui/statistics.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
@@ -470,6 +471,7 @@ const Instance = struct {
     display_epoch: Settings.DisplayRevision,
     closing: bool = false,
     disconnected: bool = false,
+    ai_graph: GraphWindow = .{},
 
     fn clearReplacement(self: *Instance, gpa: Allocator) void {
         if (self.replacement) |pack| gpa.free(pack.path);
@@ -481,6 +483,7 @@ const Instance = struct {
         defer self.arena.deinit();
         self.clearReplacement(gpa);
         self.asset_queue.deinit(gpa);
+        self.ai_graph.close();
         if (self.dialog_dir) |path| gpa.free(path);
         if (self.names) |*names| names.deinit();
         self.cancelVanish();
@@ -632,6 +635,8 @@ const App = struct {
     selected: ?t.Pack,
     env: *const std.process.Environ.Map,
     ghost_window: ?GhostOptions = null,
+    ghost_usage: GraphWindow = .{},
+    balloon_usage: GraphWindow = .{},
     saved: Settings,
     settings: Settings,
     unsaved: bool = false,
@@ -807,6 +812,7 @@ const App = struct {
         inst.cache_enabled = ghost.cacheEnabled(&inst.g);
         inst.closing = false;
         inst.disconnected = false;
+        inst.ai_graph = .{};
         const shells = try library.list(self.io, a, g.root, .shell);
         const choices = personal.load(self.io, a, self.base, g.root, self.settings.display_revision) catch |err| blk: {
             std.log.warn("cannot read Ghost preferences: {t}", .{err});
@@ -1455,7 +1461,7 @@ const App = struct {
     fn pumpSettings(self: *App, net: *Network, a: Allocator) !void {
         if (SettingsWindow == void) return;
         const window = if (self.settings_window) |*value| value else {
-            if (!self.manager.visible() and self.ghost_window == null) ui.wx.idle();
+            if (!self.windowsVisible()) ui.wx.idle();
             return;
         };
         const next = window.poll() catch |err| {
@@ -1694,6 +1700,19 @@ const App = struct {
             .open_ghost_options => if (!inst.closing) {
                 self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);
             },
+            .ai_graph_result => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                inst.ai_graph.reply(msg.graph_ticket orelse return false, msg.graph_value) catch |err|
+                    std.log.warn("AI graph data: {t}", .{err});
+            },
+            .statistics => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                const action = msg.graph orelse return false;
+                const window = switch (action) {
+                    .ai, .reload_ai => &inst.ai_graph,
+                    .ghost => &self.ghost_usage,
+                    .balloon => &self.balloon_usage,
+                };
+                window.request(action, msg.depth);
+            },
             .explorer_changed => self.manager.dirty = true,
             .system_dialog => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 const cmd = msg.dialog orelse return false;
@@ -1893,6 +1912,7 @@ const App = struct {
                     self.reserved_packages.len == 0 and self.manager.job == null;
                 if (keep) {
                     inst.address_bar = null;
+                    inst.ai_graph.close();
                     self.detach(i);
                     inst.clearReplacement(self.gpa);
                 } else self.remove(i);
@@ -2475,11 +2495,39 @@ const App = struct {
         try self.dialogResult(a, &item, selection);
     }
 
+    fn windowsVisible(self: *App) bool {
+        if (self.settings_window != null or self.ghost_window != null or self.manager.visible() or
+            self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
+        for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible()) return true;
+        return false;
+    }
+
+    fn pumpStatistics(self: *App, a: Allocator) void {
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) {
+                inst.ai_graph.close();
+                continue;
+            }
+            const command = inst.ai_graph.pumpAi(self.gpa, a, inst.g.name) catch |err| {
+                std.log.warn("AI graph: {t}", .{err});
+                continue;
+            };
+            if (command) |msg| inst.send(a, msg) catch |err| {
+                inst.ai_graph.abort();
+                std.log.warn("AI graph request: {t}", .{err});
+            };
+        }
+        self.ghost_usage.pumpUsage(a, .ghost, &self.activity, self.io) catch |err| std.log.warn("Ghost usage: {t}", .{err});
+        self.balloon_usage.pumpUsage(a, .balloon, &self.activity, self.io) catch |err| std.log.warn("Balloon usage: {t}", .{err});
+    }
+
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
-        if (!self.quitting and self.count != 0 and !self.opts.headless)
+        if (!self.quitting and self.count != 0 and !self.opts.headless) {
+            self.pumpStatistics(a);
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
+        }
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpAssets(net, a) catch |err| self.explorerError(a, err);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
@@ -2501,6 +2549,8 @@ const App = struct {
         self.configureMedia();
         defer self.monitor.close(self.io);
         defer self.relations.deinit(self.gpa);
+        defer self.ghost_usage.close();
+        defer self.balloon_usage.close();
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
         while (self.count > 0) {
@@ -2513,13 +2563,13 @@ const App = struct {
             if (self.count == 0) break;
             if (self.quitting) self.closeSettings() else try self.playback(a);
             if (!active) {
-                if ((self.settings_window == null and self.ghost_window == null and !self.manager.visible()) or self.quitting) {
+                if (!self.windowsVisible() or self.quitting) {
                     try self.io.sleep(.fromMilliseconds(70), .awake);
                 } else {
                     // Keep UI latency independent of the cross-process polling rate.
                     for (0..4) |_| {
                         try self.io.sleep(.fromMilliseconds(16), .awake);
-                        if ((self.settings_window == null and self.ghost_window == null and !self.manager.visible()) or self.quitting or self.count == 0) break;
+                        if (!self.windowsVisible() or self.quitting or self.count == 0) break;
                         try self.pumpWindows(&net, a);
                     }
                 }

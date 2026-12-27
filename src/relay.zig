@@ -40,7 +40,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result },
     address: ?AddressBar = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
@@ -63,6 +63,10 @@ pub const Notice = struct {
     origin: ?t.GhostOrigin = null,
     activity: ?history.View = null,
     used: ?history.Used = null,
+    graph_ticket: ?u64 = null, // absent on cancellation
+    graph_value: ?Bytes = null, // null = failed, empty = successful end
+    graph: ?t.GraphAction = null,
+    graph_index: ?u8 = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -246,7 +250,8 @@ const Exit = struct {
     }
 };
 
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult };
+pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery };
 
 /// Once published the entire allocation belongs to the display. Immutable
 /// catalog names are borrowed from Config, which outlives both threads.
@@ -395,6 +400,9 @@ pub const Bridge = struct {
     jobs: std.Deque(Job),
     closed: bool = false,
     pending_request: ?*Request = null,
+    pending_graph: ?GraphQuery = null,
+    graph_ticket: ?u64 = null,
+    graph_result: ?Bytes = null,
     pending_exit: ?Exit = null,
     pending_display: ?Input = null,
     // Native minimize/restore transitions alternate. Keep all of them in
@@ -453,6 +461,7 @@ pub const Bridge = struct {
         self.os_events.deinit();
         self.outbox.deinit(self.gpa);
         self.gpa.free(self.final_report);
+        if (self.graph_result) |result| self.gpa.free(result);
     }
 
     pub fn signal(self: *Bridge, a: Allocator, message: Notice) !void {
@@ -506,9 +515,42 @@ pub const Bridge = struct {
         self.wake.set(self.io);
     }
 
+    /// The pipe reader only hands off a value. The interpreter remains the
+    /// sole producer and can be inside a previous, now superseded exchange.
+    pub fn queueGraph(self: *Bridge, query: ?GraphQuery) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) return error.GhostStopped;
+        if (self.graph_result) |result| self.gpa.free(result);
+        self.graph_result = null;
+        self.graph_ticket = if (query) |q| q.ticket else null;
+        self.pending_graph = query;
+        if (query != null) self.wake.set(self.io);
+    }
+
+    pub fn graphReply(self: *Bridge, ticket: u64, value: ?Bytes) !void {
+        const data = try encode(self.gpa, Notice{ .kind = .ai_graph_result, .graph_ticket = ticket, .graph_value = value });
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.graph_ticket != ticket) return self.gpa.free(data);
+        self.graph_ticket = null;
+        self.graph_result = data;
+    }
+
     pub fn poll(self: *Bridge, a: Allocator) !Bytes {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        // Give lifecycle notices priority. A saturated outbox can defer a
+        // graph reply to the next poll without losing either payload.
+        if (self.graph_result) |result| {
+            if (result.len + self.outbox.items.len + 1 <= ipc.max_payload - 160) {
+                try self.outbox.ensureUnusedCapacity(self.gpa, result.len + 1);
+                self.outbox.appendSliceAssumeCapacity(result);
+                self.outbox.appendAssumeCapacity('\n');
+                self.gpa.free(result);
+                self.graph_result = null;
+            }
+        }
         const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
         const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
         const consumed: Bytes = switch (self.calendar.consumed.swap(.none, .acq_rel)) {
@@ -845,6 +887,10 @@ pub const Bridge = struct {
             if (item == null) return .{ .request = request };
             self.jobs.pushBackAssumeCapacity(.{ .request = request });
         }
+        if (item == null) if (self.pending_graph) |query| {
+            self.pending_graph = null;
+            return .{ .ai_graph = query };
+        };
         return item;
     }
 
@@ -853,7 +899,7 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings, .movement => {},
+            .exit, .settings, .movement, .ai_graph => {},
             .request => |r| r.done.set(self.io),
             .input => |value| {
                 var owner = value.memory;

@@ -117,6 +117,19 @@ apply=应用
 settings_failed=无法保存设置，请检查数据目录的写入权限。
 settings_open_failed=无法打开本体设置。请检查界面运行库是否安装完整。
 
+graph_ai=AI 状态图
+graph_ghost=Ghost 使用率
+graph_balloon=气球使用率
+graph_value=基础值
+graph_added=增量
+graph_total=合计
+graph_max=最大值
+graph_boots=启动次数
+graph_selections=选用次数
+graph_time=时长 (时:分:秒)
+graph_ratio=占比
+graph_empty=暂无使用记录。
+
 ghost_options_title=Ghost 设置
 ghost_display_group=单独设置显示选项
 ghost_use_defaults=使用默认设置

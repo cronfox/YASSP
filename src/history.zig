@@ -296,6 +296,10 @@ pub const Store = struct {
     }
 };
 
+pub fn basisPoints(amount: u64, total: u128) u16 {
+    return if (total == 0) 0 else @intCast((@as(u128, amount) * 10000 + total / 2) / total);
+}
+
 /// Sort indices, never the MRU. All active sessions use the same time sample.
 pub const Ranking = struct {
     rows: []const Entry,
@@ -332,7 +336,7 @@ pub const Ranking = struct {
     }
 
     pub fn percent(r: *const Ranking, row: Entry, buf: *[32]u8) Bytes {
-        const points = if (r.total == 0) 0 else (@as(u128, row.elapsed(r.now)) * 10000 + r.total / 2) / r.total;
+        const points = basisPoints(row.elapsed(r.now), r.total);
         return std.fmt.bufPrint(buf, "{d}.{d:0>2}", .{ points / 100, points % 100 }) catch unreachable;
     }
 

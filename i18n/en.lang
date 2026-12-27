@@ -117,6 +117,19 @@ apply=Apply
 settings_failed=Could not save settings. Check the data directory permissions.
 settings_open_failed=Could not open Settings. Check the installed UI libraries.
 
+graph_ai=AI state
+graph_ghost=Ghost usage
+graph_balloon=Balloon usage
+graph_value=Value
+graph_added=Change
+graph_total=Total
+graph_max=Maximum
+graph_boots=Starts
+graph_selections=Selections
+graph_time=Time (h:m:s)
+graph_ratio=Ratio
+graph_empty=No usage recorded yet.
+
 ghost_options_title=Ghost settings
 ghost_display_group=Display overrides
 ghost_use_defaults=Use default settings

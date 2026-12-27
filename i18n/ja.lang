@@ -117,6 +117,19 @@ apply=適用
 settings_failed=設定を保存できません。データフォルダーの権限を確認してください。
 settings_open_failed=本体設定を開けません。GUI ライブラリのインストールを確認してください。
 
+graph_ai=AIグラフ
+graph_ghost=ゴースト使用率
+graph_balloon=バルーン使用率
+graph_value=表示値
+graph_added=加算値
+graph_total=合計
+graph_max=最大値
+graph_boots=起動回数
+graph_selections=選択回数
+graph_time=時間 (時:分:秒)
+graph_ratio=割合
+graph_empty=使用履歴はまだありません。
+
 ghost_options_title=ゴーストごとの設定
 ghost_display_group=表示の個別設定
 ghost_use_defaults=標準設定を使う

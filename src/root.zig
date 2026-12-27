@@ -90,6 +90,8 @@ test {
     _ = @import("menu/wx.zig");
     _ = @import("menu/skin.zig");
     _ = @import("ui/thumbnail.zig");
+    _ = @import("statistics.zig");
+    _ = @import("ui/statistics.zig");
     _ = @import("settings/wx.zig");
     if (@import("builtin").os.tag == .linux) {
         _ = @import("wine.zig");

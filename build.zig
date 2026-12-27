@@ -42,9 +42,10 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     } else {
         package.addDirectoryArg2(Build.LazyPath.cache_root, .{ .prefix = "-DYASSP_CACHE=", .make_absolute = true });
         for ([_][]const u8{
-            "settings.cpp", "files.cpp",    "dialogs.cpp",   "menu.cpp",    "menu_gtk.hpp",  "menu_msw.hpp",
-            "explorer.cpp", "calendar.cpp", "shortcuts.cpp", "ghost.cpp",   "thumbnail.cpp", "thumbnail.hpp",
-            "bridge.h",     "explorer.h",   "ghost.h",       "private.hpp",
+            "settings.cpp", "files.cpp",    "dialogs.cpp",   "menu.cpp",    "menu_gtk.hpp",   "menu_msw.hpp",
+            "explorer.cpp", "calendar.cpp", "shortcuts.cpp", "ghost.cpp",   "thumbnail.cpp",  "thumbnail.hpp",
+            "bridge.h",     "explorer.h",   "ghost.h",       "private.hpp", "statistics.cpp", "statistics.h",
+            "sound.cpp",
         }) |file| {
             package.addFileInput(b.path(b.pathJoin(&.{ "src/ui", file })));
         }

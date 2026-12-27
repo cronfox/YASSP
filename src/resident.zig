@@ -32,6 +32,14 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
                 try bridge.queueRelations(msg.relations orelse return error.InvalidWorkerCommand, msg.window_groups);
                 return .{};
             }
+            if (msg.kind == .query_ai_graph) {
+                try bridge.queueGraph(if (msg.graph_ticket) |ticket| .{
+                    .ticket = ticket,
+                    .index = msg.graph_index,
+                    .depth = msg.depth,
+                } else null);
+                return .{};
+            }
             if (msg.kind == .settings) return .{ .settings = .{
                 .settings = msg.settings orelse return error.InvalidSettings,
                 .reload_language = msg.reload_language,
@@ -139,6 +147,50 @@ test "calendar sensor empty refresh retires an unplayed reminder and returns its
     service.acknowledge(owner, taken.calendar_cancelled orelse false);
     try testing.expect(try service.dispatch(a, 1735689603) == null);
     try testing.expectEqualStrings("", try bridge.poll(a));
+}
+
+test "AI graph pipe acknowledges before interpreter work and cancels queued queries without waiting" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var jobs: [1]relay.Job = undefined;
+    var bridge: relay.Bridge = .{ .io = std.testing.io, .gpa = std.testing.allocator, .jobs = .initBuffer(&jobs), .config = undefined };
+    defer bridge.deinit();
+    const send = struct {
+        fn signal(b: *relay.Bridge, arena: Allocator, id: ?u64) !void {
+            const command = relay.Notice{ .kind = .query_ai_graph, .graph_ticket = id, .graph_index = 2, .depth = 3 };
+            _ = try handle(b, arena, .{ .kind = .signal, .payload = try relay.encode(arena, command) });
+        }
+    }.signal;
+    // No interpreter thread is running here; an ordinary submit would deadlock.
+    try send(&bridge, a, 7);
+    const first = (bridge.next() orelse return error.NoQuery).ai_graph;
+    try std.testing.expectEqual(2, first.index.?);
+    try std.testing.expectEqual(3, first.depth);
+    try std.testing.expectEqualStrings("", (try handle(&bridge, a, .{ .kind = .poll, .payload = "" })).payload);
+    try send(&bridge, a, 8);
+    try send(&bridge, a, null);
+    try std.testing.expect(bridge.next() == null);
+    try bridge.graphReply(first.ticket, "stale");
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try send(&bridge, a, 9);
+    try send(&bridge, a, 10);
+    const latest = (bridge.next() orelse return error.NoQuery).ai_graph;
+    try std.testing.expectEqual(10, latest.ticket);
+    try std.testing.expect(bridge.next() == null);
+    try bridge.graphReply(latest.ticket, "1,2\x01a,b");
+    _ = scratch.reset(.free_all);
+    const reply = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expectEqual(10, reply.graph_ticket.?);
+    try std.testing.expectEqualStrings("1,2\x01a,b", reply.graph_value.?);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try send(&bridge, a, 11);
+    const queued = (bridge.next() orelse return error.NoQuery).ai_graph;
+    try bridge.signal(a, .{ .kind = .close });
+    try bridge.graphReply(queued.ticket, "");
+    var notices = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.close, (try relay.decode(relay.Notice, a, notices.next().?)).kind);
+    try std.testing.expectEqual(.ai_graph_result, (try relay.decode(relay.Notice, a, notices.next().?)).kind);
 }
 
 fn receive(bridge: *relay.Bridge) !void {

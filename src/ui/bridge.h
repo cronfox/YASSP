@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "explorer.h"
 #include "ghost.h"
+#include "statistics.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -110,6 +111,7 @@ typedef struct {
     const YasspGhostOptionsApi *ghost_options;
     // Blank URL field: 1 submitted, 0 cancelled, -1 unavailable.
     int (*address_bar)(const YasspWxAddress *, YasspWxPulse, void *context, YasspWxPath receive);
+    const YasspStatisticsApi *statistics;
 } YasspWxApi;
 
 #ifdef _WIN32

@@ -8442,6 +8442,71 @@ test "profile activity repeated sensor use survives reverse resident poll order 
     try reopened.record(gpa, earlier, 1);
     try std.testing.expectEqualStrings("Second", reopened.view().headline[0].pack.name);
 }
+
+test "statistics commands stay local and AI resources use numbered GETs without playing responses" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const script = "\\![open,aigraph]\\![reload,aigraph]\\![open,rateofusegraph]\\![open,rateofusegraphballoon]done";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try session.stage.start(script, false, 1);
+    try session.advance(1);
+    try std.testing.expectEqual(128, session.exchanges_left);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]t.GraphAction{ .ai, .reload_ai, .ghost, .balloon }) |action| {
+        const notice = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingGraph);
+        try std.testing.expectEqual(.statistics, notice.kind);
+        try std.testing.expectEqual(action, notice.graph.?);
+    }
+    try std.testing.expect(lines.next() == null);
+    session.client.call = struct {
+        fn respond(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.startsWith(u8, frame, "GET String SHIORI/2.3\r\n")) {
+                try std.testing.expect(std.mem.endsWith(u8, frame, "ID: getaistate\r\n\r\n"));
+                return "SHIORI/2.3 200 OK\r\nString: 42\r\n\r\n";
+            }
+            try std.testing.expect(std.mem.endsWith(u8, frame, "ID: getaistateex\r\nReference0: 1\r\n\r\n"));
+            return "SHIORI/3.0 200 OK\r\nValue: 1,2\x01A,B\r\n\r\n";
+        }
+    }.respond;
+    const query: relay.GraphQuery = .{ .ticket = 5, .index = 1, .depth = 2 };
+    try std.testing.expectEqualStrings("1,2\x01A,B", try session.graphValue(a, query));
+    session.client.legacy = "2.3";
+    try std.testing.expectEqualStrings("42", try session.graphValue(a, .{ .ticket = 6, .index = null, .depth = 2 }));
+    session.client.legacy = null;
+    session.client.call = struct {
+        fn fail(_: *anyopaque, _: Allocator, _: Bytes) !Bytes {
+            return "SHIORI/3.0 500 Internal Server Error\r\nValue: 99\r\n\r\n";
+        }
+    }.fail;
+    try fixture.bridge.queueGraph(query);
+    try session.answerGraph(a, query);
+    const failure = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.ai_graph_result, failure.kind);
+    try std.testing.expectEqual(5, failure.graph_ticket.?);
+    try std.testing.expect(failure.graph_value == null);
+    session.client.call = ExplorerTest.exchange;
+    try fixture.bridge.queueGraph(query);
+    try session.answerGraph(a, query);
+    const end = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqualStrings("", end.graph_value.?);
+    try std.testing.expectEqualStrings("done", (try session.stage.player.actors(a))[0].text);
+    session.exchanges_left = 0;
+    try std.testing.expectError(error.EventChainLimit, session.graphValue(a, query));
+    fixture.bridge.config.headless = true;
+    try session.stage.start(script, false, 2);
+    try session.advance(2);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expectError(error.GhostStopped, session.graphValue(a, query));
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11030,6 +11095,11 @@ const Session = struct {
                 try self.bridge.signal(a, .{ .kind = .open_ghost_options });
                 return true;
             },
+            .statistics => {
+                if (self.bridge.config.headless or self.close_by != null or stage.player.external) return false;
+                try self.bridge.signal(a, .{ .kind = .statistics, .graph = c.graph orelse return false, .depth = self.cause });
+                return true;
+            },
             .explorer => {
                 if (self.bridge.config.headless or self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = if (is(c.value, "calendar")) .open_calendar else .open_explorer, .target = c.value, .scope = c.scope });
@@ -12234,6 +12304,26 @@ const Session = struct {
         return a.print("{d}", .{answer.status});
     }
 
+    fn graphValue(self: *Session, a: Allocator, query: relay.GraphQuery) !Bytes {
+        if (self.cached or self.close_by != null or self.bridge.stop.isSet() or self.bridge.config.headless) return error.GhostStopped;
+        const stats = @import("statistics.zig");
+        var buf: [3]u8 = undefined;
+        const event: t.Event = if (query.index) |i| blk: {
+            if (i > stats.max_graphs) return error.InvalidWorkerCommand;
+            break :blk .{ .id = "getaistateex", .refs = &.{try std.fmt.bufPrint(&buf, "{d}", .{i})}, .confidential = true };
+        } else .{ .id = "getaistate", .confidential = true };
+        const response = try self.fire(a, event, .replace, query.depth);
+        if (response.status < 200 or response.status >= 300) return error.InvalidShioriResponse;
+        const value = response.value orelse return "";
+        if (value.len > stats.max_bytes) return error.InvalidAiGraph;
+        return value;
+    }
+
+    fn answerGraph(self: *Session, a: Allocator, query: relay.GraphQuery) !void {
+        const value = self.graphValue(a, query) catch return self.bridge.graphReply(query.ticket, null);
+        try self.bridge.graphReply(query.ticket, value);
+    }
+
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
         if (self.cached and (command != .signal or command.signal.kind != .cache_restore)) return error.GhostStopped;
         const frame = switch (command) {
@@ -12640,6 +12730,7 @@ const Session = struct {
                 .exit => |exit| self.userControl(a, exit.control()) catch |err| std.log.warn("exit: {t}", .{err}),
                 .movement => |result| self.movement(a, result) catch |err| std.log.warn("movement: {t}", .{err}),
                 .settings => |update| self.applySettings(a, update) catch |err| std.log.warn("settings: {t}", .{err}),
+                .ai_graph => |query| try self.answerGraph(a, query),
                 .request => |req| {
                     req.result = self.handle(req.arena, req.command);
                     req.done.set(self.io);

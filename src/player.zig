@@ -1441,6 +1441,9 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             else => .input,
         };
         if (is(subject, "configurationdialog")) c.kind = .settings;
+        if (is(subject, "aigraph")) return .{ .kind = .statistics, .graph = .ai };
+        if (is(subject, "rateofusegraph")) return .{ .kind = .statistics, .graph = .ghost };
+        if (is(subject, "rateofusegraphballoon")) return .{ .kind = .statistics, .graph = .balloon };
         if (explorer_targets.get(subject)) |target| {
             c.kind = .explorer;
             c.value = target;
@@ -1479,6 +1482,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";
+    } else if (is(verb, "reload") and is(subject, "aigraph")) {
+        return .{ .kind = .statistics, .graph = .reload_ai };
     } else if (is(verb, "reload") or is(verb, "reloadsurface") or is(verb, "load") or is(verb, "unload")) {
         c.kind = .reload;
         c.value = subject;
