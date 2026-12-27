@@ -22,8 +22,9 @@ fn component(value: Bytes) !Bytes {
 
 // Inputs have already passed charset.text or component. Neither terminal
 // controls nor direction overrides may obscure the origin of a condition.
-fn displayable(value: Bytes, multiline: bool) bool {
-    var it = std.unicode.Utf8View.initUnchecked(value).iterator();
+pub fn displayable(value: Bytes, multiline: bool) bool {
+    const view = std.unicode.Utf8View.init(value) catch return false;
+    var it = view.iterator();
     while (it.nextCodepoint()) |c| switch (c) {
         '\t', '\r', '\n', 0x2028, 0x2029 => if (!multiline) return false,
         0...8, 11, 12, 14...31, 0x7f...0x9f, 0x61c, 0x200e, 0x200f, 0x202a...0x202e, 0x2066...0x206f => return false,

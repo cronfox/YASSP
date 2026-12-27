@@ -1430,6 +1430,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .sense_headline;
     } else if (is(verb, "execute") and @import("web_request.zig").handles(subject)) {
         c.kind = .web_request;
+    } else if (is(verb, "execute") and is(subject, "install")) {
+        c.kind = .script_install;
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";

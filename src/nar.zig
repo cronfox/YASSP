@@ -25,8 +25,12 @@ pub const Options = struct {
     preferred: ?Bytes = null,
     running: []const Bytes = &.{},
     reroute: bool = false,
+    recipients: ?[]const Bytes = null,
+    // Only set for a private archive built from a verified update manifest.
+    homeurl: bool = false,
     accepted: ?TermsId = null,
     confirm: ?*const fn (Allocator, Bytes) anyerror!bool = null,
+    review: ?*const fn (Allocator, Result) anyerror!bool = null,
     begin: ?struct { context: *anyopaque, notify: *const fn (*anyopaque, Allocator) void } = null,
 };
 
@@ -116,7 +120,8 @@ fn destinations(io: Io, gpa: Allocator, a: Allocator, base: Bytes, plan: n.Plan,
         // An explicit CLI selector must not silently switch recipients. A
         // dropped package can be handed to another *running* named Ghost.
         var matches: ?[]const n.Target = null;
-        for (opt.running) |root| {
+        var recipient: ?Bytes = null;
+        for (opt.recipients orelse opt.running) |root| {
             if (preferred != null and std.mem.eql(u8, preferred.?, root)) continue;
             const result = target.resolve(io, gpa, a, base, plan, root) catch |other| switch (other) {
                 error.InstallRefused, error.GhostNotFound => continue,
@@ -124,8 +129,9 @@ fn destinations(io: Io, gpa: Allocator, a: Allocator, base: Bytes, plan: n.Plan,
             };
             if (matches != null) return error.AmbiguousTarget;
             matches = result;
-            feedback.recipient = root;
+            recipient = root;
         }
+        feedback.recipient = recipient;
         return matches orelse err;
     };
 }
@@ -174,9 +180,10 @@ pub fn install(io: Io, gpa: Allocator, a: Allocator, base: Bytes, path: Bytes, o
         };
         out.* = .{ .kind = entry.item.kind, .name = entry.item.name, .path = folder, .replaced = entry.exists, .companion = entry.item.companion };
     }
+    if (options.review) |review| if (!try review(a, .{ .items = items })) return error.Canceled;
     try authorize(a, plan.terms, options, feedback);
     if (options.begin) |begin| begin.notify(begin.context, a);
-    transaction.apply(io, gpa, base, work, targets) catch |err| {
+    transaction.apply(io, gpa, base, work, targets, options.homeurl) catch |err| {
         if (err == error.RollbackFailed) {
             recover = true;
             std.log.err("retaining installation recovery files at {s}", .{work});
@@ -227,6 +234,34 @@ test "a drop on another Ghost keeps the bundled Shell with its named owner" {
     const items = try destinations(io, std.testing.allocator, a, base, plan, .{ .reroute = true, .preferred = receiver, .running = &.{receiver} }, &feedback);
     try std.testing.expectEqualStrings("ghost/bundled/shell/extra", items[1].dest);
     try std.testing.expect(feedback.recipient == null);
+}
+
+test "script install reroutes only to an eligible resident and never leaks an ambiguous recipient" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var roots: [3]Bytes = undefined;
+    for (&roots, [_]Bytes{ "one", "two", "three" }, 0..) |*root, folder, i| {
+        const home = try a.print("ghost/{s}", .{folder});
+        try tmp.dir.createDirPath(io, try a.print("{s}/ghost/master", .{home}));
+        try tmp.dir.writeFile(io, .{ .sub_path = try a.print("{s}/ghost/master/descript.txt", .{home}), .data = if (i == 0) "name,X\nsakura.name,X\n" else "name,Y\nsakura.name,Y\n" });
+        root.* = try tmp.dir.realPathFileAlloc(io, home, a);
+    }
+    const plan: n.Plan = .{ .items = &.{.{ .kind = .shell, .name = "Blue", .directory = "blue", .accept = "Y", .source = base }} };
+    var opts: Options = .{ .running = &roots, .reroute = true, .preferred = roots[0] };
+    var feedback: Feedback = .{};
+    try std.testing.expectError(error.AmbiguousTarget, destinations(io, std.testing.allocator, a, base, plan, opts, &feedback));
+    try std.testing.expect(feedback.recipient == null);
+    opts.recipients = roots[0..1];
+    try std.testing.expectError(error.InstallRefused, destinations(io, std.testing.allocator, a, base, plan, opts, &feedback));
+    opts.recipients = roots[0..2];
+    const targets = try destinations(io, std.testing.allocator, a, base, plan, opts, &feedback);
+    try std.testing.expectEqualStrings(roots[1], feedback.recipient.?);
+    try std.testing.expectEqualStrings("ghost/two/shell/blue", targets[0].dest);
 }
 
 test "publication protects running descendants but not similarly named packages or an active Shell" {

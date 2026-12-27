@@ -16,6 +16,8 @@ const Network = @import("roster_net.zig").Network;
 const nar = @import("nar.zig");
 const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
+const requests = @import("nar/requests.zig");
+const Download = @import("nar/download.zig").Job;
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
 const GhostOptions = @import("settings/ghost.zig");
@@ -631,6 +633,7 @@ const App = struct {
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
     reserved_packages: []const Bytes = &.{},
+    download: ?*Download = null,
     monitor: media.Monitor = .{},
     pickers: dialogs.Queue = .{},
     geometry_dirty: bool = false,
@@ -1053,18 +1056,37 @@ const App = struct {
     // publication, or before reporting an earlier rejection, never twice.
     const InstallStart = struct {
         receiver: *Instance,
+        depth: u8,
         sent: bool = false,
 
         fn notify(context: *anyopaque, a: Allocator) void {
             const self: *InstallStart = @ptrCast(@alignCast(context));
             if (self.sent) return;
             self.sent = true;
-            self.receiver.send(a, .{ .kind = .install_begin }) catch |err| std.log.warn("OnInstallBegin: {t}", .{err});
+            self.receiver.send(a, .{ .kind = .install_begin, .depth = self.depth }) catch |err| std.log.warn("OnInstallBegin: {t}", .{err});
         }
     };
 
-    fn installOne(self: *App, a: Allocator, source: ?*Instance, req: mail.Request, from_drop: bool, feedback: *nar.Feedback) !n.Result {
-        if (self.manager.job != null) return error.PackageBusy;
+    const Origin = struct {
+        interactive: bool = false,
+        request_depth: ?u8 = null,
+        homeurl: bool = false,
+    };
+
+    fn installDestination(self: *App, a: Allocator, receiver: *Instance, feedback: nar.Feedback, depth: u8) *Instance {
+        if (feedback.recipient) |root| {
+            for (self.instances[0..self.count]) |inst| if (is(root, inst.g.root)) {
+                receiver.send(a, .{ .kind = .install_reroute, .item = feedback.item, .depth = depth }) catch {};
+                return inst;
+            };
+        }
+        return receiver;
+    }
+
+    fn installOne(self: *App, a: Allocator, source: ?*Instance, req: mail.Request, origin: Origin, feedback: *nar.Feedback) !n.Result {
+        if (self.manager.job != null or self.reserved_packages.len != 0) return error.PackageBusy;
+        const from_drop = origin.interactive;
+        const depth = origin.request_depth orelse 0;
         self.purgeCache();
         // Startup Explorer can receive an archive before any SHIORI exists.
         const receiver = source orelse {
@@ -1077,8 +1099,19 @@ const App = struct {
             return result;
         };
         var running: [max_ghosts]Bytes = undefined;
-        for (self.instances[0..self.count], 0..) |inst, i| running[i] = inst.g.root;
-        var start = InstallStart{ .receiver = receiver };
+        // Closing residents still protect their files, but cannot receive a handoff.
+        var active: usize = 0;
+        var end = self.count;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) {
+                end -= 1;
+                running[end] = inst.g.root;
+            } else {
+                running[active] = inst.g.root;
+                active += 1;
+            }
+        }
+        var start = InstallStart{ .receiver = receiver, .depth = depth };
         // A modal terms prompt must not submit the modeless settings draft.
         const dialog = SettingsWindow != void and from_drop and self.settings_window != null;
         if (dialog) self.settings_window.?.suspendDialog();
@@ -1088,13 +1121,17 @@ const App = struct {
             .running = running[0..self.count],
             .preferred = if (from_drop) receiver.g.root else req.preferred,
             .reroute = from_drop,
+            .recipients = running[0..active],
             .accepted = req.accepted,
             .confirm = if (from_drop) confirmTerms else null,
+            .review = if (origin.request_depth != null) reviewInstall else null,
+            .homeurl = origin.homeurl,
         }, feedback) catch |err| {
-            if (err == error.TermsRequired or err == error.TermsChanged) return err;
+            if (!from_drop and (err == error.TermsRequired or err == error.TermsChanged)) return err;
             InstallStart.notify(&start, a);
-            receiver.send(a, .{
+            self.installDestination(a, receiver, feedback.*, depth).send(a, .{
                 .kind = .install_error,
+                .depth = depth,
                 .target = @errorName(err),
                 .reason = nar.events.reason(err),
                 .item = if (err == error.InstallRefused) feedback.item else null,
@@ -1104,20 +1141,13 @@ const App = struct {
         // Publication has succeeded. A broken notification recipient cannot
         // turn it into a failed transaction or cause a second installation.
         self.refresh(a, result) catch |err| std.log.warn("installed; refresh: {t}", .{err});
-        var recipient = receiver;
-        if (feedback.recipient) |name| {
-            receiver.send(a, .{ .kind = .install_reroute, .item = feedback.item }) catch {};
-            for (self.instances[0..self.count]) |inst| if (is(name, inst.g.root)) {
-                recipient = inst;
-                break;
-            };
-        }
-        recipient.send(a, .{ .kind = .install_success, .result = result }) catch |err| std.log.warn("OnInstallComplete: {t}", .{err});
+        const recipient = self.installDestination(a, receiver, feedback.*, depth);
+        recipient.send(a, .{ .kind = .install_success, .result = result, .depth = depth }) catch |err| std.log.warn("OnInstallComplete: {t}", .{err});
         return result;
     }
 
     fn dropped(self: *App, a: Allocator, source: ?*Instance, files: []const Bytes) !void {
-        var all: std.ArrayList(n.Installed) = .empty;
+        var batches: [max_ghosts]std.ArrayList(n.Installed) = @splat(.empty);
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         var success = true;
@@ -1125,7 +1155,7 @@ const App = struct {
             defer _ = scratch.reset(.free_all);
             if (!std.fs.path.isAbsolute(file) or !nar.isArchive(file)) return error.InvalidArchivePath;
             var feedback: nar.Feedback = .{};
-            const result = self.installOne(scratch.allocator(), source, .{ .path = file }, true, &feedback) catch |err| {
+            const result = self.installOne(scratch.allocator(), source, .{ .path = file }, .{ .interactive = true }, &feedback) catch |err| {
                 success = false;
                 std.log.warn("install {s}: {t}", .{ file, err });
                 if ((source == null or err == error.PackageBusy) and err != error.TermsDeclined)
@@ -1133,15 +1163,95 @@ const App = struct {
                 continue;
             };
             if (source == null or !success) continue;
-            if (files.len == 1) return source.?.send(a, .{ .kind = .install_all, .result = result });
+            const recipient = feedback.recipient orelse source.?.g.root;
+            const index = for (self.instances[0..self.count], 0..) |inst, i| {
+                if (is(inst.g.root, recipient)) break i;
+            } else return error.GhostStopped;
+            if (files.len == 1) return self.instances[index].send(a, .{ .kind = .install_all, .result = result });
             for (result.items) |item| {
                 var copy = item;
                 copy.name = try a.dupe(u8, item.name);
                 copy.path = try a.dupe(u8, item.path);
-                try all.append(a, copy);
+                try batches[index].append(a, copy);
             }
         }
-        if (success and all.items.len != 0) try source.?.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } });
+        if (success) for (batches[0..self.count], self.instances[0..self.count]) |all, inst| {
+            if (all.items.len != 0) inst.send(a, .{ .kind = .install_all, .result = .{ .items = all.items } }) catch |err| std.log.warn("OnInstallCompleteAll: {t}", .{err});
+        };
+    }
+
+    fn openEventLink(self: *App, a: Allocator, raw: Bytes) !void {
+        const link = try requests.eventLink(a, raw);
+        var target: ?*Instance = null;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected or !inst.g.acceptsEventLink(link.ghost)) continue;
+            if (target != null) return error.AmbiguousTarget;
+            target = inst;
+        }
+        const receiver = target orelse return error.GhostNotFound;
+        try receiver.send(a, .{ .kind = .event, .event = .{
+            .id = "OnXUkagakaLinkOpen",
+            .refs = &.{link.info},
+            .external = true,
+            .confidential = true,
+        } });
+    }
+
+    fn requestFailure(a: Allocator, inst: *Instance, depth: u8, err: anyerror) !void {
+        try inst.send(a, .{ .kind = .install_error, .depth = depth, .target = @errorName(err), .reason = nar.events.reason(err) });
+    }
+
+    fn transferFailure(a: Allocator, inst: *Instance, depth: u8, scope: u32, request: requests.Request, err: anyerror) !void {
+        if (try request.event(a, scope, .{ .failed = err })) |event|
+            return inst.send(a, .{ .kind = .install_url, .depth = depth, .event = event });
+        try requestFailure(a, inst, depth, err);
+    }
+
+    fn publishRequested(self: *App, a: Allocator, inst: *Instance, depth: u8, path: Bytes, kind: requests.Kind) !void {
+        var feedback: nar.Feedback = .{};
+        const result = self.installOne(a, inst, .{ .path = path }, .{ .interactive = true, .request_depth = depth, .homeurl = kind == .homeurl }, &feedback) catch |err| {
+            // installOne reports every transaction failure. A reservation is
+            // rejected earlier, without entering the installer.
+            if (err == error.PackageBusy) try requestFailure(a, inst, depth, err);
+            return;
+        };
+        const root = feedback.recipient orelse inst.g.root;
+        for (self.instances[0..self.count]) |peer| if (is(root, peer.g.root))
+            return peer.send(a, .{ .kind = .install_all, .result = result, .depth = depth });
+    }
+
+    fn requestInstall(self: *App, a: Allocator, inst: *Instance, msg: relay.Notice) !void {
+        if (inst.closing or inst.disconnected or self.quitting or msg.depth > 64) return;
+        const req = requests.parse(msg.others) catch |err| return requestFailure(a, inst, msg.depth, err);
+        if (self.download != null or self.manager.job != null or self.reserved_packages.len != 0)
+            return transferFailure(a, inst, msg.depth, msg.scope, req, error.PackageBusy);
+        const approved = blk: {
+            if (ui == void or self.opts.headless or !requests.displayable(inst.g.name)) break :blk false;
+            if (self.settings_window) |*window| window.suspendDialog();
+            defer if (self.settings_window) |*window| window.resumeDialog();
+            const details = try a.print("{s}\n\n{s}: {s}", .{ inst.g.name, @tagName(req.kind), req.value });
+            break :blk ui.dialogs.installQuestion(if (req.kind == .path) .install_inspect else .install_download, details) catch false;
+        };
+        if (!approved) return transferFailure(a, inst, msg.depth, msg.scope, req, error.Canceled);
+        if (req.kind == .path) return self.publishRequested(a, inst, msg.depth, req.value, req.kind);
+        if (try req.event(a, msg.scope, .starting)) |event|
+            try inst.send(a, .{ .kind = .install_url, .depth = msg.depth, .event = event });
+        self.download = Download.start(self.io, self.gpa, self.base, inst.id, msg.scope, msg.depth, req) catch |err|
+            return transferFailure(a, inst, msg.depth, msg.scope, req, err);
+    }
+
+    fn finishDownload(self: *App, a: Allocator) !void {
+        const job = self.download orelse return;
+        const owner = self.residentIndex(job.owner);
+        if (owner != null and !self.quitting and !job.done.isSet()) return;
+        self.download = null;
+        defer job.destroy();
+        if (self.quitting) return;
+        const inst = self.instances[owner orelse return];
+        job.task.await(self.io) catch |err| return transferFailure(a, inst, job.depth, job.scope, job.request, err);
+        if (try job.request.event(a, job.scope, .{ .received = job.path })) |event|
+            try inst.send(a, .{ .kind = .install_url, .depth = job.depth, .event = event });
+        try self.publishRequested(a, inst, job.depth, job.path, job.request.kind);
     }
 
     fn activated(self: *App, a: Allocator) !void {
@@ -1156,6 +1266,11 @@ const App = struct {
             };
             return;
         };
+        if (requests.association(req.path)) {
+            self.openEventLink(a, req.path) catch |err|
+                return self.inbox.respond(self.io, a, .{ .ok = false, .text = @errorName(err) });
+            return self.inbox.respond(self.io, a, .{ .ok = true, .text = "" });
+        }
         var normalized = req;
         normalized.preferred = nar.owner(self.io, a, self.base, req.preferred) catch |err|
             return self.inbox.respond(self.io, a, .{ .ok = false, .text = @errorName(err) });
@@ -1167,7 +1282,7 @@ const App = struct {
             };
         }
         var feedback: nar.Feedback = .{};
-        const result = self.installOne(a, recipient, normalized, false, &feedback) catch |err| {
+        const result = self.installOne(a, recipient, normalized, .{}, &feedback) catch |err| {
             // The submitting process owns its UI. Don't hold the mailbox
             // or the supervisor loop open while the user reads a document.
             if (err == error.TermsRequired)
@@ -1453,7 +1568,9 @@ const App = struct {
                 if (!inst.closing and !self.quitting and try ticket.ready(msg.vanish_id orelse return false, msg.reason))
                     inst.closing = true;
             },
-            .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .install => if (!self.quitting and !inst.closing and !inst.disconnected) self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .request_install => self.requestInstall(a, inst, msg) catch |err| std.log.warn("install request: {t}", .{err}),
+            .ukagaka_link => if (!self.quitting and !inst.closing) self.openEventLink(a, msg.target) catch |err| std.log.warn("event link: {t}", .{err}),
             .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
                     if (self.settings_window) |*window| window.suspendDialog();
@@ -1523,10 +1640,10 @@ const App = struct {
             },
             .descriptors_changed => {
                 const names = msg.others;
-                if (inst.closing or self.quitting or names.len != 3) return false;
+                if (inst.closing or self.quitting or names.len != 4) return false;
                 if (msg.cache_enabled) |enabled| inst.cache_enabled = enabled;
                 if (msg.descriptors) |selection| self.readCatalog(selection) catch |err| std.log.warn("descriptors: {t}", .{err});
-                const same_names = is(inst.g.name, names[0]) and is(inst.g.sakura, names[1]) and is(inst.g.kero, names[2]);
+                const same_names = is(inst.g.name, names[0]) and is(inst.g.sakura, names[1]) and is(inst.g.kero, names[2]) and is(inst.g.descriptor_sakura, names[3]);
                 const same_metadata = if (inst.metadata) |meta| msg.metadata != null and meta.same(msg.metadata.?.*) else msg.metadata == null;
                 if (same_names and same_metadata) return false;
                 {
@@ -1540,7 +1657,8 @@ const App = struct {
                     inst.metadata = metadata;
                     inst.g.name = storage[0..names[0].len];
                     inst.g.sakura = storage[names[0].len..][0..names[1].len];
-                    inst.g.kero = storage[storage.len - names[2].len ..];
+                    inst.g.kero = storage[names[0].len + names[1].len ..][0..names[2].len];
+                    inst.g.descriptor_sakura = storage[storage.len - names[3].len ..];
                 }
                 if (!same_names) try self.publish(net, null);
                 try self.sendPeers(a);
@@ -1753,7 +1871,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if (msg.kind == .web_permission and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .request_install or msg.kind == .ukagaka_link) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -2193,10 +2311,12 @@ const App = struct {
         defer self.monitor.close(self.io);
         defer self.relations.deinit(self.gpa);
         defer self.closeSettings();
+        defer if (self.download) |job| job.destroy();
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
             const active = try self.service(&net, a);
+            self.finishDownload(a) catch |err| std.log.warn("download: {t}", .{err});
             if (self.count == 0) break;
             if (!self.quitting) try self.pumpWindows(&net, a);
             if (self.count == 0) break;
@@ -2315,10 +2435,64 @@ test "vanish supervisor revokes a cancelled ticket and ignores delayed or forged
     try tmp.dir.access(io, "ghost/demo/ghost/master/descript.txt", .{});
 }
 
+test "script install cancels an orphaned download without publishing or retaining a temporary archive" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    // Invalid scheme: even if the worker wins the cancellation race it
+    // cannot contact a server or run a child.
+    var app: App = undefined;
+    app.count = 0;
+    app.quitting = false;
+    app.io = io;
+    const job = try Download.start(io, gpa, base, @splat('a'), 3, 1, .{ .kind = .nar, .value = "file:///never" });
+    app.download = job;
+    const path = try gpa.dupe(u8, job.path);
+    defer gpa.free(path);
+    try app.finishDownload(gpa);
+    try std.testing.expect(app.download == null);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, path, .{}));
+}
+
+test "script install headless request refuses to inspect a selected file even when the recipient disconnects" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "not.nar", .data = "invalid" });
+    const path = try tmp.dir.realPathFileAlloc(io, "not.nar", a);
+    var inst: Instance = undefined;
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.io = io;
+    inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true, .closing = true };
+    var app: App = undefined;
+    app.io = io;
+    app.count = 0;
+    app.quitting = false;
+    app.opts = .{ .headless = true };
+    app.manager.job = null;
+    app.reserved_packages = &.{};
+    app.download = null;
+    try std.testing.expectError(error.ChildDisconnected, app.requestInstall(a, &inst, .{ .kind = .request_install, .others = &.{ "path", path } }));
+    try std.testing.expectError(error.GhostNotFound, app.openEventLink(a, "x-ukagaka-link:type=event&ghost=Nobody&info=hello"));
+}
+
 test "installation dialogs cannot consent to truncated or invalid terms" {
     for ([_]Bytes{ "", "First\x00Last", "First\xffLast" }) |text| {
         try std.testing.expectError(error.DialogUnavailable, confirmTerms(std.testing.allocator, text));
     }
+}
+
+fn reviewInstall(a: Allocator, result: n.Result) anyerror!bool {
+    if (ui == void) return false;
+    for (result.items) |item| if (!requests.displayable(item.path)) return false;
+    return ui.dialogs.installQuestion(.install_review, try nar.format(a, result));
 }
 
 fn confirmTerms(a: Allocator, text: Bytes) anyerror!bool {
@@ -2413,6 +2587,14 @@ pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
 
 pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Environ.Map, exe: Bytes, args: []const Bytes) !u8 {
     if (ui != void) ui.wx.configure(exe);
+    if (args.len != 0 and requests.association(args[0])) {
+        if (args.len != 1) return error.InvalidLink;
+        _ = try requests.eventLink(a, args[0]);
+        // Association dispatch must not launch a Ghost or create a profile.
+        const base = try library.dataLocation(io, a, exe, env);
+        const reply = try mail.submit(io, a, base, .{ .path = args[0] });
+        return if (reply.ok) 0 else 1;
+    }
     const installation = args.len != 0 and (is(args[0], "--install") or nar.isArchive(args[0]));
     const opts = if (installation) Options{} else try Options.parse(a, args);
     const base = if (opts.profile) |root| try library.openProfile(io, a, root) else try library.dataRoot(io, a, exe, env);

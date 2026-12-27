@@ -96,6 +96,9 @@ pub const Event = struct {
     // Private supervisor provenance, never a wire header. Update data and
     // replies remain external even when our updater started the job.
     update_started: bool = false,
+    // Local notifications may discard a malformed reply, never a failed
+    // transport. This policy is not exposed as a protocol header.
+    optional_reply: bool = false,
 };
 pub const Answer = struct {
     status: u16 = 204,
@@ -450,7 +453,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install },
     scope: u32 = 0,
     menu_scope: ?u32 = null,
     number: u32 = 0,

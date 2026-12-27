@@ -1685,7 +1685,7 @@ const Window = struct {
         while (uris[i]) |uri| : (i += 1) {
             if (i == drops.max_items) return false;
             const value = std.mem.span(uri);
-            if (std.ascii.startsWithIgnoreCase(value, "https://") or std.ascii.startsWithIgnoreCase(value, "http://")) {
+            if (std.ascii.startsWithIgnoreCase(value, "https://") or std.ascii.startsWithIgnoreCase(value, "http://") or @import("../nar/requests.zig").association(value)) {
                 try appendDrop(pump.gpa, &paths, value);
                 continue;
             }

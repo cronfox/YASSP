@@ -18,6 +18,7 @@ pub const Ghost = struct {
     name: Bytes,
     package_uuid: ?[24]u8 = null,
     sakura: Bytes,
+    descriptor_sakura: Bytes = "",
     selfname2: Bytes = "",
     kero: Bytes,
     dll: Bytes,
@@ -36,6 +37,10 @@ pub const Ghost = struct {
     // every new picture, including when a replacement removes an override.
     alpha: ?Bytes,
     paint_black: ?bool = null,
+
+    pub fn acceptsEventLink(self: *const Ghost, name: Bytes) bool {
+        return name.len != 0 and (std.mem.eql(u8, name, self.name) or std.mem.eql(u8, name, self.descriptor_sakura));
+    }
 };
 
 // Keep only settings consumed here. Values borrow the decoded descriptor.
@@ -331,6 +336,20 @@ fn shioriPath(io: Io, arena: Allocator, master: Bytes, explicit: ?Bytes, transpo
     return @import("wrapper.zig").preferNative(io, arena, selected);
 }
 
+/// Only an explicit direct stdio transport may need a new executable bit
+/// after a manifest download. No INI commands, PATH lookup or module loading.
+pub fn stagedProgram(io: Io, arena: Allocator, root: Bytes) !?Bytes {
+    const master = try child(io, arena, root, "ghost/master", .directory);
+    const desc = try Descriptor.read(io, arena, master);
+    const transport = desc.transport() catch return null;
+    if (transport == .dll) return null;
+    return shioriPath(io, arena, master, desc.shiori, transport) catch |err| switch (err) {
+        // A partial overlay can refer to a program in the existing tree.
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
 fn detectShiori(io: Io, arena: Allocator, master: Bytes, comptime os: std.Target.Os.Tag) !Bytes {
     // SSP selects the newest known SHIORI, not an arbitrary neighboring SAORI.
     const dlls = [_]Bytes{ "shiori.dll", "satori.dll", "yaya.dll", "kawari.dll", "aya.dll", "misaka.dll", "aosora.dll", "minato.dll", "pasta.dll" };
@@ -420,7 +439,8 @@ fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descripto
     const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
     const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
     result.name = try displayName(a, ghost.name orelse return error.MissingGhostName);
-    result.sakura = if ((if (override) skin.@"sakura.name" else null) orelse ghost.@"sakura.name") |value| try displayName(a, value) else result.name;
+    result.descriptor_sakura = if (ghost.@"sakura.name") |value| try displayName(a, value) else result.name;
+    result.sakura = if (override and skin.@"sakura.name" != null) try displayName(a, skin.@"sakura.name".?) else result.descriptor_sakura;
     result.kero = try displayName(a, (if (override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
     result.selfname2 = try displayName(a, (if (override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse "");
     result.default_surface = try std.fmt.parseInt(u32, skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0", 10);
@@ -845,6 +865,9 @@ test "ghost: Windows package paths and independent shell overrides survive chars
     try testing.expectEqualStrings(root, g.root);
     try testing.expectEqualStrings("あ", g.name);
     try testing.expectEqualStrings("星", g.sakura);
+    try testing.expect(g.acceptsEventLink("Old"));
+    try testing.expect(g.acceptsEventLink("あ"));
+    try testing.expect(!g.acceptsEventLink("星"));
     try testing.expect(std.mem.find(u8, g.balloon_descriptor, "name,あ") != null);
     try testing.expect(std.mem.find(u8, g.balloon_descriptor, "sakura.balloon.offsetxl,-14") != null);
     try testing.expectEqualStrings("Partner", g.kero);

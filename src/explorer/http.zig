@@ -51,6 +51,29 @@ fn redirect(a: Allocator, from: std.Uri, location: Bytes) !Bytes {
     return to;
 }
 
+fn packageRedirect(a: Allocator, from: std.Uri, location: Bytes) !Bytes {
+    const url = try redirect(a, from, location);
+    const to = try parse(url);
+    if (!std.mem.eql(u8, from.scheme, to.scheme) or
+        !std.ascii.eqlIgnoreCase(from.host.?.percent_encoded, to.host.?.percent_encoded) or
+        from.port != to.port) return error.InsecureRedirect;
+    return url;
+}
+
+// A package prompt grants access only to the displayed origin. Pass this
+// restriction into the disposable worker, before it follows any Location.
+const same_origin_flag: u64 = 1 << 63;
+
+pub fn package(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
+    var ignored: u16 = undefined;
+    return packageWithStatus(io, a, url, max_bytes, &ignored);
+}
+
+pub fn packageWithStatus(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: *u16) !Bytes {
+    status.* = 0;
+    return (try downloadWithin(io, a, url, max_bytes, .fromSeconds(30), .{ .status = status, .same_origin = true })).body;
+}
+
 pub fn get(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
     return (try download(io, a, url, max_bytes)).body;
 }
@@ -58,7 +81,7 @@ pub fn get(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
 /// Retain the final failing HTTP status for the update event, not the URL.
 pub fn getWithStatus(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: *u16) !Bytes {
     status.* = 0;
-    return (try downloadWithin(io, a, url, max_bytes, .fromSeconds(30), status)).body;
+    return (try downloadWithin(io, a, url, max_bytes, .fromSeconds(30), .{ .status = status })).body;
 }
 
 pub const Response = struct { url: Bytes, body: Bytes };
@@ -66,13 +89,22 @@ pub const Response = struct { url: Bytes, body: Bytes };
 /// A single deadline includes connection, TLS, every redirect and the body.
 /// The caller's arena is used exclusively by this operation until it joins.
 pub fn download(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
-    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30), null);
+    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30), .{});
 }
 
-fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.Duration, status: ?*u16) !Response {
+const Transfer = struct {
+    status: ?*u16 = null,
+    same_origin: bool = false,
+
+    fn follow(self: Transfer, a: Allocator, from: std.Uri, location: Bytes) !Bytes {
+        return if (self.same_origin) packageRedirect(a, from, location) else redirect(a, from, location);
+    }
+};
+
+fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.Duration, transfer: Transfer) !Response {
     var done: Io.Event = .unset;
     _ = try parse(url);
-    var task = try io.concurrent(exchange, .{ io, a, url, @min(max_bytes, max_body), &done, status });
+    var task = try io.concurrent(exchange, .{ io, a, url, @min(max_bytes, max_body), &done, transfer });
     done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = limit } }) catch |err| {
         _ = task.cancel(io) catch {};
         return err;
@@ -82,14 +114,14 @@ fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.
 
 // A synchronous OS resolver can outlive cancellation. Only the disposable
 // child does network I/O; canceling the parent IPC call kills and reaps it.
-fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event, status: ?*u16) !Response {
+fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event, transfer: Transfer) !Response {
     defer done.set(io);
     const gpa = std.heap.smp_allocator;
     // The Zig test runner does not implement the private command line. Run
     // the real loopback transfer directly unless a compiled host is supplied.
     const exe = if (builtin.is_test)
         testing.environ.getAlloc(gpa, "YASSP_TEST_HTTP") catch |err| switch (err) {
-            error.EnvironmentVariableMissing => return request(io, a, url, max_bytes, status),
+            error.EnvironmentVariableMissing => return request(io, a, url, max_bytes, transfer),
             else => return err,
         }
     else
@@ -102,9 +134,10 @@ fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event,
     // into the final allocation, including downloads above ipc.max_payload.
     var buffer: [max_url + 8]u8 = undefined;
     var meta = std.heap.FixedBufferAllocator.init(&buffer);
-    const reply = try client.call(io, meta.allocator(), .request, try metadata(a, max_bytes, url));
+    const limit = max_bytes | (if (transfer.same_origin) same_origin_flag else 0);
+    const reply = try client.call(io, meta.allocator(), .request, try metadata(a, limit, url));
     if (reply.kind == .failure) {
-        if (status) |out| out.* = std.fmt.parseUnsigned(u16, reply.payload, 10) catch 0;
+        if (transfer.status) |out| out.* = std.fmt.parseUnsigned(u16, reply.payload, 10) catch 0;
         inline for (.{ error.NotFound, error.InvalidUrl, error.InsecureRedirect, error.InvalidRedirect, error.TooManyRedirects, error.StreamTooLong, error.TlsInitializationFailed, error.CertificateBundleLoadFailure, error.ReadFailed, error.OutOfMemory }) |err|
             if (std.mem.eql(u8, reply.payload, @errorName(err))) return err;
         return error.HttpFailure;
@@ -126,7 +159,7 @@ fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event,
     return .{ .url = if (std.mem.eql(u8, effective, url)) url else try a.dupe(u8, effective), .body = body };
 }
 
-fn metadata(a: Allocator, size: usize, url: Bytes) !Bytes {
+fn metadata(a: Allocator, size: u64, url: Bytes) !Bytes {
     const header = try a.alloc(u8, 8 + url.len);
     std.mem.writeInt(u64, header[0..8], size, .little);
     @memcpy(header[8..], url);
@@ -143,10 +176,11 @@ pub fn worker(io: Io, a: Allocator) !void {
     const query = try ipc.receive(io, meta.allocator(), in) orelse return;
     if (query.kind == .shutdown) return;
     if (query.kind != .request or query.payload.len < 8) return error.InvalidFrame;
-    const size = std.mem.readInt(u64, query.payload[0..8], .little);
+    const limit = std.mem.readInt(u64, query.payload[0..8], .little);
+    const size = limit & ~same_origin_flag;
     if (size > max_body) return error.StreamTooLong;
     var status: u16 = 0;
-    var rest: Bytes = if (request(io, a, query.payload[8..], @intCast(size), &status)) |result| blk: {
+    var rest: Bytes = if (request(io, a, query.payload[8..], @intCast(size), .{ .status = &status, .same_origin = limit & same_origin_flag != 0 })) |result| blk: {
         try ipc.send(io, out, .response, try metadata(a, result.body.len, result.url));
         break :blk result.body;
     } else |err| blk: {
@@ -163,7 +197,7 @@ pub fn worker(io: Io, a: Allocator) !void {
     }
 }
 
-fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: ?*u16) !Response {
+fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize, transfer: Transfer) !Response {
     // Keep certificates and socket buffers out of the caller's long-lived
     // arena, especially for updates fetching multiple files in succession.
     var client: std.http.Client = .{ .io = io, .allocator = std.heap.smp_allocator };
@@ -185,21 +219,22 @@ fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: ?*u16) !R
             .not_found => return error.NotFound,
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
                 if (hop == max_redirects) return error.TooManyRedirects;
-                current = try redirect(a, uri, head.location orelse return error.InvalidRedirect);
+                const location = head.location orelse return error.InvalidRedirect;
+                current = try transfer.follow(a, uri, location);
                 continue;
             },
             else => {
-                if (status) |out| out.* = @backingInt(head.status);
+                if (transfer.status) |out| out.* = @backingInt(head.status);
                 return error.HttpFailure;
             },
         }
         if (head.content_length) |size| if (size > max_bytes) return error.StreamTooLong;
-        var transfer: [64]u8 = undefined;
+        var buffer: [64]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
         var window: [std.compress.flate.max_window_len]u8 = undefined;
         const reader = switch (head.content_encoding) {
-            .identity => response.reader(&transfer),
-            .gzip, .deflate => response.readerDecompressing(&transfer, &decompress, &window),
+            .identity => response.reader(&buffer),
+            .gzip, .deflate => response.readerDecompressing(&buffer, &decompress, &window),
             else => return error.UnsupportedCompressionMethod,
         };
         if (head.content_encoding == .identity and head.transfer_encoding == .none) {
@@ -212,6 +247,20 @@ fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: ?*u16) !R
         return .{ .url = current, .body = try reader.allocRemaining(a, .limited(max_bytes)) };
     }
     unreachable;
+}
+
+test "script install refuses redirects outside the authorized origin before connecting" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const origin = try parse("https://site.example/g/download");
+    var status: u16 = 0;
+    const update: Transfer = .{ .status = &status };
+    const install: Transfer = .{ .status = &status, .same_origin = true };
+    try testing.expectEqualStrings("https://elsewhere.example/file", try update.follow(a, origin, "//elsewhere.example/file"));
+    try testing.expectEqualStrings("https://site.example/g/new", try packageRedirect(a, origin, "new"));
+    for ([_]Bytes{ "//elsewhere.example/file", "https://site.example:8080/file", "http://site.example/file" }) |other|
+        try testing.expectError(error.InsecureRedirect, install.follow(a, origin, other));
 }
 
 test "Explorer HTTP rejects unsafe targets and redirect downgrades before connection" {
@@ -269,7 +318,7 @@ test "Explorer HTTP deadline cancels a peer that never sends headers" {
     defer arena.deinit();
     const a = arena.allocator();
     const url = try a.print("http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
-    try testing.expectError(error.Timeout, downloadWithin(io, a, url, 10, .fromMilliseconds(100), null));
+    try testing.expectError(error.Timeout, downloadWithin(io, a, url, 10, .fromMilliseconds(100), .{}));
 }
 
 test "Explorer HTTP follows relative redirects, distinguishes missing files and bounds chunked bytes" {

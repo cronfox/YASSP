@@ -6,6 +6,7 @@ const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const nar = @import("nar.zig");
 const http = @import("explorer/http.zig");
+const requests = @import("nar/requests.zig");
 const Bytes = t.Bytes;
 const Allocator = std.mem.Allocator;
 
@@ -143,10 +144,18 @@ const Receiver = struct {
     }
 
     fn url(self: Receiver, value: Bytes) !bool {
-        _ = http.parse(value) catch return false;
+        if (requests.association(value)) {
+            if (!self.entering) try self.bridge.signal(self.a, .{ .kind = .ukagaka_link, .target = value });
+            return false;
+        }
+        const uri = http.parse(value) catch return false;
         if (self.entering) return self.send("OnURLDragDropping", &.{ value, self.scope });
-        // No network probe, download, URL handler or implicit installation.
-        return self.send("OnURLQuery", &.{ value, self.scope, "", "unknown" });
+        // No MIME probe before consent. A speaking reply consumes the drop.
+        const kind = requests.guess(uri);
+        const action = if (kind) |k| @tagName(k) else "unknown";
+        if (try self.send("OnURLQuery", &.{ value, self.scope, "", action })) return true;
+        if (kind != null) try self.bridge.signal(self.a, .{ .kind = .request_install, .scope = self.scope_id, .others = &.{ "url", value, action } });
+        return false;
     }
 
     fn deliver(self: Receiver, slot: *?Pending, gesture_id: u64, actions: []Action) !void {
@@ -237,7 +246,7 @@ pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, i
         .text => {
             if (!std.unicode.utf8ValidateSlice(text) or std.mem.findAny(u8, text, "\x00\x01") != null) return;
             const value = std.mem.trim(u8, text, " \t\r\n");
-            var action: [1]Action = .{if (web(value) and std.mem.findAny(u8, value, "\r\n \t") == null)
+            var action: [1]Action = .{if ((web(value) or requests.association(value)) and std.mem.findAny(u8, value, "\r\n \t") == null)
                 .{ .kind = .url, .value = value }
             else if (!receiver.entering)
                 .{ .kind = .text, .value = try normalize(a, text) }
@@ -261,7 +270,7 @@ pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, i
                         try packages.append(a, path);
                     continue;
                 }
-                if (web(path)) {
+                if (web(path) or requests.association(path)) {
                     try actions.append(a, .{ .kind = .url, .value = path });
                     continue;
                 }

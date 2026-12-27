@@ -43,6 +43,14 @@ pub fn confirmWeb(text: []const u8) !bool {
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }
 
+pub fn installQuestion(heading: lang.Key, text: []const u8) !bool {
+    var labels = try termsLabels(lang.text(.cancel), lang.text(if (heading == .install_review) .accept else .ok));
+    labels.title = lang.text(.archive_title).ptr;
+    labels.heading = lang.text(heading).ptr;
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, text.ptr, text.len));
+}
+
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     _ = a; // The modal call borrows the complete byte slice, not a C string.
     const labels = try termsLabels(lang.text(.decline), lang.text(.accept));

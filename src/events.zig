@@ -270,7 +270,7 @@ pub const Client = struct {
         // A legacy busy timer is still a GET Sentence, but its result must
         // be treated as a notification, not as an invitation to talk.
         const req: reply.Request = .{ .method = if (ev.notify) .notify else kind, .id = ev.id };
-        return self.exchange(a, raw, methodName(kind), req, self.charset, ev.external);
+        return self.exchange(a, raw, methodName(kind), req, self.charset, ev.external, ev.optional_reply);
     }
 
     pub fn word(self: *Client, a: Allocator, kind: Word) !t.Answer {
@@ -278,7 +278,7 @@ pub const Client = struct {
         if (!wire.legacy(version)) return error.UnsupportedVersion;
         const name = @tagName(kind);
         const raw = try encode(a, .{ .id = name }, self.charset, version, .word);
-        return self.exchange(a, raw, methodName(.word), .{ .method = .word, .id = name }, self.charset, false);
+        return self.exchange(a, raw, methodName(.word), .{ .method = .word, .id = name }, self.charset, false, false);
     }
 
     pub fn incoming(self: *Client, a: Allocator, raw: Bytes) !t.Event {
@@ -311,12 +311,22 @@ pub const Client = struct {
         const input = try Incoming.parse(a, raw, self.charset);
         const encoding = input.msg.get("Charset") orelse self.charset;
         const frame = try input.externalFrame(a, raw, status, encoding);
-        return self.exchange(a, frame, input.msg.method.?, input.req, encoding, true);
+        return self.exchange(a, frame, input.msg.method.?, input.req, encoding, true, false);
     }
 
-    fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
+    fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool, optional_reply: bool) !t.Answer {
         if (self.trace) std.debug.print("SHIORI {s} {s}\n", .{ method, req.id });
         const raw = try self.call(self.context, a, frame);
+        return parseAnswer(a, raw, req, encoding, external) catch |err| {
+            if (!optional_reply or err == error.OutOfMemory) return err;
+            // The peer did respond. Keep the received bytes in the session's
+            // event budget, but never play a partially decoded reply.
+            if (self.trace) std.debug.print("SHIORI {s}: malformed reply ({t})\n", .{ req.id, err });
+            return .{ .raw = raw, .external = external };
+        };
+    }
+
+    fn parseAnswer(a: Allocator, raw: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
         const msg = try decoded(a, raw, encoding, error.InvalidShioriResponse);
         const status = msg.status orelse return error.InvalidShioriResponse;
         const success = status >= 200 and status < 300;

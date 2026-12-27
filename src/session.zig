@@ -7026,7 +7026,7 @@ test "native drop queued commit waits for every entry event and its reply" {
             if (self.count >= expected.len) return error.UnexpectedEvent;
             try std.testing.expectEqualStrings(expected[self.count], id);
             try std.testing.expectEqualStrings("12", msg.get("Reference1").?);
-            if (self.count == 1 or self.count == 2) try std.testing.expectEqualStrings("https://example.org/a", msg.get("Reference0").?);
+            if (self.count == 1 or self.count == 2) try std.testing.expectEqualStrings("https://example.org/a.nar", msg.get("Reference0").?);
             self.count += 1;
             if (is(id, "OnURLQuery")) return empty;
             return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{id});
@@ -7049,7 +7049,7 @@ test "native drop queued commit waits for every entry event and its reply" {
         var request = Arena.init(std.testing.allocator);
         defer request.deinit();
         const arena = request.allocator();
-        const paths = try std.mem.join(arena, "\x01", &.{ try tmp.dir.realPathFileAlloc(std.testing.io, "descript.txt", arena), "https://example.org/a" });
+        const paths = try std.mem.join(arena, "\x01", &.{ try tmp.dir.realPathFileAlloc(std.testing.io, "descript.txt", arena), "https://example.org/a.nar" });
         const gesture_id = drops.newGesture();
         for ([_]bool{ true, false }) |entering| {
             try fixture.bridge.post(.{ .input = .{ .kind = .drop, .text = paths, .drop_id = gesture_id, .drop_enter = entering, .window = .{ .scope = 12 } } });
@@ -7064,9 +7064,15 @@ test "native drop queued commit waits for every entry event and its reply" {
     try session.advance(now + 1000);
     try std.testing.expectEqual(2, wire.count);
     try std.testing.expectEqualStrings("OnURLDragDropping", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     try session.scheduled(a, now + 2000);
     try session.advance(now + 2000);
     try std.testing.expectEqual(4, wire.count);
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_install, notice.kind);
+    try std.testing.expectEqual(12, notice.scope);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "url", "https://example.org/a.nar", "nar" }), notice.others);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     try std.testing.expectEqualStrings("OnFileDropEx", (try session.stage.player.actors(a))[0].text);
 }
 
@@ -7127,6 +7133,158 @@ test "native drop keeps mixed Shell files and archives when CP932 cannot represe
     try std.testing.expectEqual(5, wire.index);
 }
 
+test "script install requests keep scope and depth, never run externally or masquerade as a chosen file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const script = "\\p[3]\\![execute,install,url,https://example.org/demo.nar,nar]\\e";
+    try s.stage.start(script, true, 0);
+    try std.testing.expectEqual(.finished, (try s.stage.player.step(0)).?);
+    try s.stage.start(script, false, 0);
+    const cmd = (try s.stage.player.step(0)).?.control;
+    s.cause = 4;
+    _ = try s.control(a, cmd);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_install, msg.kind);
+    try std.testing.expectEqual(3, msg.scope);
+    try std.testing.expectEqual(4, msg.depth);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "url", "https://example.org/demo.nar", "nar" }), msg.others);
+}
+
+test "script install last names survive result memory and failed attempts without turning package names into commands" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var ghost_name = "Moon".*;
+    var object_name = "Cloud\\e".*;
+    try s.installation(a, .{ .kind = .install_success, .result = .{ .items = &.{
+        .{ .kind = .ghost, .name = &ghost_name, .path = "/g", .replaced = false },
+        .{ .kind = .balloon, .name = &object_name, .path = "/b", .replaced = false },
+    } } });
+    @memset(&ghost_name, 'x');
+    @memset(&object_name, 'x');
+    try s.installation(a, .{ .kind = .install_error, .reason = "artificial", .target = "Canceled" });
+    try s.play(a, .{ .id = "OnTest", .notranslate = true }, "%lastghostname:%lastobjectname!", .replace, 0);
+    _ = try s.stage.player.step(std.math.maxInt(u64));
+    try std.testing.expectEqualStrings("Moon:Cloud\\e!", (try s.stage.player.actors(a))[0].text);
+}
+
+test "script install ignores malformed optional URL replies, budgets received bytes and propagates transport failures" {
+    const Wire = struct {
+        response: anyerror!Bytes,
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.mem.find(u8, frame, "ID: OnURLDropped\r\n") != null);
+            return self.response;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{ .response = error.ChildDisconnected };
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    const request = try @import("nar/requests.zig").parse(&.{ "url", "https://example.org/a.nar" });
+    const msg: relay.Notice = .{ .kind = .install_url, .event = try request.event(a, 0, .{ .received = "/tmp/a.nar" }) };
+    try std.testing.expectError(error.ChildDisconnected, s.handle(a, .{ .signal = &msg }));
+    // A transport can itself report a decoding error on disconnection.
+    wire.response = error.InvalidUtf8;
+    try std.testing.expectError(error.InvalidUtf8, s.handle(a, .{ .signal = &msg }));
+    const prior = s.stage.generation;
+    for ([_]Bytes{
+        "SHIORI/3.0 200 OK\r\nValue: \xff\r\n\r\n",
+        "SHIORI/3.0 200 OK\r\nValue: bad\r\nAge: oops\r\n\r\n",
+        "SHIORI/3.0 200 OK\r\nValue: bad\r\nReference65536: bad\r\n\r\n",
+        "SHIORI/3.0 200 OK\r\nValue: truncated",
+    }) |bad| {
+        wire.response = bad;
+        const before = s.bytes_left;
+        _ = try s.handle(a, .{ .signal = &msg });
+        try std.testing.expectEqual(before - bad.len, s.bytes_left);
+        try std.testing.expectEqual(prior, s.stage.generation);
+    }
+    try std.testing.expectError(error.IncompleteMessage, s.client.request(a, msg.event.?));
+}
+
+test "script install legacy recipient keeps URL and scope when a temporary path cannot be represented" {
+    const Wire = struct {
+        seen: usize = 0,
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expect(std.mem.find(u8, frame, "GET Sentence SHIORI/2.5\r\nCharset: Shift_JIS\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            const fields: Bytes = if (self.seen == 0)
+                "Event: OnURLDropped\r\nReference0: \r\nReference1: https://example.org/a.nar\r\nReference2: 4\r\n"
+            else
+                "Event: OnInstallCompleteAll\r\nReference0: ghost\x01balloon\r\nReference1: A\x01B\r\nReference2: \x01/plain\r\n";
+            try std.testing.expect(std.mem.find(u8, frame, fields) != null);
+            self.seen += 1;
+            return "SHIORI/2.5 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{};
+    fixture.session.client = .{ .charset = "Shift_JIS", .legacy = "2.5", .context = &wire, .call = Wire.call };
+    const req = try @import("nar/requests.zig").parse(&.{ "url", "https://example.org/a.nar" });
+    const path = "/\u{10000}/a.nar";
+    try fixture.session.notice(a, .{ .kind = .install_url, .event = try req.event(a, 4, .{ .received = path }) });
+    try fixture.session.notice(a, .{ .kind = .install_all, .result = .{ .items = &.{
+        .{ .kind = .ghost, .name = "A", .path = path, .replaced = false },
+        .{ .kind = .balloon, .name = "B", .path = "/plain", .replaced = false },
+    } } });
+    try std.testing.expectEqual(2, wire.seen);
+}
+
+test "script install never schedules an accepted URL query or follows commands in the external answer" {
+    const Wire = struct {
+        fn call(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try std.testing.expect(std.mem.find(u8, raw, "ID: OnURLQuery\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: \\![execute,install,url,https://example.org/no.nar]\\e\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.session.client = .{ .charset = "UTF-8", .context = &fixture, .call = Wire.call };
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    try fixture.bridge.post(.{ .input = .{ .kind = .drop, .text = "https://example.org/ok.nar" } });
+    try drainGestures(a, &fixture.session);
+    try std.testing.expect(fixture.session.stage.player.external);
+    try std.testing.expectEqual(.finished, (try fixture.session.stage.player.step(std.math.maxInt(u64))).?);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
 test "native drop keeps multiline text and URLs external and never installs typed paths or hover data" {
     const Wire = struct {
         const url = "https://example.org/桜.nar";
@@ -7134,7 +7292,7 @@ test "native drop keeps multiline text and URLs external and never installs type
             "ID: OnTextDrop\r\nReference0: 甲\x01乙\x01ID: OnClose\x01\x01\r\nReference1: 3\r\n",
             "ID: OnTextDrop\r\nReference0: /tmp/one.nar\r\nReference1: 3\r\n",
             "ID: OnURLDragDropping\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\n",
-            "ID: OnURLQuery\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\nReference2: \r\nReference3: unknown\r\n",
+            "ID: OnURLQuery\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\nReference2: \r\nReference3: nar\r\n",
             "ID: OnOtherObjectDropping\r\nReference0: 3\r\nReference1: PC\x01ごみ箱\r\nReference2: ::{a}\x01::{b}\r\n",
             "ID: OnOtherObjectDropped\r\nReference0: 3\r\nReference1: PC\x01ごみ箱\r\nReference2: ::{a}\x01::{b}\r\n",
         };
@@ -7182,7 +7340,10 @@ test "native drop keeps multiline text and URLs external and never installs type
         try drainGestures(a, &fixture.session);
     }
     try std.testing.expectEqual(Wire.fields.len, wire.index);
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_install, msg.kind);
+    try std.testing.expectEqual(3, msg.scope);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "url", Wire.url, "nar" }), msg.others);
 }
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
@@ -8078,6 +8239,8 @@ test "resident reload scopes descriptors, keeps previous snapshots and respects 
     try std.testing.expectEqualStrings("Updated", stage.info.name);
     try std.testing.expectEqualStrings("B", stage.info.sakura);
     try std.testing.expectEqualStrings("B", (try session.variables(a, false, null)).selfname);
+    try std.testing.expect(stage.g.acceptsEventLink("B"));
+    try std.testing.expect(!stage.g.acceptsEventLink("A"));
     try stage.publish(&session.properties, null, 0, &.{});
     var previous = fixture.bridge.take().?;
     defer previous.memory.deinit();
@@ -8387,6 +8550,7 @@ const Session = struct {
     listen_talk: enum { disabled, before, after } = .disabled,
     listen_surface: bool = false,
     username: Bytes = "",
+    install_names: @import("nar/requests.zig").Names = .{},
     clock_second: i64 = 0,
     hour_pending: bool = false,
     idle_from: u64 = 0,
@@ -8459,6 +8623,7 @@ const Session = struct {
         self.observer.deinit();
         self.gpa.free(self.username);
         self.gpa.free(self.saved_public);
+        self.install_names.deinit(self.gpa);
         self.gpa.free(self.pointer.region.name);
         self.stroke.name.deinit(self.gpa);
         if (self.switch_script) |script| self.gpa.free(script);
@@ -8597,7 +8762,7 @@ const Session = struct {
         try self.bridge.signal(a, .{
             .kind = .descriptors_changed,
             .descriptors = selection,
-            .others = &.{ stage.info.name, stage.info.sakura, stage.info.kero },
+            .others = &.{ stage.info.name, stage.info.sakura, stage.info.kero, stage.g.descriptor_sakura },
             .cache_enabled = @import("ghost.zig").cacheEnabled(stage.g),
             .metadata = stage.info.metadata,
         });
@@ -8711,7 +8876,7 @@ const Session = struct {
         self.properties.pointer = self.stage.pointerState();
         self.properties.cursor = self.bridge.cursorPosition();
         self.properties.balloon_stage = &self.stage;
-        return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
+        var vars = try self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
             .player = &self.stage.player,
             .characters = &self.stage.outfit.characters,
             .status = try self.status(a),
@@ -8719,6 +8884,9 @@ const Session = struct {
             .extensions = if (external) null else self.dispatcher(),
             .confidential = confidential,
         });
+        vars.lastghostname = self.install_names.ghost;
+        vars.lastobjectname = self.install_names.object;
+        return vars;
     }
 
     fn status(self: *Session, a: Allocator) !Bytes {
@@ -9435,6 +9603,10 @@ const Session = struct {
                 return true;
             },
             .vanish_ghost => return self.beginVanish(a, c.value),
+            .script_install => {
+                if (stage.player.external or stage.player.confidential or self.close_by != null or self.cause > max_depth) return false;
+                try self.bridge.signal(a, .{ .kind = .request_install, .others = c.args[2..], .scope = c.scope, .depth = self.cause });
+            },
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
@@ -10122,16 +10294,36 @@ const Session = struct {
         self.playing_install = true;
     }
 
+    fn installEvent(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        var ev = try @import("nar/requests.zig").forRecipient(a, event, self.client.charset);
+        ev.confidential = true;
+        // Names in a manifest can be arbitrary script text echoed by SHIORI.
+        ev.external = event.refs.len != 0;
+        return self.send(a, ev);
+    }
+
     fn installation(self: *Session, a: Allocator, msg: relay.Notice) !void {
         // A package opened through the desktop may still be installed, but
         // neither its events nor YASSP's fallback talk interrupt the Ghost.
         if (self.stage.player.dialogue_mode != .normal) return;
-        const d = self.dispatcher();
+        if (self.close_by != null or self.done) return error.GhostStopped;
+        const saved = self.cause;
+        self.cause = msg.depth;
+        defer self.cause = saved;
+        const d: t.Dispatcher = .{ .context = self, .call = installEvent, .charset = self.client.charset };
         const prior = self.stage.generation;
         const queued = self.install_feedback.len;
         self.capturing_install = true;
         defer self.capturing_install = false;
+        if (msg.item) |item| try self.install_names.remember(self.gpa, item.accept, item.name);
+        if (msg.kind == .install_success) try self.install_names.complete(self.gpa, (msg.result orelse return error.InvalidInstallResult).items);
         switch (msg.kind) {
+            .install_url => {
+                var event = msg.event orelse return error.InvalidInstallResult;
+                event.optional_reply = true;
+                _ = try d.send(a, event);
+            },
             .install_begin => _ = try self.send(a, try nar.events.begin(a, "")),
             .install_success => try nar.events.success(a, d, msg.result orelse return error.InvalidInstallResult),
             .install_all => try nar.events.completeAll(a, d, msg.result orelse return error.InvalidInstallResult),
@@ -10232,7 +10424,7 @@ const Session = struct {
                     try self.mailProvider().notify(a, self.dispatcher());
                 }
             },
-            .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
+            .install_url, .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
             .update_results => try self.replaceUpdates(msg),
             .event, .talk_before, .talk_after, .surface => {
                 if (msg.kind == .talk_before and self.listen_talk != .before) return;

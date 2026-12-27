@@ -35,7 +35,7 @@ fn run(init: std.process.Init) !u8 {
         try yassp.resident.run(io, init.gpa, try std.process.executablePathAlloc(io, arena), args[2]);
         return 0;
     }
-    if (args.len == 1 or yassp.nar.isArchive(args[1]) or (std.mem.startsWith(u8, args[1], "--") and !std.mem.eql(u8, args[1], "--help"))) {
+    if (args.len == 1 or yassp.nar.isArchive(args[1]) or std.ascii.startsWithIgnoreCase(args[1], "x-ukagaka-link:") or (std.mem.startsWith(u8, args[1], "--") and !std.mem.eql(u8, args[1], "--help"))) {
         return yassp.app.launch(io, init.gpa, arena, init.environ_map, try std.process.executablePathAlloc(io, arena), args[1..]);
     }
     if (std.mem.eql(u8, args[1], "preview") or (std.mem.eql(u8, args[1], "balloon") and

@@ -42,6 +42,11 @@ fn sessionId(io: Io, file: Io.File) !?Id {
 
 fn validate(req: Request) !void {
     const path = req.path;
+    if (@import("requests.zig").association(path)) {
+        if (req.preferred != null or req.accepted != null or path.len >= Io.Dir.max_path_bytes or std.mem.findAny(u8, path, "\x00\r\n") != null)
+            return error.InvalidInstallRequest;
+        return;
+    }
     if (path.len >= Io.Dir.max_path_bytes or !std.fs.path.isAbsolute(path) or
         std.mem.indexOfScalar(u8, path, 0) != null or !@import("../nar.zig").isArchive(path))
         return error.InvalidInstallRequest;

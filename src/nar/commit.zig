@@ -303,13 +303,49 @@ fn nodeFor(a: Allocator, nodes: *Nodes, name: Bytes, directory: bool) !*Node {
     return entry.value_ptr;
 }
 
+fn inventory(name: Bytes) bool {
+    return std.ascii.eqlIgnoreCase(name, "updates2.dau") or std.ascii.eqlIgnoreCase(name, "updates.txt");
+}
+
+fn nativeProgram(bytes: Bytes) bool {
+    if (std.mem.startsWith(u8, bytes, "#!")) {
+        const end = std.mem.findScalar(u8, bytes, '\n') orelse return false;
+        const interpreter = std.mem.trim(u8, bytes[2..end], " \t");
+        return interpreter.len > 1 and interpreter[0] == '/' and std.mem.findAny(u8, interpreter, "\x00\r") == null;
+    }
+    if (bytes.len < 64 or !std.mem.startsWith(u8, bytes, "\x7fELF")) return false;
+    const builtin = @import("builtin");
+    const endian = builtin.cpu.arch.endian();
+    const kind = std.mem.readInt(u16, bytes[16..18], endian);
+    return (kind == @backingInt(std.elf.ET.EXEC) or kind == @backingInt(std.elf.ET.DYN)) and
+        bytes[4] == (if (@sizeOf(usize) == 8) @as(u8, 2) else 1) and
+        bytes[5] == (if (endian == .little) @as(u8, 1) else 2) and bytes[6] == 1 and
+        std.mem.readInt(u16, bytes[18..20], endian) == @backingInt(builtin.target.toElfMachine());
+}
+
+// Only the verified private payload is eligible. When an old file exists,
+// merge restores its permissions (including deliberately cleared bits).
+fn prepareProgram(io: Io, a: Allocator, item: n.Item) !void {
+    if (!Io.File.Permissions.has_executable_bit or item.kind != .ghost) return;
+    const path = try @import("../ghost.zig").stagedProgram(io, a, item.source) orelse return;
+    if (excluded(item, below(path, item.source) orelse return error.InvalidPath)) return error.InvalidPath;
+    const file = try Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.nlink != 1) return error.InvalidFileType;
+    var header: [256]u8 = undefined;
+    const len = try file.readPositionalAll(io, &header, 0);
+    if (nativeProgram(header[0..len])) try file.setPermissions(io, .fromMode(0o700));
+}
+
 const Stage = struct {
     io: Io,
     gpa: Allocator,
     targets: []const n.Target,
     root: *const n.Target,
     remaining: usize = 262144,
-    updating: bool = false,
+    mode: enum { archive, homeurl, update } = .archive,
+    incoming_inventory: bool = false,
 
     fn gather(self: *Stage, a: Allocator, nodes: *Nodes, layer: Layer, index: usize) !void {
         if (layer.mount.len != 0) {
@@ -327,13 +363,18 @@ const Stage = struct {
             const stat = try dir.statFile(self.io, entry.name, .{ .follow_symlinks = false });
             const kind = stat.kind;
             if (kind != .directory and kind != .file) return error.InvalidFileType;
-            if (self.updating and kind == .file and stat.nlink != 1) return error.InvalidFileType;
+            if (self.mode != .archive and kind == .file and stat.nlink != 1) return error.InvalidFileType;
             if (layer.skip(entry.name)) continue;
+            if (self.mode == .homeurl and layer.source_root and inventory(entry.name)) {
+                // An overlay is not its host Ghost's ownership inventory.
+                if (index == 2) continue;
+                if (index == 1) self.incoming_inventory = true;
+            }
             const name = try a.dupe(u8, entry.name);
             const node = try nodeFor(a, nodes, name, kind == .directory);
             if (node.names[index] != null) return error.InstallConflict;
             node.names[index] = name;
-            if (self.updating and Io.File.Permissions.has_executable_bit and index == 0 and kind == .file)
+            if (self.mode != .archive and Io.File.Permissions.has_executable_bit and index == 0 and kind == .file)
                 node.live_mode = .fromMode(stat.permissions.toMode() & 0o777);
         }
     }
@@ -369,7 +410,14 @@ const Stage = struct {
         while (it.next()) |entry| {
             const node = entry.value_ptr;
             if (!node.directory) {
-                const i = node.fileLayer(policy, entry.key_ptr.*, profile) orelse continue;
+                // Keep exactly one authoritative inventory across format
+                // changes. Only the staged replacement omits the stale file.
+                const i: usize = if (depth == 0 and self.incoming_inventory and inventory(node.name)) blk: {
+                    // The updater requires the canonical incoming spelling,
+                    // not the live tree's case-folded alias.
+                    node.name = node.names[1] orelse continue;
+                    break :blk 1;
+                } else node.fileLayer(policy, entry.key_ptr.*, profile) orelse continue;
                 const src = layers[i].dir.?;
                 const name = node.names[i].?;
                 if (i == 0) {
@@ -432,6 +480,7 @@ const Stage = struct {
         defer out.close(self.io);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
+        if (self.mode == .homeurl) try prepareProgram(self.io, arena.allocator(), self.root.item);
         const policy = try Policy.init(arena.allocator(), &self.root.item, null);
         _ = try self.merge(&layers, out, &policy, false, 0, false);
     }
@@ -447,7 +496,7 @@ fn isRoot(target: *const n.Target, targets: []const n.Target) bool {
 
 /// `base` is canonical; `work` and each item source are private, same-device
 /// staging. Consumes incoming files. Old trees stay in .yassp-backups.
-pub fn apply(io: Io, gpa: Allocator, base: Bytes, work: Bytes, targets: []const n.Target) !void {
+pub fn apply(io: Io, gpa: Allocator, base: Bytes, work: Bytes, targets: []const n.Target, homeurl: bool) !void {
     try validate(targets);
     const home = try Dir.openDirAbsolute(io, base, no_links);
     defer home.close(io);
@@ -469,7 +518,7 @@ pub fn apply(io: Io, gpa: Allocator, base: Bytes, work: Bytes, targets: []const 
             count += 1;
         }
         if ((swap.old != null) != target.exists or (shared and swap.old != null)) return error.InstallConflict;
-        var stage: Stage = .{ .io = io, .gpa = gpa, .targets = targets, .root = target };
+        var stage: Stage = .{ .io = io, .gpa = gpa, .targets = targets, .root = target, .mode = if (homeurl) .homeurl else .archive };
         try stage.prepare(scratch, swap);
     }
     try publish(io, home, scratch, swaps[0..count]);
@@ -488,7 +537,7 @@ pub fn applyUpdate(io: Io, gpa: Allocator, base: Bytes, work: Bytes, target: n.T
     const swap = &swaps[0];
     defer swap.parent.close(io);
     if (swap.old != inode) return error.InstallConflict;
-    var stage: Stage = .{ .io = io, .gpa = gpa, .targets = &targets, .root = &targets[0], .updating = true };
+    var stage: Stage = .{ .io = io, .gpa = gpa, .targets = &targets, .root = &targets[0], .mode = .update };
     try stage.prepare(scratch, swap.*);
     {
         const merged = try scratch.openDir(io, target.dest, listing);
@@ -543,7 +592,7 @@ const Fixture = struct {
     }
 
     fn install(f: *Fixture, targets: []const n.Target) !void {
-        try apply(testing.io, testing.allocator, try f.path("home"), try f.path("work"), targets);
+        try apply(testing.io, testing.allocator, try f.path("home"), try f.path("work"), targets, false);
     }
 };
 
