@@ -346,7 +346,10 @@ const Snapshot = struct {
                 }
                 const packs = if (ghost_kind) s.info.installed else @field(s.info, kind ++ "s");
                 if (is(sel.field, "craftmanw") or is(sel.field, "craftmanurl") or is(sel.field, "homeurl") or is(sel.field, "thumbnail") or is(sel.field, "icon")) {
-                    if (local) target.pack = s.current() else if (atPath(packs, pack.path)) |live| target.pack = live;
+                    target.pack = if (local) s.current() else atPath(packs, pack.path) orelse return null;
+                    if (comptime is(kind, "plugin")) {
+                        if (!is(target.pack.plugin_id, rows[i].id)) return null;
+                    }
                 }
                 return s.readTarget(target, packs, !ghost_kind, buf);
             }
@@ -823,6 +826,24 @@ test "profile activity survives close, reload and overlapping Ghosts without mix
     const got = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnResult", "history.ghost(Beta).path", "rateofuselist.index(2).name", "history.plugin.index(-1).name" } }, v, peer.dispatcher())).?;
     try testing.expectEqualStrings(try std.fs.path.join(a, &.{ base, "moved" }), got.refs[0].?);
     try testing.expect(got.refs[1] == null and got.refs[2] == null);
+
+    var info = sample;
+    var plugin = sky;
+    plugin.plugin_id = "cloud.reader";
+    plugin.metadata = &.{ .craftmanw = "Cloud Works" };
+    info.plugins = &.{plugin};
+    const original = try p.variables(io, a, info, .{}, "", .{ .player = &player });
+    try testing.expectEqualStrings("Cloud Works", try expand(a, "%property[history.plugin(cloud.reader).craftmanw]", original));
+    plugin.plugin_id = "different.reader";
+    plugin.metadata = &.{ .craftmanw = "Another Author" };
+    info.plugins = &.{plugin};
+    const replaced = try p.variables(io, a, info, .{}, "", .{ .player = &player });
+    const old = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{
+        "get", "property", "OnResult", "history.plugin(cloud.reader).craftmanw", "history.plugin.index(0).id", "pluginlist(different.reader).craftmanw",
+    } }, replaced, peer.dispatcher())).?;
+    try testing.expect(old.refs[0] == null);
+    try testing.expectEqualStrings("cloud.reader", old.refs[1].?);
+    try testing.expectEqualStrings("Another Author", old.refs[2].?);
 }
 
 test "runtime properties preserve sparse get slots and delegate only local named extensions" {
