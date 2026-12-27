@@ -3,7 +3,6 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const sm = @import("surface/model.zig");
 const image = @import("surface/image.zig");
-const paint = @import("balloon/paint.zig");
 const testing = std.testing;
 
 fn pixels(a: std.mem.Allocator, width: u32, height: u32, seed: u64) !sm.Bitmap {
@@ -37,24 +36,20 @@ test "GPU preserves transparent edges, pass order, tiny axes and opacity at desk
     }
 }
 
-test "GPU stacks Shell and Balloon layers in order without filling transparent holes" {
+test "GPU scaling a transparent Balloon leaves the independently displayed Shell intact" {
+    var engine = gpu.Engine{ .mode = .gpu };
+    defer engine.deinit(testing.allocator);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const layer = struct { bitmap: sm.Bitmap, x: i64, y: i64 };
-    const layers = [_]layer{
-        .{ .bitmap = try pixels(a, 120, 77, 100), .x = 0, .y = 12 },
-        .{ .bitmap = try pixels(a, 98, 54, 2026), .x = 24, .y = 0 },
-        .{ .bitmap = try pixels(a, 44, 55, 19), .x = 11, .y = 24 },
-    };
-    var engine: gpu.Engine = .{ .mode = .gpu };
-    defer engine.deinit(a);
-    const actual = try sm.Bitmap.init(a, 131, 95);
-    const expected = try sm.Bitmap.init(a, actual.width, actual.height);
-    for ([_]usize{ 3, 1, 2 }) |count| {
-        @memset(std.mem.sliceAsBytes(expected.pixels), 0);
-        for (layers[0..count]) |l| paint.image(expected, l.bitmap, .{ .x = @intCast(l.x), .y = @intCast(l.y) }, true);
-        try testing.expect(engine.compose(actual, layers[0..count]));
-        try testing.expectEqualSlices(sm.Pixel, expected.pixels, actual.pixels);
-    }
+    const shell = try pixels(a, 120, 80, 100);
+    const balloon = try pixels(a, 90, 60, 2026);
+    @memset(balloon.pixels, .{ .r = 210, .g = 55, .b = 150, .a = 0 });
+    const body = try sm.Bitmap.init(a, 180, 120);
+    const speech = try sm.Bitmap.init(a, 180, 120);
+    try testing.expect(engine.scale(testing.allocator, shell, body, 255));
+    try testing.expect(engine.scale(testing.allocator, balloon, speech, 255));
+    const expected = try image.transform(a, shell, .{ .id = 0, .method = "overlay", .file = "", .scale = .{ .x = "150%", .y = "150%" } });
+    try testing.expectEqualSlices(sm.Pixel, expected.pixels, body.pixels);
+    for (speech.pixels) |pixel| try testing.expectEqual(0, pixel.a);
 }

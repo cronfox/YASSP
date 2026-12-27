@@ -14,33 +14,10 @@ uint packPixel(uvec4 v) {
     return v.r | (v.g << 8u) | (v.b << 16u) | (v.a << 24u);
 }
 
-// Straight source-over, matching balloon/paint.zig. Alpha=0 carries no RGB.
-void compose(uvec2 at) {
-    if (at.x >= p[1] || at.y >= p[2]) return;
-    uvec4 back = uvec4(0);
-    for (uint i = 0u; i < p[3]; i++) {
-        uint base = 4u + i * 5u;
-        uvec2 q = at - uvec2(p[base], p[base + 1u]);
-        uint width = p[base + 2u];
-        if (q.x >= width || q.y >= p[base + 3u]) continue;
-        uvec4 ink = unpackPixel(src[p[base + 4u] + q.y * width + q.x]);
-        if (ink.a == 0u) continue;
-        if (ink.a == 255u || back.a == 0u) {
-            back = ink;
-        } else {
-            uint a = ink.a * 255u;
-            uint b = (255u - ink.a) * back.a;
-            uint total = a + b;
-            back.rgb = (ink.rgb * a + back.rgb * b + total / 2u) / total;
-            back.a = (total + 127u) / 255u;
-        }
-    }
-    dst[at.y * p[1] + at.x] = packPixel(back);
-}
-
 // surface/image.zig supplies the same folded taps and weights as the CPU.
-void stretch(uvec2 at) {
-    uint base = p[3u + passIndex];
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    uint base = p[2u + passIndex];
     uint stride = p[base];
     uint width = p[base + 1u];
     if (at.x >= width || at.y >= p[base + 2u]) return;
@@ -55,14 +32,9 @@ void stretch(uvec2 at) {
     }
     uint total = p[f + 2u];
     uvec4 color = (sum + total / 2u) / total;
-    if (passIndex + 1u == p[2]) {
+    if (passIndex + 1u == p[1]) {
         if (color.a != 0u) color.rgb = (color.rgb * 255u + color.a / 2u) / color.a;
-        color.a = (color.a * p[1] + 127u) / 255u;
+        color.a = (color.a * p[0] + 127u) / 255u;
     }
     dst[at.y * width + at.x] = packPixel(color);
-}
-
-void main() {
-    if (p[0] == 0u) compose(gl_GlobalInvocationID.xy);
-    else stretch(gl_GlobalInvocationID.xy);
 }

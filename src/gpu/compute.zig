@@ -151,37 +151,27 @@ pub const Device = struct {
         self.gl.glBindBufferRange(storage_buffer, slot, self.buffers[index], 0, @intCast(bytes));
     }
 
-    pub fn run(self: *Device, sources: []const []const u8, params: []const u32, dst: Bitmap, middle: ?Size) !void {
+    pub fn run(self: *Device, source: []const u8, params: []const u32, dst: Bitmap, middle: ?Size) !void {
         const output: Size = .{ .width = dst.width, .height = dst.height };
         const pixels = std.mem.sliceAsBytes(dst.pixels);
         const args = std.mem.sliceAsBytes(params);
         if (pixels.len != try output.byteCount(self.max_bytes)) return error.InvalidImageSize;
         const first = middle orelse output;
         const first_bytes = if (middle != null) try first.byteCount(self.max_bytes) else pixels.len;
-        if (args.len > self.max_bytes) return error.GpuBufferTooLarge;
-        var input_bytes: usize = 0;
-        for (sources) |src| {
-            if (src.len > self.max_bytes - input_bytes) return error.GpuBufferTooLarge;
-            input_bytes += src.len;
-        }
-        if (input_bytes == 0 or args.len == 0) return error.EmptyGpuBuffer;
+        if (args.len > self.max_bytes or source.len > self.max_bytes) return error.GpuBufferTooLarge;
+        if (source.len == 0 or args.len == 0) return error.EmptyGpuBuffer;
 
         try self.context.enter();
         defer self.context.leave();
         const gl = &self.gl;
-        // With two passes the original inputs are dead after the first, so
-        // reuse their storage for the final output instead of a fourth SSBO.
-        try self.reserve(0, if (middle != null) @max(input_bytes, pixels.len) else input_bytes, dynamic_draw);
+        // Reuse the first pass's input for the second pass's output.
+        try self.reserve(0, if (middle != null) @max(source.len, pixels.len) else source.len, dynamic_draw);
         try self.reserve(1, first_bytes, dynamic_read);
         try self.reserve(2, args.len, dynamic_draw);
         self.bind(2, 2, args.len);
         gl.glBufferSubData(storage_buffer, 0, @intCast(args.len), args.ptr);
-        self.bind(0, 0, input_bytes);
-        var offset: usize = 0;
-        for (sources) |src| {
-            gl.glBufferSubData(storage_buffer, @intCast(offset), @intCast(src.len), src.ptr);
-            offset += src.len;
-        }
+        self.bind(0, 0, source.len);
+        gl.glBufferSubData(storage_buffer, 0, @intCast(source.len), source.ptr);
         self.bind(1, 1, first_bytes);
         try gl.check();
         gl.dispatch(0, first);

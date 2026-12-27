@@ -215,7 +215,7 @@ pub fn build(b: *Build) void {
     });
     platform(gpu_module, target);
     const gpu_tests = b.addTest(.{ .root_module = gpu_module, .filters = &.{"GPU "} });
-    b.step("test-gpu", "Compare GPU output with CPU scaling and layer composition").dependOn(&b.addRunArtifact(gpu_tests).step);
+    b.step("test-gpu", "Compare independent Shell and Balloon scaling on GPU and CPU").dependOn(&b.addRunArtifact(gpu_tests).step);
 
     const tests = b.step("test", "Run YASSP and SHIORI transport tests");
     const module_tests = b.createModule(.{
