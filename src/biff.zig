@@ -4,9 +4,22 @@ const Bytes = t.Bytes;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const Ghost = @import("ghost.zig").Ghost;
+const Owner = @import("settings/user_info.zig").Owner;
 
 const max_accounts = 32;
-const Account = struct { ghost: Bytes, name: Bytes, id: Bytes };
+const Config = struct {
+    provider: Bytes,
+    accounts: []const struct {
+        ghost: Bytes,
+        ghost_name: Bytes = "",
+        package_uuid: ?Bytes = null,
+        owner: ?Owner = null,
+        name: Bytes,
+        id: Bytes,
+    },
+};
+const Account = struct { owner: Owner, name: Bytes, id: Bytes };
 const Grants = struct { provider: Bytes, accounts: []const Account };
 const Counts = struct { count: u32, bytes: u64, new: u32 };
 
@@ -74,7 +87,7 @@ pub const Pending = struct {
     pub fn own(self: Pending, a: Allocator) !Pending {
         const accounts = try a.alloc(Account, self.remaining.len);
         for (accounts, self.remaining) |*copy, original| copy.* = .{
-            .ghost = "",
+            .owner = original.owner,
             .name = try a.dupe(u8, original.name),
             .id = try a.dupe(u8, original.id),
         };
@@ -85,25 +98,37 @@ pub const Pending = struct {
 pub const Provider = struct {
     io: Io,
     base: Bytes,
-    ghost: Bytes,
+    ghost: *const Ghost,
     encoding: Bytes,
 
     fn grants(self: Provider, a: Allocator) !?Grants {
-        if (!std.fs.path.isAbsolute(self.ghost)) return null;
+        if (!std.fs.path.isAbsolute(self.ghost.root)) return null;
         const dir = Io.Dir.openDirAbsolute(self.io, self.base, .{ .follow_symlinks = false }) catch return null;
         defer dir.close(self.io);
-        const config = read(Grants, self.io, a, dir, ".yassp-biff.json", 64 * 1024) catch |err| switch (err) {
+        const config = read(Config, self.io, a, dir, ".yassp-biff.json", 64 * 1024) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => return null,
         };
         if (!safeId(config.provider)) return null;
         var accounts: std.ArrayList(Account) = .empty;
+        var current: ?Owner = null;
         for (config.accounts) |account| {
-            if (!@import("library.zig").samePath(self.ghost, account.ghost)) continue;
+            // A path-only entry cannot tell us who was originally authorized.
+            const owner = account.owner orelse continue;
+            if (!@import("library.zig").samePath(self.ghost.root, account.ghost)) continue;
+            if (account.ghost_name.len == 0 or !std.mem.eql(u8, self.ghost.name, account.ghost_name)) continue;
+            if (self.ghost.package_uuid) |*uuid| {
+                if (!std.mem.eql(u8, uuid, account.package_uuid orelse continue)) continue;
+            } else if (account.package_uuid != null) continue;
+            if (current == null) current = Owner.current(self.io, self.ghost) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return null,
+            };
+            if (!std.meta.eql(owner, current.?)) continue;
             if (!safeId(account.id) or !alias(account.name, self.encoding)) continue;
             if (accounts.items.len == max_accounts) return null;
             for (accounts.items) |prev| if (std.mem.eql(u8, prev.name, account.name)) return null;
-            try accounts.append(a, account);
+            try accounts.append(a, .{ .owner = owner, .name = account.name, .id = account.id });
         }
         return .{ .provider = config.provider, .accounts = accounts.items };
     }
@@ -145,7 +170,7 @@ pub const Provider = struct {
         for (pending.remaining, 0..) |account, i| {
             if (current) |config| {
                 for (config.accounts) |grant| {
-                    if (std.mem.eql(u8, grant.name, account.name) and std.mem.eql(u8, grant.id, account.id)) break;
+                    if (std.meta.eql(grant.owner, account.owner) and std.mem.eql(u8, grant.name, account.name) and std.mem.eql(u8, grant.id, account.id)) break;
                 } else continue;
             }
             if (!(i == 0 and pending.begun) and try send(a, d, "OnBIFFBegin", &.{ null, null, account.name }))
@@ -255,15 +280,94 @@ const Log = struct {
     }
 };
 
+fn fixtureConfig(a: Allocator, g: *const Ghost, second: Bytes) !Bytes {
+    const owner = try Owner.current(testing.io, g);
+    return std.json.Stringify.valueAlloc(a, .{ .provider = "desktop", .accounts = .{
+        .{ .ghost = g.root, .ghost_name = "Owner", .package_uuid = "R5dVNluBvKjtQqjP0dAuoA==", .owner = owner, .name = "Main", .id = "in" },
+        .{ .ghost = g.root, .ghost_name = "Owner", .package_uuid = "R5dVNluBvKjtQqjP0dAuoA==", .owner = owner, .name = second, .id = "out" },
+    } }, .{});
+}
+
 fn fixture(dir: Io.Dir, a: Allocator) !Provider {
+    try dir.createDirPath(testing.io, "ghost/owner");
     const base = try dir.realPathFileAlloc(testing.io, ".", a);
     const root = try std.fs.path.join(a, &.{ base, "ghost", "owner" });
-    const quoted = try std.json.Stringify.valueAlloc(a, root, .{});
-    const config = try std.mem.concat(a, u8, &.{ "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"in\"},{\"ghost\":", quoted, ",\"name\":\"Empty\",\"id\":\"out\"}]}" });
+    const g = try a.create(Ghost);
+    g.* = .{
+        .root = root,
+        .name = "Owner",
+        .package_uuid = "R5dVNluBvKjtQqjP0dAuoA==".*,
+        .balloon_descriptor = "name,Owner\n",
+        .sakura = "A",
+        .kero = "",
+        .dll = "",
+        .shell = root,
+        .default_surface = 0,
+        .charset = "UTF-8",
+        .alpha = null,
+    };
+    const config = try fixtureConfig(a, g, "Empty");
     try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
     try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.in.json", .data = "{\"count\":4,\"bytes\":202,\"new\":2}" });
     try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.out.json", .data = "{\"count\":0,\"bytes\":0,\"new\":0}" });
-    return .{ .io = testing.io, .base = base, .ghost = root, .encoding = "UTF-8" };
+    return .{ .io = testing.io, .base = base, .ghost = g, .encoding = "UTF-8" };
+}
+
+test "BIFF does not transfer grants or pending mail to a replacement installation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    var menu: Menu = .{};
+    defer menu.deinit();
+    const original = try menu.open(testing.allocator, a, provider, 0);
+    try testing.expectEqualDeep(@as([]const Bytes, &.{ "Main", "Empty" }), original.names);
+    var selection = menu.take(.{ .kind = .check_biff, .number = original.serial }) orelse return error.MissingSelection;
+    defer selection.memory.deinit();
+
+    try tmp.dir.rename("ghost/owner", tmp.dir, "moved", testing.io);
+    try tmp.dir.createDirPath(testing.io, "ghost/owner");
+    var log: Log = .{};
+    try provider.notify(a, log.dispatcher());
+    try testing.expectEqual(0, log.events.items[0].refs.len);
+    try testing.expectEqual(0, (try menu.open(testing.allocator, a, provider, 0)).names.len);
+    try testing.expect(try provider.check(a, log.dispatcher(), "Main") == null);
+    try testing.expectEqual(2, log.events.items.len);
+    try testing.expectEqualStrings("OnBIFFFailure", log.events.items[1].id);
+    try testing.expectEqualStrings("not configured", log.events.items[1].refs[0].?);
+
+    // Even a fresh grant to the same aliases cannot revive an old click.
+    const replacement = try fixture(tmp.dir, a);
+    try testing.expect(try replacement.resumeCheck(a, log.dispatcher(), selection.checks) == null);
+    try testing.expectEqual(2, log.events.items.len);
+    try replacement.notify(a, log.dispatcher());
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "Main", "Empty" }), log.events.items[2].refs);
+}
+
+test "BIFF checks the explicit Ghost name, package UUID and profile descriptor independently" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var provider = try fixture(tmp.dir, a);
+    const original = provider.ghost.*;
+    for (0..4) |index| {
+        var g = original;
+        switch (index) {
+            0 => g.name = "Replacement",
+            1 => g.package_uuid = null,
+            2 => g.package_uuid = "hSzfhPpfqXTMQSijWGoR7w==".*,
+            3 => g.balloon_descriptor = "name,Owner\nshiori,other.dll\n",
+            else => unreachable,
+        }
+        provider.ghost = &g;
+        var log: Log = .{};
+        try provider.notify(a, log.dispatcher());
+        try testing.expectEqual(0, log.events.items[0].refs.len);
+    }
 }
 
 test "BIFF menu drops empty, duplicate and replaced alias lists" {
@@ -279,10 +383,7 @@ test "BIFF menu drops empty, duplicate and replaced alias lists" {
     const latest = try menu.open(testing.allocator, a, provider, 0);
     try testing.expect(menu.take(.{ .kind = .check_biff, .number = old.serial }) == null);
     try testing.expectEqualDeep(@as([]const Bytes, &.{ "Main", "Empty" }), latest.names);
-    const quoted = try std.json.Stringify.valueAlloc(a, provider.ghost, .{});
-    const duplicates = try std.mem.concat(a, u8, &.{
-        "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"in\"},{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"out\"}]}",
-    });
+    const duplicates = try fixtureConfig(a, provider.ghost, "Main");
     for ([_]Bytes{ duplicates, "{\"provider\":\"desktop\",\"accounts\":[]}" }) |config| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
         try testing.expectEqual(0, (try menu.open(testing.allocator, a, provider, 0)).names.len);
@@ -360,7 +461,9 @@ test "BIFF denies other residents, unknown aliases and revoked grants without ex
     const a = pool.allocator();
     const provider = try fixture(tmp.dir, a);
     var other = provider;
-    other.ghost = provider.base;
+    var resident = provider.ghost.*;
+    resident.root = provider.base;
+    other.ghost = &resident;
     var log: Log = .{};
     const d = log.dispatcher();
     try other.notify(a, d);

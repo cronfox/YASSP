@@ -805,7 +805,7 @@ pub const Stage = struct {
     }
 
     pub fn mailProvider(self: *const Stage, encoding: Bytes) biff.Provider {
-        return .{ .io = self.bridge.io, .base = self.bridge.config.base, .ghost = self.g.root, .encoding = encoding };
+        return .{ .io = self.bridge.io, .base = self.bridge.config.base, .ghost = self.g, .encoding = encoding };
     }
 
     pub fn canMinimize(self: *const Stage) bool {

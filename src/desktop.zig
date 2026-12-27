@@ -42,14 +42,14 @@ test "BIFF menu exposes only local aliases, respects both visibility switches an
     const a = pool.allocator();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\n" });
-    const quoted = try std.json.Stringify.valueAlloc(a, path, .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
-        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":\"other\",\"name\":\"Private\",\"id\":\"hidden\"},{\"ghost\":",
-        quoted,
-        ",\"name\":\"A&B\",\"id\":\"box\"}]}",
-    }) });
     const pack: t.Pack = .{ .name = "Test", .path = path };
     const g: ghost.Ghost = .{ .root = path, .name = pack.name, .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    const owner = try @import("settings/user_info.zig").Owner.current(io, &g);
+    const config = try std.json.Stringify.valueAlloc(a, .{ .provider = "local", .accounts = .{
+        .{ .ghost = "other", .ghost_name = g.name, .owner = owner, .name = "Private", .id = "hidden" },
+        .{ .ghost = path, .ghost_name = g.name, .owner = owner, .name = "A&B", .id = "box" },
+    } }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
     var bridge: relay.Bridge = .{
         .io = io,
         .gpa = gpa,

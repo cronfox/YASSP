@@ -5333,6 +5333,35 @@ test "resident Balloon num follows the active editor without un-hiding other sco
     try std.testing.expectEqualStrings("2:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
 }
 
+test "BIFF startup never binds path-only grants to the current resident" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const config = try std.json.Stringify.valueAlloc(a, .{ .provider = "local", .accounts = .{
+        .{ .ghost = fixture.ghost.root, .name = "Private", .id = "box" },
+    } }, .{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
+    var trace = InventoryTrace{ .arena = a };
+    fixture.session.client.context = &trace;
+    fixture.session.client.call = InventoryTrace.capture;
+    try fixture.session.startup();
+    try trace.expect("configuredbiffname", &.{});
+}
+
+fn testBiffConfig(a: Allocator, g: *const Ghost, provider: Bytes, accounts: []const struct { Bytes, Bytes }) !Bytes {
+    const owner = try profile_data.Owner.current(std.testing.io, g);
+    const entries = try a.alloc(struct { ghost: Bytes, ghost_name: Bytes, owner: profile_data.Owner, name: Bytes, id: Bytes }, accounts.len);
+    for (entries, accounts) |*entry, account| {
+        entry.* = .{ .ghost = g.root, .ghost_name = g.name, .owner = owner, .name = account[0], .id = account[1] };
+    }
+    return std.json.Stringify.valueAlloc(a, .{ .provider = provider, .accounts = entries }, .{});
+}
+
 test "BIFF menu rechecks the selected grant and keeps delayed All replies confidential" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5344,10 +5373,7 @@ test "BIFF menu rechecks the selected grant and keeps delayed All replies confid
     defer fixture.deinit();
     const s = &fixture.session;
     const io = std.testing.io;
-    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
-    const config = try std.mem.concat(a, u8, &.{
-        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"},{\"ghost\":", root, ",\"name\":\"B\",\"id\":\"two\"}]}",
-    });
+    const config = try testBiffConfig(a, &fixture.ghost, "local", &.{ .{ "A", "one" }, .{ "B", "two" } });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":0}" });
     const Receiver = struct {
@@ -5595,10 +5621,8 @@ test "resident feed commands reject external playback and keep BIFF replies insi
     defer fixture.deinit();
     const session = &fixture.session;
     const io = std.testing.io;
-    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
-        "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"Work\",\"id\":\"box\"}]}",
-    }) });
+    const config = try testBiffConfig(a, &fixture.ghost, "desktop", &.{.{ "Work", "box" }});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-desktop.box.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
     const Receiver = struct {
         calls: usize = 0,
@@ -5647,10 +5671,7 @@ test "resident BIFF serializes speaking begin and both accounts, drops revoked o
     defer fixture.deinit();
     const session = &fixture.session;
     const io = std.testing.io;
-    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
-    const config = try std.mem.concat(a, u8, &.{
-        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"},{\"ghost\":", root, ",\"name\":\"B\",\"id\":\"two\"}]}",
-    });
+    const config = try testBiffConfig(a, &fixture.ghost, "local", &.{ .{ "A", "one" }, .{ "B", "two" } });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.two.json", .data = "{\"count\":9,\"bytes\":47,\"new\":2}" });
@@ -5733,10 +5754,8 @@ const BiffChoice = struct {
     }
 
     fn begin(self: *@This(), a: Allocator, session: *Session, dir: Io.Dir) !u64 {
-        const root = try std.json.Stringify.valueAlloc(a, session.stage.g.root, .{});
-        try dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
-            "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"}]}",
-        }) });
+        const config = try testBiffConfig(a, session.stage.g, "local", &.{.{ "A", "one" }});
+        try dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
         try dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
         session.client = .{ .context = self, .charset = "UTF-8", .call = exchange };
         try session.stage.start("\\![biff,A]", false, 0);
