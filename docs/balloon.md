@@ -89,12 +89,17 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 
 以下指令由运行中的 Ghost 发送，静态预览的 `--text` 不执行脚本。
 
+- `\b[6,--fallback=4,--fallback=2]` 依次查找气球 6、4、2，再尝试默认图。`\b[-1]` 只隐藏气球。
+
 - `\_l[12,8]` 把文字起点移到正文原点右侧 12 像素、下方 8 像素。`@` 表示相对当前笔位，省略的轴保持不变。`\n[half]` 换半行，`\n[150]` 换一行半。
 - `\_b[icons/button.png,inline,--option=use_self_alpha]` 随正文排版；把 `inline` 换成 `centerx,centery` 可按底图大小居中。可指定 `--clipping`、`--scaling`、`--option=foreground` 或定位图片的 `--option=fixed`。
 - `\__q[OnPick]\_b[icons/button.png,inline]\__q` 是纯图片选项。点击范围随滚动、裁剪和气球缩放调整，回调文字不含内部定位标记。
-- 只允许本地脚本读取当前 `ghost/master` 内的相对 PNG 路径。图片缺失或超限时跳过该图；不从 URL、可执行文件、符号链接或其他目录取图。
+- 受信本地脚本可使用 `ghost/master` 内的相对 PNG 路径，或把带引号的 `"data:image/png;base64,…"` 放在文件名位置。逗号是数据的一部分，不能省略引号。无效、缺失或超限图片会被跳过；不从 URL、可执行文件、符号链接或包外目录取图。
+- 普通 `\q` 短选项尽量整块换行，长标题仍能折行。选项、锚点和内联图的点击区域跟随实际文字位置；锁定气球重绘时沿用已显示的画面和点击区域，解锁时更新。
 
 ## 输入框与合成立绘
+
+运行中可用 `\![open,sliderinput,level,0,50,0,100]` 打开滑块。拖动或点按轨道后按回车，`OnUserInput` 的前三个引用依次是 `level`、当前数值、`0,100`。手指或鼠标离开轨道时继续本次拖动，不移动气球。普通输入、通信和教学支持 SHIORI 候选；密码框不请求候选。日期、时间、IP 和滑块的格式与事件差异见 [S208–S220](ssp-2025.md#sakurascript) 及[输入事件](shiori-events.md#输入框)。
 
 加 `--input` 后，`ID` 改指 `ballooncID.png`，不再表示左右。`0` 至 `5` 依次是 Send、Communicate、Teach、Input、Address Bar、Textarea。只有 `5` 缺图时回退到说话角色的普通 `0` 号底图。输入区用 `communicatebox.*` 布局，横排显示。`--placeholder` 将给出的文字按提示文字样式显示；`--pressed ok`、`--pressed cancel` 或 `--pressed mode` 选择按下的按钮图。这些输入状态须配合 `--input`，按钮外观取决于包内资源。
 

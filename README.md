@@ -2,8 +2,8 @@
 
 **[下载 YASSP v0.3.0](https://github.com/cronfox/YASSP/releases/tag/v0.3.0)** · [更新日志](CHANGELOGS.MD) · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
 
-本版用于验证立绘、气球、协议和引擎互操作，不要求覆盖 SSP 全部功能。
-后续 Baseware 的核心功能范围待试用反馈后确定。[下一版 Taromati2 互操作性规格](docs/taromati2.md)单独列出私有环境的验收条件。
+常驻模式会向 SHIORI 查询资源，并把 SakuraScript 产生的事件送回同一引擎。要确认某项是可执行、部分支持，还是只有语法识别，请查 [2025 年 SSP 逐项对照](docs/ssp-2025.md)。下文按源码当前行为介绍；下载的 v0.3.0 对应[发布版说明](https://github.com/cronfox/YASSP/blob/v0.3.0/README.md)。
+[Taromati2 互操作性验收](docs/taromati2.md)单独说明，不能由通用协议支持情况推断。
 
 Yet Another SakuraScript Player — a Zig implementation of Ukagaka baseware,
 targeting [SSP](https://ssp.shillest.net/) compatibility. This is not a full
@@ -64,7 +64,7 @@ own response. Ctrl+W closes this Ghost; Ctrl+Q closes all. Windows and
 Linux have desktop backends; macOS does not.
 
 In a running Ghost, each character has its own **Shell and Balloon windows**.
-Drag the character to move the pair. Drag the Balloon background to adjust
+Drag a character to move the pair or the group linked by the Ghost. Drag the Balloon background to adjust
 only that character's speech position. The adjustment survives redrawing and
 hiding the Balloon; **Functions → Reset position** clears it. See
 [window movement and Wayland support](docs/usage.md#独立窗口和移动).
@@ -76,6 +76,8 @@ You can also control Ghost-defined menus and opt in to music or video/browser
 metadata. Both playback options are off by default. `--media` and `--no-media`
 override both for this launch. See [external `.lang` files](docs/usage.md#界面语言)
 and [platform support and privacy](docs/usage.md#播放通知).
+
+When available, the system tray can restore a minimized Ghost. The [runtime menu](docs/usage.md#运行中控制) can also start a temporary Ghost, adjust how it moves and select recent packages.
 
 **Display** controls the default window layer and independent Shell and
 Balloon scales. **Talk and Balloon** sets the character delay and timeouts
@@ -157,6 +159,10 @@ means equality (ignoring RGB only where both alphas are zero), 2 means a
 mismatch, 1 means a command error. Without `-o`, comparison writes no PNG.
 
 ## Scripts and protocols
+
+The [December 2025 reference](docs/ssp-2025.md) separates runtime support from
+parsing. It covers SakuraScript, SHIORI events and resources, and the property
+system. The development branch includes features not in the v0.3.0 downloads.
 
 ```sh
 printf '%s' '\0\s[0]Hello\![raise,OnTest,"a,b",,42]\e' | zig-out/bin/yassp parse-script

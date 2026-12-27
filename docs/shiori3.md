@@ -1,6 +1,6 @@
 # SHIORI/3.0 请求与响应对照
 
-[总表](compatibility.md) · [逐事件对照](shiori-events.md) · UKADOC [请求](https://ukatech.shillest.net/ukadoc-spec/spec_shiori3.html#request) / [响应](https://ukatech.shillest.net/ukadoc-spec/spec_shiori3.html#response)
+[总表](compatibility.md) · [逐事件对照](shiori-events.md) · [2025 年行为对照](ssp-2025.md) · UKADOC [请求](https://ukatech.shillest.net/ukadoc-spec/spec_shiori3.html#request) / [响应](https://ukatech.shillest.net/ukadoc-spec/spec_shiori3.html#response)
 
 **请求由本体发给 SHIORI，响应由 SHIORI 返回本体。** SSP 列按 UKADOC 所述行为填写；YASSP 列看当前常驻会话实际发出什么、收到后做什么。支持某个字段不代表支持所有使用它的事件或脚本。
 
@@ -29,7 +29,7 @@
 | `SenderType`（2.5.05 起） | 发送者属性，可用逗号组合；`OnTranslate` 继承原事件属性 | 部分。生成下表所列组合，翻译时沿用原属性；解析器按逗号拆项 | 否（SSP 扩展） |
 | `SecurityLevel` | 尽早给出，至少在 `ID` 前；`OnTranslate` 继承安全级别 | 支持。先写级别再写 ID；翻译沿用来源限制，原响应还可把脚本降为外部级别 | 未标注 |
 | `SecurityLevel: local` | 来自本机；与 `SenderType: external` 不冲突 | 支持。本地事件默认 `local`；本地脚本向另一 Ghost 发事件也可为 `external,raise` 加 `local` | 未标注 |
-| `SecurityLevel: external` | 来自本机外，需限制脚本权限 | 支持。外部入口、SSTP（含回环和 DirectSSTP）及插件回调按 `external` 处理，不采信来报自称的 `local` | 未标注 |
+| `SecurityLevel: external` | 来自本机外，需限制脚本权限 | 支持。外部入口、SSTP（含回环和 DirectSSTP）、从其他 Ghost 自动转来的通信内容及插件回调按 `external` 处理，不采信来报自称的 `local` | 未标注 |
 | `SecurityOrigin` | 来源不明时用 `null`；否则为 `方案://主机` 或 `方案://主机:端口`。方案通常为 `http`、`https`、`sstp`，主机可为域名或 IP，端口用于接收回复 | 部分。SSTP 传入的值作为字符串转交，缺失时填 `null`；翻译沿用。普通内部事件没有来源时省略，不推算或验证服务器地址 | 否（SSP 扩展） |
 | `Status` | 当前状态，多个以逗号分隔 | 部分。根据播放器和会话生成，空闲时可为空。解析器拆分逗号，不解释括号内的状态细节 | 否（SSP 扩展） |
 | `ID` | 事件名或文本资源标识符 | 支持。既发 `OnBoot` 等事件，也读取 `username` 等资源；不接受空白 ID 或控制字符 | 未标注 |
@@ -62,13 +62,13 @@
 | `talking` | 正在说话 | 支持。播放器仍在执行脚本时报告 | 否（SSP 扩展） |
 | `choosing` | 正在显示选项 | 支持。可见气球中有非锚点选项时报告 | 否（SSP 扩展） |
 | `minimizing` | 已最小化 | 支持。桌面收到最小化通知后置位，还原时清除 | 否（SSP 扩展） |
-| `induction` | 已进入 `inductionmode` | 未实现。仅解析，不生成 | 否（SSP 扩展） |
+| `induction` | 已进入 `inductionmode` | 支持。随本地脚本进入、离开引导模式切换。与被动模式互斥 | 否（SSP 扩展） |
 | `passive` | 已进入 `passivemode` | 支持。随本地脚本进入、离开被动模式而切换 | 否（SSP 扩展） |
-| `timecritical` | 在 `\t` 临界段内 | 支持。临界段内不发送鼠标和悬停通知，但仍可点击当前气球的选项或继续 `\x` 等待 | 否（SSP 扩展） |
+| `timecritical` | 在 `\t` 临界段内 | 支持。屏蔽普通鼠标和悬停事件，保留选择和等待点击；允许用户打断时可双击气球中断 | 否（SSP 扩展） |
 | `nouserbreak` | 禁止用户打断，规范示例为 `\![enter,nouserbreak]` | 部分。可报告此状态；播放器切换状态用的是 `nouserbreakmode`，不是示例中的 `nouserbreak` | 否（SSP 扩展） |
-| `online` | 正在网络通信 | 未实现。仅解析，不从网络活动生成 | 否（SSP 扩展） |
-| `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 支持前三类，密码框与普通输入框都报告 `opening(input)`；可与 `choosing` 同时出现。不报告 `dialog` 或多个并行输入框 | 否（SSP 扩展） |
-| `balloon(ID组)` | `角色ID=气球ID`，多组用 `/` 分隔，如 `balloon(0=2/1=0)` | 支持。列出可见气球及当前等待点击的气球；报告 ID 时清除最低位，如 `3` 报为 `2` | 否（SSP 扩展） |
+| `online` | 正在网络通信 | 部分。`\![enter,onlinemode]` 期间报告；不会根据任意网络流量自动置位 | 否（SSP 扩展） |
+| `opening(种类)` | `communicate` 通信框、`input` 输入框、`teach` 教学框、`dialog` 文件选择或取色等对话框；多种用 `/` 分隔 | 部分。普通、密码、日期、时间、IPv4 和滑块框报告 `opening(input)`，通信和教学各有标记；系统选择器不报告 `dialog` | 否（SSP 扩展） |
+| `balloon(ID组)` | `角色ID=气球ID`，多组用 `/` 分隔，如 `balloon(0=2/1=0)` | 支持。按实际显示的气球编号报告，包括等待点击的气球和缺图回退；将方向对折算为偶数编号 | 否（SSP 扩展） |
 
 依据：[播放器状态](../src/player.zig)、[会话状态与计时](../src/session.zig)、[Linux 窗口](../src/preview/gtk.zig)、[Windows 窗口](../src/preview/win32.zig)。
 
@@ -112,9 +112,9 @@
 
 | 指令 | SSP 允许的操作 | YASSP | 核心 |
 | --- | --- | --- | --- |
-| `\![sound]` | 控制声音 | 仅识别。不执行声音操作 | 否（SSP 扩展） |
-| `\![set,trayicon]` | 设置托盘图标 | 仅识别。不更改图标 | 否（SSP 扩展） |
-| `\![set,trayballoon]` | 设置托盘气泡 | 仅识别。不弹出托盘气泡 | 否（SSP 扩展） |
+| `\![sound]` | 控制声音 | 部分。本地操作可控制包内音效。`ValueNotify` 不阻塞当前对话，不借此访问远程资源 | 否（SSP 扩展） |
+| `\![set,trayicon]` | 设置托盘图标 | 支持。只接受本地脚本和包内图标；须有可用的托盘服务 | 否（SSP 扩展） |
+| `\![set,trayballoon]` | 设置托盘气泡 | 支持。本地通知的点击或超时回到发起方；显示方式受系统限制 | 否（SSP 扩展） |
 | `\![raise]` | 触发本 Ghost 事件 | 支持。派发 `GET` 并处理回复 | 否（SSP 扩展） |
 | `\![raiseother]` | 触发其他 Ghost 事件 | 部分。派发给同一 YASSP 进程内运行的目标 | 否（SSP 扩展） |
 | `\![raiseplugin]` | 触发插件事件 | 部分。仅本地级别，可向已安装的目标插件发 `GET`，处理返回给本 Ghost 的事件或脚本 | 否（SSP 扩展） |
@@ -123,8 +123,8 @@
 | `\![notify]` | 通知本 Ghost | 支持。派发 `NOTIFY`，不播放普通 `Value` | 否（SSP 扩展） |
 | `\![notifyother]` | 通知其他 Ghost | 部分。向同一进程内运行的目标发通知 | 否（SSP 扩展） |
 | `\![notifyplugin]` | 通知插件 | 部分。仅本地级别，向已安装的目标插件发 `NOTIFY`，不执行插件返回脚本 | 否（SSP 扩展） |
-| `\![get,property]` | 获取属性（2.6.82 起） | 部分。仅本地级别；读取已有属性及当前 Ghost 的扩展属性，通过指定事件回传 | 否（SSP 扩展） |
-| `\![set,property]` | 写入属性（2.6.82 起） | 部分。仅本地级别；可改部分角色、气球和菜单属性，或交给当前 Ghost 的 `property.set` | 否（SSP 扩展） |
+| `\![get,property]` | 获取属性（2.6.82 起） | 部分。仅本地级别。按顺序传给指定回调，未知项不占用其他项编号，扩展值限当前 Ghost | 否（SSP 扩展） |
+| `\![set,property]` | 写入属性（2.6.82 起） | 部分。仅本地级别。可改写角色表面、气球、动画、指针和菜单的可写属性；扩展写入送给当前 Ghost 的 `property.set` | 否（SSP 扩展） |
 | `\![gamepad,keyassign]` | 分配手柄按键（2.9.45 起） | 仅识别。不建立映射 | 否（SSP 扩展） |
 | `\![gamepad,keyunassign]` | 解除手柄按键分配（2.9.45 起） | 仅识别。不解除映射 | 否（SSP 扩展） |
 | `\![gamepad,keyclear]` | 清空手柄按键分配（2.9.45 起） | 仅识别。不清空映射 | 否（SSP 扩展） |

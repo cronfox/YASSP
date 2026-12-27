@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本页对应 [YASSP v0.3.0](https://github.com/cronfox/YASSP/releases/tag/v0.3.0)。版本差异见[更新日志](../CHANGELOGS.MD)。
+本文介绍当前开发分支，包含未发布的功能。使用 [v0.3.0 发行包](https://github.com/cronfox/YASSP/releases/tag/v0.3.0) 时，请看[对应版本的使用指南](https://github.com/cronfox/YASSP/blob/v0.3.0/docs/usage.md)。版本差异见[更新日志](../CHANGELOGS.MD)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -46,8 +46,8 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 常驻模式下，每个角色都有自己的外壳（Shell）窗口和气球（Balloon）窗口。双人 Ghost 的主角和搭档可以放在不同位置，不会随着对方的台词重新排队。
 
 - 没有保存位置时，角色默认站在工作区底边，避开任务栏或面板。向上拖离超过 16 个窗口坐标单位可自由摆放，拖回底边附近会重新吸附。「重置位置」也会恢复贴边。调整倍率时，已吸附的角色仍贴边。
-- `descript.txt` 里的 `seriko.alignmenttodesktop` 可指定 `top`、`bottom` 或 `free`，也可加 `sakura.`、`kero.` 或 `charN.` 前缀。Shell 的设置优先于 Ghost。明确指定顶边或底边时，手动拖动沿该边移动；`free` 不吸附。脚本仍能主动移动角色。
-- 拖动角色，只有它的气球跟随。拖动气球的空白处，只调整这个气球相对角色的位置。松开鼠标不会跳过对话或选中链接。
+- `descript.txt` 里的 `seriko.alignmenttodesktop` 可指定 `top`、`bottom`、`left`、`right` 或 `free`，也可加 `sakura.`、`kero.` 或 `charN.` 前缀。Shell 的设置优先于 Ghost。明确指定顶边或底边时，手动拖动沿该边移动；`free` 不吸附。脚本仍能主动移动角色。
+- 拖动角色，它的气球跟随，粘连组中的其他角色也可一起移动。拖动气球的空白处，只调整这个气球相对角色的位置。松开鼠标不会跳过对话或选中链接。
 - 松开鼠标后保存角色的手动位置或气球的相对偏移，重启时按角色恢复。右键主角 →「功能」→「重置位置」恢复角色布局并清除已保存的拖动偏移。
 - 选项、锚点和 `nodrag` 区域不启动拖动。Ghost 可用 `\![lock,balloonmove]` / `\![unlock,balloonmove]` 管理当前角色的气球拖动；描述文件的 `balloon.dontmove` 限制仍有效。
 
@@ -60,6 +60,8 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 ```
 
 `move` 等待完成，`moveasync` 不等待；`\![moveasync,cancel]` 停止当前角色的移动。省略坐标表示该轴不动，`0` 则指向基准点。支持工作区、主屏工作区、全局坐标、自身和同一 Ghost 的其他角色作为基准。指定 `--event=` 才发送完成或中断事件，详见[事件表](shiori-events.md)。外部 SSTP 脚本不能直接控制窗口移动。
+
+在支持自由定位的桌面，Ghost 可临时把角色锁在工作区上、下、左、右任一边，也可将多个角色分组一起移动。例如 `\![set,alignmenttodesktop,left]` 贴住左边，`\![set,alignmenttodesktop,free]` 解除吸附。每个 Shell 的「角色自由移动」可跟随 Ghost、强制自由或强制限制。气球仍是独立窗口；关闭拖动修正只影响气球的位置调整。
 
 `balloonoffset` 的普通数值覆盖描述文件偏移，前缀 `@` 表示在原偏移上累加；两个方向都另外保留用户的拖动偏移。`\![set,balloonoffset]` 取消脚本偏移，`\![execute,resetballoonpos]` 清除所有气球的拖动偏移，`\![execute,resetwindowpos]` 只恢复角色位置。
 
@@ -90,7 +92,7 @@ Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-laye
 
 - 插件列表支持启用、停用和「设置／执行」。后者向选中插件发送 `OnMenuExec`，由插件决定如何响应。停用会卸载该插件，并阻止 Ghost 脚本再次调用。开发者模式下可单独记录调用。**只运行可信的本机模块**，进程隔离不是权限沙箱。
 - 新闻列表选择站点后执行朗读。支持 HEADLINE/2.0 模块和 `type,rss` 的 RSS / Atom 源。RSS 描述文件用 `url` 指站点、`feed` 指订阅地址。订阅数据按外部内容处理；Ghost 没有提供台词时，以普通文字显示标题。
-- 在角色窗口按 `Ctrl+D` 或用 `\![open,calendar]` 打开日历。在管理器的「日程传感器」中选择来源并确认联网；`calendar/plugin/<目录>/descript.txt` 可用 `name` 和 `url` 指向 iCalendar。只读视图列出缓存中的事件，支持切换皮肤的配色和一周起始日。通过「用日历应用打开」把 `.ics` 交给系统关联的 PIM 客户端。这里不编辑个人日程，不展开周期规则，也不执行来自订阅的脚本。
+- 在角色窗口按 `Ctrl+D` 或用 `\![open,calendar]` 打开日历。在管理器的「日程传感器」中选择来源并确认联网；`calendar/plugin/<目录>/descript.txt` 可用 `name` 和 `url` 指向 iCalendar。日历视图列出缓存中的事件，支持切换皮肤的配色和一周起始日。通过「用日历应用打开」把 `.ics` 交给系统关联的 PIM 客户端。这里不直接修改外部客户端的日程，不展开周期规则，也不执行来自订阅的脚本。
 - 语言列表支持 YASSP `.lang` 文件：同一代码按数据根 `i18n/`、已安装的 `data/language/<包>/`、可执行文件旁的 `i18n/`、内置翻译依次优先。仅含 SSP 语言资源的包不能直接切换。若本体设置中有未应用的草稿，先关闭设置窗口再用管理器切换语言。
 
 ### 邮箱和日历提供方
@@ -117,13 +119,15 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 ### 更新和分发
 
+需要代理时，在启动 YASSP 前用 `YASSP_HTTP_PROXY=http://127.0.0.1:8080` 指定自己的无凭据 HTTP 代理，再从「选项」勾选「资源管理器下载时使用代理」。默认关闭，本次运行有效。只影响之后由用户确认的管理器更新、新闻和日历下载，不改变系统代理、已开始的任务或 Ghost 自己的脚本请求。不支持用户名、密码、路径或查询参数。
+
 右击有 `homeurl` 的 Ghost 可先「检查更新」，不会替换已安装文件。`Ctrl+U` 确认后手动更新；运行中或受保护的资源不能替换。支持 HTTP(S) 目录下的 `updates2.dau` 和 `updates.txt`。先下载到临时目录，验证清单、文件大小和摘要，再替换并保留旧目录到 `.yassp-backups/`。删除清单只移除能由旧清单和未改变的文件摘要确认的分发文件。**摘要只能检查一致性，不能证明发布者身份**。只更新可信来源，优先使用 HTTPS。
 
 [开启开发者模式](#关于与开发者选项)后可在「功能」制作更新清单、NAR、两者或 ZIP + `updates.txt`。归档应保存到源包以外的新文件；ZIP 旁还需要空出的 `updates.txt` 文件名。为 Ghost 制作清单会同时写入包根和 `ghost/master/`。生成前请检查 `.narignore`、`.updateignore`、`.narinclude`、`.updateinclude`；支持常见通配符和 `include:`，不支持的规则会报错。内置过滤会排除 `profile` 等常用存档目录，分发前仍须自行检查私有数据。
 
 ## 本体设置
 
-**右键主角 → 选项 → 本体设置…**，或在角色窗口按 `Ctrl+,`。即使 Ghost 接管右键，仍可用快捷键。如果输入法占用了 `Ctrl+,`，可在默认右键菜单中依次按 `N`、`P`。设置是主进程管理的独立窗口，不占用角色的气球。再次打开会唤起同一个窗口。不同数据根目录各自保存设置。
+**右键主角 → 选项 → 本体设置…**，或在角色窗口按 `Ctrl+,`。即使 Ghost 接管右键，仍可用快捷键。如果输入法占用了 `Ctrl+,`，可在默认右键菜单中依次按 `N`、`P`。设置是主进程管理的独立窗口，不占用角色的气球。再次打开会唤起同一个窗口。不同数据根目录各自保存设置。 本次运行中重新打开设置会回到上次的页面。Ghost 可用 `\![open,configurationdialog,talk]` 直接打开「对话与气球」；没有对应选项的 SSP 页只显示说明。
 
 右键菜单的「功能」包含对话、关闭气球和重置位置；「选项 → 总在最前」只切换当前 Ghost 的置顶状态。主菜单中的外壳缩放、气球缩放也只调整当前 Ghost。自定义菜单标题或隐藏项目的 Ghost 可能显示不同的名称和选项。
 
@@ -133,7 +137,7 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 **右键主角 → 选项 → Ghost 设置…** 可固定当前 Ghost 的置顶、外壳和气球倍率。在管理器中右击一行 Ghost 也能打开，包括启动前的选择窗口。勾选要单独设置的项，未勾选的项跟随本体默认值；「恢复默认」清除本窗口的覆盖，按「应用」或「确定」才保存。取消不撤销上一次已应用的修改。没有启动的 Ghost 在下次启动时生效。
 
-手动选择按 Ghost 保存到数据根下的 `.yassp-ghosts.json`，包括置顶、外壳和气球倍率、外壳、气球、换装、拖动位置及 Linux 的 Wine 前缀。脚本临时改变的状态不覆盖这些选择。再次启动时只恢复仍在当前目录清单里的资源；命令行 `--balloon` 仅在本次运行中优先。
+手动选择按 Ghost 保存到数据根下的 `.yassp-ghosts.json`，包括置顶、外壳和气球倍率、外壳、气球、换装、拖动位置、对话与渲染偏好、默认编码、单独授权的资料及 Linux 的 Wine 前缀。脚本临时改变的状态不覆盖这些选择。再次启动时只恢复仍在当前目录清单里的资源；命令行 `--balloon` 仅在本次运行中优先。
 
 - **常规**：在“界面语言”下拉框中选择语言，或点击“导入语言文件…”（`Ctrl+O`）。关闭 Ghost 菜单覆盖也能找回被隐藏的外壳和换装项，不影响 Ghost 的鼠标事件。
 - **播放通知**：音乐、视频与浏览器分开设置，详情见[播放通知](#播放通知)。
@@ -141,6 +145,23 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 - **显示 → 在任务栏和 Alt+Tab 显示主角色**：默认关闭，角色和气球都不单列，设置和管理器不受影响。开启后每个 Ghost 有一个主角色入口。原生 Wayland 的 layer-shell 窗口本身不参与切换，选中入口后可直接用 `F2` 等快捷键操作角色。
 - **对话与气球**：文字间隔为每字 0～200 毫秒，默认 40 毫秒。设为 0 时文字立即显示，仍遵守脚本中的等待指令。对话和选择项超时分别默认为 15 秒和 30 秒，可设为 0～120 秒，0 表示不自动关闭。应用后从下一段新对话开始使用，脚本明确指定的速度和超时优先。
 - **应用**（`Ctrl+Enter`）立即生效并保持窗口打开；**确定**保存并关闭；**取消**、Esc 或标题栏关闭只丢弃尚未应用的修改。可用方向键切换左栏，用 Tab 移动焦点，空格勾选。保存位置是数据根下的 `.yassp-settings.json`。Linux 用当前用户私有权限写入，不接受其他用户拥有或组内、其他用户可写的设置文件。
+
+### 运行中控制
+
+右键主角 →「功能」中的地址栏只接受用户输入的 HTTP(S) 包地址；需要确认下载及安装。可释放先前切换时保留的 Ghost，或重新扫描安装目录。启用 DirectSSTP 时，「更新本体信息（FMO）」仅重新发布当前实例的连接信息，不启动已关闭的监听器。
+
+「最近使用」按实际使用记录提供切换、呼叫、气球、新闻和插件入口；同名包不会仅凭显示名称替代原目标。选择临时呼叫后，离开输入、菜单和对话并连续可见空闲一分钟，临时 Ghost 会走正常关闭流程。要让它继续运行，在「功能」中选择「保留这个临时启动的 Ghost」并确认。外部 SSTP 不能借此自动启动其他 Ghost。
+
+「选项」可按 Ghost 设置说话时前置、更新时除外或不前置，还可在说完后退到后面；不会主动抢键盘焦点。已置顶时优先尊重置顶。Shell 缩放的「其他倍率」接受 25～300 的整数。「恢复默认显示设置」只撤销当前 Ghost 的置顶与缩放覆盖，不撤销资料授权、语言、Wine 前缀和其他 Shell 的选择。
+
+系统提供通知区域时，同一实例可从任务栏或托盘找回。托盘左键激活该 Ghost，右键可打开设置、管理器、日历，或关闭当前实例。没有可用入口时不提供无法还原的最小化。Wayland 上是否展示入口由合成器和面板决定。
+
+### Ghost 私有设置和本地消息
+
+- **个人资料**：右键目标角色 →「Ghost 设置」→「个人资料」。确认窗口中的接收方后勾选「仅与此 Ghost 分享」，可填称呼、全名、生日（`YYYY-MM-DD`）和性别，按「应用」。资料默认关闭，不读取系统账户。编码无法表示的姓名字段留空；发送给旧引擎的内容依其协议而定。
+- **撤销**：取消勾选并应用。替换安装目录或更改 Ghost 描述后需要重新授权。本地偏好文件不是加密保险箱；已经收到资料的第三方引擎可能自行留存，撤销无法收回副本。
+- **本地消息**：在菜单中打开「本地消息」，选中本进程中正在运行的 Ghost，再发送单行内容。目标退出或换成同名实例时需重新选择。YASSP 不保存正文；这不是网络聊天或自动转发服务。
+- **旧版兼容**：「此 Ghost 的默认编码」只在缺少 BOM 和明确声明时使用，下次启动生效。切换 `Language` 改的是本体界面语言。发言辅助不会改写 Ghost 声明的 SHIORI 版本。
 
 ### 关于与开发者选项
 
@@ -155,6 +176,8 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 - 启用和「关闭开发者模式」立即保存到当前数据目录，不会提交尚未应用的语言、菜单或播放通知更改。取消设置也不会撤回这两项操作。
 - 解锁本身不打开日志，不改变 Ghost 权限。需要跟踪时，勾选「跟踪 SHIORI 方法和事件 ID」并应用。它只在本次运行期间向标准错误输出方法和事件 ID，不记录请求参数或响应正文。可从终端启动并重定向标准错误查看。
 - 取消勾选后应用，或关闭开发者模式，即停止从界面开启的跟踪。启动时显式传入的 `--trace` 不受此开关影响。
+
+启用开发者模式后，在角色上按 `Ctrl+Shift+I` 打开 SHIORI 工具。可查看引擎信息、预览立绘、发送手工请求和查看最近的本地脚本。手工请求按文本显示回复，不把回复当作新脚本播放。只有主动选择读取日志时才会打开当前 Ghost 包内的普通文本文件；日志可能含有 Ghost 自行记录的私人内容。
 
 ## 界面语言
 
@@ -189,6 +212,27 @@ playback=媒体通知
 - Linux 通过会话 D-Bus 的 [MPRIS](https://specifications.freedesktop.org/mpris-spec/latest/Player_Interface.html) 读取播放状态，需要 `libsystemd.so.0` 提供的 sd-bus。Windows 10 1809 及以上使用 [GSMTC](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager)。播放器须向系统发布元数据；没有可用接口时不发事件，其他功能不依赖该接口。
 - **隐私**：开启后，所有运行中的 Ghost 都能收到对应类别的标题、艺人、播放器标识及可用的专辑等信息。浏览器中的音乐也按视频处理；分类依赖系统类型和可识别的应用名。两项都关闭时不启动监听。YASSP 不控制播放、不下载封面，设置文件不保存曲目信息；第三方 Ghost 可能自行记录收到的内容。
 - 音乐先发 `OnMusicPlayEx`，返回 `204` 时再发 `OnMusicPlay`；视频和可识别浏览器只发 `OnVideoPlayEx`。外部 SSTP 的 `GIVE Song` 是另一条事件通道，不受本设置控制。
+
+包内音效可用「关闭 Ghost 音效」单独静音。“播放通知”中的本地音频 CD 选项是另一项独立授权，默认关闭。仅在本机确有可用光驱并信任将运行的 Ghost 时启用；Linux 需要 `/dev/sr0` 和相应的 GStreamer、ALSA 支持，Windows 使用系统 MCI。正在播放时忽略新的 CD 曲目，停止后才能换曲。
+
+### 离线朗读和识别
+
+「功能」中的「朗读（eSpeak NG）」和「识别一次 WAV（Vosk）」均默认关闭。由用户自行安装可信的本地库和对应语言数据。Linux 使用系统的 `libespeak-ng.so.1`、`libvosk.so` 与 `/usr/share/vosk/model`；Windows 将 `libespeak-ng.dll`、`libvosk.dll` 和 `vosk-model` 目录放在 YASSP 可执行文件旁。
+
+- 朗读只在授权的会话内生效。再次选择或按 `Ctrl+Shift+M` 停止。Ghost 可用 `\__v[alternate,读音]` 指定不同读音，或用 `\__v[disable]` 跳过不想朗读的部分；不改变屏幕文字。
+- 识别一次只处理用户指定的本地 WAV 绝对路径（16 kHz、单声道、16 位有符号 PCM，最长 10 秒），不使用麦克风。识别文字送给发起方 Ghost。再次选择同一命令可取消；未识别到文字不会虚构识别结果。
+
+### 时间比较和系统操作
+
+要允许一个 Ghost 请求比时，在数据根创建 `.yassp-sntp.json`，用实际的包根路径和**可信的时间服务器 IP** 替换示例值。示例地址仅作说明。
+
+```json
+{"ghost":"/home/me/.local/share/YASSP/ghost/demo","server":"192.0.2.123","port":123,"allow_correction":false}
+```
+
+SNTP 不验证服务器身份。每次联网都要确认；默认只比较，不改系统时间。校时另需 `allow_correction:true`、30 秒内的有效结果、时差不超过一天、用户单独确认和已有系统权限。不要为了此功能以管理员或 root 身份启动 YASSP。
+
+Ghost 请求打开网站、起草邮件、安装包、设置壁纸或检查更新时，请核对本体对话框显示的实际对象。检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 清空回收站还要求本次启动显式传入 `--allow-empty-recycle-bin-once`，并通过本体及系统确认；普通启动不允许清空。
 
 ## 安装 NAR
 
@@ -375,6 +419,22 @@ python3 tests/engine_smoke.py "$Y" --engine satori --native /path/to/libsatori.s
 python3 tests/engine_smoke.py "$Y" --engine kawari --native /path/to/libshiori.so --with-dll
 ```
 
+### 用一个事件试通资源、脚本和属性
+
+以下内容是本地测试 Ghost 的回复，不是要粘进 `parse-script` 的命令。让 `username` 资源返回纯文本 `访客`，然后在 `OnBoot` 的 `Value` 中返回：
+
+```text
+\0\_q你好，%username。\![get,property,OnRead,baseware.name,currentghost.scope(0).name]
+```
+
+此时 YASSP 会再次请求同一个 SHIORI：`ID: OnRead`、`SenderType: internal,property`，`Reference0` 是 `YASSP`，`Reference1` 是该角色的名称。让 `OnRead` 的 `Value` 返回以下脚本，`OnContinue` 就会收到 `Reference0: ok`：
+
+```text
+\0\_q当前角色：%property[currentghost.scope(0).name]\![raise,OnContinue,ok]
+```
+
+`get,property` 给回调传值，`%property` 直接替换到文字中。多项查询中间若有未知项，对应编号缺席，后面的值不会前移。`raise` 返回新台词时替换当前脚本；要继续原脚本用 `embed`。`notify` 只通知，不把普通的 `Value` 当作下一段台词。示例与异常分支见[真实会话测试](../tests/loop_smoke.py)。
+
 ## Linux：Wine 前缀
 
 仅加载 Windows x86 DLL 时才需要 Wine。原生 ELF、直接 stdio 引擎、NAR 安装和普通预览均不触发搜索。下列命令可主动查看候选，**不会启动 Wine、创建目录或加载 Ghost**：
@@ -502,5 +562,7 @@ shiori.transport,shiolink
 另一种模式将末行改为 `shiori.transport,shiori-exe`。这是 YASSP 的配置项。旧包的 `shiori,SHIOLINK.dll` 若有配套 `SHIOLINK.ini`，也可从 `[SHIOLINK]` 下的 `commandline` 直接启动程序。两种模式下 Ghost 都直连子进程的标准输入输出，不经过 DLL Wrapper。SHIOLINK 通过回显 `*S:` 标记同步；实验性 SHIORI-EXE 使用 `函数名:字节数` 分帧。调用者只提供原始 SHIORI 请求，不要自行添加这些帧头。Zig 项目也可单独使用 `shiori_transport` 模块的 `Client.spawn`、`request`、`shutdown` 和 `close`。
 
 ## 查阅规格
+
+[按 2025 年末版本查阅四类 SSP 功能](ssp-2025.md)。如需较新事件，请看保留了后续扩展的 [SHIORI 事件表](shiori-events.md)。
 
 仓库根目录的 [`.mcp.json`](../.mcp.json) 只配置 [SSP 帮助列出的远程 UKADOC 文档服务](https://ukatech.shillest.net/ukadoc-ssp/other.html)，地址为 `https://ssp.shillest.net/ukadoc/mcp`。支持项目配置的开发工具在重新加载 MCP 或开启新会话后，可用 `list_categories` 查看来源、用 `search_docs` 搜索单个关键词（如 `OnBoot`），再用结果的 `id` 调用 `get_doc`。查询会发往远端，不要提交私有词典或密钥。此配置不启动 SSP、不连接本机控制接口，也不是构建或运行 YASSP 的依赖。
