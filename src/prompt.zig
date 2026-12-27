@@ -114,7 +114,7 @@ pub const Prompt = struct {
                 // SSP's passwordinput examples also spell this --option==noclose.
                 const option = std.mem.cutPrefix(u8, value, "=") orelse value;
                 if (is(u8, option, "noclose")) self.noclose = true;
-                if (is(u8, option, "noclear") and !self.kind.structured()) self.noclear = true;
+                if (is(u8, option, "noclear") and !self.kind.structured() and self.kind != .passwordinput) self.noclear = true;
             } else if (is(u8, opt.name, "reference") and c.kind == .input) {
                 if (std.mem.findAny(u8, value, "\r\n\x00") != null) return self.deinit(gpa);
                 try self.refs.ensureUnusedCapacity(gpa, 1);
@@ -195,7 +195,8 @@ pub const Prompt = struct {
     }
 
     fn clear(self: *Prompt) void {
-        if (self.kind == .passwordinput) std.crypto.secureZero(u8, self.text.items);
+        // Backspace can leave part of the previous secret past items.len.
+        if (self.kind == .passwordinput) std.crypto.secureZero(u8, self.text.allocatedSlice());
         self.replace = false;
         self.invalid = false;
         self.text.clearRetainingCapacity();
@@ -675,6 +676,27 @@ test "prompt autocomplete retains safe SOH entries across requests and refuses p
     try testing.expect(submitted.confidential and is(u8, "draft", submitted.refs[0].?));
     try testing.expect(p.active());
     try expectEvent(try p.handle(g, a, esc, 7), "OnUserInputCancel", &.{ "OnSecret", "close", "" });
+}
+
+test "password noclose ignores noclear and never resubmits an earlier secret" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.open(g, .{ .kind = .input, .value = "lock", .args = &.{ "open", "passwordinput", "lock", "--text=first", "--option==noclose", "--option=noclear", "--reference=retry" } }, 0, .{});
+    const first = (try p.handle(g, a, enter, 1)).?;
+    try testing.expect(first.confidential and is(u8, "first", first.refs[1].?));
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expectEqualStrings("|", actor.text[actor.editor.?.field_start..]);
+    const blank = (try p.handle(g, a, enter, 2)).?;
+    try testing.expect(blank.confidential and blank.refs[1].?.len == 0);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "next" }, 3);
+    const next = (try p.handle(g, a, enter, 4)).?;
+    try testing.expect(next.confidential and is(u8, "next", next.refs[1].?));
+    try testing.expectEqualStrings("retry", next.refs[3].?);
+    try testing.expect((try p.handle(g, a, esc, 5)).?.confidential);
 }
 
 test "prompt rejects injected identifiers and reference headers" {
