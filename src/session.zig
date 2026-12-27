@@ -1131,6 +1131,52 @@ const ExplorerTest = struct {
     }
 };
 
+test "status feed notifies during boot talk and waits for an idle turn to speak" {
+    const Capture = struct {
+        count: usize = 0,
+
+        fn call(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const capture: *@This() = @ptrCast(@alignCast(ctx));
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnOSUpdateInfo\r\n") == null and
+                std.mem.find(u8, raw, "ID: OnEmbryoExist\r\n") == null) return empty;
+            const expected = [_]Bytes{
+                "ID: OnOSUpdateInfo\r\nReference0: scan\r\n",
+                "ID: OnEmbryoExist\r\n\r\n",
+                "ID: OnOSUpdateInfo\r\nReference0: newer\r\n",
+            };
+            try std.testing.expect(capture.count < expected.len);
+            try std.testing.expect(std.mem.find(u8, raw, expected[capture.count]) != null);
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.startsWith(u8, raw, if (capture.count == 0) "NOTIFY " else "GET "));
+            capture.count += 1;
+            return if (capture.count == 1) "SHIORI/3.0 200 OK\r\nValue: should not speak\r\n\r\n" else empty;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var capture: Capture = .{};
+    s.client = .{ .charset = "UTF-8", .context = &capture, .call = Capture.call };
+    s.stage.player.dialogue_mode = .passive;
+    try s.notice(a, .{ .kind = .system_status, .companions = 1, .event = .{ .id = "OnOSUpdateInfo", .notify = true, .refs = &.{"scan"} } });
+    try std.testing.expect(!s.stage.player.busy);
+    for ([_]Bytes{ "older", "newer" }) |value|
+        try s.notice(a, .{ .kind = .system_status, .event = .{ .id = "OnOSUpdateInfo", .refs = &.{value} } });
+    for ([_]usize{ 1, 2, 3, 3 }, 0..) |want, i| {
+        s.stage.player.dialogue_mode = if (i == 0) .passive else .normal;
+        s.clock_second = 0;
+        try s.scheduled(a, relay.time(s.io));
+        try std.testing.expectEqual(want, capture.count);
+    }
+}
+
 test "CP932 link callbacks keep ID fallback and omit unencodable captions and line breaks" {
     const Peer = struct {
         requests: std.ArrayList(Bytes) = .empty,
@@ -10930,6 +10976,7 @@ const Session = struct {
     client: events.Client,
     stage: Stage,
     properties: Properties = .{},
+    status_events: @import("statusfeed.zig").Pending = .{},
     update_memory: ?Arena = null,
     plugins: Plugins = .{},
     inspector: inspector.State = .{},
@@ -11048,6 +11095,7 @@ const Session = struct {
         self.plugins.deinit(self.io, self.gpa);
         self.translators.close(self.io);
         self.properties.deinit(self.gpa);
+        self.status_events.deinit();
         if (self.update_memory) |*mem| mem.deinit();
         self.geometry.deinit(self.gpa);
         if (self.movement_memory) |*mem| mem.deinit();
@@ -13244,6 +13292,15 @@ const Session = struct {
                 _ = try self.send(a, voice.status(.recognition, true, false));
             },
             .voice_result => if (self.close_by == null) try self.voiceResult(a, msg),
+            .system_status => {
+                if (self.close_by != null) return;
+                self.status_events.companions |= (msg.companions orelse 0) & 3;
+                if (msg.event) |event| {
+                    if (event.notify) {
+                        _ = try self.send(a, .{ .id = "OnOSUpdateInfo", .notify = true, .external = true, .confidential = true, .refs = event.refs });
+                    } else try self.status_events.replace(self.gpa, event.refs);
+                }
+            },
             .media => {
                 if (self.close_by != null) return;
                 const event = try @import("media.zig").forRecipient(a, msg.event orelse return, self.client.charset);
@@ -13889,6 +13946,12 @@ const Session = struct {
             const elapsed_minutes = @divFloor(second, 60) - @divFloor(previous, 60);
             // Local hours need not line up with UTC hours.
             if (elapsed_minutes > 0 and elapsed_minutes > try @import("runtime_properties.zig").localMinute(second * 1000)) self.hour_pending = true;
+            if (self.close_by == null) {
+                if (self.status_events.take(self.canTalk())) |event| {
+                    defer if (self.status_events.companions == 0 and self.status_events.refs == null) self.status_events.deinit();
+                    _ = try self.send(a, event);
+                }
+            }
             if (self.properties.system) |*monitor| {
                 monitor.poll(self.io);
                 if (!self.stage.info.legacy and self.canTalk()) {

@@ -39,6 +39,7 @@ const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
 const settings_help = @import("settings/help.zig");
 const documents = @import("terms/documents.zig");
 const media = @import("media.zig");
+const statusfeed = @import("statusfeed.zig");
 const dialogs = @import("system_dialog.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -619,6 +620,7 @@ const Instance = struct {
     replacement_key: ?t.RecentKey = null,
     recent: ?RecentRequest = null,
     playback: media.History,
+    status_cursor: statusfeed.Cursor = .{},
     dialog_dir: ?Bytes,
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
@@ -836,6 +838,7 @@ const App = struct {
     reserved_packages: []const Bytes = &.{},
     download: ?*Download = null,
     monitor: media.Monitor = .{},
+    status_source: statusfeed.Source = .{},
     pickers: dialogs.Queue = .{},
     geometry_dirty: bool = false,
     relations: screen.Relations = .{},
@@ -988,6 +991,7 @@ const App = struct {
         inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
+        inst.status_cursor = .{};
         inst.dialog_dir = null;
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
@@ -1074,6 +1078,7 @@ const App = struct {
         } };
         config.preferences_unavailable = prefs.unavailable;
         self.inventory.apply(&config.identity);
+        self.status_source.opening(self.io, self.gpa, self.exe);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
         errdefer inst.client.close(self.io);
         const started = relay.time(self.io);
@@ -1824,6 +1829,18 @@ const App = struct {
             std.log.warn("cannot save settings: {t}", .{err});
             break :blk true;
         };
+    }
+
+    fn systemStatus(self: *App, a: Allocator) !void {
+        const sample = self.status_source.poll(self.io, self.gpa, self.exe) orelse return;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const flags = inst.status_cursor.companions(sample);
+            const event = try inst.status_cursor.update(a, sample, inst.g.charset);
+            if (flags == 0 and event == null) continue;
+            inst.send(a, .{ .kind = .system_status, .companions = flags, .event = event }) catch |err|
+                std.log.warn("system status: {t}", .{err});
+        }
     }
 
     fn playback(self: *App, a: Allocator) !void {
@@ -3020,6 +3037,7 @@ const App = struct {
         defer self.ghost_usage.close();
         defer self.balloon_usage.close();
         defer self.voice.deinit();
+        for (self.instances[0..self.count]) |inst| inst.status_cursor.startup = true;
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
         defer self.readers.deinit();
@@ -3033,7 +3051,12 @@ const App = struct {
             if (self.count == 0) break;
             if (!self.quitting) try self.pumpWindows(&net, a);
             if (self.count == 0) break;
-            if (self.quitting) self.closeSettings() else try self.playback(a);
+            if (self.quitting) {
+                self.closeSettings();
+            } else {
+                if (windows) try self.systemStatus(a);
+                try self.playback(a);
+            }
             if (!active) {
                 if (!self.windowsVisible() or self.quitting) {
                     try self.io.sleep(.fromMilliseconds(70), .awake);
@@ -3756,6 +3779,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();
+    defer app.status_source.close(io);
     defer app.pickers.deinit();
     defer app.closeGhostOptions();
     defer app.catalog.deinit();

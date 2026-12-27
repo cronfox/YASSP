@@ -14,6 +14,7 @@ pub const discovery = @import("discovery.zig");
 pub const updates = @import("updates.zig");
 pub const explorer_http = @import("explorer/http.zig");
 pub const web_transport = @import("web_transport.zig");
+pub const statusfeed = @import("statusfeed.zig");
 pub const charset = @import("charset.zig");
 pub const ghost = @import("ghost.zig");
 pub const ipc = @import("ipc.zig");

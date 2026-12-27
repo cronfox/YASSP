@@ -109,6 +109,10 @@ pub fn build(b: *Build) void {
         },
     });
     platform(core, target);
+    if (target.result.os.tag == .windows) {
+        core.addCSourceFile(.{ .file = b.path("src/platform/status_windows.c") });
+        core.linkSystemLibrary("oleaut32", .{});
+    }
     const release = b.addOptions();
     const host = b.step("host", "Install the headless host without the desktop toolkit");
     b.getInstallStep().dependOn(host);

@@ -12,6 +12,13 @@ fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
+    if (@import("builtin").os.tag == .windows and args.len == 2) {
+        const startup = std.mem.eql(u8, args[1], "__statusboot");
+        if (startup or std.mem.eql(u8, args[1], "__statusfeed")) {
+            try yassp.statusfeed.worker(io, arena, startup);
+            return 0;
+        }
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "__web")) {
         try yassp.web_transport.worker(io, arena);
         return 0;
