@@ -159,6 +159,7 @@ const Desktop = struct {
             }
             return;
         };
+        const first = self.current == null;
         if (self.current) |*old| {
             if (old.generation != data.generation) {
                 self.hover = null;
@@ -168,7 +169,19 @@ const Desktop = struct {
             old.memory.deinit();
         } else if (data.topmost) result.topmost = true;
         self.current = data;
-        try self.redraw(result, data.reset, data.reset_balloons);
+        self.redraw(result, data.reset, data.reset_balloons) catch |err| {
+            // Definitions can be valid even after a partial reinstall left
+            // a broken bitmap. Recover once, without booting SHIORI twice.
+            switch (err) {
+                error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.EndOfStream, error.FileTooBig => {},
+                else => return err,
+            }
+            if (!first or !std.mem.eql(u8, data.shell.path, self.bridge.config.personal.shell)) return err;
+            var scratch = Arena.init(self.bridge.gpa);
+            defer scratch.deinit();
+            _ = self.bridge.submit(scratch.allocator(), .{ .signal = &.{ .kind = .recover_shell } }) catch return err;
+            return self.sync(input, result);
+        };
         if (data.popup) |opening| {
             result.popup = .{ .point = opening.point, .options = self.options(opening.scope) };
         }
@@ -220,9 +233,13 @@ const Desktop = struct {
                 }
             }
             if (input.kind == .drag_start) {
-                self.layout.interrupt(self.view.frames, input.window, relay.time(bridge.io));
-            } else self.press = null;
+                self.layout.startDrag(self.view.frames, input.window, relay.time(bridge.io));
+            } else {
+                self.press = null;
+                try self.layout.endDrag(input.window);
+            }
         } else if (input.kind == .focus_lost or input.kind == .double_click) {
+            if (input.kind == .focus_lost) self.layout.dragging = null;
             self.press = null;
         } else if (input.kind == .move or input.kind == .up) {
             if (self.press) |*press| {
@@ -242,7 +259,7 @@ const Desktop = struct {
             }
         }
         result.draggable = hit.part != .empty and hit.label == null and !hit.region.nodrag and !data.input;
-        if (result.draggable and hit.part == .balloon) {
+        if (result.draggable) {
             for (self.view.frames) |*frame| if (std.meta.eql(frame.id, input.window)) {
                 result.draggable = !frame.locked;
                 break;

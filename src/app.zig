@@ -14,6 +14,7 @@ const nar = @import("nar.zig");
 const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
+const personal = @import("settings/personal.zig");
 const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
 const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
@@ -212,10 +213,17 @@ const App = struct {
         inst.closing = false;
         inst.disconnected = false;
         const shells = try library.list(self.io, a, g.root, .shell);
+        const choices = personal.load(self.io, a, self.base, g.root, self.settings.display_revision) catch |err| blk: {
+            std.log.warn("cannot read Ghost preferences: {t}", .{err});
+            break :blk personal.Personal{};
+        };
+        // Saved paths never go through resolve(): missing or moved choices
+        // must not select a different item by name or open an external path.
+        const shell = remembered(shells, choices.shell) orelse t.Pack{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) };
         const first = try library.first(self.io, a, self.base, g.root);
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
         const preferred = if (declared) |name| library.match(self.balloons, name) else null;
-        const balloon = self.selected orelse preferred orelse if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        const balloon = self.selected orelse remembered(self.balloons, choices.balloon) orelse preferred orelse if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
         if (builtin.os.tag == .linux and self.wine_prefix == null and g.transport == .dll and
             try @import("wrapper.zig").needsWine(self.io, g.dll))
         {
@@ -229,14 +237,14 @@ const App = struct {
                     peer.send(a, .{ .kind = .wine_prefix, .target = prefix }) catch |err| std.log.warn("Wine selection: {t}", .{err});
             }
         }
-        const config = relay.Config{ .base = self.base, .settings = self.settings, .deferred_languages = try lang.deferredLanguages(a), .wine_prefix = self.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .wine_prefix = self.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
             .sakura = g.sakura,
             .kero = g.kero,
             .id = &inst.id,
-            .shell = .{ .name = g.shell_name, .path = g.shell, .folder = std.fs.path.basename(g.shell) },
+            .shell = shell,
             .balloon = balloon,
             .installed = self.ghosts,
             .shells = shells,
@@ -254,6 +262,12 @@ const App = struct {
         self.instances[self.count] = inst;
         self.count += 1;
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
+    }
+
+    fn remembered(packs: []const t.Pack, path: Bytes) ?t.Pack {
+        if (path.len == 0) return null;
+        for (packs) |pack| if (library.samePath(pack.path, path)) return pack;
+        return null;
     }
 
     fn remove(self: *App, i: usize) void {
@@ -525,12 +539,7 @@ const App = struct {
             self.monitor.close(self.io);
             self.configureMedia();
         }
-        if (self.unsaved or !std.meta.eql(saved_before, self.saved)) {
-            self.unsaved = if (self.saved.save(self.io, a, self.base)) |_| false else |err| blk: {
-                std.log.warn("cannot save settings: {t}", .{err});
-                break :blk true;
-            };
-        }
+        if (self.unsaved or !std.meta.eql(saved_before, self.saved)) self.saveSettings(a);
         const tracing_changed = before.trace_shiori != next.trace_shiori;
         const notify_ghosts = switching or tracing_changed or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
         for (self.instances[0..self.count]) |inst| {
@@ -550,6 +559,13 @@ const App = struct {
             defer if (self.settings_window) |*window| window.resumeDialog();
             alert(lang.text(.settings_failed));
         }
+    }
+
+    fn saveSettings(self: *App, a: Allocator) void {
+        self.unsaved = if (self.saved.save(self.io, a, self.base)) |_| false else |err| blk: {
+            std.log.warn("cannot save settings: {t}", .{err});
+            break :blk true;
+        };
     }
 
     fn playback(self: *App, a: Allocator) !void {
@@ -577,6 +593,26 @@ const App = struct {
         const inst = self.instances[i];
         switch (msg.kind) {
             .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .personal => if (msg.personal) |edit| {
+                const revision = self.settings.display_revision;
+                if (!personal.current(edit, msg.display_revision orelse .{}, revision)) return false;
+                // A dependent override must never outlive an uncommitted
+                // revision and reappear when a later edit reuses that number.
+                if (self.unsaved) switch (edit) {
+                    .topmost, .shell_scale, .balloon_scale => {
+                        self.saveSettings(a);
+                        if (self.unsaved) {
+                            if (!self.opts.headless) alert(lang.text(.settings_failed));
+                            return false;
+                        }
+                    },
+                    else => {},
+                };
+                personal.remember(self.io, a, self.base, inst.g.root, edit, revision) catch |err| {
+                    std.log.warn("cannot save Ghost preferences: {t}", .{err});
+                    if (!self.opts.headless) alert(lang.text(.settings_failed));
+                };
+            },
             .open_settings => if (!inst.closing) {
                 self.openSettings() catch |err| {
                     std.log.warn("settings window: {t}", .{err});

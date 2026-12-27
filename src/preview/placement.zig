@@ -6,6 +6,7 @@ const relay = @import("../relay.zig");
 const move = @import("../window_move.zig");
 const common = @import("common.zig");
 const Point = t.Point;
+const Position = @import("../settings/personal.zig").Position;
 
 fn add(a: Point, b: Point) Point {
     return .{ .x = a.x +| b.x, .y = a.y +| b.y };
@@ -46,6 +47,7 @@ const Pair = struct {
     scope: u32,
     area: t.Area,
     anchor: ?Point = null,
+    saved_anchor: ?Point = null,
     drag: Point = .{},
     natural: Point = .{},
     right: ?bool = null,
@@ -55,10 +57,10 @@ const Pair = struct {
 
     // A user can park the Balloon on another monitor. Fit it at the
     // requested destination, without changing the Shell's work area.
-    fn candidate(self: *const Pair, layout: *const Layout, size: common.Size, natural: Point) Candidate {
-        const desired = add(natural, self.drag);
+    fn candidate(self: *const Pair, layout: *const Layout, size: common.Size, natural: Point, drag: Point) Candidate {
+        const desired = add(natural, drag);
         var pos = if (layout.can_position) fit(self.area, size, desired) else desired;
-        if (!std.meta.eql(pos, desired) and (self.drag.x != 0 or self.drag.y != 0)) {
+        if (!std.meta.eql(pos, desired) and (drag.x != 0 or drag.y != 0)) {
             if (layout.monitors) |lookup| {
                 if (lookup.at(lookup.context, rectangle(desired, size))) |area| pos = fit(area, size, desired);
             }
@@ -79,13 +81,14 @@ const Pair = struct {
             }
         }
         const size = common.Size.from(balloon.bitmap orelse return);
-        var selected = self.candidate(layout, size, add(anchor, balloon.origin));
+        const drag = if (balloon.locked) Point{} else self.drag;
+        var selected = self.candidate(layout, size, add(anchor, balloon.origin), drag);
         if (layout.can_position and balloon.alternate != null) {
             // Compare both actual backgrounds, including their sidecar offsets.
             // Predicting the other side from the current bitmap can cause
             // asymmetric pairs to switch sides on every glyph.
             const alt_size: common.Size = if (balloon.alternate_size) |s| .{ .w = @intCast(s.x), .h = @intCast(s.y) } else size;
-            const other = self.candidate(layout, alt_size, add(anchor, balloon.alternate.?));
+            const other = self.candidate(layout, alt_size, add(anchor, balloon.alternate.?), drag);
             if (choose_side or self.right == null) {
                 const width = if (shell.bitmap) |image| image.width else 0;
                 const left_half = 2 * @as(i64, shell.position.x) + width < 2 * @as(i64, self.area.x) + self.area.w;
@@ -95,6 +98,24 @@ const Pair = struct {
         } else self.right = null;
         self.natural = selected.natural;
         balloon.position = selected.position;
+    }
+
+    fn restore(self: *Pair, layout: *const Layout, shell: t.Frame) void {
+        // Balloon-only speech can precede the first real Shell. Only its
+        // actual bitmap and signed origin tell us what must fit on screen.
+        const anchor = self.saved_anchor orelse return;
+        const bitmap = shell.bitmap orelse return;
+        self.saved_anchor = null;
+        if (shell.locked or !layout.can_position) return;
+        const size = common.Size.from(bitmap);
+        const pos = add(anchor, shell.origin);
+        var area = layout.area;
+        if (layout.monitors) |lookup| {
+            area = lookup.at(lookup.context, rectangle(pos, size)) orelse area;
+        }
+        if (area.w <= 0 or area.h <= 0) return;
+        self.area = area;
+        self.anchor = sub(fit(area, size, pos), shell.origin);
     }
 
     fn initial(self: *Pair, shell: t.Frame, index: usize, count: usize) void {
@@ -127,6 +148,10 @@ pub const Layout = struct {
     completed_count: usize = 0,
     pairs: [t.max_scopes]Pair = undefined,
     count: usize = 0,
+    // Indexed by the bounded preferences list, not the numeric scope.
+    pending_anchors: [t.max_scopes]bool = @splat(true),
+    pending_drags: [t.max_scopes]bool = @splat(true),
+    dragging: ?struct { id: t.WindowId, from: Point, to: ?Point = null } = null,
 
     fn indexOf(self: *const Layout, scope: u32) ?usize {
         for (self.pairs[0..self.count], 0..) |*pair, i| if (pair.scope == scope) return i;
@@ -176,6 +201,21 @@ pub const Layout = struct {
         return true;
     }
 
+    fn newPair(self: *Layout, scope: u32) Pair {
+        var pair = Pair{ .scope = scope, .area = self.area };
+        for (self.bridge.config.personal.positions, 0..) |saved, i| {
+            if (saved.scope != scope) continue;
+            if (self.can_position) {
+                if (self.pending_anchors[i]) pair.saved_anchor = saved.anchor;
+                if (self.pending_drags[i]) pair.drag = saved.drag orelse .{};
+            }
+            self.pending_anchors[i] = false;
+            self.pending_drags[i] = false;
+            break;
+        }
+        return pair;
+    }
+
     fn match(self: *Layout, frames: []const t.Frame) void {
         const count = frames.len / 2;
         if (self.count == count) {
@@ -186,21 +226,35 @@ pub const Layout = struct {
         var next: [t.max_scopes]Pair = undefined;
         for (next[0..count], 0..) |*pair, i| {
             const scope = frames[2 * i].id.scope;
-            pair.* = if (self.indexOf(scope)) |old| self.pairs[old] else .{ .scope = scope, .area = self.area };
+            pair.* = if (self.indexOf(scope)) |old| self.pairs[old] else self.newPair(scope);
         }
         @memcpy(self.pairs[0..count], next[0..count]);
         self.count = count;
     }
 
     pub fn sync(self: *Layout, frames: []t.Frame, requests: []const move.Request, reset: bool, reset_balloons: bool, now: u64) void {
+        // A reset applies even to scopes that have not appeared yet.
+        if (reset) self.pending_anchors = @splat(false);
+        if (reset_balloons) self.pending_drags = @splat(false);
         self.match(frames);
+        if (self.dragging) |drag| {
+            const i = self.indexOf(drag.id.scope);
+            const speech = drag.id.part == .balloon;
+            if (i == null or (if (speech) reset_balloons else reset)) {
+                self.dragging = null;
+            } else {
+                const frame = &frames[2 * i.? + @as(usize, @intFromBool(speech))];
+                if (!self.can_position or frame.locked or frame.bitmap == null) self.dragging = null;
+            }
+        }
         for (self.pairs[0..self.count], 0..) |*pair, i| {
             const shell = &frames[2 * i];
             const balloon = &frames[2 * i + 1];
             if (reset) {
                 pair.area = self.primary;
                 pair.anchor = null;
-            }
+                pair.saved_anchor = null;
+            } else pair.restore(self, shell.*);
             if (reset_balloons) pair.drag = .{};
             if (pair.anchor == null and (shell.bitmap != null or balloon.bitmap != null))
                 pair.initial(shell.*, i, self.count);
@@ -275,11 +329,36 @@ pub const Layout = struct {
         return changed;
     }
 
-    pub fn interrupt(self: *Layout, frames: []const t.Frame, id: t.WindowId, now: u64) void {
+    fn interrupt(self: *Layout, frames: []const t.Frame, id: t.WindowId, now: u64) void {
         if (id.part != .shell) return;
         const i = self.indexOf(id.scope) orelse return;
         const pair = &self.pairs[i];
         if (pair.motion != null) self.report(pair, frames[2 * i].position, now, true);
+    }
+
+    pub fn startDrag(self: *Layout, frames: []const t.Frame, id: t.WindowId, now: u64) void {
+        self.interrupt(frames, id, now);
+        self.dragging = null;
+        if (!self.can_position) return;
+        const i = self.indexOf(id.scope) orelse return;
+        const pair = &self.pairs[i];
+        const from = if (id.part == .shell) pair.anchor orelse return else pair.drag;
+        self.dragging = .{ .id = id, .from = from };
+    }
+
+    pub fn endDrag(self: *Layout, id: t.WindowId) !void {
+        const drag = self.dragging orelse return;
+        if (!std.meta.eql(drag.id, id)) return;
+        self.dragging = null;
+        const to = drag.to orelse return;
+        if (std.meta.eql(drag.from, to)) return;
+        const position: Position = switch (id.part) {
+            .shell => .{ .scope = id.scope, .anchor = to },
+            .balloon => .{ .scope = id.scope, .drag = to },
+        };
+        var memory = std.heap.ArenaAllocator.init(self.bridge.gpa);
+        defer memory.deinit();
+        try self.bridge.signal(memory.allocator(), .{ .kind = .personal, .personal = .{ .position = position } });
     }
 
     pub fn reposition(self: *Layout, frames: []t.Frame, id: t.WindowId, pos: Point, area: t.Area, now: u64) bool {
@@ -290,26 +369,36 @@ pub const Layout = struct {
         const dest = if (area.w > 0 and area.h > 0) area else pair.area;
         switch (id.part) {
             .shell => {
-                if (!self.can_position or shell.bitmap == null) return false;
+                if (!self.can_position or shell.locked or shell.bitmap == null) return false;
                 self.interrupt(frames, id, now);
                 pair.area = dest;
                 pair.anchor = sub(fit(dest, .from(shell.bitmap.?), pos), shell.origin);
+                pair.place(self, shell, balloon, true);
             },
             .balloon => {
                 if (balloon.locked or balloon.bitmap == null) return false;
                 const point = if (self.can_position) fit(dest, .from(balloon.bitmap.?), pos) else pos;
                 pair.drag = sub(point, pair.natural);
                 balloon.position = point;
-                return true;
             },
         }
-        pair.place(self, shell, balloon, true);
+        // Native configure notifications also reposition windows. Only a
+        // matching grab owns a preference, and later script frames cannot
+        // replace the sample with a tweened anchor before button release.
+        if (self.dragging) |*drag| {
+            if (std.meta.eql(drag.id, id)) drag.to = if (id.part == .shell) pair.anchor else pair.drag;
+        }
         return true;
     }
 };
 
 fn testBridge() relay.Bridge {
-    return .{ .io = testing.io, .gpa = testing.allocator, .config = undefined, .jobs = .initBuffer(&.{}) };
+    return .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
 }
 
 const testing = std.testing;
@@ -325,6 +414,109 @@ fn testWindows(a: std.mem.Allocator) ![4]t.Frame {
 }
 
 const test_area = t.Area{ .x = -800, .y = -100, .w = 800, .h = 600 };
+
+test "drag end remembers only the moved part of a sparse scope and restores it on restart" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var layout = Layout{ .area = test_area, .primary = test_area, .bridge = &bridge };
+    layout.sync(&frames, &.{}, false, false, 0);
+    const other = frames[0].position;
+    const body = frames[2].id;
+    const bubble = frames[3].id;
+    layout.startDrag(&frames, body, 1);
+    try testing.expect(layout.reposition(&frames, body, .{ .x = -430 }, test_area, 2));
+    try testing.expect(layout.reposition(&frames, body, .{ .x = -410, .y = 90 }, test_area, 3));
+    try testing.expectEqualStrings("", try bridge.poll(a));
+    try layout.endDrag(body);
+    try layout.endDrag(body);
+    const shell = (try relay.decode(relay.Notice, a, try bridge.poll(a))).personal.?.position;
+    try testing.expectEqual(Position{ .scope = 12, .anchor = .{ .x = -410, .y = 90 } }, shell);
+
+    // A script moves the character before the user adjusts its speech.
+    layout.sync(&frames, &.{.{ .scope = 12, .serial = 1, .base = .me, .x = 80 }}, false, false, 4);
+    layout.startDrag(&frames, bubble, 5);
+    try testing.expect(layout.reposition(&frames, bubble, .{ .x = -300, .y = 83 }, test_area, 6));
+    try layout.endDrag(bubble);
+    const balloon = (try relay.decode(relay.Notice, a, try bridge.poll(a))).personal.?.position;
+    try testing.expectEqual(Position{ .scope = 12, .drag = .{ .x = 10, .y = -7 } }, balloon);
+
+    bridge.config.personal.positions = &.{.{ .scope = 12, .anchor = shell.anchor, .drag = balloon.drag }};
+    var restarted = Layout{ .area = test_area, .primary = test_area, .bridge = &bridge };
+    restarted.sync(&frames, &.{}, false, false, 7);
+    try testing.expectEqual(other, frames[0].position);
+    try testing.expectEqual(Point{ .x = -410, .y = 90 }, frames[2].position);
+    try testing.expectEqual(Point{ .x = -380, .y = 83 }, frames[3].position);
+    restarted.sync(&frames, &.{.{ .scope = 12, .serial = 2, .base = .me, .x = 30 }}, false, false, 8);
+    restarted.sync(&frames, &.{}, false, false, 9);
+    try testing.expectEqual(Point{ .x = -350, .y = 83 }, frames[3].position);
+    try testing.expectEqualStrings("", try bridge.poll(a));
+}
+
+test "restart fits the signed Shell origin to the saved monitor or the remaining work area" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    bridge.config.personal.positions = &.{.{ .scope = 0, .anchor = .{ .x = 303, .y = 65 } }};
+    const Displays = struct {
+        fn resolve(ctx: *anyopaque, rect: t.Area) ?t.Area {
+            const second: *const t.Area = @ptrCast(@alignCast(ctx));
+            return if (rect.x >= second.x) second.* else null;
+        }
+    };
+    var second = t.Area{ .x = 0, .w = 600, .h = 400 };
+    var layout = Layout{ .area = test_area, .bridge = &bridge, .monitors = .{ .context = &second, .at = Displays.resolve } };
+    layout.sync(&frames, &.{}, false, false, 0);
+    try testing.expectEqual(Point{ .x = 300, .y = 60 }, frames[0].position);
+    second.x = 500;
+    var moved = Layout{ .area = test_area, .bridge = &bridge, .monitors = layout.monitors };
+    moved.sync(&frames, &.{}, false, false, 0);
+    try testing.expectEqual(Point{ .x = -20, .y = 60 }, frames[0].position);
+}
+
+test "locked or unpositionable windows and resets cannot revive or overwrite startup positions" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    bridge.config.personal.positions = &.{
+        .{ .scope = 0, .anchor = .{ .x = -397, .y = 65 }, .drag = .{ .x = 40 } },
+        .{ .scope = 12, .anchor = .{ .x = -200 }, .drag = .{ .x = 70 } },
+    };
+    var compositor = Layout{ .area = test_area, .bridge = &bridge, .can_position = false };
+    compositor.sync(&frames, &.{}, false, false, 0);
+    const default_shell = frames[0].position;
+    const default_other = frames[3].position;
+    try testing.expectEqual(Point{ .x = -210, .y = 184 }, default_shell);
+    try testing.expectEqual(-227, frames[1].position.x);
+
+    var layout = Layout{ .area = test_area, .primary = test_area, .bridge = &bridge };
+    frames[1].locked = true;
+    layout.sync(frames[0..2], &.{}, false, false, 1);
+    try testing.expectEqual(-417, frames[1].position.x);
+    layout.sync(frames[0..2], &.{}, false, true, 2);
+    frames[1].locked = false;
+    layout.sync(frames[0..2], &.{}, false, false, 3);
+    try testing.expectEqual(-417, frames[1].position.x);
+
+    // Native configure notifications are not gestures. A reset also
+    // supersedes a drag still awaiting its release, including for late scopes.
+    try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -500 }, test_area, 4));
+    try layout.endDrag(frames[0].id);
+    layout.startDrag(&frames, frames[0].id, 5);
+    try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -450 }, test_area, 6));
+    layout.sync(frames[0..2], &.{}, true, true, 7);
+    try layout.endDrag(frames[0].id);
+    layout.sync(&frames, &.{}, false, false, 8);
+    try testing.expectEqual(default_other, frames[3].position);
+    try testing.expectEqual(Point{ .x = -410, .y = 184 }, frames[0].position);
+    try testing.expectEqualStrings("", try bridge.poll(testing.allocator));
+}
 
 test "an independently dragged Balloon follows only its own Shell across redraws and hide/show" {
     var frames = try testWindows(testing.allocator);
@@ -383,7 +575,8 @@ test "an automatic Balloon can change sides at the edge without displacing the S
 
 test "a timed move survives fresh frames, carries an adjusted balloon, and acknowledges only once" {
     var buffer: [1]relay.Job = undefined;
-    var bridge = relay.Bridge{ .io = testing.io, .gpa = testing.allocator, .config = undefined, .jobs = .initBuffer(&buffer) };
+    var bridge = testBridge();
+    bridge.jobs = .initBuffer(&buffer);
     defer bridge.deinit();
     var frames = try testWindows(testing.allocator);
     defer testing.allocator.free(frames[0].bitmap.?.pixels);

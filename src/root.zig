@@ -60,6 +60,7 @@ test {
     _ = @import("media.zig");
     _ = @import("settings.zig");
     _ = @import("settings/model.zig");
+    _ = @import("settings/personal.zig");
     _ = @import("platform/win32.zig");
     _ = @import("i18n.zig");
     _ = @import("runtime_properties.zig");

@@ -20,6 +20,15 @@ balloon_scale: u16 = 100,
 text_speed: u16 = 40,
 balloon_timeout: u16 = 15,
 choice_timeout: u16 = 30,
+display_revision: DisplayRevision = .{},
+
+/// Persist the invalidation of individual overrides atomically with the new
+/// defaults. An old menu packet can then never resurrect an earlier choice.
+pub const DisplayRevision = struct {
+    topmost: u64 = 0,
+    shell_scale: u64 = 0,
+    balloon_scale: u64 = 0,
+};
 
 pub const Numeric = enum { shell_scale, balloon_scale, text_speed, balloon_timeout, choice_timeout };
 pub const Range = struct { min: u16, max: u16 };
@@ -52,6 +61,7 @@ const Stored = struct {
     language: []const u8 = "",
     developer: bool = defaults.developer,
     topmost: bool = defaults.topmost,
+    display_revision: DisplayRevision = .{},
     // Only integer tokens in the slider's range override its default.
     // A fractional or oversized number must not invalidate other fields.
     shell_scale: std.json.Value = .null,
@@ -69,7 +79,14 @@ pub const Change = union(enum) {
 
     pub fn resolve(self: Change, current: Settings) Settings {
         return switch (self) {
-            .apply => |draft| draft,
+            .apply => |draft| blk: {
+                var next = draft;
+                next.display_revision = current.display_revision;
+                inline for (comptime std.meta.fieldNames(DisplayRevision)) |field| {
+                    if (@field(current, field) != @field(next, field)) @field(next.display_revision, field) +%= 1;
+                }
+                break :blk next;
+            },
             .developer => |enabled| blk: {
                 var next = current;
                 next.developer = enabled;
@@ -250,7 +267,7 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
     };
     defer parsed.deinit();
     const record = parsed.value;
-    var result: Settings = .{ .language = lang.Code.parse(record.language) orelse .{} };
+    var result: Settings = .{ .language = lang.Code.parse(record.language) orelse .{}, .display_revision = record.display_revision };
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
         if (@FieldType(Stored, field) == bool) @field(result, field) = @field(record, field);
     }
@@ -270,7 +287,7 @@ pub fn save(self: Settings, io: Io, a: Allocator, base: []const u8) !void {
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
         switch (@FieldType(Stored, field)) {
             []const u8 => {},
-            bool => @field(data, field) = @field(self, field),
+            bool, DisplayRevision => @field(data, field) = @field(self, field),
             std.json.Value => @field(data, field) = .{ .integer = @field(self, field) },
             else => unreachable,
         }

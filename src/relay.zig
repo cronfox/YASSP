@@ -5,6 +5,7 @@ const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
+const personal = @import("settings/personal.zig");
 const MoveResult = @import("window_move.zig").Result;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -13,6 +14,7 @@ const Bytes = t.Bytes;
 
 pub const Config = struct {
     settings: Settings = .{},
+    personal: personal.Personal = .{},
     deferred_languages: []const @import("i18n.zig").Code = &.{},
     base: Bytes,
     wine_prefix: ?Bytes = null,
@@ -23,7 +25,9 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, settings, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, wine_prefix },
+    kind: enum { activate, event, media, open_settings, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, wine_prefix },
+    personal: ?personal.Change = null,
+    display_revision: ?Settings.DisplayRevision = null,
     settings: ?Settings = null,
     reload_language: bool = false,
     result: ?@import("nar/types.zig").Result = null,

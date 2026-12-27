@@ -6,6 +6,7 @@ const relay = @import("relay.zig");
 const Menu = @import("menu.zig");
 const Player = @import("player.zig").Player;
 const Wardrobe = @import("wardrobe.zig").Wardrobe;
+const Dress = @import("settings/personal.zig").Dress;
 const Motion = @import("motion.zig").Motion;
 const Moves = @import("window_move.zig").Moves;
 const Prompt = @import("prompt.zig").Prompt;
@@ -71,6 +72,57 @@ test "an outfit owns large converted descriptors through the last wardrobe alloc
     try std.testing.expect(std.mem.find(u8, entries[0].name, "表") != null);
 }
 
+test "an installed remembered Shell with unreadable resources falls back to the Ghost's own Shell" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = Arena.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.createDirPath(io, "shell/large");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/master/descript.txt", .data = "name,Day\nsakura.bindgroup1.name,Hat,Red\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/large/descript.txt", .data = "name,Night\n" });
+    {
+        const file = try tmp.dir.createFile(io, "shell/large/surfaces.txt", .{});
+        defer file.close(io);
+        try file.setLength(io, (8 << 20) + 1);
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const shells = try library.list(io, a, path, .shell);
+    const night = library.match(shells, "Night").?;
+    const day = library.match(shells, "Day").?;
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = day.path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = undefined,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = night, .shells = shells, .balloon = .{ .name = "", .path = "" } },
+            .personal = .{
+                .shell = night.path,
+                .dress = &.{.{ .shell = day.path, .scope = 0, .id = 1, .category = "Hat", .name = "Red", .selected = true }},
+            },
+        },
+    };
+    defer bridge.deinit();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    try std.testing.expectEqualStrings(day.path, stage.info.shell.path);
+    try std.testing.expectEqualStrings("Day", stage.info.shell.name);
+    try std.testing.expectEqualStrings("master", stage.info.shell.folder);
+    var actor: t.Actor = .{};
+    try stage.outfit.wardrobe.apply(a, &actor);
+    try std.testing.expectEqualSlices(u32, &.{1}, actor.binds);
+    // Only a remembered selection can fall back; explicit failures still propagate.
+    bridge.config.personal.shell = "";
+    try std.testing.expectError(error.FileTooBig, Stage.init(&bridge, &g));
+}
+
 test "disabling Ghost menus shows hidden shells and clothes without clearing Ghost policy" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -133,11 +185,14 @@ pub const Stage = struct {
     g: *const Ghost,
     info: t.Identity,
     catalog: Arena,
+    dress_pool: Arena,
+    dress: std.ArrayList(Dress) = .empty,
     outfit: Outfit,
     player: Player,
     prompt: Prompt = .{},
     ghost_menu: bool,
     display: relay.Display,
+    display_revision: @import("settings.zig").DisplayRevision = .{},
     dirty: bool = true,
     reset: bool = false,
     reset_balloons: bool = false,
@@ -149,24 +204,45 @@ pub const Stage = struct {
     waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64 } = null,
 
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
-        const info = bridge.config.identity;
+        var info = bridge.config.identity;
         const settings = &bridge.config.settings;
+        const personal = &bridge.config.personal;
+        var display = relay.Display.from(settings);
+        inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
+            if (@field(personal, field)) |value| @field(display, field) = value;
+        }
+        var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell) catch |err| fallback: {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            // A valid catalog descriptor doesn't guarantee readable resources.
+            // Only undo an actual preference; never open a stored path directly.
+            if (!library.samePath(info.shell.path, personal.shell) or library.samePath(info.shell.path, g.shell)) return err;
+            info.shell = library.match(info.shells, g.shell) orelse .{
+                .name = g.shell_name,
+                .path = g.shell,
+                .folder = std.fs.path.basename(g.shell),
+            };
+            break :fallback try Outfit.load(bridge.io, bridge.gpa, info.shell);
+        };
+        outfit.wardrobe.restore(info.shell.path, personal.dress);
         var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
         player.configure(settings);
         return .{
             .bridge = bridge,
             .g = g,
             .ghost_menu = settings.ghost_menu,
-            .display = .from(settings),
+            .display = display,
+            .display_revision = settings.display_revision,
             .info = info,
             .catalog = .init(bridge.gpa),
-            .outfit = try Outfit.load(bridge.io, bridge.gpa, info.shell),
+            .dress_pool = .init(bridge.gpa),
+            .outfit = outfit,
             .player = player,
         };
     }
 
     pub fn applySettings(self: *Stage, update: *const relay.SettingsUpdate) void {
         const settings = &update.settings;
+        self.display_revision = settings.display_revision;
         self.ghost_menu = settings.ghost_menu;
         self.player.configure(settings);
         inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
@@ -183,6 +259,7 @@ pub const Stage = struct {
         self.player.deinit();
         self.outfit.deinit(self.bridge.gpa);
         self.catalog.deinit();
+        self.dress_pool.deinit();
     }
 
     pub fn refresh(self: *Stage) !void {
@@ -203,8 +280,38 @@ pub const Stage = struct {
         self.dirty = true;
     }
 
+    /// Launch choices live with Config. Only a manual edit needs a mutable
+    /// list, and new descriptor strings must survive both Shell and catalog changes.
+    pub fn rememberDress(self: *Stage, choice: Dress) !void {
+        const a = self.dress_pool.allocator();
+        if (self.dress.items.len == 0) try self.dress.appendSlice(a, self.bridge.config.personal.dress);
+        var path: ?Bytes = null;
+        var replace: ?usize = null;
+        for (self.dress.items, 0..) |old, i| {
+            if (!library.samePath(old.shell, choice.shell)) continue;
+            path = old.shell;
+            if (old.scope != choice.scope or old.id != choice.id) continue;
+            if (std.mem.eql(u8, old.category, choice.category) and std.mem.eql(u8, old.name, choice.name)) {
+                var updated = self.dress.orderedRemove(i);
+                updated.selected = choice.selected;
+                updated.clear_category = choice.clear_category;
+                self.dress.appendAssumeCapacity(updated);
+                return;
+            }
+            replace = i;
+            break;
+        }
+        var saved = choice;
+        saved.shell = path orelse try a.dupe(u8, choice.shell);
+        saved.category = try a.dupe(u8, choice.category);
+        saved.name = try a.dupe(u8, choice.name);
+        if (replace) |i| _ = self.dress.orderedRemove(i);
+        try self.dress.append(a, saved);
+    }
+
     pub fn changeShell(self: *Stage, a: Allocator, pack: t.Pack, now: u64) !void {
-        const fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack);
+        var fresh = try Outfit.load(self.bridge.io, self.bridge.gpa, pack);
+        fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
         self.info.shell = pack;

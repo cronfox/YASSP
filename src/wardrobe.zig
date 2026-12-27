@@ -1,6 +1,8 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const Bindings = @import("surface/defaults.zig").Bindings;
+const Dress = @import("settings/personal.zig").Dress;
+const samePath = @import("library.zig").samePath;
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const eq = std.ascii.eqlIgnoreCase;
@@ -206,7 +208,7 @@ const Scope = struct {
 pub const Wardrobe = struct {
     scopes: std.array_hash_map.Auto(u32, Scope) = .empty,
     last: ?u32 = null,
-    user: bool = false,
+    user: ?*const Part = null,
     changes: usize = 0,
 
     pub fn init(a: Allocator, descriptor: Bytes) !Wardrobe {
@@ -239,19 +241,53 @@ pub const Wardrobe = struct {
         return w;
     }
 
+    /// Replay only explicit roots. Descriptor updates can reuse IDs, and an
+    /// enabled addid dependency is not itself a choice. Expand it only once.
+    pub fn restore(self: *Wardrobe, shell: Bytes, choices: []const Dress) void {
+        var changed = false;
+        // Only the last edit per ID is stored. In multiple+mustselect groups,
+        // a removal can thus precede the only surviving replacement. Revisit
+        // those removals once roots are known, without reordering exclusive picks.
+        for ([_]bool{ false, true }) |removals| {
+            var pending = false;
+            for (choices) |choice| {
+                if (!samePath(shell, choice.shell)) continue;
+                const scope = self.scopes.getPtr(choice.scope) orelse continue;
+                const part = scope.parts.getPtr(choice.id) orelse continue;
+                if (part.name.len == 0 or !std.mem.eql(u8, part.category, choice.category) or !std.mem.eql(u8, part.name, choice.name)) continue;
+                if (removals and !(part.multiple and part.required and !choice.selected)) continue;
+                // Clearing an optional exclusive pick also removes the default
+                // it replaced, even when the pick itself starts out unselected.
+                if (choice.clear_category and !choice.selected and !part.multiple and !part.required) {
+                    scope.category(part.category, .off);
+                    changed = true;
+                    continue;
+                }
+                if (part.selected == choice.selected) continue;
+                scope.choose(part, if (choice.selected) .on else .off);
+                if (part.selected == choice.selected) changed = true else if (part.multiple) pending = true;
+            }
+            if (!pending) break;
+        }
+        if (changed) for (self.scopes.values()) |*scope| scope.refresh();
+    }
+
     /// True requests repaint, including for bind-noevent. Only notifications()
     /// decides whether to send events for this transition.
     pub fn change(self: *Wardrobe, c: t.Control) !bool {
         self.last = null;
+        self.user = null;
         self.changes = 0;
         const scope = self.scopes.getPtr(c.scope) orelse return false;
-        self.user = c.kind == .dress;
         var silent = false;
         switch (c.kind) {
             .dress => {
                 const part = scope.parts.getPtr(c.number) orelse return false;
                 if (part.name.len == 0) return false;
+                const before = part.selected;
                 scope.choose(part, .toggle);
+                // An explicit deselection may leave this layer visible via addid.
+                if (part.selected != before) self.user = part;
             },
             .bind => {
                 if (c.args.len < 2 or c.args.len > 4) return false;
@@ -337,8 +373,8 @@ pub const Wardrobe = struct {
     fn delta(self: *const Wardrobe, a: Allocator, scope: u32, part: *const Part) !t.Event {
         const refs = try a.alloc(?Bytes, 5);
         refs[0..5].* = .{
-            try std.fmt.allocPrint(a, "{d}", .{scope}), part.name,                           if (part.enabled) "1" else "0",
-            part.category,                              if (self.user) "user" else "script",
+            try std.fmt.allocPrint(a, "{d}", .{scope}), part.name,                                   if (part.enabled) "1" else "0",
+            part.category,                              if (self.user != null) "user" else "script",
         };
         return .{ .id = "OnDressupChanged", .refs = refs };
     }
@@ -467,6 +503,92 @@ test "wardrobe binds by scope and part, with category operations and silent chan
     try testing.expectEqualSlices(u32, &.{ 5, 6 }, actor.binds);
     try testing.expect(!(try w.change(.{ .kind = .bind, .scope = 12, .args = &.{ "bind", "Pin", "Gold", "3" } })));
     try testing.expect(!(try w.change(.{ .kind = .bind, .scope = 12, .args = &.{ "bind", "Pin", "missing" } })));
+}
+
+test "remembered roots honor scope, descriptor identity, exclusivity and mustselect before expanding addid" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var w = try Wardrobe.init(a,
+        \\sakura.bindgroup4.name,Hat,Blue
+        \\char12.bindgroup1.name,Hat,Red
+        \\char12.bindgroup4.name,Hat,Blue
+        \\char12.bindgroup4.addid,7
+        \\char12.bindgroup7.name,Trim,Gold
+        \\char12.bindgroup7.default,1
+        \\char12.bindoption.group,Hat,mustselect
+    );
+    w.restore("Day", &.{
+        .{ .shell = "Day", .scope = 12, .id = 1, .category = "Hat", .name = "Red", .selected = true },
+        .{ .shell = "Day", .scope = 12, .id = 4, .category = "Hat", .name = "Blue", .selected = true },
+        .{ .shell = "Day", .scope = 12, .id = 7, .category = "Trim", .name = "Gold", .selected = false },
+        .{ .shell = "Night", .scope = 12, .id = 1, .category = "Hat", .name = "Red", .selected = true },
+        .{ .shell = "Day", .scope = 12, .id = 1, .category = "Coat", .name = "Red", .selected = true },
+        .{ .shell = "Day", .scope = 12, .id = 1, .category = "Hat", .name = "Old", .selected = true },
+        .{ .shell = "Day", .scope = 12, .id = 8, .category = "Hat", .name = "Red", .selected = true },
+    });
+    var actor: t.Actor = .{};
+    try w.apply(a, &actor);
+    try testing.expectEqual(0, actor.binds.len);
+    actor.scope = 12;
+    try w.apply(a, &actor);
+    try testing.expectEqualSlices(u32, &.{ 7, 4 }, actor.binds);
+    try testing.expectEqual(0, (try w.notifications(a, 12)).len);
+    try testing.expect(!(try w.change(.{ .kind = .dress, .scope = 12, .number = 4 })));
+    try testing.expect(try w.change(.{ .kind = .dress, .scope = 12, .number = 1 }));
+    try w.apply(a, &actor);
+    try testing.expectEqualSlices(u32, &.{1}, actor.binds);
+}
+
+test "a saved category clear respects later choices and changed group rules" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var w = try Wardrobe.init(a,
+        \\sakura.bindgroup1.name,Hat,Red
+        \\sakura.bindgroup1.default,1
+        \\sakura.bindgroup2.name,Hat,Blue
+        \\sakura.bindgroup3.name,Hat,Green
+        \\sakura.bindgroup3.addid,9
+        \\sakura.bindgroup4.name,Pin,Red
+        \\sakura.bindgroup5.name,Pin,Blue
+        \\sakura.bindoption.group,Pin,mustselect
+        \\sakura.bindgroup6.name,Coat,Red
+        \\sakura.bindgroup6.default,1
+        \\sakura.bindgroup7.name,Coat,Blue
+        \\sakura.bindoption.group,Coat,multiple
+    );
+    w.restore("Day", &.{
+        .{ .shell = "Day", .scope = 0, .id = 2, .category = "Hat", .name = "Blue", .selected = false, .clear_category = true },
+        .{ .shell = "Day", .scope = 0, .id = 3, .category = "Hat", .name = "Green", .selected = true },
+        .{ .shell = "Day", .scope = 0, .id = 1, .category = "Hat", .name = "Old", .selected = false, .clear_category = true },
+        .{ .shell = "Day", .scope = 0, .id = 5, .category = "Pin", .name = "Blue", .selected = false, .clear_category = true },
+        .{ .shell = "Day", .scope = 0, .id = 7, .category = "Coat", .name = "Blue", .selected = false, .clear_category = true },
+    });
+    var actor: t.Actor = .{};
+    try w.apply(a, &actor);
+    try testing.expectEqualSlices(u32, &.{ 9, 3, 4, 6 }, actor.binds);
+}
+
+test "a required multiple group can lose its default when the surviving choice was made later" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var w = try Wardrobe.init(a,
+        \\sakura.bindgroup1.name,Pin,Red
+        \\sakura.bindgroup2.name,Pin,Blue
+        \\sakura.bindgroup3.name,Pin,Green
+        \\sakura.bindoption.group,Pin,multiple + mustselect
+    );
+    // Blue on, Red off, Green on, Blue off: only the last edit per ID survives.
+    w.restore("Day", &.{
+        .{ .shell = "Day", .scope = 0, .id = 1, .category = "Pin", .name = "Red", .selected = false },
+        .{ .shell = "Day", .scope = 0, .id = 3, .category = "Pin", .name = "Green", .selected = true },
+        .{ .shell = "Day", .scope = 0, .id = 2, .category = "Pin", .name = "Blue", .selected = false },
+    });
+    var actor: t.Actor = .{};
+    try w.apply(a, &actor);
+    try testing.expectEqualSlices(u32, &.{3}, actor.binds);
 }
 
 test "wardrobe keeps unnamed defaults and cyclic addid until the last owner is removed" {
