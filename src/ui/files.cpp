@@ -266,7 +266,7 @@ wxString initialDirectory(const char *value) {
     if (dir == "__system_myvideo__") return paths.GetUserDir(wxStandardPaths::Dir_Videos);
     if (dir == "__system_mymusic__") return paths.GetUserDir(wxStandardPaths::Dir_Music);
     if (dir == "__system_desktop__") return paths.GetUserDir(wxStandardPaths::Dir_Desktop);
-    return wxFileName::IsPathAbsolute(dir) ? dir : wxString();
+    return wxFileName::DirName(dir).IsAbsolute() ? dir : wxString();
 }
 
 int systemDialog(YasspWxPicker& request, YasspWxPulse pulse, void *context, YasspWxPath receive) {
@@ -300,8 +300,7 @@ int systemDialog(YasspWxPicker& request, YasspWxPulse pulse, void *context, Yass
     const auto dir = initialDirectory(request.directory);
     wxString path;
     if (request.kind == YWX_FOLDER) {
-        wxDirDialog dialog;
-        if (!dialog.Create(parent, title, dir, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST)) return -1;
+        wxDirDialog dialog(parent, title, dir, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
         const int result = run(dialog);
         if (result != wxID_OK) return result == wxID_CANCEL ? 0 : -1;
         path = dialog.GetPath();
