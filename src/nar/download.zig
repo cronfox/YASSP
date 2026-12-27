@@ -87,7 +87,9 @@ pub const Job = struct {
 
 fn register(io: Io, a: Allocator, file: Io.File, url: Bytes, raw: Bytes) !void {
     const base = try http.parse(url);
-    _ = try feed.parse(a, try @import("../charset.zig").decode(a, raw, try feed.encoding(raw)), base, 1);
+    const data = if (std.mem.startsWith(u8, raw, "\u{feff}")) raw[3..] else raw;
+    const xml = try @import("../charset.zig").decode(a, data, try feed.encoding(data));
+    const site = try feed.publishingSite(a, xml, base) orelse url;
     // Do not copy XML titles into line-based control files. The address is
     // already validated; a stable folder permits separate feeds on one site.
     const host = base.host.?.percent_encoded;
@@ -96,7 +98,7 @@ fn register(io: Io, a: Allocator, file: Io.File, url: Bytes, raw: Bytes) !void {
     var buffer: [8192]u8 = undefined;
     var archive: Archive = .{ .writer = file.writer(io, &buffer), .a = a };
     try archive.add("install.txt", try a.print("charset,UTF-8\ntype,headline\nname,{s}\ndirectory,rss-{x}\n", .{ name, key }));
-    try archive.add("descript.txt", try a.print("charset,UTF-8\ntype,rss\nname,{s}\nurl,{s}\nfeed,{s}\n", .{ name, url, url }));
+    try archive.add("descript.txt", try a.print("charset,UTF-8\ntype,rss\nname,{s}\nurl,{s}\nfeed,{s}\n", .{ name, site, url }));
     try archive.finish();
 }
 
@@ -253,6 +255,67 @@ test "script install creates a validated RSS package and preserves final approva
     const result = try nar.install(io, testing.allocator, a, base, path, .{}, &feedback);
     try testing.expect(!result.items[0].replaced);
     try testing.expectEqualStrings(url, try @import("../explorer/headline.zig").address(io, a, result.items[0].path));
+}
+
+test "registered feeds report the publishing site in OnRSSComplete without changing the download address" {
+    const headline = @import("../explorer/headline.zig");
+    const io = testing.io;
+    const endpoint = "https://feeds.example/dir/feed.xml?lang=en";
+    const item = "<item><title>Article</title><link>story</link></item>";
+    const entry = "<entry><title>Article</title><link href='story'/></entry>";
+    for ([_]struct { xml: Bytes, site: Bytes }{
+        .{
+            .xml = "<rss><channel><image><link>logo</link></image><atom:link rel='self' href='feed.xml'/>" ++
+                "<link> https://news.example/home?a=1&amp;b=2 </link>" ++ item ++ "</channel></rss>",
+            .site = "https://news.example/home?a=1&b=2",
+        },
+        .{
+            .xml = "<rdf:RDF>" ++ item ++ "<channel xml:base='../site/'><link><![CDATA[index]]></link></channel></rdf:RDF>",
+            .site = "https://feeds.example/site/index",
+        },
+        .{
+            .xml = "<atom:feed><link rel='self' href='feed.xml'/><link rel='related' href='other'/>" ++ entry ++
+                "<atom:link rel='alternate' xml:base='http://publisher.example/news/' href='archive?a=1&amp;b=2'/></atom:feed>",
+            .site = "http://publisher.example/news/archive?a=1&b=2",
+        },
+        .{
+            .xml = "<feed><link href='/home'/>" ++ entry ++ "</feed>",
+            .site = "https://feeds.example/home",
+        },
+        .{
+            .xml = "<feed><link rel='self' href='feed.xml'/><link href='file:///bad'/><link href='https://user@bad.example/'/>" ++ entry ++ "</feed>",
+            .site = endpoint,
+        },
+        .{
+            .xml = "<rss><channel><link>https://bad.example/&#10;feed,https://other.example/</link>" ++ item ++ "</channel></rss>",
+            .site = endpoint,
+        },
+        .{ .xml = "<rss><channel>" ++ item ++ "</channel></rss>", .site = endpoint },
+    }) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pool = std.heap.ArenaAllocator.init(testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const path = try std.fs.path.join(a, &.{ base, "feed.nar" });
+        {
+            const file = try tmp.dir.createFile(io, "feed.nar", .{ .exclusive = true });
+            defer file.close(io);
+            try register(io, a, file, endpoint, case.xml);
+        }
+        var feedback: nar.Feedback = .{};
+        const installed = try nar.install(io, testing.allocator, a, base, path, .{}, &feedback);
+        const sensor = try headline.sensor(io, a, installed.items[0].path);
+        try testing.expectEqualStrings(endpoint, sensor.address);
+        const dir = try Io.Dir.openDirAbsolute(io, sensor.root, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const result = try headline.readRss(io, a, dir, sensor, try http.parse(sensor.address), case.xml);
+        const sequence = try headline.events(a, result);
+        try testing.expectEqualStrings("OnRSSComplete", sequence[0].id);
+        try testing.expectEqualStrings(case.site, sequence[0].refs[1].?);
+        try testing.expectEqualStrings("Article\x01https://feeds.example/dir/story\x01\x01\x01", sequence[0].refs[2].?);
+    }
 }
 
 test "script install download cleanup after the worker has already finished does not leave a partial file" {

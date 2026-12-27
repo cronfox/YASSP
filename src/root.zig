@@ -48,6 +48,7 @@ test {
     _ = @import("roster_net.zig");
     _ = @import("instance.zig");
     _ = @import("nar/inbox.zig");
+    _ = @import("nar/download.zig");
     _ = @import("nar/archive.zig");
     _ = @import("nar/manifest.zig");
     _ = @import("nar/target.zig");

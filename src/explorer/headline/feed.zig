@@ -256,6 +256,18 @@ fn fieldFor(name: Bytes, atom: bool, item: Item) ?Field {
 }
 
 pub fn parse(a: Allocator, xml: Bytes, base: std.Uri, limit: usize) ![]const Item {
+    return scan(a, xml, base, limit, null);
+}
+
+/// Validate the feed as for a one-item read, but keep looking for channel
+/// metadata even when the document puts entries before its publishing link.
+pub fn publishingSite(a: Allocator, xml: Bytes, base: std.Uri) !?Bytes {
+    var site: Bytes = "";
+    _ = try scan(a, xml, base, 1, &site);
+    return if (site.len == 0) null else site;
+}
+
+fn scan(a: Allocator, xml: Bytes, base: std.Uri, limit: usize, site: ?*Bytes) ![]const Item {
     for (xml) |c| if (c < 32 and c != '\r' and c != '\n' and c != '\t') return error.InvalidFeed;
     var reader: Xml = .{ .rest = xml };
     var stack: [64]Frame = undefined;
@@ -267,13 +279,19 @@ pub fn parse(a: Allocator, xml: Bytes, base: std.Uri, limit: usize) ![]const Ite
     var capture: ?Capture = null;
     var items: std.ArrayList(Item) = .empty;
     var base_count: usize = 0;
+    var site_links: usize = 0;
     while (try reader.next()) |token| switch (token) {
         .open => |tag| {
             if (depth == stack.len) return error.InvalidFeed;
             const name = local(tag.name);
             const parent = if (depth == 0) "" else local(stack[depth - 1].name);
+            const channel = depth == 1 and eql(name, "channel");
+            const seeking = site != null and site.?.len == 0 and entry == 0 and capture == null and site_links < 512;
+            const site_link = seeking and eql(name, "link") and
+                (tag.rel.len == 0 or eql(tag.rel, "alternate")) and
+                (if (root == .atom) depth == 1 and tag.href.len != 0 else depth == 2 and eql(parent, "channel") and tag.href.len == 0);
             var here = if (depth == 0) base else stack[depth - 1].base;
-            if (tag.base.len != 0 and items.items.len < limit and capture == null) {
+            if (tag.base.len != 0 and capture == null and (items.items.len < limit or site_link or (seeking and channel))) {
                 base_count += 1;
                 if (base_count > 512) return error.InvalidFeed;
                 const url = try link(a, here, try decoded(a, tag.base, false));
@@ -286,8 +304,17 @@ pub fn parse(a: Allocator, xml: Bytes, base: std.Uri, limit: usize) ![]const Ite
                 root = if (eql(name, "feed")) .atom else if (eql(name, "rss")) .rss else if (eql(name, "RDF")) .rdf else return error.InvalidFeed;
                 continue;
             }
+            if (site_link) {
+                site_links += 1;
+                if (root == .atom) {
+                    site.?.* = try link(a, here, try decoded(a, tag.href, false));
+                } else {
+                    capture = .{ .depth = depth, .field = .link, .html = false };
+                }
+                continue;
+            }
             if (items.items.len >= limit or capture != null) continue;
-            if (depth == 2 and eql(name, "channel")) seen_channel = true;
+            if (channel) seen_channel = true;
             if (entry == 0) {
                 const is_item = switch (root.?) {
                     .atom => depth == 2 and eql(name, "entry"),
@@ -315,7 +342,12 @@ pub fn parse(a: Allocator, xml: Bytes, base: std.Uri, limit: usize) ![]const Ite
         .close => |name| {
             if (depth == 0 or !mem.eql(u8, stack[depth - 1].name, name)) return error.InvalidFeed;
             if (capture) |field| if (depth == field.depth) {
-                try field.finish(a, &item, stack[depth - 1].base);
+                const here = stack[depth - 1].base;
+                if (entry == 0) {
+                    site.?.* = try link(a, here, field.data.items);
+                } else {
+                    try field.finish(a, &item, here);
+                }
                 capture = null;
             };
             if (entry == depth) {

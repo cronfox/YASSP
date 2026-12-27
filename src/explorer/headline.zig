@@ -194,7 +194,8 @@ fn previous(io: Io, dir: Io.Dir, filename: Bytes) !?Io.File {
 const rss_cache = ".yassp-rss";
 const module_cache = ".yassp-headline.html";
 
-fn readRss(io: Io, a: Allocator, dir: Io.Dir, s: Sensor, base: std.Uri, body: Bytes) !Result {
+/// Process an already downloaded feed using the sensor's checked package directory.
+pub fn readRss(io: Io, a: Allocator, dir: Io.Dir, s: Sensor, base: std.Uri, body: Bytes) !Result {
     const raw = if (mem.startsWith(u8, body, "\u{feff}")) body[3..] else body;
     const xml = try charset.decode(a, raw, try feed.encoding(raw));
     const items = try feed.parse(a, xml, base, s.page);
