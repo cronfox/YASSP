@@ -123,8 +123,6 @@ pub fn catalog(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         }
         try notify(a, d, "installedplugin", refs[0..used]);
     }
-    // There are no configured mail accounts in a YASSP profile.
-    try notify(a, d, "configuredbiffname", &.{});
     inline for (comptime std.meta.fieldNames(t.PackagePaths)) |key| {
         const paths = @field(info.paths, key);
         const n = @min(paths.len, refs.len);
@@ -308,7 +306,6 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "installedballoonname", .notify = true, .refs = &.{"cloud"} },
         .{ .id = "installedheadlinename", .notify = true },
         .{ .id = "installedplugin", .notify = true },
-        .{ .id = "configuredbiffname", .notify = true },
         .{ .id = "ghostpathlist", .notify = true },
         .{ .id = "balloonpathlist", .notify = true },
         .{ .id = "headlinepathlist", .notify = true },

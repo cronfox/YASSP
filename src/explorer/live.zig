@@ -15,6 +15,7 @@ pub const Command = struct {
     /// The value observed when the row was displayed, not the desired value.
     enabled: bool = false,
     events: []const t.Event = &.{},
+    headline_depth: u8 = 0,
     /// Already escaped by the headline reader; never a local program.
     fallback: Bytes = "",
 };

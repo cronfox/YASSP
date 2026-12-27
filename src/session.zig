@@ -6,6 +6,7 @@ const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const explorer = @import("explorer/live.zig");
 const calendar = @import("explorer/calendar/delivery.zig");
+const biff = @import("biff.zig");
 const Change = @import("settings/personal.zig").Change;
 const ipc = @import("ipc.zig");
 const Backend = @import("worker.zig").Backend;
@@ -2937,6 +2938,266 @@ test "resident Balloon num follows the active editor without un-hiding other sco
     try std.testing.expectEqualStrings("2:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
 }
 
+test "resident feed commands reject external playback and keep BIFF replies inside the requesting Ghost" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const io = std.testing.io;
+    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
+        "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"Work\",\"id\":\"box\"}]}",
+    }) });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-desktop.box.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
+    const Receiver = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            self.calls += 1;
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference2: Work\r\n") != null);
+            if (self.calls == 1) {
+                try std.testing.expect(std.mem.find(u8, frame, "ID: OnBIFFBegin\r\n") != null);
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            }
+            try std.testing.expect(std.mem.find(u8, frame, "ID: OnBIFFComplete\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: private\\![raiseother,Peer,OnSecret,Work]\\![biff]\r\nReference0: Peer\r\n\r\n";
+        }
+    };
+    var receiver: Receiver = .{};
+    session.client = .{ .charset = "UTF-8", .context = &receiver, .call = Receiver.exchange };
+    const script = "\\![execute,headline,lastinstalled]\\![biff,Work]";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try std.testing.expectEqual(0, receiver.calls);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    session.stage.info.others = &.{"Peer"};
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.sense_headline, request.kind);
+    try std.testing.expectEqualStrings("lastinstalled", request.target);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqual(2, receiver.calls);
+    try std.testing.expectEqualStrings("private", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "resident BIFF serializes speaking begin and both accounts, drops revoked or interrupted work" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const io = std.testing.io;
+    const root = try std.json.Stringify.valueAlloc(a, fixture.ghost.root, .{});
+    const config = try std.mem.concat(a, u8, &.{
+        "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"},{\"ghost\":", root, ",\"name\":\"B\",\"id\":\"two\"}]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff.json", .data = config });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-biff-local.two.json", .data = "{\"count\":9,\"bytes\":47,\"new\":2}" });
+    const Receiver = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const sequence = [_]struct { Bytes, Bytes, Bytes }{
+                .{ "OnBIFFBegin", "A", "begin" },
+                .{ "OnBIFFComplete", "A", "first" },
+                .{ "OnBIFFBegin", "B", "" },
+                .{ "OnBIFFComplete", "B", "" },
+                .{ "OnBIFF2Complete", "B", "second" },
+            };
+            try std.testing.expect(self.calls < sequence.len);
+            const id, const name, const script = sequence[self.calls];
+            const message = try @import("protocol.zig").parse(arena, frame);
+            try std.testing.expectEqualStrings(id, message.get("ID").?);
+            try std.testing.expectEqualStrings(name, message.get("Reference2").?);
+            self.calls += 1;
+            if (script.len == 0) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return arena.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{script});
+        }
+    };
+    var receiver: Receiver = .{};
+    session.client = .{ .charset = "UTF-8", .context = &receiver, .call = Receiver.exchange };
+    try session.stage.start("\\![biff]", false, 0);
+    try session.advance(0);
+    for ([_]Bytes{ "begin", "first", "second" }, [_]usize{ 1, 2, 5 }) |text, expected| {
+        const now = session.stage.player.due;
+        try session.advance(now);
+        try std.testing.expectEqualStrings(text, (try session.stage.player.actors(a))[0].text);
+        try session.resumeBiff(a, now + 999);
+        try std.testing.expectEqual(expected, receiver.calls);
+        try session.resumeBiff(a, now + 1000);
+    }
+    for ([_]bool{ false, true }) |revoke| {
+        receiver.calls = 0;
+        try session.stage.start("\\![biff]", false, 0);
+        try session.advance(0);
+        const now = session.stage.player.due;
+        try session.advance(now);
+        if (revoke) try tmp.dir.deleteFile(io, ".yassp-biff.json") else try session.interrupt(a);
+        try session.resumeBiff(a, now + 1000);
+        try std.testing.expectEqual(1, receiver.calls);
+        try std.testing.expect(session.pending_biff == null);
+    }
+}
+
+const BiffChoice = struct {
+    mode: enum { silent_timeout, speaking_timeout, indefinite },
+    phase: enum { initial, choice, expired, complete, installed } = .initial,
+
+    fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const message = try @import("protocol.zig").parse(a, frame);
+        const id = message.get("ID") orelse return error.MissingEvent;
+        if (is(id, "OnBIFFBegin")) {
+            try std.testing.expectEqual(.initial, self.phase);
+            self.phase = .choice;
+            return a.print("SHIORI/3.0 200 OK\r\nValue: \\q[Wait,OnWait]\\![set,choicetimeout,{d}]\r\n\r\n", .{@as(u8, if (self.mode == .indefinite) 0 else 125)});
+        }
+        if (is(id, "OnChoiceTimeout")) {
+            try std.testing.expectEqual(.choice, self.phase);
+            try std.testing.expectEqualStrings("\\q[Wait,OnWait]\\![set,choicetimeout,125]", message.get("Reference0").?);
+            try std.testing.expectEqualStrings("external", message.get("SecurityLevel").?);
+            self.phase = .expired;
+            if (self.mode == .speaking_timeout) return "SHIORI/3.0 200 OK\r\nValue: expired\r\nReference0: Peer\r\n\r\n";
+        }
+        if (is(id, "OnBIFFComplete")) {
+            try std.testing.expectEqual(.expired, self.phase);
+            self.phase = .complete;
+            return "SHIORI/3.0 200 OK\r\nValue: complete\r\n\r\n";
+        }
+        if (is(id, "OnInstallFailure")) {
+            try std.testing.expectEqual(.choice, self.phase);
+            self.phase = .installed;
+        }
+        return "SHIORI/3.0 204 No Content\r\n\r\n";
+    }
+
+    fn begin(self: *@This(), a: Allocator, session: *Session, dir: Io.Dir) !u64 {
+        const root = try std.json.Stringify.valueAlloc(a, session.stage.g.root, .{});
+        try dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff.json", .data = try std.mem.concat(a, u8, &.{
+            "{\"provider\":\"local\",\"accounts\":[{\"ghost\":", root, ",\"name\":\"A\",\"id\":\"one\"}]}",
+        }) });
+        try dir.writeFile(std.testing.io, .{ .sub_path = ".yassp-biff-local.one.json", .data = "{\"count\":3,\"bytes\":7,\"new\":1}" });
+        session.client = .{ .context = self, .charset = "UTF-8", .call = exchange };
+        try session.stage.start("\\![biff,A]", false, 0);
+        try session.advance(0);
+        const now = session.stage.player.due;
+        try session.advance(now);
+        try std.testing.expect(session.stage.player.choices());
+        return now;
+    }
+};
+
+test "resident BIFF fires choice timeout and lets a speaking timeout finish before continuing" {
+    for ([_]BiffChoice{ .{ .mode = .silent_timeout }, .{ .mode = .speaking_timeout } }) |entry| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pool = Arena.init(std.testing.allocator);
+        defer pool.deinit();
+        const a = pool.allocator();
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const session = &fixture.session;
+        session.stage.info.others = &.{"Peer"};
+        var receiver = entry;
+        const now = try receiver.begin(a, session, tmp.dir);
+        try session.scheduled(a, now + 124);
+        try std.testing.expectEqual(.choice, receiver.phase);
+        try session.scheduled(a, now + 125);
+        if (entry.mode == .speaking_timeout) {
+            try std.testing.expectEqual(.expired, receiver.phase);
+            const due = session.stage.player.due;
+            try session.advance(due);
+            try std.testing.expectEqualStrings("expired", (try session.stage.player.actors(a))[0].text);
+            try session.scheduled(a, due + 1000);
+        }
+        try std.testing.expectEqual(.complete, receiver.phase);
+        try session.advance(session.stage.player.due);
+        try std.testing.expectEqualStrings("complete", (try session.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+}
+
+test "resident BIFF native installation feedback abandons an indefinite choice and its pending check" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var receiver = BiffChoice{ .mode = .indefinite };
+    _ = try receiver.begin(a, session, tmp.dir);
+    try std.testing.expect(session.timeout_at == null);
+    try session.notice(a, .{ .kind = .install_error, .reason = "invalid type", .target = "InvalidPackage" });
+    const now = session.stage.player.due;
+    try session.advance(now);
+    try std.testing.expect(!session.stage.player.choices());
+    try std.testing.expect(std.mem.find(u8, (try session.stage.player.actors(a))[0].text, "InvalidPackage") != null);
+    try session.scheduled(a, now + 1000);
+    try std.testing.expectEqual(.installed, receiver.phase);
+    try std.testing.expect(session.pending_biff == null);
+}
+
+test "resident BIFF retained links keep script selections, fallback and hover private after a public continuation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Receiver = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            for ([_]Bytes{ "OnChoiceSelect", "OnChoiceHover" }) |id| {
+                var buf: [64]u8 = undefined;
+                const header = try std.fmt.bufPrint(&buf, "ID: {s}\r\n", .{id});
+                if (std.mem.find(u8, frame, header) != null)
+                    return "SHIORI/3.0 200 OK\r\nValue: private\r\nReference0: Peer\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    session.client.call = Receiver.exchange;
+    for ([_]Bytes{ "script:private", "details", "hover" }, 0..) |id, i| {
+        session.stage.info.others = &.{};
+        try session.play(a, .{ .id = "OnBIFFComplete", .sender_type = biff.sender_type, .confidential = true, .external = true }, try a.print("\\q[Details,{s}]", .{id}), .replace, 0);
+        try session.advance(session.stage.player.due);
+        try session.play(a, .{ .id = "OnTest" }, "\\Cpublic", .replace, 0);
+        try session.advance(session.stage.player.due);
+        session.stage.info.others = &.{"Peer"};
+        const hit: t.Hit = .{ .part = .balloon, .label = 0 };
+        if (i == 2) {
+            try session.move(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = session.stage.generation }, 0);
+            try session.fireHover(a, 500);
+        } else {
+            try session.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = session.stage.generation });
+        }
+        try session.advance(session.stage.player.due);
+        try std.testing.expectEqualStrings("private", (try session.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3766,7 +4027,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     if (g.legacy == null and channel.disconnection == null) lifecycle.destroy(lifetime, self.dispatcher(), self.reload) catch |err| std.log.warn("OnDestroy: {t}", .{err});
 }
 
-const Hover = struct { scope: u32, label: u32, anchor: bool, at: ?u64 };
+const Hover = struct { scope: u32, label: u32, anchor: bool, at: ?u64, biff: bool = false };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -3794,6 +4055,7 @@ const Session = struct {
     headlines: ?struct {
         memory: Arena,
         pages: []const t.Event,
+        depth: u8,
         due: ?u64 = null,
     } = null,
     listen_talk: enum { disabled, before, after } = .disabled,
@@ -3812,6 +4074,12 @@ const Session = struct {
     timeout_at: ?u64 = null,
     // A timeout repeats the original script, which may echo masked input.
     confidential_talk: bool = false,
+    pending_biff: ?struct {
+        memory: Arena,
+        checks: biff.Pending,
+        depth: u8,
+        due: ?u64 = null,
+    } = null,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     done: bool = false,
@@ -3830,6 +4098,7 @@ const Session = struct {
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
         self.cancelHeadlines();
+        self.cancelBiff();
         self.releasePackages();
         self.timers.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
@@ -3851,6 +4120,10 @@ const Session = struct {
         return self.fire(a, event, .replace, self.cause);
     }
 
+    fn mailProvider(self: *Session) biff.Provider {
+        return .{ .io = self.io, .base = self.bridge.config.base, .ghost = self.stage.g.root, .encoding = self.client.charset };
+    }
+
     fn startup(self: *Session) !void {
         // Config outlives the interpreter. Establish the lock before even
         // OnInitialize can return a program that switches a package.
@@ -3868,6 +4141,7 @@ const Session = struct {
         try lifecycle.initialize(a, self.dispatcher(), self.stage.info);
         if (!self.stage.info.legacy) {
             try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
+            try self.mailProvider().notify(a, self.dispatcher());
             try self.languageChanged(a, true);
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
             if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
@@ -3983,10 +4257,13 @@ const Session = struct {
         self.bytes_left -= answer.raw.len;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
         ev.external = ev.external or answer.external;
-        for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
+        // A BIFF grant names one Ghost. Keep its response local even when
+        // the SHIORI supplies a communication target or a ValueNotify.
+        const private_mail = biff.privateEvent(ev);
+        if (!private_mail) for (answer.notifies) |script| try self.restricted(a, script, ev.external, depth, ev.confidential);
         if (speaks(answer) and !self.done) {
             const script = answer.script.?;
-            if (answer.target) |target| if (target.len != 0 and std.mem.find(u8, script, "--password") == null and
+            if (answer.target) |target| if (!private_mail and target.len != 0 and std.mem.find(u8, script, "--password") == null and
                 std.mem.find(u8, target, "--password") == null and !privateReferences(answer.extras))
             {
                 const args = try a.alloc(?Bytes, 2 + answer.extras.len);
@@ -4049,6 +4326,7 @@ const Session = struct {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
             self.confidential_talk = private;
+            self.stage.player.biff = biff.privateEvent(ev);
             self.hover = null;
             self.timeout_at = null;
             self.restore_at = null;
@@ -4083,6 +4361,7 @@ const Session = struct {
             self.cancelShell();
             self.calendar_speaking = false;
             self.calendar_resume = null;
+            self.cancelBiff();
         }
         var event = self.talk orelse return;
         defer {
@@ -4436,6 +4715,23 @@ const Session = struct {
         switch (c.kind) {
             .none => {},
             .install => return error.NativeMenuOnly,
+            .check_biff, .sense_headline => {
+                if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
+                if (c.kind == .check_biff) {
+                    self.cancelBiff();
+                    if (try self.mailProvider().check(a, self.dispatcher(), c.value)) |checks| {
+                        var memory = Arena.init(self.gpa);
+                        errdefer memory.deinit();
+                        const owned = try checks.own(memory.allocator());
+                        self.pending_biff = .{ .memory = memory, .checks = owned, .depth = self.cause };
+                    }
+                } else if (self.bridge.config.headless or c.value.len > 1024) {
+                    _ = try self.send(a, .{ .id = "OnHeadlinesenseFailure", .refs = &.{"can't download"}, .external = true, .sender_type = "external,headline" });
+                } else {
+                    try self.bridge.signal(a, .{ .kind = .sense_headline, .target = c.value, .depth = self.cause });
+                }
+                return true;
+            },
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
@@ -4578,13 +4874,15 @@ const Session = struct {
         return result;
     }
 
-    fn choose(self: *Session, a: Allocator, target: interaction.Selection, external: bool) !bool {
+    fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: ?t.Link) !bool {
+        // A public \C continuation can leave a private choice on the page.
+        const private = if (link) |l| l.biff else false;
         if (target.script) |script| {
-            try self.play(a, .{ .id = "", .external = external }, try a.dupe(u8, script), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = link.?.external }, private), try a.dupe(u8, script), .replace, 0);
             return true;
         }
-        const fallback = if (target.fallback) |ev| try detached(a, ev) else null;
-        if (target.primary) |ev| if (speaks(try self.send(a, try detached(a, ev)))) return true;
+        const fallback = if (target.fallback) |ev| try detached(a, biff.protect(ev, private)) else null;
+        if (target.primary) |ev| if (speaks(try self.send(a, try detached(a, biff.protect(ev, private))))) return true;
         if (fallback) |ev| return speaks(try self.send(a, ev));
         return false;
     }
@@ -4682,7 +4980,7 @@ const Session = struct {
                             if (player.activateLink(hit.scope, index)) |link| {
                                 if (link.anchor and !link.visited) self.stage.dirty = true;
                                 const target = try interaction.select(a, try self.callbackLink(link));
-                                if (!try self.choose(a, target, link.external) and !link.anchor) try self.interrupt(a);
+                                if (!try self.choose(a, target, link) and !link.anchor) try self.interrupt(a);
                             }
                         } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
                     }
@@ -4693,7 +4991,7 @@ const Session = struct {
                         _ = try self.send(a, try interaction.mouse(a, "OnMouseUp", input, hit));
                         return;
                     }
-                    const handled = try self.choose(a, try interaction.release(a, input, hit), false);
+                    const handled = try self.choose(a, try interaction.release(a, input, hit), null);
                     if (!handled and input.button == 1 and !hit.region.nocontextmenu) try self.openMenu(a, input.point, hit.scope);
                     return;
                 }
@@ -4717,14 +5015,14 @@ const Session = struct {
         const input = g.input;
         if (self.hover) |h| if (hit.scope != h.scope or hit.label != h.label) {
             self.hover = null;
-            _ = try self.send(a, try interaction.hover(a, null, h.anchor, false));
+            _ = try self.send(a, biff.protect(try interaction.hover(a, null, h.anchor, false), h.biff));
         };
         if (hit.label) |index| if (g.generation == self.stage.generation) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .anchor = link.anchor, .at = now +| 500 };
+                    self.hover = .{ .scope = hit.scope, .label = index, .anchor = link.anchor, .at = now +| 500, .biff = link.biff };
                     const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
-                    _ = try self.send(a, try detached(a, event));
+                    _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
                 } else self.hover.?.at = now +| 500;
             }
         };
@@ -4764,6 +5062,7 @@ const Session = struct {
         const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
         self.cancelHeadlines();
+        self.cancelBiff();
         try self.stage.start(script, true, relay.time(self.io));
         self.confidential_talk = false;
         self.timeout_at = null;
@@ -4840,7 +5139,10 @@ const Session = struct {
                         try lifecycle.balloonChanged(a, self.dispatcher(), self.stage.info);
                     }
                 }
-                if (!self.stage.info.legacy) try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
+                if (!self.stage.info.legacy) {
+                    try lifecycle.catalog(a, self.dispatcher(), self.stage.info);
+                    try self.mailProvider().notify(a, self.dispatcher());
+                }
             },
             .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
             .update_results => try self.replaceUpdates(msg),
@@ -4926,6 +5228,36 @@ const Session = struct {
         return relay.encode(a, explorer.State{ .shell = info.shell.path, .balloon = info.balloon.path, .revision = self.stage.shell_revision, .dress = rows });
     }
 
+    fn cancelBiff(self: *Session) void {
+        if (self.pending_biff) |*pending| pending.memory.deinit();
+        self.pending_biff = null;
+    }
+
+    fn resumeBiff(self: *Session, a: Allocator, now: u64) !void {
+        var pending = self.pending_biff orelse return;
+        if (now < (pending.due orelse return)) return;
+        // Replacement playback cancels queued work. Hold this batch outside
+        // the session until the dispatcher has finished borrowing its data.
+        self.pending_biff = null;
+        errdefer pending.memory.deinit();
+        const cause = self.cause;
+        self.cause = pending.depth;
+        defer self.cause = cause;
+        // Interactive responses resume at the choice deadline. Dispatch its
+        // timeout first, while the original program is still available.
+        if (self.stage.player.choices()) {
+            try self.expireBalloon(a);
+            if (self.stage.player.busy) {
+                pending.due = null;
+                self.pending_biff = pending;
+                return;
+            }
+        }
+        if (try self.mailProvider().resumeCheck(a, self.dispatcher(), pending.checks)) |remaining| {
+            self.pending_biff = .{ .memory = pending.memory, .checks = remaining, .depth = pending.depth };
+        } else pending.memory.deinit();
+    }
+
     fn cancelHeadlines(self: *Session) void {
         if (self.headlines) |*pending| pending.memory.deinit();
         self.headlines = null;
@@ -4933,12 +5265,12 @@ const Session = struct {
 
     /// Dispatch through the first speaking response. A second GET can start
     /// a replacement program, so don't issue it while this page is playing.
-    fn headlinePages(self: *Session, a: Allocator, pages: []const t.Event) ![]const t.Event {
+    fn headlinePages(self: *Session, a: Allocator, pages: []const t.Event, depth: u8) ![]const t.Event {
         const generation = self.stage.generation;
         for (pages, 0..) |event, i| {
             const ev: t.Event = .{ .id = event.id, .refs = event.refs, .notify = event.notify, .sender_type = "external,headline", .external = true };
             const rss = i == 0 and std.mem.startsWith(u8, ev.id, "OnRSS");
-            const answer = self.send(a, ev) catch |err| switch (err) {
+            const answer = self.fire(a, ev, .replace, depth) catch |err| switch (err) {
                 // An older SHIORI may not represent a title. The native
                 // fallback can still display the original escaped Unicode.
                 error.UnrepresentableCharacter => if (rss) break else continue,
@@ -4954,7 +5286,7 @@ const Session = struct {
     fn headline(self: *Session, a: Allocator, command: explorer.Command) !void {
         self.cancelHeadlines();
         const generation = self.stage.generation;
-        const remaining = try self.headlinePages(a, command.events);
+        const remaining = try self.headlinePages(a, command.events, command.headline_depth);
         if (remaining.len != 0) {
             // Only the unplayed tail needs to outlive the IPC request. A
             // spoken page already rules out the native fallback for this run.
@@ -4965,9 +5297,9 @@ const Session = struct {
             for (pages, remaining) |*out, ev| {
                 out.* = try detached(owner, .{ .id = ev.id, .refs = ev.refs, .notify = ev.notify });
             }
-            self.headlines = .{ .memory = memory, .pages = pages };
+            self.headlines = .{ .memory = memory, .pages = pages, .depth = command.headline_depth };
         } else if (command.fallback.len != 0 and self.stage.generation == generation) {
-            try self.play(a, .{ .id = "", .external = true, .notranslate = true, .sender_type = "external,headline" }, command.fallback, .replace, 0);
+            try self.play(a, .{ .id = "", .external = true, .notranslate = true, .sender_type = "external,headline" }, command.fallback, .replace, command.headline_depth);
         }
     }
 
@@ -4978,11 +5310,11 @@ const Session = struct {
         // references have been consumed, then retain only the remaining tail.
         self.headlines = null;
         errdefer pending.memory.deinit();
-        const remaining = try self.headlinePages(a, pending.pages);
+        const remaining = try self.headlinePages(a, pending.pages, pending.depth);
         if (remaining.len == 0) {
             pending.memory.deinit();
         } else {
-            self.headlines = .{ .memory = pending.memory, .pages = remaining };
+            self.headlines = .{ .memory = pending.memory, .pages = remaining, .depth = pending.depth };
         }
     }
 
@@ -5073,7 +5405,7 @@ const Session = struct {
 
     fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        return !player.busy and self.headlines == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
+        return !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and !self.passive and !self.minimized and !self.stage.prompt.active();
     }
 
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
@@ -5097,13 +5429,14 @@ const Session = struct {
         const choices = player.choices();
         const original = try a.dupe(u8, player.source);
         const external = player.external;
+        const private = player.biff;
         try self.dismissBalloon(a);
-        _ = try self.send(a, .{
+        _ = try self.send(a, biff.protect(.{
             .id = if (choices) "OnChoiceTimeout" else "OnBalloonTimeout",
             .refs = if (choices) &.{original} else &.{ original, "0" },
             .external = external,
             .confidential = self.confidential_talk,
-        });
+        }, private));
     }
 
     fn fireHover(self: *Session, a: Allocator, now: u64) !void {
@@ -5113,7 +5446,7 @@ const Session = struct {
         if (self.stage.player.critical) return;
         const link = self.stage.player.link(hover.scope, hover.label) orelse return;
         const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
-        _ = try self.send(a, try detached(a, event));
+        _ = try self.send(a, try detached(a, biff.protect(event, link.biff)));
     }
 
     fn resumeCalendar(self: *Session, a: Allocator, now: u64) !void {
@@ -5123,7 +5456,7 @@ const Session = struct {
         }
         if (self.bridge.calendar.pending.load(.acquire) == null) return;
         const player = &self.stage.player;
-        if (player.busy or player.choices() or self.headlines != null or self.stage.prompt.active()) return;
+        if (player.busy or player.choices() or self.headlines != null or self.pending_biff != null or self.stage.prompt.active()) return;
         const item = self.bridge.calendar.take() orelse return;
         defer item.destroy();
         if (item.expires) |expires| if (Io.Clock.real.now(self.io).toSeconds() >= expires) return;
@@ -5134,6 +5467,7 @@ const Session = struct {
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
         try self.resumeHeadlines(a, now);
+        try self.resumeBiff(a, now);
         try self.resumeCalendar(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
         try self.fireHover(a, now);
@@ -5210,6 +5544,11 @@ const Session = struct {
                         self.calendar_speaking = false;
                         self.calendar_resume = now +| @min(duration orelse 1000, 1000);
                     }
+                    if (self.pending_biff) |*pending| {
+                        // Do not auto-dismiss an interactive reply before the
+                        // choice deadline (including an indefinite wait).
+                        pending.due = if (stage.player.choices()) self.timeout_at else now +| @min(duration orelse 1000, 1000);
+                    }
                     if (self.close_by != null) self.done = true;
                 },
                 .close => {
@@ -5219,7 +5558,7 @@ const Session = struct {
                 .sound => |token| {
                     if (try self.sound(a, token, self.depth, self.confidential_talk)) |serial| stage.waiting = .{ .sound = serial };
                 },
-                .directive => |d| try self.directive(a, d, self.depth),
+                .directive => |d| if (!stage.player.biff) try self.directive(a, d, self.depth),
                 .sync_wait => |request| {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
                     if (stage.player.sync_wait.active()) break;
@@ -5255,10 +5594,11 @@ const Session = struct {
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
+        const biff_at: ?u64 = if (self.pending_biff) |pending| pending.due else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at, self.calendar_resume }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restore_at, self.stage.prompt.deadline(), hover_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);
@@ -5269,6 +5609,7 @@ const Session = struct {
         self.advance(relay.time(self.io)) catch |err| {
             std.log.warn("playback: {t}", .{err});
             self.cancelHeadlines();
+            self.cancelBiff();
             self.stage.player.stop();
             self.stage.waiting = null;
         };

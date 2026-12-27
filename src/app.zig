@@ -21,6 +21,7 @@ const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
 const jobs = @import("explorer/jobs.zig");
 const headline = @import("explorer/headline.zig");
+const sensing = @import("explorer/headline/request.zig");
 const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
 const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
@@ -306,6 +307,7 @@ const App = struct {
     lifetime: Allocator,
     settings_window: ?SettingsWindow = null,
     manager: explorer.Manager,
+    pending_headline: ?sensing.Pending = null,
     reserved_packages: []const Bytes = &.{},
     monitor: media.Monitor = .{},
     pickers: dialogs.Queue = .{},
@@ -903,6 +905,13 @@ const App = struct {
                 }
             },
             .calendar => self.manager.schedules.acknowledge(inst.id, msg.calendar_cancelled orelse false),
+            .sense_headline => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                if (self.pending_headline == null and self.manager.job == null) {
+                    self.pending_headline = sensing.Pending.init(inst.id, msg.depth, msg.target);
+                } else {
+                    _ = inst.manage(a, .{ .kind = .headline, .headline_depth = msg.depth, .events = try headline.failure(a, false, error.PackageBusy) }) catch |err| std.log.warn("headline: {t}", .{err});
+                }
+            },
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
@@ -1256,6 +1265,34 @@ const App = struct {
         schedules.pending.?.cancelling = true;
     }
 
+    fn startHeadline(self: *App, net: *Network, a: Allocator, pending: *sensing.Pending) !void {
+        const index = self.residentIndex(pending.owner) orelse return;
+        // Another Explorer confirmation may have started work while its
+        // modal pump was queuing this request. Never overwrite a live job.
+        if (self.manager.job != null) return error.PackageBusy;
+        const job = try sensing.prepare(self.io, self.gpa, a, self.base, self.exe, pending.owner, pending.bytes[0..pending.len]);
+        errdefer job.destroy();
+        job.headline_depth = pending.depth;
+        const sensor = try sensing.snapshot(job, self.instances[index].wine_prefix);
+        pending.rss = sensor.rss;
+
+        // The Explorer dialog needs a wx parent but the list need not be open.
+        const borrowed = self.manager.view != null;
+        var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
+        defer if (!borrowed) view.deinit();
+        var modal = Modal{ .app = self, .net = net, .owner = pending.owner };
+        view.pulse = .{ .context = &modal, .stop = Modal.stop };
+        const accepted = try sensing.authorize(sensor, a, view);
+        if (modal.failure) |err| return err;
+        if (!accepted or self.quitting) return error.TermsDeclined;
+        // The modal pump may have stopped or replaced the requesting resident.
+        const inst = self.instances[self.residentIndex(pending.owner) orelse return error.GhostStopped];
+        _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.begin(a, sensor) });
+        try job.start(.{ .headline = sensor });
+        self.manager.job = job;
+        self.manager.dirty = true;
+    }
+
     fn completed(self: *App, a: Allocator, job: *jobs.Job) !void {
         job.join();
         self.manager.job = null;
@@ -1271,7 +1308,7 @@ const App = struct {
             .calendar => try inst.send(a, .{ .kind = .calendar_status, .event = try job.calendarResult(a) }),
             .headline => |sensor| {
                 if (job.failure) |err| {
-                    _ = try inst.manage(a, .{ .kind = .headline, .events = try headline.failure(a, sensor, err) });
+                    _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = job.headline_depth, .events = try headline.failure(a, sensor.rss, err) });
                 } else {
                     _ = try inst.manage(a, job.speech.?);
                     try headline.delivered(self.io, a, sensor, job.headline_result.?);
@@ -1320,7 +1357,8 @@ const App = struct {
                 };
             }
         }
-        if (!manager.visible()) return;
+        // Present any already-requested Explorer before entering consent:
+        // only a subsequent raise should cancel the modal on its next pulse.
         if (manager.view != null and manager.dirty) {
             const active = try self.currentResidents(manager.beginPage());
             manager.draw(a, active, self.settings.developer, self.inventory.ghosts) catch |err| {
@@ -1328,6 +1366,15 @@ const App = struct {
                 return err;
             };
         }
+        if (self.pending_headline) |*pending| {
+            defer self.pending_headline = null;
+            self.startHeadline(net, a, pending) catch |err| {
+                const inst = self.instances[self.residentIndex(pending.owner) orelse return];
+                _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.failure(a, pending.rss, err) });
+            };
+            return;
+        }
+        if (!manager.visible()) return;
         modal.owner = manager.owner;
         const had_results = manager.store.data.results.len != 0;
         const pending = manager.poll(a, .{

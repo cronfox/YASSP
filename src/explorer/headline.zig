@@ -343,12 +343,12 @@ pub fn begin(a: Allocator, s: Sensor) ![]const Event {
     return statusEvents(a, s.rss, "Begin", &.{ try escaped(a, s.name), try escaped(a, s.url) });
 }
 
-pub fn failure(a: Allocator, s: Sensor, err: anyerror) ![]const Event {
+pub fn failure(a: Allocator, rss: bool, err: anyerror) ![]const Event {
     const reason: Bytes = switch (err) {
         error.InvalidFeed, error.InvalidHeadline => "can't analyze",
         else => "can't download",
     };
-    return statusEvents(a, s.rss, "Failure", &.{reason});
+    return statusEvents(a, rss, "Failure", &.{reason});
 }
 
 /// The first OnRSS event takes precedence: the subsequent Headline events
@@ -473,7 +473,7 @@ test "Explorer headline consent uses feed rather than website, pins descriptor a
     try testing.expectEqualStrings(feed_url, try address(io, a, root));
     const s = try sensor(io, a, root);
     try testing.expectEqualStrings("OnRSSBegin", (try begin(a, s))[0].id);
-    try testing.expectEqualStrings("can't analyze", (try failure(a, s, error.InvalidFeed))[1].refs[0].?);
+    try testing.expectEqualStrings("can't analyze", (try failure(a, s.rss, error.InvalidFeed))[1].refs[0].?);
     var task = try io.concurrent(Fixture.serve, .{ io, &server });
     const result = readSensor(io, a, "", s) catch |err| {
         _ = task.cancel(io) catch {};

@@ -76,6 +76,8 @@ test {
     _ = @import("explorer/files.zig");
     _ = @import("explorer/live.zig");
     _ = @import("explorer/headline.zig");
+    _ = @import("explorer/headline/request.zig");
+    _ = @import("biff.zig");
     _ = @import("explorer/calendar.zig");
     _ = @import("explorer/publish.zig");
     _ = @import("explorer/update.zig");

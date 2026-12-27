@@ -50,6 +50,7 @@ pub const Job = struct {
     results: []profile.Result,
     speech: ?live.Command = null,
     headline_result: ?headline.Result = null,
+    headline_depth: u8 = 0,
     failure: ?anyerror = null,
 
     pub fn prepare(io: Io, gpa: Allocator, base: Bytes, exe: Bytes, owner: ?model.Id, owner_name: Bytes, kind: n.Kind, rows: []const *const model.Row) !*Job {
@@ -141,7 +142,7 @@ pub const Job = struct {
             .headline => |sensor| {
                 const result = try headline.readSensor(self.io, a, self.exe, sensor);
                 self.headline_result = result;
-                self.speech = .{ .kind = .headline, .events = try headline.events(a, result), .fallback = try headline.fallback(a, result) };
+                self.speech = .{ .kind = .headline, .headline_depth = self.headline_depth, .events = try headline.events(a, result), .fallback = try headline.fallback(a, result) };
                 return result.items.len;
             },
         }

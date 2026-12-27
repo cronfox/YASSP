@@ -27,6 +27,7 @@ fn directoryInfo(io: Io, dir: Io.Dir, pack: Pack, group: Bytes) !Entry {
                 .group = group,
                 .inode = st.ino,
                 .installed = if (st.mask.BTIME) st.btime.sec else st.ctime.sec,
+                .installed_ns = if (st.mask.BTIME) st.btime.nsec else st.ctime.nsec,
                 .updated = st.mtime.sec,
             };
         }
@@ -45,6 +46,7 @@ fn directoryInfo(io: Io, dir: Io.Dir, pack: Pack, group: Bytes) !Entry {
         .group = group,
         .inode = @bitCast(stat.inode),
         .installed = installed.toSeconds(),
+        .installed_ns = @intCast(@mod(installed.nanoseconds, std.time.ns_per_s)),
         .updated = stat.mtime.toSeconds(),
     };
 }
@@ -59,6 +61,7 @@ pub const Entry = struct {
     homeurl: Bytes = "",
     website: Bytes = "",
     installed: i64 = 0,
+    installed_ns: u32 = 0,
     updated: i64 = 0,
     readme: Bytes = "",
     readme_charset: Bytes = "",

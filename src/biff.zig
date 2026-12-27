@@ -1,0 +1,321 @@
+const std = @import("std");
+const t = @import("live_types.zig");
+const Bytes = t.Bytes;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const max_accounts = 32;
+const Account = struct { ghost: Bytes, name: Bytes, id: Bytes };
+const Grants = struct { provider: Bytes, accounts: []const Account };
+const Counts = struct { count: u32, bytes: u64, new: u32 };
+
+fn safeId(key: Bytes) bool {
+    if (key.len == 0 or key.len > 64) return false;
+    for (key) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
+    return true;
+}
+
+fn alias(name: Bytes, encoding: Bytes) bool {
+    if (name.len == 0 or name.len > 128 or std.mem.findAny(u8, name, "\\%") != null) return false;
+    for (name) |c| if (std.ascii.isControl(c)) return false;
+    @import("charset.zig").check(name, encoding) catch return false;
+    return true;
+}
+
+// The provider is a local snapshot producer, not a command, mailbox or URL.
+// Neither its identifier nor its per-account keys come from SakuraScript.
+fn read(comptime T: type, io: Io, a: Allocator, dir: Io.Dir, file_name: Bytes, limit: usize) !T {
+    const stat = try dir.statFile(io, file_name, .{ .follow_symlinks = false });
+    if (stat.kind != .file or stat.nlink != 1 or stat.size > limit) return error.InvalidSnapshot;
+    const file = try dir.openFile(io, file_name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const opened = try file.stat(io);
+    if (opened.kind != .file or opened.nlink != 1 or opened.inode != stat.inode or opened.size != stat.size)
+        return error.InvalidSnapshot;
+    const data = try a.alloc(u8, @as(usize, @intCast(opened.size)) + 1);
+    const n = try file.readPositionalAll(io, data, 0);
+    if (n != opened.size) return error.InvalidSnapshot;
+    return std.json.parseFromSliceLeaky(T, a, data[0..n], .{});
+}
+
+pub const sender_type = "external,biff";
+
+pub fn privateEvent(event: t.Event) bool {
+    return event.confidential and std.mem.eql(u8, event.sender_type, sender_type);
+}
+
+pub fn protect(event: t.Event, private: bool) t.Event {
+    if (!private) return event;
+    var ev = event;
+    ev.sender_type = sender_type;
+    ev.external = true;
+    ev.confidential = true;
+    ev.notranslate = true;
+    return ev;
+}
+
+fn send(a: Allocator, d: t.Dispatcher, id: Bytes, refs: []const ?Bytes) !bool {
+    const answer = try d.send(a, protect(.{
+        .id = id,
+        .refs = refs,
+        .notify = std.mem.eql(u8, id, "configuredbiffname"),
+    }, true));
+    return answer.script != null and answer.script.?.len != 0;
+}
+
+/// Only unprocessed grants survive a speaking response. Never buffer summaries
+/// or prefetch another account, and never substitute a new grant on resume.
+pub const Pending = struct {
+    provider: Bytes,
+    remaining: []const Account,
+    begun: bool = false,
+
+    pub fn own(self: Pending, a: Allocator) !Pending {
+        const accounts = try a.alloc(Account, self.remaining.len);
+        for (accounts, self.remaining) |*copy, original| copy.* = .{
+            .ghost = "",
+            .name = try a.dupe(u8, original.name),
+            .id = try a.dupe(u8, original.id),
+        };
+        return .{ .provider = try a.dupe(u8, self.provider), .remaining = accounts, .begun = self.begun };
+    }
+};
+
+pub const Provider = struct {
+    io: Io,
+    base: Bytes,
+    ghost: Bytes,
+    encoding: Bytes,
+
+    fn grants(self: Provider, a: Allocator) !?Grants {
+        if (!std.fs.path.isAbsolute(self.ghost)) return null;
+        const dir = Io.Dir.openDirAbsolute(self.io, self.base, .{ .follow_symlinks = false }) catch return null;
+        defer dir.close(self.io);
+        const config = read(Grants, self.io, a, dir, ".yassp-biff.json", 64 * 1024) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => return null,
+        };
+        if (!safeId(config.provider)) return null;
+        var accounts: std.ArrayList(Account) = .empty;
+        for (config.accounts) |account| {
+            if (!@import("library.zig").samePath(self.ghost, account.ghost)) continue;
+            if (!safeId(account.id) or !alias(account.name, self.encoding)) continue;
+            if (accounts.items.len == max_accounts) return null;
+            for (accounts.items) |prev| if (std.mem.eql(u8, prev.name, account.name)) return null;
+            try accounts.append(a, account);
+        }
+        return .{ .provider = config.provider, .accounts = accounts.items };
+    }
+
+    pub fn notify(self: Provider, a: Allocator, d: t.Dispatcher) !void {
+        var names: [max_accounts]?Bytes = undefined;
+        const config = try self.grants(a);
+        const accounts = if (config) |c| c.accounts else &.{};
+        for (accounts, 0..) |account, i| names[i] = account.name;
+        _ = try send(a, d, "configuredbiffname", names[0..accounts.len]);
+    }
+
+    fn counts(self: Provider, a: Allocator, provider: Bytes, id: Bytes) !Counts {
+        const dir = try Io.Dir.openDirAbsolute(self.io, self.base, .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        const filename = try a.print(".yassp-biff-{s}.{s}.json", .{ provider, id });
+        const summary = try read(Counts, self.io, a, dir, filename, 1024);
+        if (summary.new > summary.count) return error.InvalidSnapshot;
+        return summary;
+    }
+
+    fn complete(self: Provider, a: Allocator, d: t.Dispatcher, provider: Bytes, account: Account) !bool {
+        const summary = self.counts(a, provider, account.id) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => return send(a, d, "OnBIFFFailure", &.{ "unavailable", null, account.name }),
+        };
+        // No TopResult, LIST, UIDL, sender, subject or message body.
+        const fields = [_]?Bytes{
+            try a.print("{d}", .{summary.count}),
+            try a.print("{d}", .{summary.bytes}),
+            account.name,
+            try a.print("{d}", .{summary.new}),
+        };
+        if (try send(a, d, "OnBIFFComplete", &fields)) return true;
+        return summary.new != 0 and try send(a, d, "OnBIFF2Complete", fields[0..3]);
+    }
+
+    fn run(self: Provider, a: Allocator, d: t.Dispatcher, pending: Pending, current: ?Grants) !?Pending {
+        for (pending.remaining, 0..) |account, i| {
+            if (current) |config| {
+                for (config.accounts) |grant| {
+                    if (std.mem.eql(u8, grant.name, account.name) and std.mem.eql(u8, grant.id, account.id)) break;
+                } else continue;
+            }
+            if (!(i == 0 and pending.begun) and try send(a, d, "OnBIFFBegin", &.{ null, null, account.name }))
+                return .{ .provider = pending.provider, .remaining = pending.remaining[i..], .begun = true };
+            if (try self.complete(a, d, pending.provider, account)) {
+                const rest = pending.remaining[i + 1 ..];
+                if (rest.len == 0) return null;
+                return .{ .provider = pending.provider, .remaining = rest };
+            }
+        }
+        return null;
+    }
+
+    pub fn resumeCheck(self: Provider, a: Allocator, d: t.Dispatcher, pending: Pending) !?Pending {
+        const config = try self.grants(a) orelse return null;
+        if (!std.mem.eql(u8, config.provider, pending.provider)) return null;
+        return self.run(a, d, pending, config);
+    }
+
+    pub fn check(self: Provider, a: Allocator, d: t.Dispatcher, requested: Bytes) !?Pending {
+        // Re-read permission for each command; startup notification is not a grant.
+        if (try self.grants(a)) |config| {
+            if (requested.len == 0 and config.accounts.len != 0)
+                return self.run(a, d, .{ .provider = config.provider, .remaining = config.accounts }, null);
+            for (config.accounts, 0..) |account, i| {
+                // A speaking Begin may destroy the program that owns requested.
+                if (std.mem.eql(u8, requested, account.name))
+                    return self.run(a, d, .{ .provider = config.provider, .remaining = config.accounts[i..][0..1] }, null);
+            }
+        }
+        const name = if (alias(requested, self.encoding)) requested else "";
+        _ = try send(a, d, "OnBIFFFailure", &.{ "not configured", null, name });
+        return null;
+    }
+};
+
+const Log = struct {
+    events: std.ArrayList(t.Event) = .empty,
+    reply: ?Bytes = null,
+
+    fn record(ctx: *anyopaque, a: Allocator, event: t.Event) !t.Answer {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        var copy = event;
+        copy.refs = try a.dupe(?Bytes, event.refs);
+        try self.events.append(a, copy);
+        return .{ .status = 200, .script = if (std.mem.eql(u8, event.id, "OnBIFFComplete")) self.reply else null };
+    }
+
+    fn dispatcher(self: *@This()) t.Dispatcher {
+        return .{ .context = self, .call = record };
+    }
+};
+
+fn fixture(dir: Io.Dir, a: Allocator) !Provider {
+    const base = try dir.realPathFileAlloc(testing.io, ".", a);
+    const root = try std.fs.path.join(a, &.{ base, "ghost", "owner" });
+    const quoted = try std.json.Stringify.valueAlloc(a, root, .{});
+    const config = try std.mem.concat(a, u8, &.{ "{\"provider\":\"desktop\",\"accounts\":[{\"ghost\":", quoted, ",\"name\":\"Main\",\"id\":\"in\"},{\"ghost\":", quoted, ",\"name\":\"Empty\",\"id\":\"out\"}]}" });
+    try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff.json", .data = config });
+    try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.in.json", .data = "{\"count\":4,\"bytes\":202,\"new\":2}" });
+    try dir.writeFile(testing.io, .{ .sub_path = ".yassp-biff-desktop.out.json", .data = "{\"count\":0,\"bytes\":0,\"new\":0}" });
+    return .{ .io = testing.io, .base = base, .ghost = root, .encoding = "UTF-8" };
+}
+
+test "BIFF lists only authorized aliases and sends counts without headers, identifiers or message content" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    var log: Log = .{};
+    try provider.notify(a, log.dispatcher());
+    try testing.expect(try provider.check(a, log.dispatcher(), "") == null);
+    const events = log.events.items;
+    try testing.expectEqual(6, events.len);
+    for (events, [_]Bytes{ "configuredbiffname", "OnBIFFBegin", "OnBIFFComplete", "OnBIFF2Complete", "OnBIFFBegin", "OnBIFFComplete" }) |ev, id| {
+        try testing.expectEqualStrings(id, ev.id);
+        try testing.expect(ev.external and ev.confidential);
+    }
+    try testing.expect(events[0].notify);
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "Main", "Empty" }), events[0].refs);
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ null, null, "Main" }), events[1].refs);
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "4", "202", "Main", "2" }), events[2].refs);
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "4", "202", "Main" }), events[3].refs);
+    try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "0", "0", "Empty", "0" }), events[5].refs);
+
+    log.events.clearRetainingCapacity();
+    log.reply = "handled";
+    try testing.expect(try provider.check(a, log.dispatcher(), "Main") == null);
+    try testing.expectEqual(2, log.events.items.len);
+    try testing.expectEqualStrings("OnBIFFComplete", log.events.items[1].id);
+}
+
+test "BIFF legacy wire keeps Reference2 sparse and falls back on an empty Sentence" {
+    const Legacy = struct {
+        step: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const events = [_]Bytes{
+                "Event: OnBIFFBegin\r\nReference2: Main\r\n\r\n",
+                "Event: OnBIFFComplete\r\nReference0: 4\r\nReference1: 202\r\nReference2: Main\r\nReference3: 2\r\n\r\n",
+                "Event: OnBIFF2Complete\r\nReference0: 4\r\nReference1: 202\r\nReference2: Main\r\n\r\n",
+            };
+            try testing.expect(self.step < events.len);
+            try testing.expect(std.mem.startsWith(u8, frame, "GET Sentence SHIORI/2.5\r\n"));
+            try testing.expect(std.mem.endsWith(u8, frame, events[self.step]));
+            self.step += 1;
+            return "SHIORI/2.5 200 OK\r\nSentence: \r\n\r\n";
+        }
+        fn request(ctx: *anyopaque, a: Allocator, event: t.Event) !t.Answer {
+            var client: @import("events.zig").Client = .{ .context = ctx, .call = exchange, .legacy = "2.5", .charset = "UTF-8" };
+            return client.request(a, event);
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    var legacy: Legacy = .{};
+    try testing.expect(try provider.check(a, .{ .context = &legacy, .call = Legacy.request }, "Main") == null);
+    try testing.expectEqual(3, legacy.step);
+}
+
+test "BIFF denies other residents, unknown aliases and revoked grants without exposing configuration" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    var other = provider;
+    other.ghost = provider.base;
+    var log: Log = .{};
+    const d = log.dispatcher();
+    try other.notify(a, d);
+    try testing.expectEqual(0, log.events.items[0].refs.len);
+    try testing.expect(try other.check(a, d, "Main") == null);
+    try testing.expect(try provider.check(a, d, "../desktop.in") == null);
+    try tmp.dir.deleteFile(testing.io, ".yassp-biff.json");
+    try testing.expect(try provider.check(a, d, "Main") == null);
+    try testing.expectEqual(4, log.events.items.len);
+    for (log.events.items[1..]) |ev| {
+        try testing.expectEqualStrings("OnBIFFFailure", ev.id);
+        try testing.expectEqualStrings("not configured", ev.refs[0].?);
+    }
+}
+
+test "BIFF rejects extra fields, inconsistent counts, missing files and symlink snapshots" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const provider = try fixture(tmp.dir, a);
+    const snapshot = ".yassp-biff-desktop.in.json";
+    for ([_]?Bytes{ "{\"count\":2,\"bytes\":90,\"new\":1,\"subject\":\"private\"}", "{\"count\":1,\"bytes\":0,\"new\":2}", null, "link" }) |data| {
+        if (data) |payload| {
+            if (std.mem.eql(u8, payload, "link")) {
+                if (@import("builtin").os.tag == .windows) continue;
+                try tmp.dir.symLink(testing.io, ".yassp-biff-desktop.out.json", snapshot, .{});
+            } else try tmp.dir.writeFile(testing.io, .{ .sub_path = snapshot, .data = payload });
+        } else try tmp.dir.deleteFile(testing.io, snapshot);
+        var log: Log = .{};
+        try testing.expect(try provider.check(a, log.dispatcher(), "Main") == null);
+        try testing.expectEqual(2, log.events.items.len);
+        try testing.expectEqualStrings("OnBIFFBegin", log.events.items[0].id);
+        try testing.expectEqualStrings("OnBIFFFailure", log.events.items[1].id);
+        try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "unavailable", null, "Main" }), log.events.items[1].refs);
+    }
+}

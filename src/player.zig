@@ -652,6 +652,7 @@ pub const Player = struct {
     seriko_talk: bool = true,
     noclear: bool = false,
     external: bool = false,
+    biff: bool = false,
 
     revision: u64 = 0,
     busy: bool = false,
@@ -865,6 +866,7 @@ pub const Player = struct {
         p.source = program.source;
         p.busy = true;
         p.external = external;
+        p.biff = false;
         p.due = now;
         p.epoch = now;
         p.timing = p.preferences;
@@ -947,6 +949,7 @@ pub const Player = struct {
                 .anchor = is(token.name, "_a"),
                 .legacy = token.legacy_choice,
                 .external = p.external,
+                .biff = p.biff,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1238,6 +1241,11 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "reset") and is(subject, "position")) {
         c.kind = .reset;
         c.value = "";
+    } else if (is(verb, "biff") and (args.len == 1 or (args.len == 2 and subject.len != 0))) {
+        c.kind = .check_biff;
+        c.value = subject;
+    } else if (is(verb, "execute") and is(subject, "headline") and args.len == 3 and value.len != 0) {
+        c.kind = .sense_headline;
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";
@@ -1697,6 +1705,19 @@ test "player opens only named Explorer lists and Calendar from trusted scripts i
     try expectStep(&p, 1, .finished);
     try p.start("\\![open,explorer]\\![open,explorer,ghost,Emily/Phase4]\\![open,explorer,file]\\![open,unknownexplorer]", false, 2);
     try expectStep(&p, 2, .finished);
+}
+
+test "player feed commands distinguish all accounts from invalid extra arguments" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\![biff]\\![biff,Work,Other]\\![execute,headline]\\![execute,headline,random,more]\\![execute,headline,random]", false, 0);
+    const all = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.check_biff, all.kind);
+    try testing.expectEqualStrings("", all.value);
+    const random = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.sense_headline, random.kind);
+    try testing.expectEqualStrings("random", random.value);
+    try expectStep(&p, 0, .finished);
 }
 
 test "player preserves password input type so prompts can mask the answer" {

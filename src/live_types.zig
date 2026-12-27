@@ -215,6 +215,7 @@ pub const Link = struct {
     visited: bool = false,
     legacy: bool = false,
     external: bool = false,
+    biff: bool = false,
 };
 pub const max_scopes = 16;
 pub const BalloonPosition = struct {
@@ -382,7 +383,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline },
     scope: u32 = 0,
     number: u32 = 0,
     value: Bytes = "",

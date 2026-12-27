@@ -569,13 +569,9 @@ pub const Manager = struct {
                     self.dirty = true;
                     return if (job.owner != null) .{ .schedule_begin = begin } else .none;
                 }
-                var sensor = try headline.sensor(self.io, memory, path);
-                if (sensor.module) |module| {
-                    if (!try view.confirm(a, .ex_confirm_plugin, module.path)) return null;
-                    sensor.wine.profile = self.base;
-                    if (self.wine_prefix) |prefix| sensor.wine.prefix = try memory.dupe(u8, prefix);
-                }
-                if (!try view.confirm(a, .ex_confirm_network, sensor.address)) return null;
+                const sensing = @import("explorer/headline/request.zig");
+                const sensor = try sensing.snapshot(job, self.wine_prefix);
+                if (!try sensing.authorize(sensor, a, view)) return null;
                 effect = .{ .control = .{ .kind = .headline, .events = try headline.begin(a, sensor) } };
                 break :blk .{ .headline = sensor };
             },
