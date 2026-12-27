@@ -112,6 +112,18 @@ typedef struct {
 #endif
 YWX_EXPORT const YasspWxApi *yassp_wx_api_v5(void);
 
+// Separate entry point: existing v5 callers retain the same table layout.
+typedef enum { YWX_OPEN, YWX_SAVE, YWX_FOLDER, YWX_COLOR } YasspWxPickerKind;
+typedef struct {
+    YasspWxPickerKind kind;
+    const char *title, *directory, *name, *filter;
+    int32_t color; // 0xRRGGBB or -1 for the default; updated on acceptance.
+} YasspWxPicker;
+
+// 1 accepted, 0 cancelled, -1 unavailable. Paths are borrowed during receive.
+typedef int YasspWxSystemDialog(YasspWxPicker *, YasspWxPulse, void *context, YasspWxPath receive);
+YWX_EXPORT YasspWxSystemDialog yassp_wx_system_dialog_v1;
+
 #ifdef __cplusplus
 }
 #endif

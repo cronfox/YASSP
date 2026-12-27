@@ -967,6 +967,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (is(subject, "ghost")) c.kind = .switch_ghost;
     } else if (is(verb, "call") and is(subject, "ghost") and value.len != 0) {
         c.kind = .call_ghost;
+    } else if (is(subject, "dialog") and (is(verb, "open") or is(verb, "close"))) {
+        c.kind = .system_dialog;
     } else if (is(verb, "close") and is(subject, "inputbox")) {
         c.kind = .close_input;
     } else if (is(verb, "open")) {

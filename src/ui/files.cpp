@@ -1,5 +1,7 @@
 #include "private.hpp"
 
+#include <wx/colordlg.h>
+#include <wx/stdpaths.h>
 #include <wx/dirdlg.h>
 #include <wx/filedlg.h>
 #include <wx/filefn.h>
@@ -70,16 +72,20 @@ struct NativePicker {
     std::wstring caption;
     HWND match = nullptr;
 
+    NativePicker(wxWindow *parent, const wxString& name)
+        : owner(parent ? reinterpret_cast<HWND>(parent->GetHandle()) : nullptr),
+          title(name), caption(name.empty() ? 0 : name.length() + 2, L'\0') {}
+
     explicit NativePicker(wxFileDialog& dialog)
-        : owner(dialog.GetParent() ? reinterpret_cast<HWND>(dialog.GetParent()->GetHandle()) : nullptr),
-          title(dialog.GetMessage()), caption(title.length() + 2, L'\0') {}
+        : NativePicker(dialog.GetParent(), dialog.GetMessage()) {}
 
     static BOOL CALLBACK findDialog(HWND window, LPARAM context) {
         auto& self = *reinterpret_cast<NativePicker *>(context);
         if (GetClassLongW(window, GCW_ATOM) != 32770 || GetWindow(window, GW_OWNER) != self.owner)
             return TRUE;
-        if (GetWindowTextW(window, self.caption.data(), static_cast<int>(self.caption.size())) &&
-            std::wcscmp(self.caption.c_str(), self.title.wc_str()) == 0) {
+        if (self.caption.empty() ||
+            (GetWindowTextW(window, self.caption.data(), static_cast<int>(self.caption.size())) &&
+             std::wcscmp(self.caption.c_str(), self.title.wc_str()) == 0)) {
             self.match = window;
             return FALSE;
         }
@@ -235,6 +241,92 @@ private:
 #endif
 };
 
+#ifdef __WXMSW__
+class SystemTimer final : public ModalTimer {
+public:
+    SystemTimer(wxDialog& dialog, YasspWxPulse pulse, const wxString& title)
+        : ModalTimer(dialog, pulse), picker(dialog.GetParentForModalDialog(), title) {}
+
+    int run() {
+        // A blank folder caption may be localized by Windows. Only allow
+        // this match if there was no common dialog for this owner at entry.
+        return picker.find() ? wxID_NONE : ModalTimer::run();
+    }
+private:
+    void dismiss() override { picker.dismiss(); }
+    NativePicker picker;
+};
+#endif
+
+wxString initialDirectory(const char *value) {
+    const auto dir = wxString::FromUTF8(value);
+    const auto& paths = wxStandardPaths::Get();
+    if (dir == "__system_mydocument__") return paths.GetUserDir(wxStandardPaths::Dir_Documents);
+    if (dir == "__system_mypictures__") return paths.GetUserDir(wxStandardPaths::Dir_Pictures);
+    if (dir == "__system_myvideo__") return paths.GetUserDir(wxStandardPaths::Dir_Videos);
+    if (dir == "__system_mymusic__") return paths.GetUserDir(wxStandardPaths::Dir_Music);
+    if (dir == "__system_desktop__") return paths.GetUserDir(wxStandardPaths::Dir_Desktop);
+    return wxFileName::IsPathAbsolute(dir) ? dir : wxString();
+}
+
+int systemDialog(YasspWxPicker& request, YasspWxPulse pulse, void *context, YasspWxPath receive) {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    wxWindow *parent = nullptr;
+    const auto title = wxString::FromUTF8(request.title);
+    auto run = [&](wxDialog& dialog) {
+#ifdef __WXMSW__
+        return SystemTimer(dialog, pulse, title).run();
+#else
+        return ModalTimer(dialog, pulse).run();
+#endif
+    };
+    if (request.kind == YWX_COLOR) {
+        wxColourData data;
+        if (request.color >= 0)
+            data.SetColour(wxColour(request.color >> 16, (request.color >> 8) & 255, request.color & 255));
+        wxColourDialog dialog;
+        if (!dialog.Create(parent, &data)) return -1;
+        dialog.SetTitle(title);
+        const int result = run(dialog);
+        if (result != wxID_OK) return result == wxID_CANCEL ? 0 : -1;
+        const auto color = dialog.GetColourData().GetColour();
+        if (!color.IsOk()) return -1;
+        request.color = (color.Red() << 16) | (color.Green() << 8) | color.Blue();
+        return 1;
+    }
+
+    const auto dir = initialDirectory(request.directory);
+    wxString path;
+    if (request.kind == YWX_FOLDER) {
+        wxDirDialog dialog;
+        if (!dialog.Create(parent, title, dir, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST)) return -1;
+        const int result = run(dialog);
+        if (result != wxID_OK) return result == wxID_CANCEL ? 0 : -1;
+        path = dialog.GetPath();
+    } else {
+        wxFileDialog dialog;
+#ifndef __WXMSW__
+        PickerTimer timer(dialog, pulse);
+#endif
+        const auto filter = *request.filter ? wxString::FromUTF8(request.filter) : wxString(wxFileSelectorDefaultWildcardStr);
+        const long style = request.kind == YWX_SAVE ? wxFD_SAVE : wxFD_OPEN | wxFD_FILE_MUST_EXIST;
+        if (!dialog.Create(parent, title, dir, wxString::FromUTF8(request.name), filter, style)) return -1;
+#ifdef __WXMSW__
+        const int result = run(dialog);
+        if (result != wxID_OK) return result == wxID_CANCEL ? 0 : -1;
+#else
+        const int result = timer.run();
+        if (result != 1) return result;
+#endif
+        path = dialog.GetPath();
+        if (request.kind == YWX_OPEN && !wxFileExists(path)) return 0;
+    }
+    const auto bytes = path.utf8_str();
+    return bytes.length() && receive(context, bytes.data(), bytes.length()) ? 1 : -1;
+}
+
 } // namespace
 
 int runModal(wxDialog& dialog, YasspWxPulse pulse) {
@@ -292,3 +384,12 @@ int files(uintptr_t owner, int archive, const char *title, const char *filter, Y
     }
 }
 } // namespace yassp
+
+extern "C" YWX_EXPORT int yassp_wx_system_dialog_v1(YasspWxPicker *request, YasspWxPulse pulse,
+                                                    void *context, YasspWxPath receive) {
+    try {
+        return yassp::systemDialog(*request, pulse, context, receive);
+    } catch (...) {
+        return -1;
+    }
+}

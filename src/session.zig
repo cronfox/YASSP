@@ -1036,6 +1036,172 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     try std.testing.expectEqual(3, peer.count);
 }
 
+test "system dialogs deliver private path, custom On ID, RGB and close callbacks from local scripts only" {
+    const dialogs = @import("system_dialog.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Capture = struct {
+        frame: Bytes = "",
+        fn call(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") == null) {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.frame = try arena.dupe(u8, frame);
+                return "SHIORI/3.0 200 OK\r\nValue: received\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    session.client.context = &capture;
+    session.client.call = Capture.call;
+    session.stage.info.others = &.{"Listener"};
+    const owner: [32]u8 = @splat('a');
+    var queue: dialogs.Queue = .{};
+    defer queue.deinit();
+    const script =
+        \\\![open,dialog,open,--title=Open here,--filter=Text|*.txt;*.dic|All|*.*,--id=read]
+        \\\![open,dialog,folder,--id=OnPick]
+        \\\![open,dialog,color,--color=255 0 12,--id=palette]
+        \\\![open,dialog,save,--dir=__system_mydocument__,--name=test,--ext=txt,--id=OnSave]
+        \\\![close,dialog,OnSave]
+    ;
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    try std.testing.expect(!session.stage.player.busy);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (lines.next()) |line| {
+        const msg = try relay.decode(relay.Notice, a, line);
+        try std.testing.expectEqual(.system_dialog, msg.kind);
+        try queue.submit(std.testing.allocator, owner, msg.dialog.?);
+    }
+    const path = try std.fs.path.join(a, &.{ fixture.ghost.root, "文,書.txt" });
+    const cases = [_]struct { selection: dialogs.Selection, header: Bytes }{
+        .{ .selection = .{ .path = path }, .header = try std.fmt.allocPrint(a, "ID: OnSystemDialog\r\nReference0: open\r\nReference1: read\r\nReference2: {s}\r\n", .{path}) },
+        .{ .selection = .{ .path = fixture.ghost.root }, .header = try std.fmt.allocPrint(a, "ID: OnPick\r\nReference0: folder\r\nReference1: OnPick\r\nReference2: {s}\r\n", .{fixture.ghost.root}) },
+        .{ .selection = .{ .rgb = 0x0a00ff }, .header = "ID: OnSystemDialog\r\nReference0: color\r\nReference1: palette\r\nReference2: 10,0,255\r\n" },
+        .{ .selection = .{ .path = path }, .header = "ID: OnSystemDialogCancel\r\nReference0: save\r\nReference1: OnSave\r\n\r\n" },
+    };
+    for (cases) |case| {
+        var entry = queue.take() orelse return error.MissingDialog;
+        defer entry.deinit();
+        switch (entry.command.kind) {
+            .open => {
+                try std.testing.expectEqualStrings("Open here", entry.command.title);
+                try std.testing.expectEqualStrings("Text|*.txt;*.dic|All|*.*", entry.command.filter);
+            },
+            .color => try std.testing.expectEqual(0xff000c, entry.command.color),
+            .save => {
+                try std.testing.expectEqualStrings("__system_mydocument__", entry.command.dir);
+                try std.testing.expectEqualStrings("test.txt", try entry.command.initialName(a));
+            },
+            else => {},
+        }
+        const bytes = try relay.encode(a, try relay.dialogResult(a, &entry, case.selection, session.client.charset));
+        const reply = try relay.decode(relay.Notice, a, bytes);
+        _ = try session.handle(a, .{ .signal = &reply });
+        try std.testing.expect(std.mem.find(u8, capture.frame, case.header) != null);
+        try session.advance(session.stage.player.due);
+        try std.testing.expectEqualStrings("received", (try session.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+    try std.testing.expect(queue.take() == null);
+    fixture.bridge.config.headless = true;
+    try session.stage.start(script, false, 0);
+    try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "system dialogs stop recursive cancellation chains at the originating event limit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Repeat = struct {
+        cancellations: usize = 0,
+
+        fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnSystemDialogCancel\r\n") != null) self.cancellations += 1;
+            return "SHIORI/3.0 200 OK\r\nValue: \\![open,dialog,folder,--id=x]\\![close,dialog,x]\r\n\r\n";
+        }
+    };
+    var repeat: Repeat = .{};
+    session.client.context = &repeat;
+    session.client.call = Repeat.call;
+    var queue: @import("system_dialog.zig").Queue = .{};
+    defer queue.deinit();
+    _ = try session.fire(a, .{ .id = "OnBoot" }, .replace, max_depth - 2);
+    for (0..3) |_| {
+        try session.advance(session.stage.player.due);
+        var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+        while (lines.next()) |line| {
+            const msg = try relay.decode(relay.Notice, a, line);
+            try queue.submit(std.testing.allocator, @splat('a'), msg.dialog.?);
+        }
+        var item = queue.takeCancelled() orelse break;
+        defer item.deinit();
+        const reply = try relay.dialogResult(a, &item, .cancel, session.client.charset);
+        _ = try session.handle(a, .{ .signal = &reply });
+    }
+    try std.testing.expectEqual(2, repeat.cancellations);
+    try std.testing.expect(queue.take() == null);
+}
+
+test "system dialogs send CP932 paths losslessly or cancel without invoking the custom success event" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const Capture = struct {
+        frames: std.ArrayList(Bytes) = .empty,
+
+        fn call(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.frames.append(arena, try arena.dupe(u8, frame));
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var capture: Capture = .{};
+    session.client = .{ .charset = "CP932", .context = &capture, .call = Capture.call };
+    var queue: @import("system_dialog.zig").Queue = .{};
+    defer queue.deinit();
+    const base = if (@import("builtin").os.tag == .windows) "C:\\tmp\\" else "/tmp/";
+    for ([_]Bytes{ base ++ "表", base ++ "\u{1f600}" }) |path| {
+        try session.stage.start("\\![open,dialog,save,--id=OnPicked,--ext=txt]", false, 0);
+        try session.advance(0);
+        const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try queue.submit(std.testing.allocator, @splat('a'), msg.dialog.?);
+        var item = queue.take().?;
+        defer item.deinit();
+        const reply = try relay.dialogResult(a, &item, .{ .path = path }, session.client.charset);
+        _ = try session.handle(a, .{ .signal = &reply });
+    }
+    try std.testing.expectEqual(2, capture.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "ID: OnPicked\r\nReference0: save\r\nReference1: OnPicked\r\nReference2: " ++ base ++ "\x95\x5c.txt\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "ID: OnSystemDialogCancel\r\nReference0: save\r\nReference1: OnPicked\r\n\r\n") != null);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1946,6 +2112,16 @@ const Session = struct {
             .explorer => {
                 if (self.bridge.config.headless or self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = if (is(c.value, "calendar")) .open_calendar else .open_explorer, .target = c.value, .scope = c.scope });
+                return true;
+            },
+            .system_dialog => {
+                if (stage.player.external or self.bridge.config.headless or self.close_by != null) return false;
+                var cmd = @import("system_dialog.zig").Command.parse(c.args) orelse return false;
+                if (cmd.kind != .close) {
+                    if (self.depth >= max_depth) return false;
+                    cmd.callback_depth = self.depth + 1;
+                }
+                try self.bridge.signal(a, .{ .kind = .system_dialog, .dialog = cmd });
                 return true;
             },
             .close_input => stage.prompt.closeInput(self.gpa, c.value),

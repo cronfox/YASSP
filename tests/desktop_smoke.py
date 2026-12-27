@@ -115,6 +115,9 @@ def exercise(exe, driver, click, tmp, handled):
         "OnChoiceSelect": (r"\0\_q\_a[OnFollow,from-choice]Follow this link for more news\_a"
                            r"\![open,inputbox,inline,-1]\e"),
         "OnFollow": r"\![close,inputbox,inline]\0\c\e",
+        "OnKeyPress": {"Reference0": {
+            "f7": r"\![open,dialog,open,--title=Fixture system file,--id=draft]\e",
+        }},
     }
     width, height, _ = ppm(capture(driver))
     if handled and driver == "x11":
@@ -259,14 +262,16 @@ def exercise(exe, driver, click, tmp, handled):
 
         until("language dropdown dismissed", closed)
 
-    def cancel_import(dialog):
+    def cancel_picker(dialog, title):
         # Return focus as a WM would. Repeats of the Escape that dismissed
         # the chooser must not discard the pending language selection.
-        press("ctrl+o")
-        chooser, = until("language file chooser", lambda: xwindows("--name", "^Fixture language file$"))
+        pattern = "^" + title + "$"
+        chooser, = until(title, lambda: xwindows("--name", pattern))
+        if int(run("xdotool", "getwindowpid", chooser)) != proc.pid:
+            raise RuntimeError("picker must belong to the supervisor")
         run("xdotool", "windowfocus", "--sync", chooser, "keydown", "Escape")
         try:
-            until("chooser closed", lambda: not xwindows("--name", "^Fixture language file$"))
+            until("chooser closed", lambda: not xwindows("--name", pattern))
             run("xdotool", "windowfocus", "--sync", dialog, "keydown", "Escape")
         finally:
             run("xdotool", "keyup", "Escape")
@@ -298,7 +303,12 @@ def exercise(exe, driver, click, tmp, handled):
             choose_language(True)
             settings_window("First", bare)
             if driver == "x11":
-                cancel_import(dialog)
+                press("ctrl+o")
+                cancel_picker(dialog, "Fixture language file")
+                focus_ghost()
+                press("F7")
+                cancel_picker(dialog, "Fixture system file")
+                event("OnSystemDialogCancel", Reference0="open", Reference1="draft")
             if saved(language="zh-CN"):
                 raise RuntimeError("confirming the dropdown applied the draft")
             press("ctrl+Return")

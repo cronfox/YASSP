@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lang = @import("../i18n.zig");
 const wx = @import("wx.zig");
+const dialogs = @import("../system_dialog.zig");
 
 pub const Kind = enum { language, archive };
 
@@ -21,6 +22,48 @@ pub fn choose(a: std.mem.Allocator, kind: Kind, owner: usize, pulse: wx.Pulse) !
         Selection.receive,
     );
     return selection.finish(result);
+}
+
+const DialogPath = struct {
+    a: std.mem.Allocator,
+    path: ?[]const u8 = null,
+
+    fn receive(context: ?*anyopaque, data: [*c]const u8, length: usize) callconv(.c) c_int {
+        const self: *DialogPath = @ptrCast(@alignCast(context.?));
+        const path = data[0..length];
+        if (!std.unicode.utf8ValidateSlice(path)) return 0;
+        self.path = self.a.dupe(u8, path) catch return 0;
+        return 1;
+    }
+};
+
+/// The arena and all toolkit input live through the pulse, even if the
+/// requesting resident is retired in the nested native message loop.
+pub fn system(a: std.mem.Allocator, cmd: dialogs.Command, previous: []const u8, pulse: wx.Pulse) !dialogs.Selection {
+    const show = try wx.systemDialog();
+    var picker: wx.c.YasspWxPicker = .{
+        .kind = switch (cmd.kind) {
+            .open => wx.c.YWX_OPEN,
+            .save => wx.c.YWX_SAVE,
+            .folder => wx.c.YWX_FOLDER,
+            .color => wx.c.YWX_COLOR,
+            .close => unreachable,
+        },
+        .title = (try a.dupeSentinel(u8, cmd.title, 0)).ptr,
+        .directory = (try a.dupeSentinel(u8, if (cmd.dir.len == 0) previous else cmd.dir, 0)).ptr,
+        .name = (try a.dupeSentinel(u8, try cmd.initialName(a), 0)).ptr,
+        .filter = (try a.dupeSentinel(u8, cmd.filter, 0)).ptr,
+        .color = if (cmd.color) |color| color else -1,
+    };
+    var result: DialogPath = .{ .a = a };
+    switch (show(&picker, pulse, &result, DialogPath.receive)) {
+        0 => return .cancel,
+        1 => return if (cmd.kind == .color)
+            .{ .rgb = std.math.cast(u24, picker.color) orelse return error.InvalidSelection }
+        else
+            .{ .path = result.path orelse return error.InvalidSelection },
+        else => return error.DialogUnavailable,
+    }
 }
 
 const Selection = struct {

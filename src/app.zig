@@ -25,6 +25,7 @@ const lang = @import("i18n.zig");
 const ui = @import("platform.zig").Native;
 const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
 const media = @import("media.zig");
+const dialogs = @import("system_dialog.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -155,6 +156,7 @@ const Instance = struct {
     ids: [2]i32,
     replacement: ?t.Pack = null,
     playback: media.History,
+    dialog_dir: ?Bytes,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -163,6 +165,7 @@ const Instance = struct {
 
     fn destroy(self: *Instance, gpa: Allocator) void {
         self.client.close(self.io);
+        if (self.dialog_dir) |path| gpa.free(path);
         self.arena.deinit();
         gpa.destroy(self);
     }
@@ -240,6 +243,7 @@ const App = struct {
     manager: explorer.Manager,
     reserved_packages: []const Bytes = &.{},
     monitor: media.Monitor = .{},
+    pickers: dialogs.Queue = .{},
     instances: [max_ghosts]*Instance = undefined,
     count: usize = 0,
     failed: bool = false,
@@ -271,6 +275,7 @@ const App = struct {
         inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
+        inst.dialog_dir = null;
         inst.replacement = null;
         inst.closing = false;
         inst.disconnected = false;
@@ -343,6 +348,7 @@ const App = struct {
 
     fn remove(self: *App, i: usize) void {
         self.manager.dirty = true;
+        self.pickers.forget(self.instances[i].id);
         self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
@@ -563,6 +569,8 @@ const App = struct {
         if (SettingsWindow == void or self.opts.headless or self.quitting) return;
         if (self.settings_window) |*window| return window.raise();
         self.settings_window = try SettingsWindow.open(self.settings);
+        // A resident may request settings from inside the picker pulse.
+        if (self.pickers.active != null) self.settings_window.?.suspendDialog();
     }
 
     fn openGhostOptions(self: *App, a: Allocator, pack: ?t.Pack) !void {
@@ -637,6 +645,9 @@ const App = struct {
             };
             if (self.app.quitting or self.app.count == 0) return 1;
             if (self.owner != null and (self.app.manager.raise or self.app.residentIndex(self.owner) == null)) return 1;
+            if (self.app.pickers.active) |item| {
+                if (item.cancelled or self.app.residentIndex(item.owner) == null) return 1;
+            }
             self.app.playback(a) catch |err| {
                 self.failure = err;
                 return 1;
@@ -781,6 +792,21 @@ const App = struct {
                 self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);
             },
             .explorer_changed => self.manager.dirty = true,
+            .system_dialog => if (!inst.closing and !self.opts.headless and !self.quitting) {
+                const cmd = msg.dialog orelse return false;
+                self.pickers.submit(self.gpa, inst.id, cmd) catch |err| switch (err) {
+                    error.DialogQueueFull => {
+                        const rejected: dialogs.Entry = .{ .arena = .init(self.gpa), .owner = inst.id, .command = cmd };
+                        try self.dialogResult(a, &rejected, .cancel);
+                    },
+                    else => return err,
+                };
+                while (self.pickers.takeCancelled()) |cancelled| {
+                    var item = cancelled;
+                    defer item.deinit();
+                    try self.dialogResult(a, &item, .cancel);
+                }
+            },
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
             },
@@ -1191,11 +1217,50 @@ const App = struct {
         if (request.close_after) manager.close();
     }
 
+    fn dialogResult(self: *App, a: Allocator, item: *const dialogs.Entry, selection: dialogs.Selection) !void {
+        if (self.quitting) return;
+        const inst = self.instances[self.residentIndex(item.owner) orelse return];
+        const reply = try relay.dialogResult(a, item, selection, inst.g.charset);
+        if (reply.event.?.refs.len == 3 and item.command.kind != .color) {
+            const path = reply.event.?.refs[2].?;
+            const dir = if (item.command.kind == .folder) path else std.fs.path.dirname(path) orelse "";
+            const saved = try self.gpa.dupe(u8, dir);
+            if (inst.dialog_dir) |old| self.gpa.free(old);
+            inst.dialog_dir = saved;
+        }
+        // Never use deliver(): a path is private to this instance, not its
+        // name, a later incarnation of the same package, or a peer.
+        inst.send(a, reply) catch |err| std.log.warn("system dialog event: {t}", .{err});
+    }
+
+    fn pumpDialog(self: *App, net: *Network, a: Allocator) !void {
+        if (ui == void) return;
+        var item = self.pickers.take() orelse return;
+        defer item.deinit();
+        const index = self.residentIndex(item.owner) orelse return;
+        const previous = self.instances[index].dialog_dir orelse "";
+        var modal = Modal{ .app = self, .net = net };
+        const selection: dialogs.Selection = blk: {
+            self.pickers.active = &item;
+            defer self.pickers.active = null;
+            if (self.settings_window) |*window| window.suspendDialog();
+            // Sample the held activation key immediately on return, before IPC.
+            defer if (self.settings_window) |*window| window.resumeDialog();
+            break :blk @import("ui/files.zig").system(a, item.command, previous, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+                std.log.warn("system dialog: {t}", .{err});
+                break :blk .cancel;
+            };
+        };
+        if (modal.failure) |err| return err;
+        try self.dialogResult(a, &item, selection);
+    }
+
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
+        if (!self.quitting and self.count != 0 and !self.opts.headless) try self.pumpDialog(net, a);
     }
 
     fn drive(self: *App) !void {
@@ -1242,6 +1307,37 @@ fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
 
 fn alert(text: Bytes) void {
     if (ui != void) ui.dialogs.alert(text);
+}
+
+test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {
+    if (ui == void) return error.SkipZigTest;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.gpa = std.testing.allocator;
+    app.opts = .{};
+    app.quitting = false;
+    app.pickers = .{};
+    defer app.pickers.deinit();
+    var net: Network = undefined;
+    var inst: Instance = undefined;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.dialog_dir = null;
+    app.instances[0] = &inst;
+    app.count = 1;
+    const open: relay.Notice = .{ .kind = .system_dialog, .dialog = .{ .kind = .folder, .id = "OnPrivate" } };
+    _ = try app.message(&net, a, 0, open);
+    var active = app.pickers.take() orelse return error.MissingDialog;
+    defer active.deinit();
+    _ = try app.message(&net, a, 0, open);
+    inst.id = @splat('b');
+    try app.pumpDialog(&net, a);
+    try std.testing.expect(app.pickers.take() == null);
+    try app.dialogResult(a, &active, .{ .path = if (windows) "C:\\private" else "/private" });
+    try std.testing.expect(inst.dialog_dir == null);
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {
@@ -1383,6 +1479,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();
+    defer app.pickers.deinit();
     defer app.closeGhostOptions();
     defer app.catalog.deinit();
     defer while (app.count > 0) app.remove(app.count - 1);

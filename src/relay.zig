@@ -3,6 +3,7 @@
 const std = @import("std");
 const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
+const dialogs = @import("system_dialog.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
@@ -27,7 +28,8 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog },
+    dialog: ?dialogs.Command = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -45,6 +47,22 @@ pub const Notice = struct {
     scope: u32 = 0,
     depth: u8 = 0,
 };
+
+/// Validate the final path (including a save extension) before delivery, not
+/// by retrying a SHIORI call that may already have had side effects.
+pub fn dialogResult(a: Allocator, item: *const dialogs.Entry, selection: dialogs.Selection, encoding: Bytes) !Notice {
+    var event = try item.event(a, selection);
+    if (selection == .path and event.refs.len == 3) {
+        @import("charset.zig").check(event.refs[2].?, encoding) catch |err| switch (err) {
+            error.UnrepresentableCharacter => {
+                event.id = "OnSystemDialogCancel";
+                event.refs = event.refs[0..2];
+            },
+            else => return err,
+        };
+    }
+    return .{ .kind = .event, .event = event, .depth = item.command.callback_depth };
+}
 
 pub fn encode(a: Allocator, value: anytype) !Bytes {
     const json = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });

@@ -12,6 +12,8 @@ pub const Pulse = c.YasspWxPulse;
 
 var directory: ?[]const u8 = null;
 var loaded: ?Api = null;
+const SystemDialog = *const c.YasspWxSystemDialog;
+var system_dialog: ?SystemDialog = null;
 var attempted = false;
 
 /// `exe` is the process-lifetime executable path, never a Ghost or profile path.
@@ -34,6 +36,11 @@ pub fn get() error{DialogUnavailable}!Api {
     return api;
 }
 
+pub fn systemDialog() error{DialogUnavailable}!SystemDialog {
+    _ = try get();
+    return system_dialog.?;
+}
+
 fn load(dir: []const u8) !Api {
     if (builtin.os.tag == .linux) try gtk.init(.wx);
     const a = std.heap.c_allocator;
@@ -41,6 +48,10 @@ fn load(dir: []const u8) !Api {
     defer a.free(path);
     const library = try Library.open(a, path);
     const bind = library.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v5") orelse {
+        library.close();
+        return error.IncompatibleWxBridge;
+    };
+    system_dialog = library.lookup(SystemDialog, "yassp_wx_system_dialog_v1") orelse {
         library.close();
         return error.IncompatibleWxBridge;
     };
