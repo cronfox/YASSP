@@ -524,6 +524,10 @@ pub const Desktop = struct {
     // Selection is not a native window drag. Other buttons can come and go
     // during the left grab without replacing its window or selection epoch.
     selection_presses: [8]?struct { window: t.WindowId, epoch: u64 } = @splat(null),
+    slider_press: ?struct { window: t.WindowId, serial: u64, generation: u64, offset: i32 } = null,
+    // Unmapping the editor may discard the native up. Swallow it if it
+    // arrives, without consuming motion over other windows in the meantime.
+    retired_slider: ?t.WindowId = null,
     pointer: @import("preview/feedback.zig").Tracker = .{},
     hover: ?struct { scope: u32, index: u32, revision: u64, choice_revision: u64 } = null,
     scroll: ?struct { scope: u32, page: u64, first: u32 } = null,
@@ -729,6 +733,11 @@ pub const Desktop = struct {
         try self.bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &event });
     }
 
+    fn retireSlider(self: *Desktop) void {
+        self.retired_slider = self.slider_press.?.window;
+        self.slider_press = null;
+    }
+
     pub fn update(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
@@ -737,6 +746,12 @@ pub const Desktop = struct {
         // Hide every Shell and Balloon without taking focus, destroying HWNDs
         // or reviving a script-hidden actor. On return use the latest frame.
         const hidden = self.os_history.hidden();
+        if (self.slider_press) |press| {
+            const data = &self.current.?;
+            if (hidden or result.minimize or input.kind == .minimize or data.scene.balloon_locked or
+                !data.input or data.editor_serial != press.serial or data.generation != press.generation)
+                self.retireSlider();
+        }
         if (hidden != self.suppressed) {
             self.suppressed = hidden;
             result.zorder = &self.current.?.groups.zorder;
@@ -809,6 +824,50 @@ pub const Desktop = struct {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
             else => .{},
         };
+        // A slider is a captured edit, not a window drag or a click on the
+        // link/button underneath the release. Native grabs survive leave.
+        if (input.kind == .focus_lost) {
+            if (self.slider_press) |press| {
+                if (std.meta.eql(press.window, input.window)) self.retireSlider();
+            }
+        } else if ((input.kind == .down or input.kind == .double_click) and input.button == 0) {
+            self.slider_press = null;
+            if (self.retired_slider) |window| {
+                if (std.meta.eql(window, input.window)) self.retired_slider = null;
+            }
+            if (hit.editor == .slider) {
+                self.press = null;
+                if (data.scene.balloon_locked) {
+                    self.retired_slider = input.window;
+                    return result;
+                }
+                const sample = self.view.sliderSample(input.window, input.point, null).?;
+                // A rapid re-press can be the start of another drag. Tell
+                // both adapters it needs an ordinary matching release.
+                result.keep_release = input.kind == .double_click;
+                self.slider_press = .{
+                    .window = input.window,
+                    .serial = hit.editor_serial,
+                    .generation = self.balloon_generation,
+                    .offset = sample.offset,
+                };
+                hit = sample.hit;
+            }
+        } else if (input.kind == .move or (input.kind == .up and input.button == 0)) {
+            if (input.kind == .up) {
+                if (self.retired_slider) |window| if (std.meta.eql(window, input.window)) {
+                    self.retired_slider = null;
+                    return result;
+                };
+            }
+            if (self.slider_press) |press| {
+                if (std.meta.eql(press.window, input.window)) {
+                    if (input.kind == .up) self.slider_press = null;
+                    hit = (self.view.sliderSample(input.window, input.point, press.offset) orelse return result).hit;
+                    if (hit.editor_serial != press.serial) return result;
+                }
+            }
+        }
         if (input.kind == .focus_lost) {
             for (&self.selection_presses) |*held| {
                 if (held.*) |press| {
@@ -836,7 +895,7 @@ pub const Desktop = struct {
         const generation = if (hit.part == .balloon) self.balloon_generation else data.generation;
         // An unpaired release (e.g. after focus loss) cannot accept a draft.
         var moved = input.kind == .up and hit.editor != .none;
-        if (input.kind == .down) {
+        if (input.kind == .down and hit.slider_value == null) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
             self.press = .{
@@ -896,7 +955,7 @@ pub const Desktop = struct {
                 }
             }
         }
-        result.draggable = hit.part != .empty and hit.label == null and !hit.region.nodrag and !data.input and
+        result.draggable = hit.part != .empty and hit.label == null and hit.editor == .none and !hit.region.nodrag and !data.input and
             !(input.touch and hit.part == .shell);
         if (result.draggable) {
             for (self.view.frames) |*frame| if (std.meta.eql(frame.id, input.window)) {

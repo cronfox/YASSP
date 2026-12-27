@@ -85,6 +85,17 @@ pub const Rect = extern struct {
     }
 };
 
+pub const Press = enum {
+    click,
+    draggable,
+    double,
+
+    pub fn from(kind: @FieldType(t.Input, "kind"), update: *const t.Update) Press {
+        if (kind == .double_click and !update.keep_release) return .double;
+        return if (update.draggable) .draggable else .click;
+    }
+};
+
 // Capture stays native. The drag threshold uses the same coordinate system
 // as the initial press (client coordinates on GTK, screen on Windows).
 pub const Buttons = struct {
@@ -104,12 +115,12 @@ pub const Buttons = struct {
         return @as(u8, 1) << @intCast(button);
     }
 
-    pub fn press(self: *Buttons, button: u8, point: t.Point, draggable: bool, double: bool) void {
+    pub fn press(self: *Buttons, button: u8, point: t.Point, action: Press) void {
         const bit = mask(button);
         self.down |= bit;
-        if (double) self.doubles |= bit else self.doubles &= ~bit;
+        if (action == .double) self.doubles |= bit else self.doubles &= ~bit;
         if (button == 0) {
-            self.anchor = if (draggable and !double) point else null;
+            self.anchor = if (action == .draggable) point else null;
             self.dragging = false;
             self.last_drag = false;
         }
@@ -141,6 +152,18 @@ pub const Buttons = struct {
         return .{ .kind = .up, .button = button, .point = point };
     }
 };
+
+test "slider re-press keeps one release without changing another button's double click" {
+    var buttons: Buttons = .{};
+    buttons.press(1, .{}, .from(.double_click, &.{}));
+    buttons.press(0, .{}, .from(.double_click, &.{ .keep_release = true }));
+    try std.testing.expect(!buttons.move(.{ .x = -90 }));
+    try std.testing.expect(buttons.release(1, .{}) == null);
+    const up = buttons.release(0, .{ .x = -90 }) orelse return error.MissingRelease;
+    try std.testing.expectEqual(.up, up.kind);
+    try std.testing.expectEqual(-90, up.point.x);
+    try std.testing.expect(buttons.release(0, .{}) == null);
+}
 
 // Cairo ARGB32 and a little-endian BGRA DIB both consume these words.
 fn argb(p: model.Pixel) u32 {

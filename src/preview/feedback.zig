@@ -52,7 +52,7 @@ pub const Feedback = struct {
         defer files.close();
         const name = hit.region.name;
         const bust = !speech and std.ascii.eqlIgnoreCase(name, "Bust");
-        const normal: Shape = if (bust) .hand else if (hit.label != null or name.len != 0 or hit.editor == .ok or hit.editor == .cancel) .finger else if (stage.prompt.active()) .text else .arrow;
+        const normal: Shape = if (bust) .hand else if (hit.label != null or name.len != 0 or hit.editor == .ok or hit.editor == .cancel or hit.editor == .slider) .finger else if (stage.prompt.active()) .text else .arrow;
         const pressed: Shape = if (bust) .grip else normal;
         result.wait = try files.default(state, speech, .wait);
         if (speech or name.len == 0) {
@@ -232,7 +232,7 @@ pub const Tracker = struct {
                 .wheel => f.wheel,
                 .wait => f.wait,
             };
-        } else if (busy) display.cursor.shape = .wait else if (self.label != null or self.name.items.len != 0 or self.editor == .ok or self.editor == .cancel) display.cursor.shape = .finger;
+        } else if (busy) display.cursor.shape = .wait else if (self.label != null or self.name.items.len != 0 or self.editor == .ok or self.editor == .cancel or self.editor == .slider) display.cursor.shape = .finger;
         result.feedback = display;
     }
 };

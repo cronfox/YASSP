@@ -19,9 +19,11 @@ pub const flow = @import("balloon/flow.zig");
 pub const Options = model.Options;
 pub const max_text = 64 * 1024;
 
+pub const slider = @import("balloon/slider.zig");
 pub const Buttons = struct {
     ok: ?model.Rect = null,
     cancel: ?model.Rect = null,
+    slider: ?slider.Track = null,
 };
 
 pub const Result = struct {

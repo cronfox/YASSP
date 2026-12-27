@@ -62,13 +62,13 @@ pub const Slider = struct {
         };
     }
 
-    pub fn track(self: Slider, buf: *[64]u8, draft: Bytes) Bytes {
-        const value = self.clamp(decimal(draft) orelse 0);
-        const span = @as(i64, self.max) - self.min;
-        const step: usize = if (span == 0) 0 else @intCast(@divTrunc(10 * (@as(i64, value) - self.min), span));
-        var bar = "-----------".*;
-        bar[step] = '#';
-        return std.fmt.bufPrint(buf, "{d} <{s}> {d}  ", .{ self.min, bar, self.max }) catch unreachable;
+    pub const Display = struct {
+        range: Slider,
+        value: i32,
+    };
+
+    pub fn display(self: Slider, draft: Bytes) Display {
+        return .{ .range = self, .value = self.clamp(decimal(draft) orelse 0) };
     }
 };
 

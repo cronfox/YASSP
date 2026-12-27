@@ -110,6 +110,10 @@ const HitMap = struct {
         if (point.y < self.editor_height) {
             result.editor = .field;
             result.editor_serial = self.editor_serial;
+            if (self.buttons.slider) |track| {
+                const b = track.bounds;
+                if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom) result.editor = .slider;
+            }
             inline for (.{ "ok", "cancel" }) |name| {
                 if (@field(self.buttons, name)) |b| {
                     if (point.x >= b.left and point.x < b.right and point.y >= b.top and point.y < b.bottom)
@@ -154,6 +158,22 @@ pub const View = struct {
     pub fn hit(self: *const View, id: t.WindowId, p: t.Point) t.Hit {
         const i = self.visibleIndex(id) orelse return .{};
         return self.hits[i / 2].hit(&self.frames[i], p, false);
+    }
+
+    pub fn sliderSample(self: *const View, id: t.WindowId, p: t.Point, grab: ?i32) ?struct { hit: t.Hit, offset: i32 } {
+        const i = self.visibleIndex(id) orelse return null;
+        const map = &self.hits[i / 2];
+        const track = map.buttons.slider orelse return null;
+        const point = map.local(&self.frames[i], p);
+        const offset = grab orelse track.grabOffset(point.x);
+        return .{ .offset = offset, .hit = .{
+            .part = .balloon,
+            .scope = id.scope,
+            .point = point,
+            .editor = .slider,
+            .editor_serial = map.editor_serial,
+            .slider_value = track.valueAt(point.x -| offset),
+        } };
     }
 
     pub fn capturedSelection(self: *const View, id: t.WindowId, p: t.Point) t.Hit {
@@ -561,42 +581,53 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
 
 fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
     const editor = actor.editor orelse return renderDialogue(io, a, scene, actor, facing, scroll);
-    if (scene.balloon.len == 0) return renderDialogue(io, a, scene, actor, facing, scroll);
-    const box = balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
-        error.BalloonNotFound => return renderDialogue(io, a, scene, actor, facing, scroll),
+    const box: ?balloon.Result = if (scene.balloon.len == 0) null else balloon.renderEditor(io, a, scene.balloon, actor) catch |err| switch (err) {
+        error.BalloonNotFound => null,
         else => return err,
     };
-    if (editor.dialogue_end == 0) return box;
+    const has_dialogue = box == null or editor.dialogue_end != 0;
+    if (editor.slider == null) {
+        if (box == null) return renderDialogue(io, a, scene, actor, facing, scroll);
+        if (!has_dialogue) return box.?;
+    }
 
-    // Keep the question and its live links in the same window. Position the
-    // editor first so defaultleft/defaulttop are physical editor coordinates.
+    // Keep the question and its live links below the editor. The slider
+    // stays fixed even when the question or fallback text scrolls.
     var question = actor.*;
-    question.text = actor.text[0..editor.dialogue_end];
-    var dialogue = try renderDialogue(io, a, scene, &question, facing, scroll);
-    const top = box.canvas.bitmap;
-    const bottom = dialogue.canvas.bitmap;
-    const canvas = try sm.Bitmap.init(a, @max(top.width, bottom.width), top.height + bottom.height);
-    var offset: usize = 0;
-    for ([_]sm.Bitmap{ top, bottom }) |src| {
-        for (0..src.height) |row| {
-            const dest = canvas.pixels[offset..][0..canvas.width];
-            @memcpy(dest[0..src.width], src.pixels[row * src.width ..][0..src.width]);
-            @memset(dest[src.width..], .{ .r = 0, .g = 0, .b = 0, .a = 0 });
-            offset += canvas.width;
+    if (box != null) question.text = actor.text[0..editor.dialogue_end];
+    var result = if (has_dialogue) try renderDialogue(io, a, scene, &question, facing, scroll) else box.?;
+    const top = if (box) |b| b.canvas.bitmap.height else 0;
+    const bottom = if (has_dialogue) result.canvas.bitmap.height else 0;
+    const height = top + @as(u32, if (editor.slider != null) balloon.slider.height else 0);
+    const width = @max(result.canvas.bitmap.width, if (box) |b| b.canvas.bitmap.width else 0, if (editor.slider != null) @as(u32, balloon.slider.min_width) else 0);
+    const canvas = try sm.Bitmap.init(a, width, height + bottom);
+    if (box) |b| {
+        copyRows(canvas, 0, b.canvas.bitmap);
+        result.buttons = b.buttons;
+    }
+    if (editor.slider) |slider| balloon.slider.draw(canvas, @intCast(top), slider, &result.buttons);
+    if (has_dialogue) {
+        copyRows(canvas, height, result.canvas.bitmap);
+        const shift: i32 = @intCast(height);
+        for (result.page.runs) |*run| {
+            run.bounds.top += shift;
+            run.bounds.bottom += shift;
         }
+        result.geometry.valid.top += shift;
+        result.geometry.valid.bottom += shift;
     }
-    const shift: i32 = @intCast(top.height);
-    for (dialogue.page.runs) |*run| {
-        run.bounds.top += shift;
-        run.bounds.bottom += shift;
+    result.canvas.bitmap = canvas;
+    result.editor_height = height;
+    result.alternate = null;
+    return result;
+}
+
+fn copyRows(canvas: sm.Bitmap, start: u32, src: sm.Bitmap) void {
+    for (0..src.height) |row| {
+        const dest = canvas.pixels[(start + row) * canvas.width ..][0..canvas.width];
+        @memcpy(dest[0..src.width], src.pixels[row * src.width ..][0..src.width]);
+        @memset(dest[src.width..], .{ .r = 0, .g = 0, .b = 0, .a = 0 });
     }
-    dialogue.geometry.valid.top += shift;
-    dialogue.geometry.valid.bottom += shift;
-    dialogue.canvas.bitmap = canvas;
-    dialogue.editor_height = top.height;
-    dialogue.buttons = box.buttons;
-    dialogue.alternate = null;
-    return dialogue;
 }
 
 fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing, scroll: u32) !balloon.Result {
@@ -1816,6 +1847,42 @@ test "prompt completion fits beside the caret without scrolling the typed draft 
     _ = try prompt.handle(testing.allocator, a, .{ .kind = .key, .vk = 9 }, 1);
     const submitted = (try prompt.handle(testing.allocator, a, .{ .kind = .key, .vk = 13 }, 2)).?;
     try testing.expectEqualStrings(long, submitted.refs[1].?);
+}
+
+test "slider skin keeps its cancel button and choices separate from the moving thumb" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,5\norigin.y,5\ncommunicatebox.width,96\n" });
+    try swatch(a, tmp.dir, "balloonc3.png", 180, 60, red);
+    try swatch(a, tmp.dir, "balloons0.png", 180, 90, blue);
+    try swatch(a, tmp.dir, "cancel_up.png", 12, 12, blue);
+    var prompt: @import("prompt.zig").Prompt = .{};
+    defer prompt.deinit(testing.allocator);
+    try prompt.open(testing.allocator, .{ .kind = .input, .value = "size", .args = &.{ "open", "sliderinput", "size", "", "-4", "-4", "4" } }, 0, .{});
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const window = t.WindowId{ .part = .balloon };
+    var first: ?sm.Pixel = null;
+    for (0..2) |i| {
+        var actor = t.Actor{ .text = "Skip", .spans = &.{.{ .start = 0, .end = 4, .label = 0 }}, .links = &.{.{ .id = "OnSkip", .label = "Skip" }} };
+        try prompt.appendEditor(a, &actor);
+        const view = try renderer.draw(io, testing.allocator, a, .{ .actors = (&actor)[0..1], .shell = path, .balloon = path });
+        const link = view.hits[0].targets[0].bounds;
+        try testing.expectEqual(0, view.hit(window, .{ .x = link.left, .y = link.top }).label);
+        try testing.expectEqual(.cancel, view.hit(window, .{ .x = 108, .y = 34 }).editor);
+        const rail = view.hit(window, .{ .x = 10, .y = 74 });
+        try testing.expectEqual(prompt.serial, rail.editor_serial);
+        const pixel = view.frames[1].bitmap.?.at(10, 68).*;
+        if (i == 0) {
+            first = pixel;
+            _ = try prompt.handle(testing.allocator, a, .{ .kind = .key, .vk = 35 }, 1);
+        } else try testing.expect(!std.meta.eql(first.?, pixel));
+    }
 }
 
 test "prompt skin uses balloonc artwork, button hits, c0 fallback and keeps dialogue links" {

@@ -4255,6 +4255,187 @@ test "keys queued by a password editor do not become OnKeyPress after a frozen c
     try std.testing.expectEqual(1, recorder.keys);
 }
 
+test "slider pointer captures scaled motion and outside release without moving or accepting the balloon" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var jobs: [12]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 1000, .h = 700 } };
+    const window: t.WindowId = .{ .part = .balloon };
+    stage.display.balloon_scale = 200;
+    try stage.start("\\![open,sliderinput,level,--text=\"-5,-20,-1\"]", false, 0);
+    try s.advance(0);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const origin = ui.view.frames[1].position;
+    const start: t.Point = .{ .x = 16, .y = 28 };
+    const down = t.Input{ .kind = .down, .window = window, .point = start };
+    const press = try Desktop.update(&ui, down);
+    try std.testing.expect(!press.draggable);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-20", stage.prompt.text.items);
+    _ = try Desktop.update(&ui, .{ .kind = .leave, .window = window });
+    _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = .{ .x = 270, .y = -90 } });
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-10", stage.prompt.text.items);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expectEqual(origin, ui.view.frames[1].position);
+    _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = .{ .x = 800, .y = -100 } });
+    _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = start });
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-1", stage.prompt.text.items);
+    _ = try Desktop.update(&ui, .{ .kind = .key, .vk = 37 });
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-2", stage.prompt.text.items);
+    const ok = t.Point{ .x = 556, .y = 28 };
+    _ = try Desktop.update(&ui, .{ .kind = .down, .window = window, .point = ok });
+    _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = ok });
+    try drainGestures(a, s);
+    try std.testing.expect(!stage.prompt.active());
+}
+
+test "slider rapid second press captures motion and the final outside release" {
+    const Desktop = @import("desktop.zig").Desktop;
+    const native = @import("preview/common.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var jobs: [12]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    const window: t.WindowId = .{ .part = .balloon };
+    try stage.start("\\![open,sliderinput,level,,0,0,100]", false, 0);
+    try s.advance(0);
+    const point: t.Point = .{ .x = 131, .y = 14 };
+    var buttons: native.Buttons = .{};
+    for (0..2) |i| {
+        try stage.publish(&s.properties, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+        const kind: @FieldType(t.Input, "kind") = if (i == 0) .down else .double_click;
+        const update = try Desktop.update(&ui, .{ .kind = kind, .window = window, .point = point });
+        buttons.press(0, point, .from(kind, &update));
+        if (i == 1) {
+            const outside: t.Point = .{ .x = -100, .y = 65 };
+            try std.testing.expect(!buttons.move(outside));
+            _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = outside });
+            try drainGestures(a, s);
+            try std.testing.expectEqualStrings("0", stage.prompt.text.items);
+        }
+        var up = buttons.release(0, if (i == 0) point else .{ .x = 400 }) orelse return error.MissingRelease;
+        up.window = window;
+        _ = try Desktop.update(&ui, up);
+        try drainGestures(a, s);
+        try std.testing.expectEqualStrings(if (i == 0) "50" else "100", stage.prompt.text.items);
+    }
+}
+
+test "slider release cannot edit a reopened ID, a lost capture or an expired prompt" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const bitmap = try @import("surface/model.zig").Bitmap.init(a, 20, 30);
+    @memset(bitmap.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+    bitmap.pixels[0].r = 0;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surface0.png", .data = try @import("surface/image.zig").encode(a, bitmap) });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    var jobs: [12]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    defer fixture.bridge.finish();
+    var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
+    defer ui.deinit();
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    const window: t.WindowId = .{ .part = .balloon };
+    const down = t.Input{ .kind = .down, .window = window, .point = .{ .x = 8, .y = 14 } };
+    const outside = t.Input{ .kind = .up, .window = window, .point = .{ .x = std.math.maxInt(i32) } };
+    const cmd: t.Control = .{ .kind = .input, .value = "level", .args = &.{ "open", "sliderinput", "level", "", "3", "-2147483648", "2147483647" } };
+    _ = try s.control(a, cmd);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, down);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-2147483648", stage.prompt.text.items);
+    _ = try Desktop.update(&ui, .{ .kind = .move, .window = window, .point = outside.point });
+    _ = try s.control(a, cmd);
+    try drainGestures(a, s);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    _ = try Desktop.update(&ui, outside);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("3", stage.prompt.text.items);
+    // The exact draft may lie between two pointer steps. Grabbing just
+    // off the thumb's center must not round it to a different value.
+    const edge: t.Point = .{ .x = 135, .y = 14 };
+    _ = try Desktop.update(&ui, .{ .kind = .down, .window = window, .point = edge });
+    _ = try Desktop.update(&ui, .{ .kind = .up, .window = window, .point = edge });
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("3", stage.prompt.text.items);
+    _ = try Desktop.update(&ui, down);
+    _ = try Desktop.update(&ui, .{ .kind = .focus_lost, .window = window });
+    _ = try Desktop.update(&ui, outside);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("-2147483648", stage.prompt.text.items);
+    _ = try Desktop.update(&ui, down);
+    _ = try Desktop.update(&ui, outside);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("2147483647", stage.prompt.text.items);
+    stage.prompt.expires = 0;
+    _ = try Desktop.update(&ui, down);
+    try drainGestures(a, s);
+    try std.testing.expect(!stage.prompt.active());
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expect(ui.view.frames[1].bitmap == null);
+    // GTK can unmap the balloon and drop the physical release. Independent
+    // Shell motion must work without a fresh button press.
+    _ = try Desktop.update(&ui, .{ .kind = .move, .point = .{ .x = 5, .y = 7 } });
+    try drainGestures(a, s);
+    try std.testing.expectEqual(.shell, s.pointer.part);
+    try std.testing.expectEqual(t.Point{ .x = 5, .y = 7 }, s.pointer.point);
+    // If a release does arrive, it must not dismiss the next dialogue.
+    try stage.start("Later", false, 1);
+    try s.advance(1);
+    try stage.publish(&s.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const late = t.Input{ .kind = .up, .window = window, .point = down.point };
+    _ = try Desktop.update(&ui, late);
+    try drainGestures(a, s);
+    try std.testing.expectEqualStrings("Later", (try stage.player.actors(a))[0].text);
+    _ = try Desktop.update(&ui, down);
+    _ = try Desktop.update(&ui, late);
+    try drainGestures(a, s);
+    try std.testing.expectEqual(0, (try stage.player.actors(a))[0].text.len);
+}
+
 test "editor input follows its instance across silent script replacements and rejects stale queued text" {
     const Desktop = @import("desktop.zig").Desktop;
     var tmp = std.testing.tmpDir(.{});
@@ -10411,6 +10592,16 @@ const Session = struct {
             }
         }
         const player = &self.stage.player;
+        if (hit.slider_value) |value| {
+            const prompt = &self.stage.prompt;
+            if (player.balloon_lock != .unlocked or g.generation != self.stage.generation or
+                prompt.kind != .sliderinput or hit.editor_serial != prompt.serial) return;
+            self.cancelPointer();
+            if (g.feedback_id != 0) try self.feedback(a, g);
+            if (prompt.deadline()) |due| if (now >= due) return self.edit(a, .{ .kind = .tick });
+            if (try prompt.setSlider(self.gpa, value)) self.stage.dirty = true;
+            return;
+        }
         const modes = &self.stage.shell_modes;
         if (input.kind == .focus_lost and modes.lostCapture(input.window)) self.stage.dirty = true;
         if (hit.selection != null) {

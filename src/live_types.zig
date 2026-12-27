@@ -277,6 +277,7 @@ pub const Actor = struct {
         completion_start: usize,
         field_start: usize,
         placeholder: bool,
+        slider: ?@import("prompt_value.zig").Slider.Display = null,
     } = null,
     // UI-only automatic side preference, separate from script alignment.
     balloon_right: ?bool = null,
@@ -308,8 +309,10 @@ pub const Hit = struct {
     scope: u32 = 0,
     point: Point = .{},
     region: Region = .{},
-    editor: enum { none, field, ok, cancel } = .none,
+    editor: enum { none, field, slider, ok, cancel } = .none,
     editor_serial: u64 = 0,
+    // Only a primary press or its captured samples edit the value, never hover.
+    slider_value: ?i32 = null,
     // The reported pointer can be outside a captured window. Only the
     // rectangle endpoint is constrained to the frozen logical canvas.
     selection: ?struct { epoch: u64, endpoint: Point } = null,
@@ -417,6 +420,8 @@ pub const Update = struct {
     minimize: bool = false,
     restore_minimized: bool = false,
     draggable: bool = false,
+    // A control took the second press of a native double-click as a new grab.
+    keep_release: bool = false,
     feedback: ?@import("preview/feedback.zig").Display = null,
     clear_pointer: ?WindowId = null,
     text_input: bool = false,

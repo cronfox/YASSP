@@ -203,6 +203,16 @@ pub const Prompt = struct {
         self.count = 0;
     }
 
+    pub fn setSlider(self: *Prompt, gpa: Allocator, value: i32) !bool {
+        var buf: [12]u8 = undefined;
+        const draft = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+        if (!self.invalid and self.replace and is(u8, self.text.items, draft)) return false;
+        self.clear();
+        try self.insert(gpa, draft);
+        self.replace = true;
+        return true;
+    }
+
     pub fn handle(self: *Prompt, gpa: Allocator, a: Allocator, input: t.Input, now: u64) !?t.Event {
         if (!self.active()) return null;
         if (self.expires) |at| if (now >= at) return try self.finish(gpa, a, "timeout");
@@ -228,10 +238,7 @@ pub const Prompt = struct {
                     self.suggest(.first);
                 } else if (self.kind == .sliderinput) {
                     const n = self.slider.adjust(self.text.items, vk) orelse return null;
-                    var buf: [12]u8 = undefined;
-                    self.clear();
-                    try self.insert(gpa, std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
-                    self.replace = true;
+                    _ = try self.setSlider(gpa, n);
                 } else if (vk == 38 or vk == 40) {
                     self.suggest(if (vk == 38) .previous else .next);
                 } else if (vk == 9 or vk == 39 or is(u8, input.key, "tab")) {
@@ -369,20 +376,20 @@ pub const Prompt = struct {
         const id = tail(self.id, 256);
         const divider: Bytes = if (id.len == 0) "" else ": ";
         var buf: [64]u8 = undefined;
-        const track = if (self.kind == .sliderinput) self.slider.track(&buf, self.text.items) else "";
+        const range = if (self.kind == .sliderinput) std.fmt.bufPrint(&buf, "[{d} .. {d}]  ", .{ self.slider.min, self.slider.max }) catch unreachable else "";
         const suffix: Bytes = if (self.invalid) " !" else "";
         const word = self.match orelse "";
         var end = @min(word.len, 256);
         while (end < word.len and word[end] & 0xc0 == 0x80) end -= 1;
         const suggestion = word[0..end];
         const completion_len = if (suggestion.len == 0) 0 else "[Tab] ".len + suggestion.len + 1;
-        const available = max_text - heading.len - divider.len - id.len - hint.len - track.len - suffix.len - completion_len - 4;
+        const available = max_text - heading.len - divider.len - id.len - hint.len - range.len - suffix.len - completion_len - 4;
         const visible = tail(if (self.count == 0) self.placeholder else self.text.items, available);
         const mask = self.kind == .passwordinput and self.count != 0;
         const len = if (mask) @min(self.count, available) else visible.len;
         try trimDialogue(a, target, available - len);
         const separator: Bytes = if (target.text.len != 0 and !std.mem.endsWith(u8, target.text, "\n")) "\n" else "";
-        var line = try std.ArrayList(u8).initCapacity(a, target.text.len + separator.len + heading.len + divider.len + id.len + hint.len + track.len + len + suffix.len + completion_len + 3);
+        var line = try std.ArrayList(u8).initCapacity(a, target.text.len + separator.len + heading.len + divider.len + id.len + hint.len + range.len + len + suffix.len + completion_len + 3);
         line.appendSliceAssumeCapacity(target.text);
         line.appendSliceAssumeCapacity(separator);
         line.appendSliceAssumeCapacity(heading);
@@ -407,8 +414,9 @@ pub const Prompt = struct {
             .completion_start = completion_start,
             .field_start = line.items.len,
             .placeholder = self.count == 0 and self.match == null,
+            .slider = if (self.kind == .sliderinput) self.slider.display(self.text.items) else null,
         };
-        line.appendSliceAssumeCapacity(track);
+        line.appendSliceAssumeCapacity(range);
         if (mask) line.appendNTimesAssumeCapacity('*', len) else line.appendSliceAssumeCapacity(visible);
         line.appendAssumeCapacity('|');
         line.appendSliceAssumeCapacity(suffix);

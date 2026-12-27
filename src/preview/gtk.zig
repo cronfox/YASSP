@@ -757,7 +757,7 @@ const Pump = struct {
         const source = if (input.kind != .tick) self.find(input.window) else null;
         if (source) |w| {
             if (input.kind == .down or input.kind == .double_click)
-                w.buttons.press(input.button, w.press.pointer(), update.draggable, input.kind == .double_click);
+                w.buttons.press(input.button, w.press.pointer(), .from(input.kind, &update));
         }
         if (update.clear_pointer) |id| if (self.find(id)) |w| w.setPointer(.{ .window = id });
         if (update.feedback) |display| if (self.find(display.window)) |w| w.setPointer(display);
@@ -1544,7 +1544,7 @@ const Window = struct {
         const point = down.client;
         if (self.pump.mode == .preview) {
             const view: View = .{ .image = self.pump.mode.preview, .size = self.size };
-            if (b == 0 and view.hit(point)) self.buttons.press(b, down.pointer(), true, false);
+            if (b == 0 and view.hit(point)) self.buttons.press(b, down.pointer(), .draggable);
             return;
         }
         // GDK queues a regular press immediately before its double press.
@@ -1808,7 +1808,7 @@ test "panel-relative layer margins keep a pair together on a secondary output" {
 test "X11 drag threshold ignores script motion under a held pointer" {
     var buttons: Buttons = .{};
     const press = Sample{ .client = .{ .x = 15, .y = 30 }, .root = .{ .x = 315, .y = 430 } };
-    buttons.press(0, press.pointer(), true, false);
+    buttons.press(0, press.pointer(), .draggable);
     const slight = Sample{ .client = .{ .x = -50, .y = 30 }, .root = .{ .x = 316, .y = 430 } };
     try std.testing.expect(!buttons.move(slight.pointer()));
     const dragged = Sample{ .client = .{ .x = -55, .y = 30 }, .root = .{ .x = 320, .y = 430 } };
@@ -1876,20 +1876,20 @@ test "live bitmap coordinates follow the blitter and preserve captured motion ou
 test "live input preserves clicks but suppresses the up after a double click or a real drag" {
     var buttons: Buttons = .{};
     const p = t.Point{ .x = 20, .y = 30 };
-    buttons.press(0, p, true, false);
+    buttons.press(0, p, .draggable);
     try std.testing.expect(!buttons.move(.{ .x = 22, .y = 29 }));
     const click = buttons.release(0, p) orelse return error.MissingClick;
     try std.testing.expectEqual(.up, click.kind);
-    buttons.press(0, p, false, true);
+    buttons.press(0, p, .from(.double_click, &.{}));
     try std.testing.expect(buttons.release(0, p) == null);
-    buttons.press(0, p, false, false);
+    buttons.press(0, p, .click);
     try std.testing.expect(!buttons.move(.{ .x = 30, .y = 30 }));
     const non_draggable = buttons.release(0, p) orelse return error.MissingClick;
     try std.testing.expectEqual(.up, non_draggable.kind);
-    buttons.press(0, p, true, false);
+    buttons.press(0, p, .draggable);
     try std.testing.expect(buttons.move(.{ .x = 20, .y = 25 }));
     try std.testing.expect(!buttons.move(.{ .x = 10, .y = 25 }));
-    buttons.press(1, p, false, false);
+    buttons.press(1, p, .click);
     const right = buttons.release(1, p) orelse return error.MissingClick;
     try std.testing.expectEqual(.up, right.kind);
     const end = buttons.release(0, p) orelse return error.MissingDragEnd;

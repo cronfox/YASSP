@@ -380,8 +380,8 @@ const Mouse = struct {
     last: ?Point = null,
     drag_point: t.Point = undefined,
 
-    fn press(self: *Mouse, button: u8, double: bool, screen: Point, point: t.Point, draggable: bool) void {
-        self.buttons.press(button, .{ .x = screen.x, .y = screen.y }, draggable, double);
+    fn press(self: *Mouse, button: u8, action: common.Press, screen: Point, point: t.Point) void {
+        self.buttons.press(button, .{ .x = screen.x, .y = screen.y }, action);
         if (button == 0 and self.buttons.anchor != null) {
             self.drag_point = point;
             self.last = null;
@@ -814,7 +814,7 @@ const Part = struct {
         return observed.clipped;
     }
 
-    fn send(self: *Part, event: t.Input) !bool {
+    fn send(self: *Part, event: t.Input) !common.Press {
         var input = event;
         input.window = self.frame.id;
         if (input.kind == .up and input.button == 0 and input.window.part == .balloon)
@@ -849,8 +849,8 @@ const Part = struct {
                 if (GetCapture() != self.hwnd) return error.MouseCaptureFailed;
             }
             const double = self.frame.select_epoch == null and event.kind == .double_click and self.mouse.buttons.acceptsDouble(button);
-            const draggable = try self.send(.{ .kind = if (double) .double_click else .down, .button = button, .point = point, .touch = touch });
-            self.mouse.press(button, double, screen, point, draggable);
+            const action = try self.send(.{ .kind = if (double) .double_click else .down, .button = button, .point = point, .touch = touch });
+            self.mouse.press(button, action, screen, point);
             return;
         }
         var end = point;
@@ -1241,10 +1241,10 @@ const Live = struct {
         if (SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0237) == 0) return error.WindowPositionFailed;
     }
 
-    fn send(self: *Live, input: t.Input, source: ?*Part) !bool {
+    fn send(self: *Live, input: t.Input, source: ?*Part) !common.Press {
         const update = try self.driver.send(input);
         self.done = update.done;
-        if (self.done) return false;
+        if (self.done) return .click;
         if (update.topmost) |top| {
             self.topmost = top;
             for (self.windows()) |*part| {
@@ -1287,7 +1287,7 @@ const Live = struct {
             const target = if (source != null and std.meta.eql(source.?.frame.id, display.window)) source else self.byId(display.window);
             if (target) |part| part.setPointer(display);
         }
-        return update.draggable;
+        return .from(input.kind, &update);
     }
 
     fn enumerate(handle: win.HANDLE, dc: win.HDC, _: *const Rect, data: *geometry.Storage) callconv(.winapi) i32 {
@@ -1645,7 +1645,7 @@ test "collisionmode Windows preserves narrow Wine strokes and keeps diagnostic h
 test "captured motion left of the client crosses the drag threshold only once and consumes release" {
     const start = Point{ .x = -210, .y = -45 };
     var mouse: Mouse = .{};
-    mouse.press(0, false, start, .{ .x = 25, .y = 55 }, true);
+    mouse.press(0, .draggable, start, .{ .x = 25, .y = 55 });
     try std.testing.expect(!mouse.buttons.move(.{ .x = -213, .y = -46 }));
     try std.testing.expect(mouse.buttons.move(.{ .x = -214, .y = -46 }));
     try std.testing.expect(!mouse.buttons.move(.{ .x = -241, .y = -46 }));
@@ -1657,7 +1657,7 @@ test "captured motion left of the client crosses the drag threshold only once an
 
 test "captured drag keeps the threshold crossing and the newest point, including a fast release" {
     var mouse: Mouse = .{};
-    mouse.press(0, false, .{ .x = 20, .y = 30 }, .{ .x = 8, .y = 9 }, true);
+    mouse.press(0, .draggable, .{ .x = 20, .y = 30 }, .{ .x = 8, .y = 9 });
     try std.testing.expect(!mouse.sample(.{ .x = 22, .y = 30 }));
     try std.testing.expect(mouse.takeMotion() == null);
     try std.testing.expect(mouse.sample(.{ .x = 28, .y = 45 }));
@@ -1674,7 +1674,8 @@ test "captured drag keeps the threshold crossing and the newest point, including
 
     // No intervening move: the up itself can start and finish a new drag.
     try std.testing.expect(!mouse.buttons.acceptsDouble(0));
-    mouse.press(0, mouse.buttons.acceptsDouble(0), .{ .x = -53, .y = 91 }, .{ .x = 1, .y = 3 }, true);
+    const next: @FieldType(t.Input, "kind") = if (mouse.buttons.acceptsDouble(0)) .double_click else .down;
+    mouse.press(0, .from(next, &.{ .draggable = true }), .{ .x = -53, .y = 91 }, .{ .x = 1, .y = 3 });
     try std.testing.expect(mouse.sample(.{ .x = -72, .y = 104 }));
     try std.testing.expectEqual(t.Point{ .x = -73, .y = 101 }, mouse.request(mouse.takeMotion().?));
     try std.testing.expectEqual(.drag_end, mouse.buttons.release(0, .{}).?.kind);
@@ -1779,11 +1780,11 @@ test "native X buttons use the high word for down, double and release, ignoring 
 }
 test "double-click up is suppressed without losing an independent button or the next click" {
     var buttons: common.Buttons = .{};
-    buttons.press(1, .{}, false, true);
-    buttons.press(2, .{}, false, false);
+    buttons.press(1, .{}, .from(.double_click, &.{}));
+    buttons.press(2, .{}, .click);
     try std.testing.expect(buttons.release(1, .{}) == null);
     try std.testing.expectEqual(.up, buttons.release(2, .{}).?.kind);
-    buttons.press(0, .{}, false, false);
+    buttons.press(0, .{}, .click);
     try std.testing.expect(!buttons.move(.{ .x = 200, .y = 100 }));
     try std.testing.expectEqual(.up, buttons.release(0, .{}).?.kind);
 }
