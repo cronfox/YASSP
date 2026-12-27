@@ -2745,6 +2745,181 @@ test "SERIKO talk gates only lip-sync glyphs across quick text, page waits, inte
     try testing.expectEqual(1, (try motion.frames(a, 0))[0].animation);
 }
 
+test "resident Balloon metrics follow sparse actors, directional artwork, independent zoom and resource changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = std.testing.io;
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try tmp.dir.createDirPath(io, "paper");
+    try tmp.dir.createDirPath(io, "night");
+    const paper: t.Pack = .{ .name = "Paper", .path = try tmp.dir.realPathFileAlloc(io, "paper", a) };
+    const night: t.Pack = .{ .name = "Night", .path = try tmp.dir.realPathFileAlloc(io, "night", a) };
+    stage.info.balloons = &.{ paper, night };
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data =
+        \\charset,UTF-8
+        \\use_self_alpha,1
+        \\validrect.left,6
+        \\validrect.top,4
+        \\validrect.right,-10
+        \\validrect.bottom,-8
+        \\origin.x,20
+        \\origin.y,24
+        \\font.height,18
+        \\font.name,monospace
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/balloonp42def3s.txt", .data = "origin.x,28\nfont.height,8\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "night/descript.txt", .data = "vertical,1\norigin.x,60\nvalidrect.left,10\nfont.height,8\n" });
+    const Bitmap = @import("surface/model.zig").Bitmap;
+    const image = @import("surface/image.zig");
+    for ([_]Bytes{ "paper/balloons0.png", "paper/balloons2.png", "paper/balloonk2.png", "paper/balloonp42def3.png", "paper/balloonc5.png", "night/balloons0.png" }, [_]u32{ 120, 130, 140, 150, 160, 170 }) |file, width| {
+        const bg = try Bitmap.init(a, width, 112);
+        @memset(bg.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = try image.encode(a, bg) });
+    }
+    _ = try session.control(a, .{ .kind = .balloon, .value = "Paper" });
+    _ = try session.control(a, .{ .kind = .shell_scale, .number = 75 });
+    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 150 });
+    try stage.start("\\0A\\p[42]\\b[2]\\![set,balloonalign,right]B", false, 0);
+    _ = try stage.player.step(100);
+    const vars = try session.variables(a, false, null);
+    const root = "currentghost.balloon.";
+    const actor = root ++ "scope(42).";
+    const ev = (try session.properties.command(std.testing.allocator, a, .{ .kind = .get_property, .args = &.{
+        "get",                    "property",                    "OnLayout",                       root ++ "count",                   root ++ "scope(0).count", actor ++ "count",     actor ++ "num",
+        actor ++ "validwidth",    actor ++ "validwidth.initial", actor ++ "validheight",           actor ++ "validheight.initial",    actor ++ "basepos.x",     actor ++ "basepos.y", actor ++ "lines",
+        actor ++ "lines.initial", root ++ "scope(1).num",        root ++ "scope(0).lines.initial", root ++ "scope(4294967296).count",
+    } }, vars, session.dispatcher())).?;
+    for (ev.refs, [_]?Bytes{ "2", "2", "3", "3", "201", "168", "150", "120", "42", "36", "10", "8", null, "4", null }) |actual, expected| {
+        if (expected) |want| try std.testing.expectEqualStrings(want, actual orelse return error.MissingMetric) else try std.testing.expect(actual == null);
+    }
+    if (@import("builtin").os.tag == .linux) {
+        try std.testing.expectEqualStrings("6", try translate.expand(a, "%property[" ++ actor ++ "char_width]", vars));
+    }
+    const probe = "%property[" ++ actor ++ "num]:%property[" ++ actor ++ "validwidth]:%property[" ++ actor ++ "lines.initial]";
+    _ = try session.control(a, .{ .kind = .balloon_scale, .number = 100 });
+    try stage.start("\\p[42]\\b[2]\\![set,balloonalign,left]C", false, 200);
+    _ = try stage.player.step(300);
+    try std.testing.expectEqualStrings("2:124:4", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try stage.start("\\p[42]\\b[2]\\![set,balloonalign,none]D", false, 400);
+    _ = try stage.player.step(500);
+    fixture.bridge.balloon_sides[1].store(.right, .monotonic);
+    try std.testing.expectEqualStrings("3:134:8", try translate.expand(a, probe, try session.variables(a, false, null)));
+    fixture.bridge.balloon_sides[1].store(.left, .monotonic);
+    try std.testing.expectEqualStrings("2:124:4", try translate.expand(a, probe, try session.variables(a, false, null)));
+    _ = try session.control(a, .{ .kind = .balloon, .value = "Night" });
+    try std.testing.expectEqualStrings("0:160:5", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try stage.player.setBalloon(42, -1);
+    try std.testing.expectEqualStrings("4294967295", try translate.expand(a, "%property[" ++ actor ++ "num]", try session.variables(a, false, null)));
+}
+
+test "resident Balloon captions yield independently to SSTP and update traffic" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const player = &session.stage.player;
+    try player.start("\\![set,balloonmarker,local]\\![set,balloonnum,file,2,3]A", false, 0);
+    _ = try player.step(0);
+    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "B" } });
+    _ = try player.step(player.due);
+    const incoming = (try player.actors(a))[0];
+    try std.testing.expect(incoming.balloon_sender == null);
+    try std.testing.expectEqualStrings("file 2/3", incoming.balloon_number.?);
+    try player.start("\\![set,balloonmarker,second]C", false, 10);
+    _ = try player.step(10);
+    _ = try session.send(a, .{ .id = "OnUpdateBegin", .external = true, .update_started = true });
+    const updated = (try player.actors(a))[0];
+    try std.testing.expectEqualStrings("second", updated.balloon_sender.?);
+    try std.testing.expect(updated.balloon_number == null);
+}
+
+test "idle Balloon frame loses its marker on silent SSTP and counter on the owner's update notice" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    for ([_]Bytes{ "OnUpdateBegin", "OnUpdateOtherBegin" }) |id| {
+        try stage.start("\\![set,balloonmarker,Mail]\\![set,balloonnum,file,1,5]A", false, 0);
+        try session.advance(0);
+        try std.testing.expect(!stage.player.busy);
+        try stage.publish(&session.properties, null, 0, &.{});
+        var original = fixture.bridge.take() orelse return error.MissingFrame;
+        defer original.memory.deinit();
+        try std.testing.expectEqualStrings("Mail", original.scene.actors[0].balloon_sender.?);
+
+        // A local raise and an incoming event can both spell the updater's
+        // ID, but neither originates from a confirmed update job.
+        try session.directive(a, .{ .kind = .raise, .id = id }, 0);
+        const request = try std.fmt.allocPrint(a, "GET SHIORI/3.0\r\nSenderType: external,sstp\r\nUpdateStarted: true\r\nID: {s}\r\n\r\n", .{id});
+        const response = try session.handle(a, .{ .frame = .{ .kind = .request, .payload = request } });
+        try std.testing.expect(std.mem.startsWith(u8, response, "SHIORI/3.0 204"));
+        try session.advance(1);
+        try stage.publish(&session.properties, null, 0, &.{});
+        var after_sstp = fixture.bridge.take() orelse return error.MissingSstpRedraw;
+        defer after_sstp.memory.deinit();
+        try std.testing.expect(after_sstp.scene.actors[0].balloon_sender == null);
+        try std.testing.expectEqualStrings("file 1/5", after_sstp.scene.actors[0].balloon_number.?);
+
+        const bytes = try relay.encode(a, relay.Notice{
+            .kind = .event,
+            .event = .{ .id = id, .external = true, .update_started = true },
+        });
+        const notice = try relay.decode(relay.Notice, a, bytes);
+        _ = try session.handle(a, .{ .signal = &notice });
+        try session.advance(2);
+        try stage.publish(&session.properties, null, 0, &.{});
+        var after_update = fixture.bridge.take() orelse return error.MissingUpdateRedraw;
+        defer after_update.memory.deinit();
+        try std.testing.expect(after_update.scene.actors[0].balloon_number == null);
+        try std.testing.expectEqualStrings("A", after_update.scene.actors[0].text);
+    }
+}
+
+test "resident Balloon num follows the active editor without un-hiding other scopes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    const probe = "%property[currentghost.balloon.scope(0).num]:%property[currentghost.balloon.scope(1).num]";
+    try stage.start("\\1\\b[-1]\\0\\b[-1]\\![open,inputbox,test]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var editor = fixture.bridge.take() orelse return error.MissingFrame;
+    defer editor.memory.deinit();
+    try std.testing.expect(editor.input);
+    try std.testing.expectEqual(0, editor.scene.actors[0].balloon);
+    try std.testing.expectEqualStrings("0:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
+    _ = try session.control(a, .{ .kind = .close_input, .value = "test" });
+    try std.testing.expectEqualStrings("4294967295:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
+    try stage.start("\\b[2]\\![open,inputbox,next]", false, 1);
+    try session.advance(1);
+    try std.testing.expectEqualStrings("2:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3645,6 +3820,7 @@ const Session = struct {
     }
 
     fn variables(self: *Session, a: Allocator, external: bool, confidential: ?*bool) !t.Variables {
+        self.properties.balloon_stage = &self.stage;
         return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
             .player = &self.stage.player,
             .characters = &self.stage.outfit.characters,
@@ -3690,6 +3866,7 @@ const Session = struct {
         self.cause = depth + 1;
         defer self.cause = old_cause;
         var ev = event;
+        if (ev.update_started) self.stage.clearBalloonCaption(.number);
         ev.status = try self.status(a);
         const answer = try self.client.request(a, ev);
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
@@ -4764,10 +4941,14 @@ const Session = struct {
         switch (frame.kind) {
             .request, .request_untranslated => {
                 var ev = try self.client.incoming(a, frame.payload);
+                self.stage.clearBalloonCaption(.sender);
                 ev.notranslate = frame.kind == .request_untranslated and !self.stage.g.always_translate;
                 return (try self.send(a, ev)).raw;
             },
-            .script, .script_untranslated => try self.play(a, .{ .id = "", .external = true, .sender_type = "external,sstp", .notranslate = frame.kind == .script_untranslated and !self.stage.g.always_translate }, frame.payload, .replace, 0),
+            .script, .script_untranslated => {
+                self.stage.clearBalloonCaption(.sender);
+                try self.play(a, .{ .id = "", .external = true, .sender_type = "external,sstp", .notranslate = frame.kind == .script_untranslated and !self.stage.g.always_translate }, frame.payload, .replace, 0);
+            },
             .value_notify => try self.restricted(a, frame.payload, true, 0, false),
             else => return error.InvalidWorkerCommand,
         }

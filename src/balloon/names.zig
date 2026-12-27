@@ -44,6 +44,37 @@ pub fn backgrounds(arena: Allocator, scope: u32, id: u32, input: bool) ![]const 
     return names;
 }
 
+const Inventory = struct { count: u32, fallback: ?u32 };
+
+/// Count addressable IDs, not filenames: a kero or pNdef override shadows
+/// the same ID from a fallback actor. Input boxes and sidecars never count.
+pub fn inventory(loader: *@import("../surface.zig").Loader, scope: u32, requested: u32, comptime count: bool) !Inventory {
+    const defaults = try backgrounds(loader.arena, scope, 0, false);
+    var ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var best: ?u32 = null;
+    var distance: u64 = std.math.maxInt(u64);
+    for (loader.entries) |*entry| {
+        if (!std.ascii.endsWithIgnoreCase(entry.name, ".png")) continue;
+        if (!try loader.regularImage(entry)) continue;
+        const stem = entry.name[0 .. entry.name.len - 4];
+        for (defaults) |name| {
+            const prefix = name[0 .. name.len - "0.png".len];
+            if (!std.ascii.startsWithIgnoreCase(stem, prefix)) continue;
+            const id = bodyNumber(stem[prefix.len..]) orelse continue;
+            if (count) try ids.put(loader.arena, id, {});
+            if (id == requested or best == 0) break;
+            const delta = @abs(@as(i64, id) - requested);
+            if (id == 0 or delta < distance or (delta == distance and id < best.?)) {
+                best = id;
+                distance = delta;
+            }
+            if (!count and best == 0) return .{ .count = 0, .fallback = best };
+            break;
+        }
+    }
+    return .{ .count = ids.count(), .fallback = best };
+}
+
 fn checkedStem(raw: Bytes, suffix_len: usize) !Bytes {
     const stem = if (std.ascii.endsWithIgnoreCase(raw, ".png")) raw[0 .. raw.len - 4] else raw;
     if (stem.len > 4096 - suffix_len or std.mem.findAny(u8, stem, ":\x00") != null or

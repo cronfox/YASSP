@@ -176,6 +176,10 @@ const Desktop = struct {
             self.layout.reflow(self.view.frames);
             result.repaint = true;
         }
+        for (self.current.?.scene.actors, 0..) |*actor, i| {
+            const right = self.layout.side(actor.scope);
+            self.bridge.balloon_sides[i].store(if (right) |r| if (r) .right else .left else .auto, .monotonic);
+        }
         result.frames = self.view.frames;
     }
 

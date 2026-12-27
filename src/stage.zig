@@ -27,6 +27,7 @@ const Outfit = struct {
     pool: Arena,
     definitions: sm.Shell,
     ids: t.SurfaceLists,
+    descriptor: Bytes,
     wardrobe: Wardrobe,
     characters: @import("property_metadata.zig").Characters,
     motion: Motion = .{},
@@ -50,7 +51,7 @@ const Outfit = struct {
         const wardrobe = try Wardrobe.init(a, text);
         const characters = try @import("property_metadata.zig").Characters.init(a, owner, text);
         const ids = try lists.shell(gpa, a, &defs);
-        return .{ .pool = pool, .definitions = defs, .wardrobe = wardrobe, .characters = characters, .ids = ids };
+        return .{ .pool = pool, .definitions = defs, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
@@ -210,6 +211,7 @@ pub const Stage = struct {
     dress: std.ArrayList(Dress) = .empty,
     outfit: Outfit,
     player: Player,
+    balloon_metrics: @import("balloon/metrics.zig").Cache = .{},
     prompt: Prompt = .{},
     ghost_menu: bool,
     show_taskbar: bool,
@@ -351,6 +353,7 @@ pub const Stage = struct {
         self.catalog.deinit();
         self.catalog = next;
         self.info = info;
+        self.balloon_metrics = .{};
         self.dirty = true;
     }
 
@@ -388,6 +391,7 @@ pub const Stage = struct {
         self.bridge.gpa.free(self.info.balloon_ids);
         self.info.balloon_ids = ids;
         self.info.balloon = pack;
+        self.balloon_metrics = .{};
         self.dirty = true;
     }
 
@@ -396,6 +400,7 @@ pub const Stage = struct {
         fresh.wardrobe.restore(pack.path, if (self.dress.items.len == 0) self.bridge.config.personal.dress else self.dress.items);
         self.outfit.deinit(self.bridge.gpa);
         self.outfit = fresh;
+        self.balloon_metrics = .{};
         self.info.shell = pack;
         self.info.surfaces = fresh.ids;
         self.shell_revision +%= 1;
@@ -505,6 +510,14 @@ pub const Stage = struct {
         self.generation +%= 1;
         self.waiting = null;
         self.outfit.motion.interruptTalk();
+    }
+
+    pub fn clearBalloonCaption(self: *Stage, kind: @import("balloon/captions.zig").Kind) void {
+        // An SSTP or update notification may not start a new talk. In that
+        // case there is no player step to invalidate the published frame.
+        const before = self.player.revision;
+        self.player.clearBalloonCaption(kind);
+        if (self.player.revision != before) self.dirty = true;
     }
 
     pub fn clear(self: *Stage) void {

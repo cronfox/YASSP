@@ -17,6 +17,32 @@ pub fn labelCell(run: m.Run, vertical: bool) m.Rect {
     return cell;
 }
 
+pub fn lineStep(height: u16) u32 {
+    return @as(u32, height) + 2;
+}
+
+/// The first page starts at origin. A scrolled page fills the entire
+/// cross-axis of the valid rectangle, including the original leading inset.
+pub const Viewport = struct {
+    full: u32,
+    initial: u32,
+
+    pub fn init(clip: m.Rect, origin: m.Point, vertical: bool) Viewport {
+        if (clip.width() == 0 or clip.height() == 0) return .{ .full = 0, .initial = 0 };
+        const initial = if (vertical) origin.x - clip.left else clip.bottom - origin.y;
+        return .{
+            .full = @intCast(if (vertical) clip.width() else clip.height()),
+            .initial = @intCast(@max(0, initial)),
+        };
+    }
+
+    pub fn capacity(self: Viewport, step: u32, initial: bool) u32 {
+        const room = if (initial) self.initial else self.full;
+        // Show a clipped oversized line in a nonempty viewport.
+        return if (room == 0) 0 else @max(1, room / step);
+    }
+};
+
 /// The caller owns all text and clips painting to the valid rectangle (or
 /// communicate box). Bounds retain the pen position, even for partial glyphs.
 /// `indent` reserves inline marker pixels on logical line zero only.
@@ -51,7 +77,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     const clip = if (opt.input) geo.box else geo.valid;
     const origin: m.Point = if (opt.input) .{ .x = clip.left, .y = clip.top } else geo.origin;
     const wrap = if (opt.input) clip.right else geo.wrap;
-    const available = if (vertical) origin.x - clip.left else clip.bottom - origin.y;
+    const viewport = Viewport.init(clip, origin, vertical);
     const start = if (vertical) origin.y else origin.x;
     const limit = wrap - start;
     const edge = if (vertical) clip.bottom else clip.right;
@@ -59,9 +85,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     var window: Window = .{
         .arena = arena,
         .scroll = opt.scroll,
-        // Use complete lines when possible, but allow clipping a single
-        // oversized line in a small nonempty viewport.
-        .capacity = if (clip.width() == 0 or clip.height() == 0 or available <= 0) 0 else @max(1, @as(u32, @intCast(available)) / min_step),
+        .capacity = viewport.capacity(min_step, opt.scroll == 0),
         .vertical = vertical,
         .extent = @intCast(@max(0, limit)),
         .first_extent = if (indent == 0) null else remaining,
@@ -79,7 +103,8 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     // requested row, then backfill only when we reached the end of the text.
     var first = @min(opt.scroll, window.total - 1);
     var visible: u32 = 1;
-    var room = @as(u32, @intCast(available)) -| window.lineAt(first).step;
+    if (first == 0 and viewport.initial == 0) return .{ .lines = window.total };
+    var room = (if (first == 0) viewport.initial else viewport.full) -| window.lineAt(first).step;
     while (first + visible < window.total and visible < window.capacity) : (visible += 1) {
         const step = window.lineAt(first + visible).step;
         if (step > room) break;
@@ -87,13 +112,13 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     }
     while (first + visible == window.total and first > 0 and visible < window.capacity) {
         const step = window.lineAt(first - 1).step;
-        if (step > room) break;
+        if (step > room or (first == 1 and viewport.full -| viewport.initial > room - step)) break;
         room -= step;
         first -= 1;
         visible += 1;
     }
     var runs: std.ArrayList(m.Run) = .empty;
-    var offset: i32 = 0;
+    var offset: i32 = if (first == 0) 0 else -@as(i32, @intCast(viewport.full -| viewport.initial));
     for (0..visible) |i| {
         const line = window.lineAt(first + i);
         const size: i32 = @intCast(line.step);
@@ -460,7 +485,7 @@ const Rich = struct {
 
     fn page(self: *Rich, face: anytype, clip: m.Rect) !m.Page {
         const vertical = self.window.vertical;
-        const room = if (vertical) self.origin.x - clip.left else clip.bottom - self.origin.y;
+        const viewport = Viewport.init(clip, self.origin, vertical);
         var rows = self.rows.items;
         if (self.reordered) {
             std.mem.sortUnstable(Row, rows, {}, Row.before);
@@ -478,15 +503,21 @@ const Rich = struct {
         const lines: u32 = @intCast(rows.len);
         if (self.window.capacity == 0) return .{ .lines = lines };
         var first = @min(self.window.scroll, lines - 1);
+        if (first == 0 and viewport.initial == 0) return .{ .lines = lines };
+        const room: i32 = @intCast(if (first == 0) viewport.initial else viewport.full);
         var end = first + 1;
         var bottom = rows[first].end;
         while (end < lines and rows[end].end <= rows[first].offset + room) : (end += 1)
             bottom = @max(bottom, rows[end].end);
-        if (end == lines) while (first > 0 and @max(bottom, rows[first - 1].end) <= rows[first - 1].offset + room) {
+        if (end == lines) while (first > 0) {
+            const available: i32 = @intCast(if (first == 1) viewport.initial else viewport.full);
+            const next = @max(bottom, rows[first - 1].end);
+            if (next > rows[first - 1].offset + available) break;
             first -= 1;
-            bottom = @max(bottom, rows[first].end);
+            bottom = next;
         };
-        const offset = rows[first].offset;
+        const inset: i32 = if (first == 0) 0 else @intCast(viewport.full -| viewport.initial);
+        const offset = rows[first].offset + inset;
         var columns: std.ArrayList(m.Run) = .empty;
         var count: usize = 0;
         for (self.items.items) |item| {
@@ -988,8 +1019,8 @@ test "inline vertical links keep their indices through marker, wrap, and scroll"
         try std.testing.expectEqualStrings(text, run.text);
         try std.testing.expectEqual(label, run.label);
     }
-    try std.testing.expectEqual(m.Rect{ .left = 13, .top = 5, .right = 23, .bottom = 15 }, page.runs[0].bounds);
-    try std.testing.expectEqual(3, page.runs[2].bounds.left);
+    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 15 }, page.runs[0].bounds);
+    try std.testing.expectEqual(23, page.runs[2].bounds.left);
 }
 
 test "inline spans cannot split a scalar, overlap, or index a missing label" {
@@ -1002,6 +1033,27 @@ test "inline spans cannot split a scalar, overlap, or index a missing label" {
         .{ .text = "abc", .spans = &.{.{ .start = 0, .end = 4 }} },
         .{ .text = "abc", .spans = &.{.{ .start = 0, .end = 1, .label = 0 }} },
     }) |opt| try std.testing.expectError(error.InvalidSpan, layout(arena.allocator(), testGeometry(), opt, &face, 0));
+}
+
+test "Balloon scrolling reclaims the initial top inset only after the first row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.origin.y = 25;
+    geo.valid.bottom = 45;
+    for ([_][]const t.Span{ &.{}, &.{.{ .start = 1, .end = 2, .layout = .{ .newline = 100 } }} }) |spans| {
+        var opt: m.Options = .{ .text = "A\nB\nC\nD\nE", .spans = spans };
+        const top = try layout(arena.allocator(), geo, opt, &face, 0);
+        try std.testing.expectEqual(2, top.visible);
+        try std.testing.expectEqual(25, top.runs[0].bounds.top);
+        opt.scroll = std.math.maxInt(u32);
+        const end = try layout(arena.allocator(), geo, opt, &face, 0);
+        try std.testing.expectEqual(1, end.first);
+        try std.testing.expectEqual(4, end.visible);
+        try std.testing.expectEqual(5, end.runs[0].bounds.top);
+        try std.testing.expectEqualStrings("B", end.runs[0].text);
+    }
 }
 
 test "mixed hard line breaks preserve blank lines and clamp scrolling to the last page" {
@@ -1038,10 +1090,10 @@ test "vertical text scrolls by right-to-left column and centers each upright gly
     try std.testing.expectEqual(2, page.visible);
     try std.testing.expectEqual(3, page.runs.len);
     try std.testing.expectEqualStrings("字", page.runs[0].text);
-    try std.testing.expectEqual(m.Rect{ .left = 13, .top = 5, .right = 23, .bottom = 15 }, page.runs[0].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 16, .top = 15, .right = 20, .bottom = 25 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 15 }, page.runs[0].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 36, .top = 15, .right = 40, .bottom = 25 }, page.runs[1].bounds);
     try std.testing.expectEqualStrings("𠮷", page.runs[2].text);
-    try std.testing.expectEqual(3, page.runs[2].bounds.left);
+    try std.testing.expectEqual(23, page.runs[2].bounds.left);
 }
 
 test "input uses the horizontal box; partial runs keep the original paint origin" {

@@ -131,7 +131,11 @@ test "Explorer lifecycle reports real downloads, both MD5 operands, applied file
         "OnUpdateResultEx",              "OnUpdateResultExplorer",
     };
     try testing.expectEqual(ids.len, ev.len);
-    for (ids, ev) |id, event| try testing.expectEqualStrings(id, event.id);
+    for (ids, ev, 0..) |id, event, idx| {
+        try testing.expectEqualStrings(id, event.id);
+        try testing.expectEqual(idx == 0, event.update_started);
+    }
+    try testing.expect(ev[0].external);
     try testing.expectEqualStrings("Demo", ev[0].refs[0].?);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, location, f.arena.allocator()), ev[0].refs[1].?);
     try testing.expectEqualStrings("1", ev[1].refs[0].?);
@@ -174,6 +178,7 @@ test "Explorer lifecycle preserves the failing filename, including MD5 failures 
     const other = try f.events(.update, pages[0..1], .balloon);
     try testing.expectEqual(7, other.len);
     try testing.expectEqualStrings("OnUpdateOtherBegin", other[0].id);
+    try testing.expect(other[0].external and other[0].update_started);
     try testing.expectEqualStrings("Owner", other[0].refs[0].?);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, "balloon/demo", f.arena.allocator()), other[0].refs[1].?);
     try testing.expectEqualStrings("OnUpdateOtherReady", other[1].id);

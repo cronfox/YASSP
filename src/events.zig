@@ -407,6 +407,16 @@ test "event client preserves numbered holes, empty values and CP932 script bytes
     try expectText(" here ", answer.extras[2]);
 }
 
+test "update provenance stays private and cannot grant permission to a SHIORI reply" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: hi\r\n\r\n" };
+    var client = peer.client();
+    const answer = try client.request(pool.allocator(), .{ .id = "OnUpdateBegin", .external = true, .update_started = true });
+    try expectText("GET SHIORI/3.0\r\nCharset: UTF-8\r\nSender: YASSP\r\nSenderType: internal\r\nSecurityLevel: external\r\nStatus: \r\nID: OnUpdateBegin\r\n\r\n", peer.sent);
+    try testing.expect(answer.external);
+}
+
 test "event client isolates data, notifications, failures and continuations" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();

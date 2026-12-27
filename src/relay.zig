@@ -233,6 +233,8 @@ pub const Snapshot = struct {
         for (actors) |*actor| {
             // An active editor has already composed scope 0 in this arena.
             if (!self.input or actor.scope != 0) actor.text = try a.dupe(u8, actor.text);
+            if (actor.balloon_sender) |text| actor.balloon_sender = try a.dupe(u8, text);
+            if (actor.balloon_number) |text| actor.balloon_number = try a.dupe(u8, text);
             const spans = try a.dupe(t.Span, actor.spans);
             const Palette = @import("sakura/link_style.zig").Palette;
             var previous: ?*const Palette = null;
@@ -321,6 +323,9 @@ pub const Bridge = struct {
     open_settings: std.atomic.Value(bool) = .init(false),
     explorer_changed: std.atomic.Value(bool) = .init(false),
     sound: @import("sound/engine.zig").Engine = .{},
+    // Actor slots are append-only. Return just the UI's current automatic
+    // side preference, never a borrowed frame or a native callback.
+    balloon_sides: [t.max_scopes]std.atomic.Value(enum(u8) { auto, left, right }) = @splat(.init(.auto)),
 
     pub fn deinit(self: *Bridge) void {
         self.sound.deinit(self.io, self.gpa);

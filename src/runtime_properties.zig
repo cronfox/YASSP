@@ -330,6 +330,14 @@ const Snapshot = struct {
         if (is(field, "seriko.surfacelist.defined")) return info.surfaces.defined;
         if (is(field, "shelllist.count")) return decimal(buf, info.shells.len);
         if (after(field, "balloon.")) |name| {
+            if (s.owner.balloon_stage) |stage| {
+                if (is(name, "count")) return decimal(buf, stage.player.count);
+                if (after(name, "scope(")) |tail| {
+                    const id, const metric = std.mem.cut(u8, tail, ").") orelse return null;
+                    const actor_id = unsigned(u32, id) orelse return null;
+                    return decimal(buf, stage.balloon_metrics.read(stage, actor_id, metric) orelse return null);
+                }
+            }
             const balloon = Target{ .field = name, .pack = info.balloon };
             return s.readTarget(balloon, info.balloons, true, buf);
         }
@@ -394,6 +402,7 @@ pub fn expandValue(a: Allocator, vars: t.Variables, key: Bytes, buf: *[32]u8) !?
 
 pub const Properties = struct {
     system: ?Monitor = null,
+    balloon_stage: ?*@import("stage.zig").Stage = null,
     menus: std.ArrayList(Menu) = .empty,
 
     pub fn deinit(self: *Properties, gpa: Allocator) void {

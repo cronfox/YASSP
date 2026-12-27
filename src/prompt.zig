@@ -225,19 +225,26 @@ pub const Prompt = struct {
         if (kept.len == 0) target.links = &.{};
     }
 
+    /// An editor makes the primary balloon visible without changing the
+    /// script's selection, including an explicit hide restored on close.
+    pub fn editorBalloon(self: *const Prompt, requested: i32) ?i32 {
+        return if (self.active()) @max(0, requested) else null;
+    }
+
     /// Keep the original question and clickable actions above the editor.
     pub fn appendEditor(self: *const Prompt, a: Allocator, target: *t.Actor) !void {
+        const balloon = self.editorBalloon(target.balloon) orelse return;
         const heading: Bytes = switch (self.mode) {
             .input => lang.text(if (self.masked) .password else .input),
             .communicate => lang.text(.communicate),
             .teach => lang.text(.teach),
-            else => return,
+            else => unreachable,
         };
-        if (target.balloon < 0) {
+        if (target.balloon != balloon) {
             target.text = "";
             target.links = &.{};
             target.spans = &.{};
-            target.balloon = 0;
+            target.balloon = balloon;
         }
         target.wait = false;
         const hint = lang.text(.input_help);

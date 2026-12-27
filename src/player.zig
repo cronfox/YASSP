@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
 const Settings = @import("settings.zig");
+const BalloonCaptions = @import("balloon/captions.zig");
 
 const max_input = 256 * 1024;
 const max_text = 64 * 1024;
@@ -242,6 +243,7 @@ const Scope = struct {
     default_position: t.DefaultPosition = .{},
     alpha: u8 = 255,
     marker: bool = false,
+    decorations: BalloonCaptions = .{},
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
     links: std.ArrayList(t.Link) = .empty,
@@ -261,6 +263,7 @@ const Scope = struct {
     }
 
     fn deinit(s: *Scope, gpa: Allocator) void {
+        s.decorations.deinit(gpa);
         s.metadata.deinit();
         s.text.deinit(gpa);
         s.spans.deinit(gpa);
@@ -276,7 +279,7 @@ const Scope = struct {
     }
 
     fn visible(s: *const Scope) bool {
-        return s.balloon >= 0 and (s.text.items.len != s.position_bytes or s.marker);
+        return s.balloon >= 0 and (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown);
     }
 
     fn clear(s: *Scope) void {
@@ -287,6 +290,7 @@ const Scope = struct {
         s.joined.clearRetainingCapacity();
         s.position_bytes = 0;
         s.marker = false;
+        s.decorations.shown = false;
         s.active = null;
         s.style = .{};
         s.alignment = .{};
@@ -721,13 +725,25 @@ pub const Player = struct {
         const i = try p.slot(scope);
         const s = &p.scopes[i];
         if (s.balloon == id) return;
-        if (s.text.items.len != s.position_bytes or s.marker or (p.waiting and i == p.current)) p.revision +%= 1;
+        if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current)) p.revision +%= 1;
         s.balloon = id;
+    }
+
+    pub fn clearBalloonCaption(p: *Player, kind: BalloonCaptions.Kind) void {
+        for (p.scopes[0..p.count]) |*s| {
+            if (s.decorations.clear(p.gpa, kind)) p.revision +%= 1;
+        }
+    }
+
+    pub fn balloonVisible(p: *const Player, i: usize) bool {
+        const s = &p.scopes[i];
+        return s.visible() or (s.balloon >= 0 and p.waiting and p.current == i);
     }
 
     pub fn actors(p: *Player, arena: Allocator) ![]t.Actor {
         const result = try arena.alloc(t.Actor, p.count);
         for (result, p.scopes[0..p.count], 0..) |*item, *s, i| {
+            const visible = p.balloonVisible(i);
             item.* = .{
                 .scope = s.id,
                 .surface = s.pose,
@@ -738,6 +754,8 @@ pub const Player = struct {
                 .default_position = s.default_position,
                 .alpha = s.alpha,
                 .marker = s.marker,
+                .balloon_sender = if (visible) s.decorations.sender else null,
+                .balloon_number = if (visible) s.decorations.number else null,
                 .wait = p.waiting and i == p.current,
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
                 .spans = if (s.text.items.len == s.position_bytes) &.{} else s.spans.items,
@@ -781,7 +799,7 @@ pub const Player = struct {
         if (p.choices()) try out.appendSlice(arena, "choosing,");
         var first = true;
         for (p.scopes[0..p.count], 0..) |*s, i| {
-            if (!s.visible() and !(s.balloon >= 0 and p.waiting and p.current == i)) continue;
+            if (!p.balloonVisible(i)) continue;
             try out.appendSlice(arena, if (first) "balloon(" else "/");
             try out.print(arena, "{d}={d}", .{ s.id, s.balloon & ~@as(i32, 1) });
             first = false;
@@ -1062,10 +1080,12 @@ pub const Player = struct {
         const value = arg(args, 2);
         if (is(verb, "quicksection") or is(verb, "quicksession")) {
             p.quick = if (args.len == 1) true else boolean(subject) orelse p.quick;
-        } else if (is(verb, "*") or (is(verb, "set") and is(subject, "balloonmarker"))) {
-            const mark = is(verb, "*") or value.len != 0;
-            if (s.marker != mark and s.balloon >= 0) p.revision +%= 1;
-            s.marker = mark;
+        } else if (is(verb, "*")) {
+            if (!s.marker and s.balloon >= 0) p.revision +%= 1;
+            s.marker = true;
+        } else if (!p.external and is(verb, "set") and (is(subject, "balloonmarker") or is(subject, "balloonnum"))) {
+            const kind: BalloonCaptions.Kind = if (is(subject, "balloonmarker")) .sender else .number;
+            if (try s.decorations.set(p.gpa, kind, args[2..]) and s.balloon >= 0) p.revision +%= 1;
         } else if (is(verb, "set") and is(subject, "choicetimeout")) {
             p.choice_timeout = duration(value, p.timing.choice_seconds, p.choice_timeout);
         } else if (is(verb, "set") and is(subject, "balloontimeout")) {
@@ -1494,6 +1514,27 @@ test "player resets the page epoch and current scope, but not quick mode" {
     try testing.expectEqualStrings("", (try actor(&p, 2)).text);
     try expectStep(&p, 3010, .finished);
     try testing.expectEqualStrings("Now", (try actor(&p, 0)).text);
+}
+
+test "Balloon captions support partial counts and cannot be overwritten by an external script" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\![set,balloonmarker,news]\\![set,balloonnum,x,,5]", false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("x 0/5", (try actor(&p, 0)).balloon_number.?);
+    try p.start("\\![set,balloonmarker,spoof]\\![set,balloonnum,other]A", true, 1);
+    _ = try p.step(1);
+    const a = try actor(&p, 0);
+    try testing.expectEqualStrings("news", a.balloon_sender.?);
+    try testing.expectEqualStrings("x 0/5", a.balloon_number.?);
+    try p.start("\\![set,balloonnum,name,2,0]", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expectEqualStrings("name 2", (try actor(&p, 0)).balloon_number.?);
+    try p.start("\\![set,balloonnum,name]", false, 3);
+    try expectStep(&p, 3, .finished);
+    try testing.expectEqualStrings("name", (try actor(&p, 0)).balloon_number.?);
+    p.clear();
+    try testing.expect((try actor(&p, 0)).balloon_number == null);
 }
 
 test "player replaces interrupted scripts, treats literal tags as text, and keeps anchors out of choosing" {

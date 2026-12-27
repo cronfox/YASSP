@@ -124,7 +124,7 @@ const max_display_scale = 400;
 
 // surface/image limits either resampled dimension to 4096 pixels. Keep a
 // larger native image at 100% rather than shrinking it on a zoom-in.
-fn displayScale(bitmap: sm.Bitmap, requested: u32) u32 {
+pub fn displayScale(bitmap: sm.Bitmap, requested: u32) u32 {
     const extent = @max(bitmap.width, bitmap.height);
     if (requested >= 100 and extent >= 4096) return 100;
     return @min(requested, 4096 * 100 / extent);
@@ -369,29 +369,10 @@ const Slot = struct {
 // Use the same scope fallback stems as the Balloon loader. A pack may
 // contain only selected body IDs; input boxes are never dialogue images.
 fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: u32) !u32 {
-    const defaults = try balloon.names.backgrounds(a, scope, 0, false);
     var loader = try shell.Loader.open(io, a, path);
     defer loader.close();
-    var best: ?u32 = null;
-    var distance: u64 = std.math.maxInt(u64);
-    for (loader.entries) |*entry| {
-        if (!std.ascii.endsWithIgnoreCase(entry.name, ".png")) continue;
-        if (!try loader.regularImage(entry)) continue;
-        const stem = entry.name[0 .. entry.name.len - 4];
-        for (defaults) |name| {
-            const prefix = name[0 .. name.len - "0.png".len];
-            if (!std.ascii.startsWithIgnoreCase(stem, prefix)) continue;
-            const id = balloon.names.bodyNumber(stem[prefix.len..]) orelse continue;
-            if (id == requested) continue;
-            if (id == 0) return 0;
-            const delta = @abs(@as(i64, id) - requested);
-            if (delta < distance or (delta == distance and id < best.?)) {
-                best = id;
-                distance = delta;
-            }
-        }
-    }
-    return best orelse error.BalloonNotFound;
+    const inventory = try balloon.names.inventory(&loader, scope, requested, false);
+    return inventory.fallback orelse error.BalloonNotFound;
 }
 
 fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
@@ -413,6 +394,8 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
         .selected = actor.selected,
         .scroll = actor.scroll,
         .marker = actor.marker,
+        .sender = actor.balloon_sender,
+        .number = actor.balloon_number,
         .wait = actor.wait,
         .optional_wait = true,
     };
@@ -558,17 +541,12 @@ pub const Renderer = struct {
             map.* = .{};
             if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
             var bubble: ?balloon.Result = null;
-            if (actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker)) {
+            if (actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.balloon_sender != null or actor.balloon_number != null)) {
                 if (descriptor == null) {
                     self.shell_text = try ShellText.load(io, gpa, arena, scene);
                     descriptor = self.shell_text.?.text;
                 }
-                const facing: ?balloon.Facing = switch (positioning.alignment(descriptor.?, scene.ghost_descriptor, actor.scope, actor.balloon_position)) {
-                    .left => .{ .right = false },
-                    .right => .{ .right = true },
-                    .center, .bottom => null,
-                    .none => .{ .right = actor.balloon_right, .automatic = true },
-                };
+                const facing = balloon.Facing.resolve(descriptor.?, scene.ghost_descriptor, actor.scope, actor.balloon_position, actor.balloon_right);
                 bubble = renderSpeech(io, arena, &scene, actor, facing) catch |err| switch (err) {
                     error.BalloonNotFound => null,
                     else => return err,
@@ -663,6 +641,59 @@ fn swatch(a: Allocator, dir: Io.Dir, name: t.Bytes, w: u32, h: u32, color: sm.Pi
     const bitmap = try sm.Bitmap.init(a, w, h);
     @memset(bitmap.pixels, color);
     try dir.writeFile(testing.io, .{ .sub_path = name, .data = try image.encode(a, bitmap) });
+}
+
+test "resident Balloon captions survive a talk and a frozen frame without becoming inline text" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data =
+        \\use_self_alpha,1
+        \\sstpmessage.x,4
+        \\sstpmessage.y,50
+        \\number.x,190
+        \\number.y,72
+        \\sstpmarker.x,0
+        \\sstpmarker.y,40
+    });
+    try swatch(a, tmp.dir, "balloons0.png", 200, 96, blue);
+    try swatch(a, tmp.dir, "sstpk.png", 3, 3, red);
+    var player = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer player.deinit();
+    try player.start("\\1\\![set,balloonmarker,Mail]\\![set,balloonnum,file,1,5]", false, 0);
+    _ = try player.step(0);
+    try player.start("\\_q\\0same\\1same", false, 1);
+    _ = try player.step(1);
+    const actors = try player.actors(a);
+    var data: @import("relay.zig").Snapshot = .{
+        .memory = .init(testing.allocator),
+        .generation = 1,
+        .shell = .{ .name = "", .path = "" },
+        .balloon = .{ .name = "Paper", .path = path },
+        .scene = .{ .actors = actors, .shell = "", .balloon = path },
+    };
+    defer data.memory.deinit();
+    try data.freeze(actors);
+    try player.start("\\_q\\1\\![set,balloonmarker]\\![set,balloonnum,,,]same", false, 2);
+    _ = try player.step(2);
+    const cleared = try player.actors(a);
+    try testing.expect(!actors[1].marker);
+    const expected = try balloon.render(io, a, path, 0, .{ .scope = 1, .text = "same", .sender = "Mail", .number = "file 1/5" });
+    const plain = try renderSpeech(io, a, &data.scene, &actors[0], null);
+    const shown = try renderSpeech(io, a, &data.scene, &actors[1], null);
+    const removed = try renderSpeech(io, a, &data.scene, &cleared[1], null);
+    try testing.expectEqual(red, shown.canvas.bitmap.at(0, 40).*);
+    try testing.expectEqualSlices(sm.Pixel, expected.canvas.bitmap.pixels, shown.canvas.bitmap.pixels);
+    try testing.expectEqualSlices(sm.Pixel, plain.canvas.bitmap.pixels, removed.canvas.bitmap.pixels);
+    try testing.expectEqual(plain.page.runs[0].bounds, shown.page.runs[0].bounds);
+    data.scene.balloon = "";
+    const builtin = try renderSpeech(io, a, &data.scene, &actors[1], null);
+    const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], null);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(builtin.canvas.bitmap.pixels), std.mem.sliceAsBytes(builtin_plain.canvas.bitmap.pixels)));
 }
 
 test "scene resolves desktop alignment by scope, with Shell globals above Ghost overrides" {

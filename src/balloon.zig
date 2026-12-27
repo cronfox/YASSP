@@ -64,7 +64,9 @@ fn validate(id: u32, opt: Options) !void {
     for ([_]?Bytes{ opt.sender, opt.number, opt.font }) |item| {
         const value = item orelse continue;
         if (std.mem.findAny(u8, value, "\r\n") != null) return error.InvalidText;
-        try checkText(value, &remaining);
+        // Persistent captions are not part of the dialogue's byte budget.
+        var limit: usize = max_text;
+        try checkText(value, &limit);
     }
 }
 
@@ -201,7 +203,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     const vertical = geo.vertical and !opt.input;
     var fonts = BodyFonts{ .arena = arena, .base = spec, .theme = theme, .files = opt.font_files, .vertical = vertical, .spans = opt.spans };
     defer fonts.deinit();
-    const metrics: BodyMetrics = .{ .fonts = &fonts, .line_height = @as(u32, spec.height) + 2 };
+    const metrics: BodyMetrics = .{ .fonts = &fonts, .line_height = flow.lineStep(spec.height) };
     var layout = opt;
     layout.disabled_height = theme.disabled.height;
     layout.canvas = .{ .x = @intCast(dst.width), .y = @intCast(dst.height) };
@@ -286,7 +288,19 @@ pub fn render(io: Io, arena: Allocator, dir: Bytes, id: u32, opt: Options) !Resu
     return renderFacing(io, arena, dir, id, opt, null);
 }
 
-pub const Facing = struct { right: ?bool, automatic: bool = false };
+pub const Facing = struct {
+    right: ?bool,
+    automatic: bool = false,
+
+    pub fn resolve(shell_text: Bytes, ghost_text: Bytes, scope: u32, policy: t.BalloonPosition, right: ?bool) ?Facing {
+        return switch (positioning.alignment(shell_text, ghost_text, scope, policy)) {
+            .left => .{ .right = false },
+            .right => .{ .right = true },
+            .center, .bottom => null,
+            .none => .{ .right = right, .automatic = true },
+        };
+    }
+};
 
 const Alternate = struct {
     width: u32,
@@ -309,6 +323,17 @@ const Background = struct {
     candidates: []const Bytes,
     sidecar_loaded: bool = false,
     alternate: ?Alternate = null,
+
+    fn select(loader: *surface.Loader, fields: *model.Fields, scope: u32, requested: u32, input: bool, facing: ?Facing) !Background {
+        var background: Background = .{
+            .id = requested,
+            .candidates = try names.backgrounds(loader.arena, scope, requested, input),
+        };
+        if (facing) |side| {
+            if (!input) try background.face(loader, fields, scope, side);
+        }
+        return background;
+    }
 
     // An automatic preference applies only to a left/right pair. Check the
     // image-specific geometry before decoding or laying out either bitmap.
@@ -340,6 +365,50 @@ const Background = struct {
     }
 };
 
+pub const Body = struct {
+    count: u32,
+    id: u32,
+    width: u32,
+    height: u32,
+    geometry: model.Geometry,
+    font: model.Font,
+};
+
+/// The VM can query layout before the first UI frame, including headless.
+/// Follow the renderer's directional and missing-ID choices, reading only
+/// PNG headers and the selected descriptor, never decoding a second bitmap.
+pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested: u32, facing: ?Facing) !Body {
+    if (dir.len == 0) return .{
+        .count = 1,
+        .id = requested,
+        .width = plain_width,
+        .height = plain_height,
+        .geometry = try plainGeometry(),
+        .font = plain_body,
+    };
+    var loader = try surface.Loader.open(io, arena, dir);
+    defer loader.close();
+    const base = try loader.textFile("descript.txt") orelse return error.MissingBalloonDescriptor;
+    var fields = try descriptor.parse(arena, base, "");
+    const inventory = try names.inventory(&loader, scope, requested, true);
+    var bg = try Background.select(&loader, &fields, scope, requested, false, facing);
+    const name = try loader.firstRootName(bg.candidates) orelse blk: {
+        fields.local = .empty;
+        bg = try Background.select(&loader, &fields, scope, inventory.fallback orelse return error.BalloonNotFound, false, facing);
+        break :blk try loader.firstRootName(bg.candidates) orelse return error.BalloonNotFound;
+    };
+    if (!bg.sidecar_loaded) try readSidecar(&loader, &fields, name);
+    const size = try loader.imageSize(name);
+    return .{
+        .count = inventory.count,
+        .id = bg.id,
+        .width = size.width,
+        .height = size.height,
+        .geometry = try geometry.resolve(&fields, size.width, size.height, null),
+        .font = (try styles.resolve(&fields, .{})).body,
+    };
+}
+
 pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, facing: ?Facing) !Result {
     try validate(requested, opt);
     var loader = try surface.Loader.open(io, arena, dir);
@@ -348,13 +417,7 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: O
     var fields = try descriptor.parse(arena, base, "");
     loader.alpha = surface.alphaMode(fields.get("use_self_alpha") orelse "0");
     loader.paint_black = descriptor.boolean(fields.get("paint_transparent_region_black"), loader.alpha == .key);
-    var background: Background = .{
-        .id = requested,
-        .candidates = try names.backgrounds(arena, opt.scope, requested, opt.input),
-    };
-    if (facing) |side| {
-        if (!opt.input) try background.face(&loader, &fields, opt.scope, side);
-    }
+    const background = try Background.select(&loader, &fields, opt.scope, requested, opt.input, facing);
     const id = background.id;
     const bg = try loader.firstImage(background.candidates) orelse return error.BalloonNotFound;
     if (!background.sidecar_loaded) try readSidecar(&loader, &fields, bg.name);
@@ -414,33 +477,44 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: O
     };
 }
 
-/// Resident text surface when no Balloon pack is installed. Use the same
-/// text flow and page metadata as installed Balloons, including link hits.
-pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
-    try validate(id, opt);
-    const dst = try sm.Bitmap.init(arena, 320, 160);
-    const ink = model.Color{ .r = 32, .g = 36, .b = 43 };
-    const paper = model.Color{ .r = 255, .g = 254, .b = 248 };
-    const blue = model.Color{ .r = 20, .g = 73, .b = 156 };
-    const green = model.Color{ .r = 0, .g = 99, .b = 76 };
-    @memset(dst.pixels, .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = 255 });
-    paint.fill(dst, .{ .left = 1, .top = 1, .right = @intCast(dst.width - 1), .bottom = @intCast(dst.height - 1) }, paper);
-    var geo = try geometry.resolve(&.{}, dst.width, dst.height, null);
+const plain_width = 320;
+const plain_height = 160;
+const plain_body = model.Font{
+    // Windows without the Japanese language pack needs a CJK fallback.
+    .name = if (@import("builtin").os.tag == .windows)
+        "ＭＳ ゴシック,MS Gothic,Yu Gothic UI,Meiryo,Microsoft YaHei UI,Microsoft YaHei,Noto Sans CJK JP,Noto Sans CJK SC,SimSun,Segoe UI"
+    else
+        "sans-serif",
+    .height = 16,
+    .color = .{ .r = 32, .g = 36, .b = 43 },
+};
+
+fn plainGeometry() !model.Geometry {
+    var geo = try geometry.resolve(&.{}, plain_width, plain_height, null);
     geo.valid.left = geo.origin.x;
     geo.valid.top = geo.origin.y;
     geo.valid.right -= geo.origin.x;
     geo.wrap = geo.valid.right;
     geo.box = geo.valid;
-    // The built-in Balloon has no author-supplied font list. Windows
-    // installations without the Japanese language pack need a CJK fallback.
-    const body = model.Font{
-        .name = if (@import("builtin").os.tag == .windows)
-            "ＭＳ ゴシック,MS Gothic,Yu Gothic UI,Meiryo,Microsoft YaHei UI,Microsoft YaHei,Noto Sans CJK JP,Noto Sans CJK SC,SimSun,Segoe UI"
-        else
-            "sans-serif",
-        .height = 16,
-        .color = ink,
-    };
+    geo.sender = .{ .x = geo.valid.left, .y = geo.valid.bottom };
+    geo.sender_end = plain_width / 2;
+    geo.number = .{ .x = geo.valid.right, .y = geo.valid.bottom };
+    return geo;
+}
+
+/// Resident text surface when no Balloon pack is installed. Use the same
+/// text flow and page metadata as installed Balloons, including link hits.
+pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
+    try validate(id, opt);
+    const dst = try sm.Bitmap.init(arena, plain_width, plain_height);
+    const ink = plain_body.color;
+    const paper = model.Color{ .r = 255, .g = 254, .b = 248 };
+    const blue = model.Color{ .r = 20, .g = 73, .b = 156 };
+    const green = model.Color{ .r = 0, .g = 99, .b = 76 };
+    @memset(dst.pixels, .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = 255 });
+    paint.fill(dst, .{ .left = 1, .top = 1, .right = @intCast(dst.width - 1), .bottom = @intCast(dst.height - 1) }, paper);
+    const geo = try plainGeometry();
+    const body = plain_body;
     const selected = model.Decoration{ .square = true, .pen = blue, .brush = blue, .font = .{ .color = paper }, .unboxed_ink = blue };
     const theme = model.Styles{
         .body = body,
@@ -462,6 +536,9 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
         const p = geo.wait;
         paint.fill(dst, .{ .left = p.x, .top = p.y, .right = p.x + 7, .bottom = p.y + 7 }, blue);
     }
+    const small = model.Font{ .name = body.name, .height = 10, .color = ink };
+    if (opt.sender) |sender| try caption(arena, dst, geo, small, sender, false);
+    if (opt.number) |number| try caption(arena, dst, geo, small, number, true);
     return .{ .canvas = .{ .bitmap = dst }, .asset = "", .scope = opt.scope, .id = id, .input = opt.input, .geometry = geo, .page = page };
 }
 

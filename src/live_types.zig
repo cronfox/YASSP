@@ -90,6 +90,9 @@ pub const Event = struct {
     // Local policy, never a SHIORI header. Do not relay private replies or
     // their context through OnOtherGhostTalk, including deferred completion.
     confidential: bool = false,
+    // Private supervisor provenance, never a wire header. Update data and
+    // replies remain external even when our updater started the job.
+    update_started: bool = false,
 };
 pub const Answer = struct {
     status: u16 = 204,
@@ -230,6 +233,8 @@ pub const Actor = struct {
     links: []const Link = &.{},
     wait: bool = false,
     marker: bool = false,
+    balloon_sender: ?Bytes = null,
+    balloon_number: ?Bytes = null,
     scroll: u32 = std.math.maxInt(u32),
     selected: ?u32 = null,
     binds: []const u32 = &.{},

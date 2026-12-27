@@ -44,16 +44,16 @@ pub const Progress = struct {
     file: Bytes = "",
     status: u16 = 0,
 
-    fn emit(self: *Progress, io: Io, id: Bytes, refs: []const ?Bytes) void {
+    fn emit(self: *Progress, io: Io, id: Bytes, refs: []const ?Bytes, started: bool) void {
         const channel = self.channel orelse return;
         // References include untrusted manifest names and downloaded data.
-        channel.send(io, .{ .id = id, .refs = refs, .external = true });
+        channel.send(io, .{ .id = id, .refs = refs, .external = true, .update_started = started });
     }
 
     fn update(self: *Progress, io: Io, comptime suffix: Bytes, first: ?Bytes, second: Bytes, third: ?Bytes) void {
         if (self.check) return;
         const id = if (self.kind == .ghost) "OnUpdate" ++ suffix else "OnUpdateOther" ++ suffix;
-        self.emit(io, id, &.{ first, second, third, self.kind.name(), "manual" });
+        self.emit(io, id, &.{ first, second, third, self.kind.name(), "manual" }, comptime std.mem.eql(u8, suffix, "Begin"));
     }
 
     pub fn begin(self: *Progress, io: Io, name: Bytes, root: Bytes) void {
@@ -86,13 +86,13 @@ pub const Progress = struct {
         const result: Bytes = if (count == 0) "none" else "changed";
         if (self.check) {
             // UKADOC specifies only "script" in Reference4 for Check events.
-            self.emit(io, "OnUpdateCheckComplete", &.{ result, self.files, null, self.kind.name(), "script" });
+            self.emit(io, "OnUpdateCheckComplete", &.{ result, self.files, null, self.kind.name(), "script" }, false);
         } else self.update(io, "Complete", result, self.files, null);
     }
 
     pub fn failure(self: *Progress, io: Io, why: Bytes) void {
         if (self.check) {
-            self.emit(io, "OnUpdateCheckFailure", &.{ why, null, null, null, "script" });
+            self.emit(io, "OnUpdateCheckFailure", &.{ why, null, null, null, "script" }, false);
         } else {
             // OtherFailure lists published files. The private tree was not swapped.
             self.update(io, "Failure", why, if (self.kind == .ghost) self.file else "", null);
