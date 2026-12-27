@@ -62,6 +62,9 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
 // Resolve the source checkout, never a parent repository containing an
 // unpacked source archive. A .git file also works for linked worktrees.
 fn buildCommit(b: *Build) []const u8 {
+    // Git can advance a branch without changing .git/HEAD. Reconfigure to
+    // observe rev-parse on each invocation; compiled artifacts remain cached.
+    b.graph.poisonCache();
     const dir = b.root.joinString(b.allocator, ".git") catch @panic("OOM");
     const output = switch (b.runFallible(&.{
         "git", b.fmt("--git-dir={s}", .{dir}), "rev-parse", "--verify", "HEAD",
