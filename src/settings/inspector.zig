@@ -1,4 +1,4 @@
-//! Per-resident developer controls. No event history or live input is sampled.
+//! Per-resident developer controls. Never retain raw events or input fields.
 const std = @import("std");
 const t = @import("../live_types.zig");
 const sm = @import("../surface/model.zig");
@@ -52,7 +52,7 @@ pub fn reserved(id: Bytes) bool {
     return is(key, "enable_log") or is(key, "enable_debug") or is(key, "log_path");
 }
 
-pub const Kind = enum { snapshot, reset, enable_log, enable_debug, log_path, get, notify };
+pub const Kind = enum { snapshot, reset, enable_log, enable_debug, log_path, get, notify, script_log, clear_scripts };
 pub const Command = struct {
     kind: Kind,
     enabled: bool = false,
@@ -82,6 +82,48 @@ pub const State = struct {
     unlocked: bool = false,
     engine: ?Engine = null,
     modes: Modes = .{},
+    scripts: ?*ScriptLog = null,
+
+    // Allocate only for an unlocked resident that receives an eligible
+    // script. Keep whole entries; never expose a partial command or character.
+    const ScriptLog = struct {
+        gpa: Allocator,
+        entries: [32]Bytes = @splat(""),
+        next: usize = 0,
+
+        fn text(self: *const ScriptLog, a: Allocator) !Bytes {
+            var ordered: [32]Bytes = undefined;
+            var count: usize = 0;
+            for (0..self.entries.len) |i| {
+                const script = self.entries[(self.next + i) % self.entries.len];
+                if (script.len == 0) continue;
+                ordered[count] = script;
+                count += 1;
+            }
+            return std.mem.join(a, "\n\n", ordered[0..count]);
+        }
+    };
+
+    pub fn record(self: *State, gpa: Allocator, script: Bytes) !void {
+        if (!self.unlocked or script.len == 0 or script.len > 8192 or std.mem.findScalar(u8, script, 0) != null) return;
+        if (self.scripts == null) {
+            const log = try gpa.create(ScriptLog);
+            log.* = .{ .gpa = gpa };
+            self.scripts = log;
+        }
+        const log = self.scripts.?;
+        const owned = try log.gpa.dupe(u8, script);
+        log.gpa.free(log.entries[log.next]);
+        log.entries[log.next] = owned;
+        log.next = (log.next + 1) % log.entries.len;
+    }
+
+    pub fn clearScripts(self: *State) void {
+        const log = self.scripts orelse return;
+        for (log.entries) |entry| log.gpa.free(entry);
+        log.gpa.destroy(log);
+        self.scripts = null;
+    }
 
     pub fn toggle(self: *State, a: Allocator, d: t.Dispatcher, kind: Kind, enabled: bool) !bool {
         const value = switch (kind) {
@@ -98,6 +140,7 @@ pub const State = struct {
     }
 
     pub fn reset(self: *State, a: Allocator, d: t.Dispatcher) void {
+        self.clearScripts();
         // Only toggle clears acknowledged modes. A failed disable stays
         // visible on reopen and is still due at the next shutdown boundary.
         for ([_]Kind{ .enable_log, .enable_debug }) |kind| {
@@ -108,6 +151,11 @@ pub const State = struct {
     pub fn execute(self: *State, a: Allocator, lifetime: Allocator, d: t.Dispatcher, cmd: Command, shell: t.Pack, definitions: *const sm.Shell, current: ?i32) !Bytes {
         if (!self.unlocked) return error.DeveloperDisabled;
         switch (cmd.kind) {
+            .script_log => return if (self.scripts) |log| log.text(a) else "",
+            .clear_scripts => {
+                self.clearScripts();
+                return "";
+            },
             .reset => {
                 self.reset(a, d);
                 return "";

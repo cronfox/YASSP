@@ -49,6 +49,14 @@ menu_vanish=移除此 Ghost(&V)…
 vanish_question=要关闭此 Ghost 并将整个文件夹（含存档）移至系统回收站吗？
 vanish_next=移除后将启动以下已安装的 Ghost：
 vanish_accept=移至回收站
+menu_information=信息(&T)
+system_info=系统信息
+system_info_privacy=只会将以下内容导出到本地文本文件，不会上传。
+system_info_export=导出诊断信息…
+system_info_failed=无法导出诊断信息。请选择可写的本地 .txt 文件。
+inspector_scripts=脚本日志
+inspector_scripts_hint=记录开发者模式下最近的本地脚本，不含私密回复。关闭工具窗口即会清空。
+inspector_scripts_clear=清空日志
 
 settings_title=YASSP - 本体设置
 general=常规

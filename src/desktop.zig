@@ -647,6 +647,8 @@ pub const Desktop = struct {
             .popup_serial = opening.serial,
             .io = self.bridge.io,
             .skin_master = if (opening.ghost_menu) data.scene.master else null,
+            .diagnostics_available = @import("ui/wx.zig").diagnostics() != null,
+            .script_log_available = @import("ui/wx.zig").scriptInspector() != null,
             .ghost = self.pack,
             .shell = data.shell,
             .balloon = data.balloon,

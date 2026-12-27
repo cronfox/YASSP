@@ -140,7 +140,14 @@ typedef struct {
 #endif
 YWX_EXPORT const YasspWxApi *yassp_wx_api_v6(void);
 
-// The system picker retains its own versioned entry point.
+// Optional capabilities. The v6 inspector predates the script log page.
+YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2(void);
+// 1 explicitly selected for export, 0 dismissed, -1 unavailable.
+typedef int YasspWxDiagnostics(const char *title, const char *heading, const char *report, const char *close,
+                               const char *save, YasspWxPulse pulse, void *context, YasspWxPath receive);
+YWX_EXPORT YasspWxDiagnostics yassp_wx_diagnostics_v1;
+
+// Separate entry point: system pickers are versioned independently of YasspWxApi.
 typedef enum { YWX_OPEN, YWX_SAVE, YWX_FOLDER, YWX_COLOR } YasspWxPickerKind;
 typedef struct {
     YasspWxPickerKind kind;

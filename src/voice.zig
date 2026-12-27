@@ -46,6 +46,7 @@ pub const Replies = struct {
                 .sender_type = try a.dupe(u8, ev.sender_type),
                 .notranslate = ev.notranslate,
                 .confidential = ev.confidential,
+                .suppress_log = ev.suppress_log,
                 .refs = refs,
             },
             .script = try a.dupe(u8, script),

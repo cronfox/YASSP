@@ -49,6 +49,14 @@ menu_vanish=消滅指示(&V)…
 vanish_question=このゴーストを終了し、保存データを含むフォルダー全体をごみ箱に移動しますか？
 vanish_next=移動後に次のインストール済みゴーストを起動します：
 vanish_accept=ごみ箱に移動
+menu_information=情報(&T)
+system_info=システム情報
+system_info_privacy=以下の情報だけをローカルのテキストファイルに保存できます。外部には送信しません。
+system_info_export=診断情報を保存…
+system_info_failed=診断情報を保存できませんでした。書き込み可能なローカルの .txt ファイルを選んでください。
+inspector_scripts=スクリプトログ
+inspector_scripts_hint=開発者モード中の最近のローカルスクリプトです。非公開の応答は含みません。ツールを閉じると消去されます。
+inspector_scripts_clear=ログを消去
 
 settings_title=YASSP - 本体設定
 general=一般

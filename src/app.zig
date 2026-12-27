@@ -804,6 +804,7 @@ const App = struct {
     settings_owner: ?model.Id = null,
     last_settings_page: settings_help.Selection = .{},
     readers: documents.Windows = .{},
+    diagnostics_owner: ?model.Id = null,
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
     reserved_packages: []const Bytes = &.{},
@@ -2023,6 +2024,9 @@ const App = struct {
                 defer pool.deinit();
                 self.readers.openReadme(self.io, pool.allocator(), self.base, .{ .name = inst.g.name, .path = inst.g.root }, msg.reason, msg.target) catch |err| std.log.warn("README: {t}", .{err});
             },
+            .open_system_info => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting) {
+                self.diagnostics_owner = inst.id;
+            },
             .open_ghost_terms => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 inst.terms_pending = true;
             },
@@ -2870,6 +2874,25 @@ const App = struct {
         }
     }
 
+    fn pumpDiagnostics(self: *App, net: *Network, a: Allocator) !void {
+        if (ui == void or self.opts.headless) return;
+        const owner = self.diagnostics_owner orelse return;
+        self.diagnostics_owner = null;
+        if (self.residentIndex(owner) == null) return;
+        const diagnostics = @import("ui/diagnostics.zig");
+        var modal = Modal{ .app = self, .net = net, .prompt_owner = owner };
+        self.beginPrompt();
+        defer self.endPrompt();
+        const path = diagnostics.prompt(a, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+            if (modal.failure) |failure| return failure;
+            std.log.warn("diagnostics dialog: {t}", .{err});
+            return;
+        };
+        if (modal.failure) |failure| return failure;
+        if (self.quitting or self.residentIndex(owner) == null) return;
+        diagnostics.save(self.io, path orelse return) catch alert(lang.text(.system_info_failed));
+    }
+
     fn pumpVoice(self: *App, net: *Network, a: Allocator) !void {
         if (ui == void or self.opts.headless) return;
         if (self.voice.job) |job| {
@@ -2912,6 +2935,8 @@ const App = struct {
         try self.pumpTerms(net, a);
         if (self.quitting or self.count == 0) return;
         if (!self.opts.headless) try self.pumpRecent(net, a);
+        if (self.quitting or self.count == 0) return;
+        try self.pumpDiagnostics(net, a);
         if (self.quitting or self.count == 0) return;
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
@@ -3275,6 +3300,49 @@ test "recent menu never authorizes for a replacement in the same resident slot" 
     app.opts.headless = true;
     _ = try app.message(&net, a, 0, open);
     try std.testing.expect(inst.recent == null);
+}
+
+test "information menu diagnostics export contains only the displayed build data and rejects non-text targets" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = try std.fs.path.join(a, &.{ root, "private-profile.txt" });
+    try @import("ui/diagnostics.zig").save(io, path);
+    const body = try tmp.dir.readFileAlloc(io, "private-profile.txt", a, .limited(4096));
+    try std.testing.expectEqualStrings(@import("settings/model.zig").diagnostics, body);
+    try std.testing.expect(std.mem.findAny(u8, body, "/\\") == null);
+    try std.testing.expect(std.mem.find(u8, body, "private-profile") == null);
+    try std.testing.expectError(error.UnsafePath, @import("ui/diagnostics.zig").save(io, "relative.txt"));
+    try std.testing.expectError(error.UnsafePath, @import("ui/diagnostics.zig").save(io, try std.fs.path.join(a, &.{ root, "not-text.exe" })));
+}
+
+test "information menu drops pending diagnostics when the requester closes or its slot is reused" {
+    if (ui == void) return error.SkipZigTest;
+    var owner: Instance = undefined;
+    owner.id = @splat('A');
+    owner.closing = false;
+    owner.disconnected = false;
+    var app: App = undefined;
+    app.count = 1;
+    app.instances[0] = &owner;
+    app.opts = .{};
+    app.quitting = false;
+    app.diagnostics_owner = null;
+    var net: Network = undefined;
+    const a = std.testing.allocator;
+    const request: relay.Notice = .{ .kind = .open_system_info };
+    _ = try app.message(&net, a, 0, request);
+    try std.testing.expectEqual(owner.id, app.diagnostics_owner.?);
+    owner.id = @splat('B');
+    try app.pumpDiagnostics(&net, a);
+    try std.testing.expect(app.diagnostics_owner == null);
+    owner.closing = true;
+    _ = try app.message(&net, a, 0, request);
+    try std.testing.expect(app.diagnostics_owner == null);
 }
 
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {

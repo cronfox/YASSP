@@ -18,6 +18,19 @@ var attempted = false;
 
 pub const SoundWindow = *const fn (*?*anyopaque, ?[*]const u8, usize, c_int) callconv(.c) c_int;
 var sound_window: ?SoundWindow = null;
+const Diagnostics = *const c.YasspWxDiagnostics;
+var diagnostics_dialog: ?Diagnostics = null;
+var script_inspector: ?*const c.YasspInspectorApi = null;
+
+pub fn diagnostics() ?Diagnostics {
+    _ = get() catch return null;
+    return diagnostics_dialog;
+}
+
+pub fn scriptInspector() ?*const c.YasspInspectorApi {
+    _ = get() catch return null;
+    return script_inspector;
+}
 
 pub fn soundWindow() ?SoundWindow {
     _ = get() catch return null;
@@ -67,6 +80,9 @@ fn load(dir: []const u8) !Api {
     // window failed to open. Never unload a partially initialized wxApp.
     const api = bind() orelse return error.ToolkitInitializationFailed;
     sound_window = library.lookup(SoundWindow, "yassp_wx_sound_v1");
+    diagnostics_dialog = library.lookup(Diagnostics, "yassp_wx_diagnostics_v1");
+    if (library.lookup(*const fn () callconv(.c) ?*const c.YasspInspectorApi, "yassp_wx_inspector_v2")) |inspector|
+        script_inspector = inspector();
     return api;
 }
 

@@ -16,7 +16,7 @@ view: *c.YasspInspector,
 scope: u32 = 0,
 
 pub fn create(a: Allocator, name: Bytes) !Window {
-    const api: *const c.YasspInspectorApi = (try wx.get()).inspector;
+    const api: *const c.YasspInspectorApi = wx.scriptInspector() orelse (try wx.get()).inspector;
     const title = try a.printSentinel("{s} — {s}", .{ lang.text(.inspector_title), name }, 0);
     const view = api.create.?(@import("../explorer/window.zig").label, title.ptr) orelse return error.DialogUnavailable;
     return .{ .api = api, .view = view };
@@ -28,8 +28,10 @@ pub fn deinit(self: *Window) void {
 
 pub fn show(self: *Window, a: Allocator, owner: anytype, target: Bytes, scope: u32) !void {
     self.scope = scope;
-    const page: c_int = if (std.mem.eql(u8, target, "surfacetest")) 1 else if (std.mem.eql(u8, target, "shiorirequest")) 2 else 0;
+    const page: c_int = if (std.mem.eql(u8, target, "surfacetest")) 1 else if (std.mem.eql(u8, target, "shiorirequest")) 2 else if (std.mem.eql(u8, target, "scriptlog")) 3 else 0;
+    if (page == 3 and wx.scriptInspector() == null) return error.DialogUnavailable;
     _ = try self.refresh(a, owner, page);
+    if (page == 3) try self.act(a, owner, c.YINS_SCRIPT_LOG, std.mem.zeroes(c.YasspInspectorInput));
 }
 
 pub fn refresh(self: *Window, a: Allocator, owner: anytype, page: c_int) !model.View {
@@ -91,6 +93,9 @@ fn act(self: *Window, a: Allocator, owner: anytype, action: c_int, input: c.Yass
             _ = try owner.inspect(a, .{ .kind = if (action == c.YINS_LOG) .enable_log else .enable_debug, .enabled = input.enabled != 0 });
             return;
         },
+        c.YINS_SCRIPT_LOG, c.YINS_CLEAR_SCRIPTS => try owner.inspect(a, .{
+            .kind = if (action == c.YINS_SCRIPT_LOG) .script_log else .clear_scripts,
+        }),
         c.YINS_READ_LOG => blk: {
             const path = try owner.inspect(a, .{ .kind = .log_path });
             break :blk try model.readLog(owner.io, a, owner.g.root, path, owner.g.charset);

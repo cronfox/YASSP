@@ -8476,6 +8476,136 @@ test "profile activity repeated sensor use survives reverse resident poll order 
     try std.testing.expectEqualStrings("Second", reopened.view().headline[0].pack.name);
 }
 
+test "information menu requests independent local targets during external playback but not after close" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("\\![open,aigraph]\\![open,rateofusegraph]text", true, 0);
+    try s.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const actions = [_]t.Control{
+        .{ .kind = .statistics, .graph = .ai },
+        .{ .kind = .statistics, .graph = .ghost },
+        .{ .kind = .ghost_terms },
+        .{ .kind = .settings_help },
+        .{ .kind = .open_inspector, .value = "scriptlog", .scope = 3 },
+        .{ .kind = .about },
+        .{ .kind = .system_info },
+    };
+    try std.testing.expectError(error.NativeMenuOnly, s.control(a, .{ .kind = .system_info }));
+    for (actions) |action| try s.userControl(a, action);
+    var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]t.GraphAction{ .ai, .ghost }) |graph| {
+        const notice = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingGraph);
+        try std.testing.expectEqual(.statistics, notice.kind);
+        try std.testing.expectEqual(graph, notice.graph.?);
+    }
+    try std.testing.expectEqual(.open_ghost_terms, (try relay.decode(relay.Notice, a, packets.next().?)).kind);
+    try std.testing.expectEqual(.open_help, (try relay.decode(relay.Notice, a, packets.next().?)).kind);
+    const about = try relay.decode(relay.Notice, a, packets.next().?);
+    try std.testing.expectEqual(.open_settings, about.kind);
+    try std.testing.expectEqualStrings("about", about.target);
+    try std.testing.expectEqual(.open_system_info, (try relay.decode(relay.Notice, a, packets.next().?)).kind);
+    try std.testing.expect(packets.next() == null);
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    try s.userControl(a, actions[4]);
+    const log = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_inspector, log.kind);
+    try std.testing.expectEqualStrings("scriptlog", log.target);
+    try std.testing.expectEqual(3, log.scope);
+    s.close_by = 123;
+    for (actions) |action| try s.userControl(a, action);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "information menu resolves caption and visibility pairs from SHIORI on the live popup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: inforootbutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Data\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: rateofusebutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Activity\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: aistatebutton.visible\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: 0\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try s.openMenu(a, .{}, 0);
+    var opened = fixture.bridge.take() orelse return error.MissingPopup;
+    defer opened.memory.deinit();
+    const popup = menu.Popup{ .point = .{}, .options = .{
+        .io = std.testing.io,
+        .scope = 0,
+        .ghost = .{ .name = fixture.ghost.name, .path = fixture.ghost.root },
+        .shell = opened.shell,
+        .balloon = opened.balloon,
+        .shells = opened.shells,
+        .ghosts = opened.ghosts,
+        .balloons = opened.balloons,
+        .dress = opened.dress,
+        .resources = opened.resources,
+        .shell_scale = opened.scene.shell_scale,
+        .balloon_scale = opened.scene.balloon_scale,
+        .topmost = opened.topmost,
+    } };
+    var rows: menu.Rows = undefined;
+    for (popup.root(&rows).rows) |row| {
+        if (!is(row.label, "Data")) continue;
+        var found = false;
+        for (row.submenu.?.rows) |item| {
+            try std.testing.expect(item.action.graph != .ai);
+            if (is(item.label, "Activity") and item.action.graph == .ghost) found = true;
+        }
+        return std.testing.expect(found);
+    }
+    return error.MissingInformation;
+}
+
+test "information menu carries only real terms and current developer access even without Ghost captions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.applySettings(a, .{ .settings = .{ .developer = true, .ghost_menu = false } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Terms.TXT", .data = "read this" });
+    try s.openMenu(a, .{}, 0);
+    var opened = fixture.bridge.take() orelse return error.MissingPopup;
+    defer opened.memory.deinit();
+    var allowed = false;
+    var agreement = false;
+    for (opened.resources) |r| {
+        if (is(r.id, "yassp.developer")) allowed = is(r.value, "1");
+        if (is(r.id, "yassp.terms")) agreement = is(r.value, "1");
+    }
+    try std.testing.expect(allowed and agreement);
+    try tmp.dir.deleteFile(std.testing.io, "Terms.TXT");
+    try s.applySettings(a, .{ .settings = .{ .ghost_menu = false } });
+    try s.openMenu(a, .{}, 0);
+    var locked = fixture.bridge.take() orelse return error.MissingPopup;
+    defer locked.memory.deinit();
+    for (locked.resources) |r| try std.testing.expect(!is(r.id, "yassp.developer") and !is(r.id, "yassp.terms"));
+}
+
 test "statistics commands stay local and AI resources use numbered GETs without playing responses" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8574,6 +8704,177 @@ test "script documents preserve page and package names only for local interactiv
     try session.stage.start(script, false, 2);
     try session.advance(2);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "information menu script log excludes password initializers and their submitted callbacks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.applySettings(a, .{ .settings = .{ .developer = true, .text_speed = 0 } });
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            if (is(msg.get("ID") orelse "", "OnPass"))
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{msg.get("Reference0").?});
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    const read = relay.Notice{ .kind = .inspect_engine, .inspector = .{ .kind = .script_log } };
+    for ([_]Bytes{
+        "\\![open,passwordinput,OnPass,-1,initial]",
+        "\\![open,passwordinput,OnPass,--text=initial]",
+    }) |script| {
+        try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqual(.passwordinput, s.stage.prompt.kind);
+        try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
+        try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 13 }, .editor_serial = s.stage.prompt.serial });
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("initial", (try s.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
+    }
+}
+
+test "information menu keeps direct, ordinary, Teach and communicate prompt replies out of nested and deferred logs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.applySettings(a, .{ .settings = .{ .developer = true, .text_speed = 0 } });
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnName") or is(id, "OnTeach") or is(id, "OnUserInput") or is(id, "OnCommunicate")) {
+                const value = msg.get(if (is(id, "OnName") or is(id, "OnTeach")) "Reference0" else "Reference1").?;
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: {s}\\![embed,OnNested,{s}]\r\nValueNotify: \\![raise,OnNow,{s}]\r\n\r\n", .{ value, value, value });
+            }
+            if (is(id, "OnNested")) {
+                const value = msg.get("Reference0").?;
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: :{s}\\![timerraise,100,1,OnLater,{s}]\r\n\r\n", .{ value, value });
+            }
+            if (is(id, "OnNow") or is(id, "OnLater"))
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: {s}:{s}\r\n\r\n", .{ id, msg.get("Reference0").? });
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    const read = relay.Notice{ .kind = .inspect_engine, .inspector = .{ .kind = .script_log } };
+    for ([_]Bytes{
+        "\\![open,inputbox,OnName,-1]",
+        "\\![open,inputbox,name,-1]",
+        "\\![open,teachbox]",
+        "\\![open,communicatebox]",
+    }) |open| {
+        try s.stage.start(open, false, 0);
+        try s.advance(0);
+        try std.testing.expect(s.stage.prompt.active());
+        try s.gesture(a, .{ .input = .{ .kind = .text, .text = "draft" }, .editor_serial = s.stage.prompt.serial });
+        try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 13 }, .editor_serial = s.stage.prompt.serial });
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("draft:draft", (try s.stage.player.actors(a))[0].text);
+        const due = s.timers.next() orelse return error.MissingTimer;
+        s.clock_second = Io.Clock.real.now(s.io).toSeconds();
+        try s.scheduled(a, due);
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("OnLater:draft", (try s.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
+    }
+    _ = try s.send(a, .{ .id = "OnLater", .refs = &.{"public"} });
+    try std.testing.expectEqualStrings("OnLater:public", try s.handle(a, .{ .signal = &read }));
+}
+
+test "information menu excludes callbacks from a prompt link continued into an unrelated public talk" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.applySettings(a, .{ .settings = .{ .developer = true, .text_speed = 0 } });
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnName"))
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: \\q[click,OnNext,{s}]\r\n\r\n", .{msg.get("Reference0").?});
+            if (is(id, "OnNext") or is(id, "OnBalloonTimeout") or is(id, "OnBalloonClose"))
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{msg.get("Reference0").?});
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try s.stage.start("\\![open,inputbox,OnName,-1]", false, 0);
+    try s.advance(0);
+    try s.gesture(a, .{ .input = .{ .kind = .text, .text = "draft" }, .editor_serial = s.stage.prompt.serial });
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 13 }, .editor_serial = s.stage.prompt.serial });
+    try s.advance(s.stage.player.due);
+    try s.play(a, .{ .id = "OnPublic" }, "\\Cmore", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{ .part = .balloon, .label = 0, .link_revision = s.stage.player.linkRevision(0), .choice_revision = s.stage.player.link(0, 0).?.revision }, .generation = s.stage.generation });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("draft", (try s.stage.player.actors(a))[0].text);
+    try s.expireBalloon(a);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("draft", (try s.stage.player.actors(a))[0].text);
+    const read = relay.Notice{ .kind = .inspect_engine, .inspector = .{ .kind = .script_log } };
+    try s.userControl(a, .{ .kind = .hide_balloon });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("draft", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("\\Cmore", try s.handle(a, .{ .signal = &read }));
+}
+
+test "information menu script log retains local scripts but not private, remote or revoked history" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const read = relay.Notice{ .kind = .inspect_engine, .inspector = .{ .kind = .script_log } };
+    try std.testing.expectError(error.DeveloperDisabled, s.handle(a, .{ .signal = &read }));
+    try s.play(a, .{ .id = "OnBoot" }, "before", .replace, 0);
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    try s.play(a, .{ .id = "OnBoot" }, "\\0hello\\e", .replace, 0);
+    try s.play(a, .{ .id = "OnSample", .confidential = true }, "private", .replace, 0);
+    s.stage.player.reading.enabled = true;
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: private-local\r\n\r\n" };
+    probe.attach(s);
+    _ = try s.send(a, .{ .id = "OnControl", .confine_reply = true, .notranslate = true });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.player.confidential and !s.stage.player.external);
+    try std.testing.expectEqualStrings("", s.stage.player.reading.pending.items);
+    probe.answer = "SHIORI/3.0 204 No Content\r\n\r\n";
+    try s.play(a, .{ .id = "OnSample", .external = true }, "external", .replace, 0);
+    try s.play(a, .{ .id = "OnSample" }, "\\![open,inputbox,test,--password,secret]", .replace, 0);
+    try std.testing.expectEqualStrings("\\0hello\\e", try s.handle(a, .{ .signal = &read }));
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .clear_scripts } } });
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
+    for (0..34) |i| try s.play(a, .{ .id = "OnSample" }, try a.print("item{d}", .{i}), .replace, 0);
+    const history_text = try s.handle(a, .{ .signal = &read });
+    try std.testing.expect(std.mem.startsWith(u8, history_text, "item2\n\nitem3\n\n"));
+    try std.testing.expect(std.mem.endsWith(u8, history_text, "item32\n\nitem33"));
+    try s.applySettings(a, .{ .settings = .{ .developer = false } });
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
+    try s.play(a, .{ .id = "OnBoot" }, "after", .replace, 0);
+    _ = try s.handle(a, .{ .signal = &.{ .kind = .inspect_engine, .inspector = .{ .kind = .reset } } });
+    try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &read }));
 }
 
 test "inspector requires unlock, isolates manual answers and revokes SHIORI modes on disable and reload" {
@@ -10449,7 +10750,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, voice_generation: ?u64 = null };
+const Hover = struct { scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, voice_generation: ?u64 = null };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -10530,6 +10831,9 @@ const Session = struct {
     awaiting_peer: bool = false,
     switching: bool = false,
     switch_script: ?Bytes = null,
+    // Dynamic dispatch scope for nested ValueNotify, translation and
+    // script controls; never infer user input from the callback ID.
+    suppress_log: bool = false,
     synthesis: ?voice.Synthesis = null,
     recognition_scope: ?u32 = null,
     voice_reply: ?voice.Replies = null,
@@ -10558,6 +10862,7 @@ const Session = struct {
         if (self.inspector_memory) |*memory| memory.deinit();
         self.power.deinit(self.io);
         self.cancelShell();
+        self.inspector.clearScripts();
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
         self.web.deinit();
@@ -10705,6 +11010,7 @@ const Session = struct {
             self.inspector.reset(a, self.inspectorDispatcher());
             try lifecycle.destroy(a, self.dispatcher(), true);
             try channel.unload(a, self.stage.g);
+            self.inspector.clearScripts();
             self.inspector = .{ .unlocked = self.inspector.unlocked };
             if (self.inspector_memory) |*memory| _ = memory.reset(.free_all);
             self.gpa.free(self.username);
@@ -11009,6 +11315,13 @@ const Session = struct {
         self.cause = depth + 1;
         defer self.cause = old_cause;
         var ev = event;
+        const old_suppression = self.suppress_log;
+        // Legacy requests may originate outside the balloon editor. Keep
+        // the original exclusions as well as the direct callback marker.
+        ev.suppress_log = old_suppression or ev.suppress_log or ev.confidential or
+            is(ev.id, "OnUserInput") or is(ev.id, "OnTeach") or is(ev.id, "OnCommunicate");
+        self.suppress_log = ev.suppress_log;
+        defer self.suppress_log = old_suppression;
         if (ev.update_started) self.stage.clearBalloonCaption(.number);
         const prior_private = self.confidential_context;
         const private_input = ev.confidential or prior_private or privateReferences(ev.refs);
@@ -11032,7 +11345,7 @@ const Session = struct {
                 args[0] = self.stage.info.sakura;
                 args[1] = script;
                 @memcpy(args[2..], answer.extras);
-                try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .sender_type = "external,communicate", .external = ev.external } });
+                try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .sender_type = "external,communicate", .external = ev.external, .suppress_log = ev.suppress_log } });
             };
             try self.play(a, ev, script, mode, depth);
         }
@@ -11075,8 +11388,11 @@ const Session = struct {
     fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len == 0) return;
         if (text.len > 256 * 1024) return error.ScriptLimit;
+        const old_suppression = self.suppress_log;
+        self.suppress_log = old_suppression or ev.suppress_log;
+        defer self.suppress_log = old_suppression;
         const prior_private = self.confidential_context;
-        self.confidential_context = prior_private or ev.confidential or privateScript(text);
+        self.confidential_context = prior_private or ev.confidential or ev.confine_reply or privateScript(text) or privateReferences(ev.refs);
         defer self.confidential_context = prior_private;
         var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context };
         const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
@@ -11089,12 +11405,17 @@ const Session = struct {
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         if (self.translators.active() and !state.external and !state.confidential and !privateScript(script) and !ev.notranslate)
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
-        const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
+        const private = state.confidential or privateScript(script);
+        // Retain only the original local reply, not the expansion of user
+        // variables, references, inspector input, or a remote script.
+        if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
+            try self.inspector.record(self.gpa, text);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
             var event = ev;
             event.confidential = private;
+            event.suppress_log = self.suppress_log;
             if (self.voice_reply) |*pending| {
                 if (pending.collecting) return pending.enqueue(event, script, state.external, depth);
                 if (self.voice_origin != pending.generation) self.cancelVoiceReply();
@@ -11113,6 +11434,7 @@ const Session = struct {
         if (!player.busy or script.len == 0) return;
         try player.embed(script, state.external, mode == .restart);
         player.confidential = player.confidential or private;
+        player.suppress_log = player.suppress_log or self.suppress_log;
         self.depth = depth;
     }
 
@@ -11150,6 +11472,7 @@ const Session = struct {
         self.timeout_at = null;
         if (talk.event) |ev| {
             self.stage.player.biff = biff.privateEvent(ev);
+            self.stage.player.suppress_log = ev.suppress_log;
             self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
             if (!confidential and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
         }
@@ -11164,7 +11487,7 @@ const Session = struct {
         const flags = try translate.flags(owner, ev) orelse "";
         const info = self.stage.info;
         const sender = try owner.dupe(u8, info.sakura);
-        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .sender = sender, .refs = try owner.dupe(?Bytes, &.{ try owner.dupe(u8, info.name), sender, flags, try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
+        self.talk = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = external, .suppress_log = ev.suppress_log, .sender = sender, .refs = try owner.dupe(?Bytes, &.{ try owner.dupe(u8, info.name), sender, flags, try owner.dupe(u8, ev.id), try owner.dupe(u8, script), try std.mem.join(owner, "\x01", references) }) };
         try self.bridge.signal(a, .{ .kind = .talk_before, .event = self.talk, .depth = depth + 1 });
     }
 
@@ -11235,6 +11558,7 @@ const Session = struct {
     fn issue(self: *Session, a: Allocator, command: t.Directive, confidential: bool, depth: u8) anyerror!void {
         var d = command;
         d.confidential = confidential or self.confidential_context;
+        d.suppress_log = d.suppress_log or self.suppress_log;
         d.external = d.external or d.confidential;
         if ((d.external and d.plugin) or (d.confidential and d.target != null)) return;
         // A recognition reply may echo the transcript. Never queue it in a
@@ -11281,6 +11605,7 @@ const Session = struct {
             .id = d.id,
             .notify = d.kind == .notify,
             .refs = try refs(a, d.refs),
+            .suppress_log = self.suppress_log or d.suppress_log,
             .external = d.external,
             .confidential = d.confidential,
             .sender = if (d.target != null) self.stage.info.sakura else "YASSP",
@@ -11656,7 +11981,18 @@ const Session = struct {
             if (self.close_by == null) try self.bridge.signal(a, .{ .kind = .reload, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
             return;
         }
+        // These come from an actual menu selection. The script playing in
+        // the background does not confer (or remove) the user's authority.
         switch (cmd.kind) {
+            .about, .system_info, .statistics => {
+                if (self.bridge.config.headless or self.close_by != null or self.done) return;
+                return self.bridge.signal(a, switch (cmd.kind) {
+                    .about => .{ .kind = .open_settings, .target = "about" },
+                    .system_info => .{ .kind = .open_system_info },
+                    .statistics => .{ .kind = .statistics, .graph = cmd.graph orelse return },
+                    else => unreachable,
+                });
+            },
             .address_bar, .purge_ghost_cache, .reload_info => {
                 if (self.bridge.config.headless or self.close_by != null or self.done) return;
                 if (cmd.kind != .address_bar)
@@ -11776,7 +12112,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -12012,9 +12348,15 @@ const Session = struct {
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
         const resources = if (self.stage.ghost_menu) try menu.query(a, .{ .context = self, .call = menuResource }, scope) else &.{};
-        if (self.synthesis == null) return self.publish(a, point, scope, resources);
-        const enabled = [_]t.Resource{.{ .id = "yassp.synthesis", .value = "1" }};
-        try self.publish(a, point, scope, try std.mem.concat(a, t.Resource, &.{ resources, &enabled }));
+        var local: [3]t.Resource = undefined;
+        var flags = std.ArrayList(t.Resource).initBuffer(&local);
+        if (self.synthesis != null) flags.appendAssumeCapacity(.{ .id = "yassp.synthesis", .value = "1" });
+        if (self.inspector.unlocked) flags.appendAssumeCapacity(.{ .id = "yassp.developer", .value = "1" });
+        if (@import("terms/documents.zig").hasTerms(self.io, a, self.stage.g.root))
+            flags.appendAssumeCapacity(.{ .id = "yassp.terms", .value = "1" });
+        if (resources.len == 0) return self.publish(a, point, scope, flags.items);
+        if (flags.items.len == 0) return self.publish(a, point, scope, resources);
+        try self.publish(a, point, scope, try std.mem.concat(a, t.Resource, &.{ resources, flags.items }));
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
@@ -12063,6 +12405,7 @@ const Session = struct {
             .refs = if (player.busy) &.{ script, try a.print("{d}", .{scope}), try a.print("{d}", .{player.position()}) } else &.{script},
             .external = player.external,
             .confidential = player.confidential,
+            .suppress_log = player.suppress_log,
         }, player.biff);
         const restored = !player.busy and player.keep_balloon and !player.choices() and self.restore_at == null;
         try self.interrupt(a);
@@ -12075,7 +12418,7 @@ const Session = struct {
         // A public \C continuation can leave a private choice on the page.
         const private = link.biff;
         if (target.script) |script| {
-            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential }, private), try a.dupe(u8, script.text), .replace, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), .replace, 0);
             return true;
         }
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
@@ -12091,7 +12434,7 @@ const Session = struct {
         const ev = try self.stage.prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
         const answer = try self.send(a, ev);
         if (!speaks(answer) and is(ev.id, "OnUserInputCancel") and ev.refs.len > 1 and is(ev.refs[1] orelse "", "timeout"))
-            _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs, .confidential = ev.confidential });
+            _ = try self.send(a, .{ .id = "OnUserInput", .refs = ev.refs, .confidential = ev.confidential, .suppress_log = ev.suppress_log });
     }
 
     fn turnPage(self: *Session, now: u64) void {
@@ -12297,8 +12640,9 @@ const Session = struct {
                 const script = try a.dupe(u8, at.script);
                 const external = self.stage.player.external;
                 const confidential = self.stage.player.confidential;
+                const suppress_log = self.stage.player.suppress_log;
                 try self.interrupt(a);
-                _ = try self.send(a, .{ .id = "OnVanishButtonHold", .external = external, .confidential = confidential, .refs = &.{
+                _ = try self.send(a, .{ .id = "OnVanishButtonHold", .external = external, .confidential = confidential, .suppress_log = suppress_log, .refs = &.{
                     script, try a.print("{d}", .{hit.scope}), try a.print("{d}", .{at.position}),
                 } });
                 return;
@@ -12522,6 +12866,7 @@ const Session = struct {
             var leave = try interaction.hover(a, null, h.anchor, false);
             leave.external = h.external;
             leave.confidential = h.confidential;
+            leave.suppress_log = h.suppress_log;
             self.voice_origin = h.voice_generation;
             defer self.voice_origin = null;
             _ = try self.send(a, biff.protect(leave, h.biff));
@@ -12529,7 +12874,7 @@ const Session = struct {
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .voice_generation = link.voice_generation };
+                    self.hover = .{ .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation };
                     self.voice_origin = link.voice_generation;
                     defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
@@ -13222,6 +13567,7 @@ const Session = struct {
         const external = player.external;
         const private = player.biff;
         const confidential = player.confidential;
+        const suppress_log = player.suppress_log;
         const due = self.timeout_at.?;
         try self.dismissBalloon(a);
         self.restore_at = if (player.dialogue_mode == .normal) due +| 15000 else null;
@@ -13230,6 +13576,7 @@ const Session = struct {
             .refs = if (choices) &.{original} else &.{ original, "0" },
             .external = external,
             .confidential = confidential,
+            .suppress_log = suppress_log,
         }, private));
     }
 
@@ -13390,6 +13737,9 @@ const Session = struct {
             const prior_private = self.confidential_context;
             self.confidential_context = stage.player.confidential;
             defer self.confidential_context = prior_private;
+            const old_suppression = self.suppress_log;
+            self.suppress_log = old_suppression or stage.player.suppress_log or stage.player.confidential;
+            defer self.suppress_log = old_suppression;
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
             if (effect) |e| switch (e) {

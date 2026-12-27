@@ -119,6 +119,7 @@ pub const Selection = struct {
     topic: ?Topic = null,
 
     pub fn request(self: Selection, id: Bytes, developer: bool) Selection {
+        if (std.mem.eql(u8, id, "about")) return .{ .page = .about };
         const topic = std.meta.stringToEnum(Topic, id) orelse self.topic;
         if (topic) |selected| return .{ .topic = selected, .page = selected.page(developer) };
         if (self.page == .developer and !developer) return .{};
@@ -185,6 +186,9 @@ test "SSP settings target preserves the last native page without unlocking Devel
     try testing.expectEqual(.dialogue, last.page);
     try testing.expectEqual(last, last.request("", false));
     try testing.expectEqual(last, last.request("../../other", true));
+    const about = last.request("about", false);
+    try testing.expectEqual(.about, about.page);
+    try testing.expect(about.topic == null);
     try testing.expectEqual(.display, last.request("display", false).page);
     try testing.expectEqual(.developer, last.request("developer", true).page);
     try testing.expect(last.request("developer", false).page != .developer);

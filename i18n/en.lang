@@ -49,6 +49,14 @@ menu_vanish=Remo&ve this Ghost…
 vanish_question=Stop this Ghost and move its entire folder, including saved data, to the system trash?
 vanish_next=Then start this installed Ghost:
 vanish_accept=Move to Trash
+menu_information=Informa&tion
+system_info=System information
+system_info_privacy=Only the details below will be exported to a local text file. Nothing is uploaded.
+system_info_export=Export diagnostics…
+system_info_failed=Could not export diagnostics. Choose a writable local .txt file.
+inspector_scripts=Script log
+inspector_scripts_hint=Recent local scripts in developer mode. Private replies are excluded. Close the tools to clear the log.
+inspector_scripts_clear=Clear log
 
 settings_title=YASSP - Settings
 general=General

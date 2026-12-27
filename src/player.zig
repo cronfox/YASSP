@@ -122,6 +122,7 @@ const Program = struct {
     pc: usize = 0,
     byte: usize = 0,
     parent_confidential: bool = false,
+    parent_suppress_log: bool = false,
 
     fn init(gpa: Allocator, source: Bytes) !Program {
         if (source.len > max_input) return error.ScriptLimit;
@@ -694,6 +695,7 @@ pub const Player = struct {
     programs: [16]Program = undefined,
     web_parent: ?struct { depth: usize, external: bool } = null,
     reading: @import("voice.zig").Reading = .{},
+    suppress_log: bool = false,
     voice_generation: ?u64 = null,
     depth: usize = 0,
     due: u64 = 0,
@@ -1032,6 +1034,7 @@ pub const Player = struct {
         p.busy = true;
         p.external = external;
         p.biff = false;
+        p.suppress_log = false;
         p.confidential = false;
         p.voice_generation = null;
         p.due = now;
@@ -1084,6 +1087,7 @@ pub const Player = struct {
         if (p.external) p.reading.discard();
         p.programs[p.depth] = program;
         p.programs[p.depth].parent_confidential = p.confidential;
+        p.programs[p.depth].parent_suppress_log = p.suppress_log;
         p.depth += 1;
     }
 
@@ -1106,6 +1110,7 @@ pub const Player = struct {
                 // a caption opened in a different program.
                 const link_item = &s.links.items[link_index];
                 link_item.confidential = link_item.confidential or p.confidential;
+                link_item.suppress_log = link_item.suppress_log or p.suppress_log;
                 link_item.external = link_item.external or p.external;
             }
             try s.append(p.gpa, bytes, layout, false);
@@ -1152,6 +1157,7 @@ pub const Player = struct {
                 .external = p.external,
                 .biff = p.biff,
                 .confidential = p.confidential,
+                .suppress_log = p.suppress_log,
                 .voice_generation = p.voice_generation,
             });
             if (single) {
@@ -1383,6 +1389,7 @@ pub const Player = struct {
                 if (p.depth > 1) {
                     const callback = p.web_parent != null;
                     p.confidential = program.parent_confidential;
+                    p.suppress_log = program.parent_suppress_log;
                     p.pop();
                     // The session must re-check a synchronous barrier before
                     // consuming even one token from the suspended program.

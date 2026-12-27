@@ -93,6 +93,9 @@ pub const Event = struct {
     // A private local acknowledgement has no untrusted input, but its
     // reply and nested callbacks still belong to this Ghost alone.
     confine_reply: bool = false,
+    // Exclude prompt-derived replies from developer history without
+    // changing how ordinary (non-password) answers play or communicate.
+    suppress_log: bool = false,
     // Private supervisor provenance, never a wire header. Update data and
     // replies remain external even when our updater started the job.
     update_started: bool = false,
@@ -126,6 +129,7 @@ pub const Directive = struct {
     target: ?Bytes = null,
     plugin: bool = false,
     external: bool = false,
+    suppress_log: bool = false,
     confidential: bool = false,
     delay: ?u64 = null,
     repeat: bool = false,
@@ -229,6 +233,7 @@ pub const Link = struct {
     external: bool = false,
     biff: bool = false,
     confidential: bool = false,
+    suppress_log: bool = false,
     voice_generation: ?u64 = null,
 };
 pub const max_scopes = 16;
@@ -502,7 +507,7 @@ pub const RecentKey = struct {
 
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info },
     recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,

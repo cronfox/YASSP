@@ -51,6 +51,14 @@ fn terms(io: Io, a: Allocator, root: Bytes) !Bytes {
     return normalized;
 }
 
+/// The selection still reopens and validates the agreement; never reuse
+/// bytes from the popup after a package update.
+pub fn hasTerms(io: Io, a: Allocator, root: Bytes) bool {
+    const dir = files.openAbsolute(io, root, true) catch return false;
+    defer dir.close(io);
+    return (manifest.readTermsFile(io, a, dir, "terms.txt") catch return false) != null;
+}
+
 fn termsEvent(result: c_int) ?t.Event {
     return .{ .confidential = true, .id = switch (result) {
         1 => "OnGhostTermsAccept",

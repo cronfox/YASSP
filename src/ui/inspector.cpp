@@ -47,7 +47,7 @@ static_assert([] {
 struct YasspInspector {
     wxNotebook *tabs = nullptr;
     wxTextCtrl *info = nullptr, *logText = nullptr, *surfaces = nullptr, *surface = nullptr,
-               *details = nullptr, *id = nullptr, *refs = nullptr, *response = nullptr;
+               *details = nullptr, *id = nullptr, *refs = nullptr, *response = nullptr, *scripts = nullptr;
     wxCheckBox *logging = nullptr, *debug = nullptr;
     wxStaticBitmap *picture = nullptr;
     std::string requestId, requestRefs;
@@ -143,10 +143,22 @@ struct YasspInspector {
         send->GetSizer()->Add(refs, 1, wxEXPAND | wxALL, pad);
         response = readout(send, 2);
 
+        auto *history = page(tr("inspector_scripts"));
+        auto *notice = new wxStaticText(history, wxID_ANY, tr("inspector_scripts_hint"));
+        notice->Wrap(dip(550));
+        history->GetSizer()->Add(notice, 0, wxEXPAND | wxALL, pad);
+        scripts = readout(history, 1);
+#ifdef __WXMSW__
+        scripts->SetMaxLength(1024 * 1024);
+#endif
+        button(history, line(history), tr("inspector_scripts_clear"), YINS_CLEAR_SCRIPTS);
+
         auto *footer = new wxBoxSizer(wxHORIZONTAL);
         layout->Add(footer, 0, wxEXPAND | wxLEFT | wxBOTTOM, pad);
         auto *refresh = new wxButton(&dialog, wxID_ANY, tr("ex_refresh"));
-        refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { queue(YINS_REFRESH); });
+        refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            queue(tabs->GetSelection() == 3 ? YINS_SCRIPT_LOG : YINS_REFRESH);
+        });
         footer->Add(refresh);
         footer->AddStretchSpacer();
         button(&dialog, footer, tr("ex_close"), YINS_CLOSE);
@@ -176,6 +188,7 @@ struct YasspInspector {
         clearRequest();
         response->ChangeValue({});
         logText->ChangeValue({});
+        scripts->ChangeValue({});
         details->ChangeValue({});
         picture->SetBitmap(wxNullBitmap);
         surface->ChangeValue(state.current < 0 ? wxString() : wxString::Format("%d", state.current));
@@ -255,7 +268,9 @@ int poll(View *view, YasspInspectorInput *input) noexcept try {
 
 void output(View *view, int action, const char *text, const YasspThumbnailImage *image) noexcept try {
     auto *dest = view->logText;
-    if (action == YINS_GET || action == YINS_NOTIFY) {
+    if (action == YINS_SCRIPT_LOG || action == YINS_CLEAR_SCRIPTS) {
+        dest = view->scripts;
+    } else if (action == YINS_GET || action == YINS_NOTIFY) {
         view->clearRequest();
         dest = view->response;
     } else if (action == YINS_PREVIEW) {
@@ -269,4 +284,8 @@ void output(View *view, int action, const char *text, const YasspThumbnailImage 
 const YasspInspectorApi *yassp::inspector() noexcept {
     static const YasspInspectorApi api = {create, destroy, present, poll, output};
     return &api;
+}
+
+extern "C" YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2() {
+    return yassp::inspector();
 }

@@ -261,7 +261,10 @@ pub const Prompt = struct {
             return null;
         };
         if (reason == null) try charset.check(text, self.encoding);
-        const event = try self.makeEvent(a, reason, text);
+        var event = try self.makeEvent(a, reason, text);
+        // The callback may have an arbitrary On... name. Preserve its
+        // origin even after deinit closes the editor or Teach retries.
+        event.suppress_log = true;
         if (reason == null and self.mode == .teach) {
             self.mode = .awaiting_teach;
             self.expires = null;

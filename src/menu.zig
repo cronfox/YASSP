@@ -74,6 +74,8 @@ pub const Options = struct {
     io: std.Io,
     skin_master: ?t.Bytes = null,
     popup_serial: u64 = 0,
+    diagnostics_available: bool = false,
+    script_log_available: bool = false,
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
@@ -90,9 +92,10 @@ fn button(comptime id: t.Bytes) Button {
 const Item = struct {
     kind: Kind = .none,
     value: t.Bytes = "",
+    graph: ?t.GraphAction = null,
     id: Button,
     label: lang.Key,
-    group: enum { install, sites, tools, packages, exit } = .tools,
+    group: enum { install, sites, tools, packages, information, exit } = .tools,
     legacy_caption: Bytes = "",
     opt_in: bool = false,
     brief: bool = false,
@@ -145,6 +148,15 @@ const items = [_]Item{
         .{ .kind = .balloon, .recent = .balloon, .id = button("balloonhistorybutton"), .label = .menu_balloon },
         .{ .kind = .recent_headline, .recent = .headline, .id = button("headlinesensehistorybutton"), .label = .ex_headline },
         .{ .kind = .recent_plugin, .recent = .plugin, .id = button("pluginhistorybutton"), .label = .ex_plugin },
+    } },
+    .{ .id = button("inforootbutton"), .label = .menu_information, .group = .information, .children = &.{
+        .{ .kind = .about, .id = button("firststaffbutton"), .label = .about_heading },
+        .{ .kind = .ghost_terms, .id = button("termsbutton"), .label = .ghost_terms_title },
+        .{ .kind = .settings_help, .id = button("helpbutton"), .label = .help },
+        .{ .kind = .statistics, .graph = .ai, .id = button("aistatebutton"), .label = .graph_ai },
+        .{ .kind = .statistics, .graph = .ghost, .id = button("rateofusebutton"), .label = .graph_ghost },
+        .{ .kind = .open_inspector, .value = "scriptlog", .id = button("scriptlogbutton"), .label = .inspector_scripts },
+        .{ .kind = .system_info, .id = button("systeminfobutton"), .label = .system_info },
     } },
     .{ .kind = .vanish_ghost, .id = button("vanishbutton"), .legacy_caption = "vanishbuttoncaption", .label = .menu_vanish, .group = .exit },
     .{ .kind = .close, .id = button("closebutton"), .label = .menu_close, .group = .exit, .brief = true },
@@ -450,6 +462,9 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .portal, .settings, .ghost_options, .talk_ghost, .compatible_mode => continue,
             else => {},
         };
+        if (item.kind == .system_info and !o.diagnostics_available) continue;
+        if (item.kind == .open_inspector and (!o.script_log_available or !std.mem.eql(u8, resource(o.resources, "yassp.developer"), "1"))) continue;
+        if (item.kind == .ghost_terms and !std.mem.eql(u8, resource(o.resources, "yassp.terms"), "1")) continue;
         const synthesis = item.kind == .voice_synthesis and std.mem.eql(u8, resource(o.resources, "yassp.synthesis"), "1");
         const label = caption(o, item, synthesis) orelse continue;
         if (item.kind == .vanish_ghost) {
@@ -469,7 +484,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         if (submenu) |sub| if (sub.len == 0) continue;
         buffer[len] = .{
             .label = label,
-            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .number = if (item.kind == .check_biff) o.mail.serial else 0, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
+            .action = .{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph, .number = if (item.kind == .check_biff) o.mail.serial else 0, .menu_scope = if (item.kind == .close or item.kind == .quit) menuScope(o) else null },
             .enabled = if (submenu) |sub| sub.available() else item.kind != .none,
             .checked = switch (item.kind) {
                 .topmost => o.topmost,
@@ -844,6 +859,85 @@ test "package menu honors custom address, purge and reload buttons on the invoki
         try std.testing.expect(row.enabled and row.mnemonic);
         try std.testing.expectEqual(4, row.action.scope);
     }
+}
+
+test "information menu omits unsupported native actions even when SHIORI requests them" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "yassp.developer", .value = "1" },
+        .{ .id = "scriptlogbutton.visible", .value = "1" },
+        .{ .id = "systeminfobutton.visible", .value = "1" },
+    };
+    const info = byLabel(rootList(&rows, &o), lang.text(.menu_information)).?.submenu.?;
+    try std.testing.expect(find(info, .system_info) == null);
+    try std.testing.expect(find(info, .open_inspector) == null);
+    try std.testing.expect(find(info, .about) != null);
+    try std.testing.expect(find(info, .settings_help) != null);
+}
+
+test "information menu preserves custom captions and scoped targets without granting log access" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.diagnostics_available = true;
+    o.script_log_available = true;
+    o.scope = 3;
+    const resources = [_]t.Resource{
+        .{ .id = "char3.popupmenu.type", .value = "0" },
+        .{ .id = "inforootbutton.caption", .value = "  &Info " },
+        .{ .id = "FIRSTSTAFFBUTTON.caption", .value = "Version" },
+        .{ .id = "termsbutton.caption", .value = "Agreement" },
+        .{ .id = "helpbutton.caption", .value = "Manual" },
+        .{ .id = "aistatebutton.caption", .value = "Stats" },
+        .{ .id = "rateofusebutton.caption", .value = "Activity" },
+        .{ .id = "scriptlogbutton.caption", .value = "Scripts" },
+        .{ .id = "scriptlogbutton.visible", .value = "1" },
+        .{ .id = "systeminfobutton.caption", .value = "Report" },
+        .{ .id = "yassp.terms", .value = "1" },
+        .{ .id = "yassp.developer", .value = "1" },
+    };
+    o.resources = resources[0..10];
+    const info = (byLabel(rootList(&rows, &o), "&Info") orelse return error.MissingInformation).submenu.?;
+    try std.testing.expect(byLabel(info, "Scripts") == null);
+    try std.testing.expect(byLabel(info, "Agreement") == null);
+    try std.testing.expectEqual(.settings_help, byLabel(info, "Manual").?.action.kind);
+    try std.testing.expectEqual(.ghost, byLabel(info, "Activity").?.action.graph.?);
+    try std.testing.expectEqual(.ai, byLabel(info, "Stats").?.action.graph.?);
+    try std.testing.expectEqual(.about, byLabel(info, "Version").?.action.kind);
+    try std.testing.expectEqual(.system_info, byLabel(info, "Report").?.action.kind);
+    for (info.rows) |row| try std.testing.expectEqual(3, row.action.scope);
+
+    o.resources = &resources;
+    const unlocked = byLabel(rootList(&rows, &o), "&Info").?.submenu.?;
+    try std.testing.expectEqual(.ghost_terms, byLabel(unlocked, "Agreement").?.action.kind);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .open_inspector, .value = "scriptlog", .scope = 3 }, byLabel(unlocked, "Scripts").?.action);
+}
+
+test "information menu suppresses hidden parents, hidden developer logs and empty branches" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.diagnostics_available = true;
+    o.script_log_available = true;
+    const resources = [_]t.Resource{
+        .{ .id = "inforootbutton.visible", .value = "0" },
+        .{ .id = "inforootbutton.caption", .value = "Details" },
+        .{ .id = "yassp.developer", .value = "1" },
+        .{ .id = "yassp.terms", .value = "1" },
+        .{ .id = "scriptlogbutton.visible", .value = "0" },
+        .{ .id = "termsbutton.visible", .value = "0" },
+        .{ .id = "helpbutton.visible", .value = "0" },
+        .{ .id = "rateofusebutton.visible", .value = "0" },
+        .{ .id = "aistatebutton.visible", .value = "0" },
+        .{ .id = "systeminfobutton.visible", .value = "0" },
+        .{ .id = "firststaffbutton.visible", .value = "0" },
+    };
+    o.resources = resources[0..4];
+    try std.testing.expect(byLabel(rootList(&rows, &o), "Details") == null);
+    o.resources = resources[1..10];
+    const info = (byLabel(rootList(&rows, &o), "Details") orelse return error.MissingInformation).submenu.?;
+    try std.testing.expectEqual(1, info.len);
+    o.resources = resources[1..];
+    try std.testing.expect(byLabel(rootList(&rows, &o), "Details") == null);
 }
 
 test "offline voice menu overrides retain invoking scope and checked synthesis can always be stopped" {

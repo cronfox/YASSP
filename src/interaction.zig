@@ -10,7 +10,7 @@ const Bytes = t.Bytes;
 pub const Selection = struct {
     primary: ?t.Event = null,
     fallback: ?t.Event = null,
-    script: ?struct { text: Bytes, external: bool, confidential: bool } = null,
+    script: ?struct { text: Bytes, external: bool, confidential: bool, suppress_log: bool } = null,
 };
 
 fn linkRefs(a: Allocator, link: t.Link, direct: bool) ![]const ?Bytes {
@@ -31,13 +31,14 @@ pub fn select(a: Allocator, link: t.Link) !Selection {
             .refs = try linkRefs(a, link, true),
             .external = link.external,
             .confidential = link.confidential,
+            .suppress_log = link.suppress_log,
         } };
     }
     const prefix = "script:";
     if (!link.anchor and std.mem.startsWith(u8, link.id, prefix)) {
         const suffix = link.id[prefix.len..];
         if (suffix.len == 0 or std.mem.findScalar(u8, suffix, 0) != null) return .{};
-        return .{ .script = .{ .text = suffix, .external = link.external, .confidential = link.confidential } };
+        return .{ .script = .{ .text = suffix, .external = link.external, .confidential = link.confidential, .suppress_log = link.suppress_log } };
     }
 
     const refs = try linkRefs(a, link, false);
@@ -47,12 +48,14 @@ pub fn select(a: Allocator, link: t.Link) !Selection {
             .refs = refs,
             .external = link.external,
             .confidential = link.confidential,
+            .suppress_log = link.suppress_log,
         },
         .fallback = .{
             .id = if (link.anchor) "OnAnchorSelect" else "OnChoiceSelect",
             .refs = refs[1..2],
             .external = link.external,
             .confidential = link.confidential,
+            .suppress_log = link.suppress_log,
         },
     };
 }
@@ -69,6 +72,7 @@ pub fn hover(a: Allocator, link: ?t.Link, anchor: bool, stationary: bool) !t.Eve
         .refs = try linkRefs(a, target, false),
         .external = target.external,
         .confidential = target.confidential,
+        .suppress_log = target.suppress_log,
     };
 }
 

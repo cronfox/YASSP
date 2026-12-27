@@ -4,7 +4,7 @@
 typedef struct YasspInspector YasspInspector;
 typedef enum {
     YINS_IDLE, YINS_CLOSE, YINS_REFRESH, YINS_LOG, YINS_DEBUG,
-    YINS_READ_LOG, YINS_PREVIEW, YINS_GET, YINS_NOTIFY
+    YINS_READ_LOG, YINS_PREVIEW, YINS_GET, YINS_NOTIFY, YINS_SCRIPT_LOG, YINS_CLEAR_SCRIPTS
 } YasspInspectorAction;
 
 typedef struct {

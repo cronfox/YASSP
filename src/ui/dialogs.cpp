@@ -384,6 +384,30 @@ void readerDestroy(YasspWxReader *view) noexcept {
     delete view;
 }
 
+extern "C" YWX_EXPORT int yassp_wx_diagnostics_v1(const char *title, const char *heading, const char *report,
+                                                  const char *close, const char *save, YasspWxPulse pulse,
+                                                  void *context, YasspWxPath receive) try {
+#ifdef __WXMSW__
+    DialogDpi dpi;
+#endif
+    Choice choice;
+    wxTextCtrl field;
+    const auto text = wxString::FromUTF8(report);
+    if (!choice.create(title, heading, close, save) ||
+        !field.Create(&choice.dialog, wxID_ANY, text, wxDefaultPosition, wxDefaultSize,
+                      wxTE_MULTILINE | wxTE_BESTWRAP | wxTE_READONLY) ||
+        field.GetValue() != text || !choice.layout(field)) return -1;
+    choice.cancel.SetDefault();
+    choice.cancel.SetFocus();
+    if (runModal(choice.dialog, pulse) != wxID_YES) return 0;
+    const auto path = saveFile(settingsParent(), wxString::FromUTF8(save), "YASSP.txt", "*.txt|*.txt", pulse);
+    if (path.empty()) return 0;
+    const auto bytes = path.utf8_str();
+    return bytes.length() && receive(context, bytes.data(), bytes.length()) ? 1 : -1;
+} catch (...) {
+    return -1;
+}
+
 // A plain edit avoids the native file picker's recent-file history. Never
 // accept a default path, or turn a close/timeout into permission.
 int voice(const char *title, const char *heading, const char *cancel, const char *ok,
