@@ -8,6 +8,7 @@ const screen = @import("screen.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
+const history = @import("history.zig");
 const MoveResult = @import("window_move.zig").Result;
 const Feedback = @import("preview/feedback.zig").Feedback;
 const Io = std.Io;
@@ -17,6 +18,7 @@ const Bytes = t.Bytes;
 
 pub const Config = struct {
     last_installed: @import("appearance.zig").Installed = .{},
+    activity: history.View = .{},
     settings: Settings = .{},
     personal: personal.Personal = .{},
     deferred_languages: []const @import("i18n.zig").Code = &.{},
@@ -38,7 +40,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used },
     address: ?AddressBar = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
@@ -59,6 +61,8 @@ pub const Notice = struct {
     cache_enabled: ?bool = null,
     metadata: ?*const @import("property_metadata.zig").Metadata = null,
     origin: ?t.GhostOrigin = null,
+    activity: ?history.View = null,
+    used: ?history.Used = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,

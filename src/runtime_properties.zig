@@ -6,6 +6,7 @@ const Player = @import("player.zig").Player;
 const metadata = @import("property_metadata.zig");
 const samePath = @import("library.zig").samePath;
 const geometry = @import("screen.zig");
+const history = @import("history.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
@@ -179,7 +180,8 @@ fn atPath(packs: []const t.Pack, path: Bytes) ?t.Pack {
 /// A lookup context borrows a single event's identity. Resolve selectors on
 /// demand instead of formatting keys for every installed package every tick.
 const Snapshot = struct {
-    owner: *const Properties,
+    owner: *Properties,
+    io: Io,
     arena: Allocator,
     info: t.Identity,
     live: View,
@@ -249,6 +251,11 @@ const Snapshot = struct {
     }
 
     fn readTarget(s: *const Snapshot, target: Target, packs: []const t.Pack, non_ghost: bool, buf: *[32]u8) ?Bytes {
+        if (!non_ghost and is(target.field, "username") and !s.live.external) {
+            if (s.live.confidential) |flag| flag.* = true;
+            if (target.local) return s.username;
+            for (s.info.active) |peer| if (samePath(peer.path, target.pack.path)) return peer.username;
+        }
         if (is(target.field, "update_time") or is(target.field, "update_result")) {
             if (target.pack.path.len == 0) return null;
             for (s.info.updates) |result| {
@@ -308,6 +315,65 @@ const Snapshot = struct {
         return null;
     }
 
+    fn recent(s: *const Snapshot, key: Bytes, buf: *[32]u8) ?Bytes {
+        const data = s.owner.activity.view();
+        inline for (comptime std.meta.fieldNames(history.Kind)) |kind| {
+            const rows = @field(data, kind);
+            if (is(key, kind ++ ".count")) return decimal(buf, rows.len);
+            if (Selector.parse(key, kind)) |sel| {
+                const i = sel.index orelse blk: {
+                    const name = sel.name orelse return null;
+                    var found: ?usize = null;
+                    var ambiguous = false;
+                    for (rows, 0..) |row, j| {
+                        if (samePath(row.pack.path, name)) break :blk j;
+                        if (!matches(row.pack, name, false) and !(is(kind, "plugin") and row.id.len != 0 and std.ascii.eqlIgnoreCase(row.id, name))) continue;
+                        if (found != null) ambiguous = true;
+                        found = j;
+                    }
+                    if (ambiguous) return null;
+                    break :blk found orelse return null;
+                };
+                if (i >= rows.len) return null;
+                const pack = rows[i].pack;
+                const ghost_kind = comptime is(kind, "ghost");
+                const local = ghost_kind and samePath(pack.path, s.info.root);
+                var target: Target = .{ .field = sel.field, .pack = pack, .index = i, .local = local };
+                // History keeps identities only. Read metadata by path from the current
+                // catalog, retaining the MRU position even when catalog order differs.
+                if (comptime is(kind, "plugin")) {
+                    if (is(sel.field, "id")) return rows[i].id;
+                }
+                const packs = if (ghost_kind) s.info.installed else @field(s.info, kind ++ "s");
+                if (is(sel.field, "craftmanw") or is(sel.field, "craftmanurl") or is(sel.field, "homeurl") or is(sel.field, "thumbnail") or is(sel.field, "icon")) {
+                    if (local) target.pack = s.current() else if (atPath(packs, pack.path)) |live| target.pack = live;
+                }
+                return s.readTarget(target, packs, !ghost_kind, buf);
+            }
+        }
+        return null;
+    }
+
+    fn usage(s: *const Snapshot, sel: Selector, buf: *[32]u8) ?Bytes {
+        if (s.owner.ranking == null)
+            s.owner.ranking = history.Ranking.init(s.owner.activity.view().ghost, @import("relay.zig").time(s.io));
+        const rank = &s.owner.ranking.?;
+        const row = if (sel.index) |i| rank.at(i) orelse return null else blk: {
+            const name = sel.name orelse return null;
+            for (rank.order[0..rank.len]) |i| {
+                if (is(rank.rows[i].pack.name, name)) break :blk rank.rows[i];
+            }
+            return null;
+        };
+        if (is(sel.field, "name")) return row.pack.name;
+        if (is(sel.field, "sakuraname")) return row.pack.sakura;
+        if (is(sel.field, "keroname")) return row.pack.kero;
+        if (is(sel.field, "boottime")) return decimal(buf, row.boots);
+        if (is(sel.field, "bootminute")) return decimal(buf, row.elapsed(rank.now) / std.time.ms_per_min);
+        if (is(sel.field, "percent")) return rank.percent(row, buf);
+        return null;
+    }
+
     fn lookup(ptr: *const anyopaque, key: Bytes, buf: *[32]u8) ?Bytes {
         const s: *const Snapshot = @ptrCast(@alignCast(ptr));
         const info = s.info;
@@ -321,6 +387,8 @@ const Snapshot = struct {
         if (is(key, "system.millisecond")) return decimal(buf, s.millisecond);
         if (is(key, "system.dayofweek")) return decimal(buf, s.weekday);
         if (after(key, "system.")) |field| return s.owner.system.?.lookup(field, buf);
+        if (after(key, "history.")) |rest| return s.recent(rest, buf);
+        if (Selector.parse(key, "rateofuselist")) |sel| return s.usage(sel, buf);
         if (is(key, "ghostlist.count")) return decimal(buf, info.installed.len);
         if (is(key, "activeghostlist.count")) return decimal(buf, info.others.len + 1);
         inline for (.{ "headline", "plugin" }) |kind| {
@@ -342,11 +410,6 @@ const Snapshot = struct {
         const target = s.ghost(key) orelse return null;
         if (s.readTarget(target, info.installed, false, buf)) |value| return value;
         const field = target.field;
-        if (is(field, "username") and !s.live.external) {
-            if (s.live.confidential) |flag| flag.* = true;
-            if (target.local) return s.username;
-            for (info.active) |peer| if (samePath(peer.path, target.pack.path)) return peer.username;
-        }
         if (!target.local) return null;
         if (is(field, "status")) return s.live.status;
         if (std.mem.startsWith(u8, field, "scope")) return s.scope(field, buf);
@@ -431,9 +494,12 @@ pub const Properties = struct {
     pointer: ?*@import("surface/pointer.zig").State = null,
     cursor: ?t.Point = null,
     windows: []const geometry.Window = &.{},
+    activity: history.Store = .{},
+    ranking: ?history.Ranking = null,
     menus: std.ArrayList(Menu) = .empty,
 
     pub fn deinit(self: *Properties, gpa: Allocator) void {
+        self.activity.deinit(gpa);
         for (self.menus.items) |item| gpa.free(item.key.shell);
         self.menus.deinit(gpa);
         self.* = .{};
@@ -485,9 +551,12 @@ pub const Properties = struct {
         const time = try calendar(ms);
         _ = self.monitor(io);
         const snap = try a.create(Snapshot);
+        // Lazily rank once for the whole script or get-property request.
+        self.ranking = null;
         snap.* = .{
             .owner = self,
             .arena = a,
+            .io = io,
             .info = info,
             .live = live,
             .username = username,
@@ -706,6 +775,56 @@ test "system samples give script and callback the same averaged loads and physic
     try testing.expectEqual(0, peer.calls);
 }
 
+test "profile activity survives close, reload and overlapping Ghosts without mixing rank and recent order" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const alpha: t.Pack = .{ .name = "Alpha", .sakura = "A", .kero = "B", .path = try std.fs.path.join(a, &.{ base, "a" }) };
+    const beta: t.Pack = .{ .name = "Beta", .sakura = "C", .path = try std.fs.path.join(a, &.{ base, "b" }) };
+    const cloud: t.Pack = .{ .name = "Cloud", .path = try std.fs.path.join(a, &.{ base, "cloud" }) };
+    const sky: t.Pack = .{ .name = "Sky", .path = try std.fs.path.join(a, &.{ base, "sky" }) };
+    var p: Properties = .{};
+    defer p.deinit(gpa);
+    const expand = @import("translate.zig").expand;
+    var player = Player.init(gpa, 0, 10);
+    defer player.deinit();
+    const empty = try p.variables(io, a, sample, .{}, "", .{ .player = &player });
+    try testing.expectEqualStrings("0,0,0,0", try expand(a, "%property[history.ghost.count],%property[history.balloon.count],%property[history.plugin.count],%property[history.headline.count]", empty));
+    var peer: Peer = .{};
+    const missing = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnResult", "rateofuselist.index(0).percent", "history.ghost(Pair).name" } }, empty, peer.dispatcher())).?;
+    try testing.expect(missing.refs[0] == null and missing.refs[1] == null);
+
+    var log: history.Store = .{};
+    defer log.deinit(gpa);
+    try log.boot(gpa, alpha, cloud, false, 1000);
+    log.stop(alpha.path, 111_000);
+    try log.boot(gpa, alpha, cloud, true, 121_000);
+    try log.boot(gpa, beta, sky, false, 126_000);
+    log.stop(beta.path, 186_000);
+    log.stop(alpha.path, 191_000);
+    log.stop(beta.path, 221_000);
+    _ = try log.use(gpa, .plugin, .{ .pack = sky, .id = "cloud.reader" });
+    _ = try log.use(gpa, .headline, .{ .pack = cloud });
+    try log.move(gpa, beta.path, try std.fs.path.join(a, &.{ base, "moved" }));
+    try log.save(io, a, base);
+    try p.activity.load(io, gpa, a, base, &.{});
+    const v = try p.variables(io, a, sample, .{}, "", .{ .player = &player });
+    const query = try std.fmt.allocPrint(a, "%property[history.ghost.index(0).name],%property[history.ghost(Beta).index],%property[history.ghost.count]," ++
+        "%property[history.balloon.index(0).name],%property[history.balloon({s}).index],%property[history.plugin(cloud.reader).name]," ++
+        "%property[history.headline(Cloud).index],%property[rateofuselist.index(0).name],%property[rateofuselist(Alpha).sakuraname]," ++
+        "%property[rateofuselist.index(0).keroname],%property[rateofuselist(Alpha).boottime],%property[rateofuselist.index(0).bootminute]," ++
+        "%property[rateofuselist(Alpha).percent],%property[rateofuselist.index(1).percent]", .{sky.path});
+    try testing.expectEqualStrings("Beta,0,2,Sky,0,Sky,0,Alpha,A,B,1,3,75.00,25.00", try expand(a, query, v));
+    const got = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnResult", "history.ghost(Beta).path", "rateofuselist.index(2).name", "history.plugin.index(-1).name" } }, v, peer.dispatcher())).?;
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ base, "moved" }), got.refs[0].?);
+    try testing.expect(got.refs[1] == null and got.refs[2] == null);
+}
+
 test "runtime properties preserve sparse get slots and delegate only local named extensions" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -868,6 +987,13 @@ test "runtime properties round trip actual package descriptors and keep identica
     defer player.deinit();
     var peer: Peer = .{};
     const v = try p.variables(io, a, try relay.decode(t.Identity, a, try relay.encode(a, info)), .{}, "Local", .{ .player = &player, .extensions = peer.dispatcher() });
+    try p.activity.boot(testing.allocator, ghosts[1], balloons[0], false, 1000);
+    const expand = @import("translate.zig").expand;
+    const recent = "%property[history.ghost.index(0).craftmanw]/%property[history.ghost.index(0).update_result]/%property[history.balloon(Blue).craftmanw]";
+    try testing.expectEqualStrings("Second/updated/Cloud", try expand(a, recent, v));
+    const external = try p.variables(io, a, info, .{}, "Local", .{ .player = &player, .external = true });
+    const hidden = "%property[history.ghost.index(0).path]/%property[history.balloon(Blue).path]/%property[history.ghost.index(0).icon]";
+    try testing.expectEqualStrings(hidden, try expand(a, hidden, external));
     const key = try std.fmt.allocPrint(a, "ghostlist({s}).craftmanw", .{ghosts[1].path});
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{
         "get",                                "property",                    "OnMeta",                  "currentghost.craftmanw", key,                            "ghostlist.index(1).craftmanw",             "ghostlist.current.craftmanurl",  "activeghostlist.current.homeurl",

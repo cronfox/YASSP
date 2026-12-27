@@ -104,7 +104,7 @@ pub fn childName(io: Io, a: Allocator, dir: Io.Dir, name: Bytes) !Bytes {
     return actual;
 }
 
-fn readRegular(io: Io, a: Allocator, dir: Io.Dir, name: Bytes) !Bytes {
+pub fn readRegular(io: Io, a: Allocator, dir: Io.Dir, name: Bytes) !Bytes {
     const stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
     if (stat.kind != .file or stat.nlink > 1) return error.InvalidFileType;
     if (stat.size > file_limit) return error.FileTooBig;
@@ -609,7 +609,7 @@ pub fn recordHalt(io: Io, base: Bytes, name: ?Bytes) !void {
     try file.replace(io);
 }
 
-fn history(io: Io, a: Allocator, dir: Io.Dir) !Bytes {
+pub fn history(io: Io, a: Allocator, dir: Io.Dir) !Bytes {
     const bytes = readRegular(io, a, dir, state_file) catch |err| switch (err) {
         error.FileNotFound, error.InvalidFileType, error.FileTooBig, error.EndOfStream => return "",
         else => return err,

@@ -57,6 +57,7 @@ pub const Guard = struct {
     reserve: *const fn (*anyopaque, Allocator, []const Bytes) anyerror!void,
     update_query: *const fn (*anyopaque, Allocator, model.Id, t.Event) anyerror!Bytes,
     creating: *const fn (*anyopaque, Allocator, *const jobs.Job) anyerror!void,
+    moved: *const fn (*anyopaque, Bytes, Bytes) anyerror!void,
 };
 
 fn paths(a: Allocator, selected: Selection) ![]const Bytes {
@@ -174,7 +175,7 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
         .author = "Author",
         .homeurl = "https://example.org/",
     } };
-    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .creating = undefined, .check = undefined, .check_dialogue = undefined, .reserve = undefined };
+    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .creating = undefined, .moved = undefined, .check = undefined, .check_dialogue = undefined, .reserve = undefined };
     const job = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .shell, &.{&row});
     defer job.destroy();
     try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
@@ -572,6 +573,7 @@ pub const Manager = struct {
                     else => return err,
                 };
                 self.rescan = true;
+                try guard.moved(guard.context, path, destination);
                 if (kind == .ghost) try library.moved(self.io, a, self.base, path, destination);
                 if (kind == .ghost or kind == .balloon)
                     try @import("settings/personal.zig").moved(self.io, a, self.base, path, destination, kind == .ghost);

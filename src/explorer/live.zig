@@ -16,6 +16,8 @@ pub const Command = struct {
     enabled: bool = false,
     events: []const t.Event = &.{},
     headline_depth: u8 = 0,
+    /// Only a completed read identifies a used sensor, not begin/failure events.
+    headline_source: ?t.Pack = null,
     /// Already escaped by the headline reader; never a local program.
     fallback: Bytes = "",
 };

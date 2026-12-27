@@ -1,5 +1,6 @@
 const std = @import("std");
 const t = @import("live_types.zig");
+const history = @import("history.zig");
 const protocol = @import("protocol.zig");
 const charset = @import("charset.zig");
 const ghost = @import("ghost.zig");
@@ -23,7 +24,7 @@ fn safeSelector(value: Bytes) bool {
 }
 
 const Selector = union(enum) { script: Bytes, menu: Bytes };
-const Module = struct { root: Bytes, dll: Bytes, sender: Bytes, name: Bytes };
+const Module = struct { root: Bytes, dll: Bytes, sender: Bytes, name: Bytes, id: Bytes };
 pub const Script = struct { text: Bytes, sender: Bytes, notranslate: bool };
 const Result = union(enum) {
     done,
@@ -121,6 +122,7 @@ fn resolve(io: Io, a: Allocator, base: Bytes, selector: Selector) !?Module {
             .root = pack.path,
             .dll = dll,
             .name = pack.name,
+            .id = entry.id,
             .sender = if (safeSelector(entry.id)) entry.id else if (pack.name.len > 0) try field(pack.name) else pack.folder,
         };
     }
@@ -222,6 +224,10 @@ const Instance = struct {
 /// Key by installed root so disabling still unloads the wrapper if its
 /// descriptor changed or the package has already disappeared.
 pub const Plugins = struct {
+    activity: ?struct {
+        context: *anyopaque,
+        record: *const fn (*anyopaque, Allocator, history.Entry) anyerror!void,
+    } = null,
     dispatcher: ?t.Dispatcher = null,
     wine_prefix: ?Bytes = null,
     developer: bool = false,
@@ -300,18 +306,23 @@ pub const Plugins = struct {
             return callFailure(err, recipient);
         };
         if (reply.kind == .failure) return callFailure(error.ChildRequestFailed, recipient);
-        return self.response(a, info, d, active.encoding, reply.payload) catch |err| switch (err) {
+        return self.response(a, info, d, active.encoding, reply.payload, module) catch |err| switch (err) {
             error.InvalidPluginResponse => callFailure(err, recipient),
             else => err,
         };
     }
 
-    fn response(self: *Plugins, a: Allocator, info: t.Identity, d: t.Directive, fallback: Bytes, raw: Bytes) !Result {
+    fn response(self: *Plugins, a: Allocator, info: t.Identity, d: t.Directive, fallback: Bytes, raw: Bytes, module: Module) !Result {
         const msg = protocol.parse(a, raw) catch |err| {
             if (err == error.OutOfMemory) return err;
             return error.InvalidPluginResponse;
         };
         if (msg.protocol != .plugin or msg.status == null) return error.InvalidPluginResponse;
+        // A valid 204 acknowledges the invocation even though the caller
+        // still receives the non-200 status instead of a script.
+        if (msg.status.? == 200 or msg.status.? == 204) {
+            if (self.activity) |observer| try observer.record(observer.context, a, .{ .pack = .{ .path = module.root, .name = module.name }, .id = module.id });
+        }
         if (msg.status.? != 200) return Result.failed(try a.print("{d}", .{msg.status.?}), d.target.?);
         if (d.kind != .raise) return .done;
         var encoding: ?Bytes = null;
@@ -353,6 +364,7 @@ pub const Plugins = struct {
 };
 
 const raised: t.Directive = .{ .kind = .raise, .id = "OnTest", .target = "stamps", .plugin = true };
+const stamp: Module = .{ .name = "Stamps", .root = "/plugin/stamps", .dll = "/plugin/stamps/stamp.so", .sender = "stamps", .id = "stamps" };
 
 const caller: t.Identity = .{
     .name = "Ghostあ",
@@ -397,12 +409,51 @@ test "resident plugin: both methods report PLUGIN status, not a script from a fa
     var d = raised;
     for ([_]bool{ false, true }) |notify| {
         d.kind = if (notify) .notify else .raise;
-        const empty = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 204 No Content\r\nScript: wrong\r\n\r\n");
+        const empty = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 204 No Content\r\nScript: wrong\r\n\r\n", stamp);
         try testing.expectEqualStrings("204", empty.failure.reason);
         try testing.expectEqualStrings("stamps", empty.failure.target);
-        const refused = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 420 Refuse\r\nEvent: OnWrong\r\n\r\n");
+        const refused = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 420 Refuse\r\nEvent: OnWrong\r\n\r\n", stamp);
         try testing.expectEqualStrings("420", refused.failure.reason);
     }
+}
+
+test "profile activity only records a successful plugin reply, by installed identity not request data" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try fixture(tmp.dir, "plugin/stamps", "name,Labels\nid,urn:reader\nfilename,stamp.so\n");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin/stamps/stamp.so", .data = "" });
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "plugin/stamps", a);
+    const module = (try resolve(testing.io, a, base, .{ .menu = root })).?;
+    try testing.expect(try resolve(testing.io, a, base, .{ .script = "urn:reader" }) == null);
+    try testing.expectEqualStrings("Labels", (try menuDirective(a, caller, module.sender)).target.?);
+    var log: history.Store = .{};
+    defer log.deinit(testing.allocator);
+    var plugins: Plugins = .{ .activity = .{ .context = &log, .record = struct {
+        fn record(ctx: *anyopaque, _: Allocator, entry: history.Entry) !void {
+            const store: *history.Store = @ptrCast(@alignCast(ctx));
+            _ = try store.use(testing.allocator, .plugin, entry);
+        }
+    }.record } };
+    var d = raised;
+    d.kind = .notify;
+    d.refs = &.{"not an identity"};
+    _ = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 500 Error\r\n\r\n", module);
+    try testing.expectEqual(0, log.view().plugin.len);
+    _ = try plugins.response(a, caller, d, "UTF-8", "PLUGIN/2.0 204 No Content\r\n\r\n", module);
+    const used = log.view().plugin[0];
+    try testing.expectEqualStrings("Labels", used.pack.name);
+    try testing.expectEqualStrings(root, used.pack.path);
+    var props: @import("runtime_properties.zig").Properties = .{};
+    defer props.deinit(testing.allocator);
+    try props.activity.replace(testing.allocator, log.view());
+    var player = @import("player.zig").Player.init(testing.allocator, 0, 0);
+    defer player.deinit();
+    const vars = try props.variables(testing.io, a, caller, .{}, "", .{ .player = &player });
+    try testing.expectEqualStrings("Labels", try @import("translate.zig").expand(a, "%property[history.plugin(urn:reader).name]", vars));
 }
 test "resident plugin: only a successful GET for the caller can return a UTF-8 Script" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
@@ -413,17 +464,17 @@ test "resident plugin: only a successful GET for the caller can return a UTF-8 S
     const raw = "PLUGIN/2.0 200 OK\r\nCharset: Shift_JIS\r\nTarget: Ghost\x82\xa0\r\nScript: \\0\x82\xa0\\e\r\n\r\n";
     var notified = raised;
     notified.kind = .notify;
-    try testing.expectEqualStrings("\\0あ\\e", (try plugins.response(a, caller, raised, "UTF-8", raw)).script.text);
-    try testing.expect(try plugins.response(a, caller, notified, "UTF-8", raw) == .done);
-    const fallback = (try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nScript: default\r\nScriptOption: notranslate\r\n\r\n")).script;
+    try testing.expectEqualStrings("\\0あ\\e", (try plugins.response(a, caller, raised, "UTF-8", raw, stamp)).script.text);
+    try testing.expect(try plugins.response(a, caller, notified, "UTF-8", raw, stamp) == .done);
+    const fallback = (try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nScript: default\r\nScriptOption: notranslate\r\n\r\n", stamp)).script;
     try testing.expectEqualStrings("default", fallback.text);
     try testing.expect(fallback.notranslate);
     for ([_]Bytes{
         "PLUGIN/2.0 200 OK\r\nTarget: Other\r\nScript: wrong\r\n\r\n",
         "PLUGIN/2.0 200 OK\r\nTarget: ghost-id\r\nTarget: Other\r\nScript: wrong\r\n\r\n",
         "PLUGIN/2.0 200 OK\r\nValue: not script\r\n\r\n",
-    }) |reply| try testing.expect(try plugins.response(a, caller, raised, "UTF-8", reply) == .done);
-    try testing.expectError(error.InvalidPluginResponse, plugins.response(a, caller, raised, "UTF-8", "SHIORI/3.0 200 OK\r\nScript: wrong\r\n\r\n"));
+    }) |reply| try testing.expect(try plugins.response(a, caller, raised, "UTF-8", reply, stamp) == .done);
+    try testing.expectError(error.InvalidPluginResponse, plugins.response(a, caller, raised, "UTF-8", "SHIORI/3.0 200 OK\r\nScript: wrong\r\n\r\n", stamp));
 }
 
 test "resident plugin: dispatch external events to the origin before using the fallback script" {
@@ -444,9 +495,9 @@ test "resident plugin: dispatch external events to the origin before using the f
     var plugins: Plugins = .{ .dispatcher = .{ .context = &recipient, .call = Recipient.receive } };
     defer plugins.deinit(testing.io, testing.allocator);
     const response = "PLUGIN/2.0 200 OK\r\nEvent: OnStamp\r\nReference2: \x82\xa0\r\nReference0: \r\nScript: fallback\r\n";
-    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: Other\r\n\r\n") == .done);
+    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: Other\r\n\r\n", stamp) == .done);
     try testing.expect(recipient.got == null);
-    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: ghost-id\r\n\r\n") == .done);
+    try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: ghost-id\r\n\r\n", stamp) == .done);
     const event = recipient.got.?;
     try testing.expect(event.external);
     try testing.expectEqualStrings("external,plugin", event.sender_type);
@@ -454,9 +505,9 @@ test "resident plugin: dispatch external events to the origin before using the f
     try testing.expectEqualStrings("", event.refs[0].?);
     try testing.expect(event.refs[1] == null);
     try testing.expectEqualStrings("あ", event.refs[2].?);
-    try testing.expectEqualStrings("fallback", (try plugins.response(a, caller, raised, "Shift_JIS", response ++ "EventOption: notify\r\n\r\n")).script.text);
+    try testing.expectEqualStrings("fallback", (try plugins.response(a, caller, raised, "Shift_JIS", response ++ "EventOption: notify\r\n\r\n", stamp)).script.text);
     try testing.expect(recipient.got.?.notify);
-    const reply = try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nEvent: OnSilent\r\nScript: after 204\r\n\r\n");
+    const reply = try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nEvent: OnSilent\r\nScript: after 204\r\n\r\n", stamp);
     try testing.expectEqualStrings("after 204", reply.script.text);
     try testing.expectEqualStrings("OnSilent", recipient.got.?.id);
 }

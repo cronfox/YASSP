@@ -8,6 +8,7 @@ const screen = @import("screen.zig");
 const ghost_peers = @import("ghost_peers.zig");
 const peer_calls = @import("peer_calls.zig");
 const library = @import("library.zig");
+const history = @import("history.zig");
 const Guard = @import("instance.zig").Guard;
 const ghost = @import("ghost.zig");
 const ipc = @import("ipc.zig");
@@ -274,6 +275,7 @@ test "resident reload reopens the requested Ghost when the cached backend discon
     };
     defer app.manager.deinit();
     defer app.purgeCache();
+    defer app.activity.deinit(gpa);
     defer while (app.count != 0) app.remove(app.count - 1);
     const cached = try gpa.create(Instance);
     cached.* = .{
@@ -644,6 +646,8 @@ const App = struct {
     pickers: dialogs.Queue = .{},
     geometry_dirty: bool = false,
     relations: screen.Relations = .{},
+    activity: history.Store = .{},
+    activity_writable: bool = true,
     instances: [max_ghosts]*Instance = undefined,
     cached: ?*Instance = null,
     count: usize = 0,
@@ -681,7 +685,8 @@ const App = struct {
         const cached = self.cached orelse return false;
         if (!library.samePath(path, cached.g.root)) return false;
         self.cached = null;
-        cached.send(a, .{ .kind = .cache_restore, .origin = origin }) catch |err| {
+        const started = relay.time(self.io);
+        cached.send(a, .{ .kind = .cache_restore, .origin = origin, .activity = self.activity.view() }) catch |err| {
             cached.destroy(self.gpa) catch |shutdown_err| std.log.warn("cached Ghost teardown: {t}", .{shutdown_err});
             // A dead parked engine is a cache miss, not a failed switch.
             // Fall through to normal checked startup for the requested pack.
@@ -699,6 +704,9 @@ const App = struct {
         self.instances[self.count] = cached;
         self.count += 1;
         self.manager.dirty = true;
+        // Resume elapsed time and MRU order without another launch or Balloon selection.
+        const g = &cached.g;
+        self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, .{ .name = "", .path = "" }, true, started) catch |err| std.log.warn("usage: {t}", .{err});
         library.remember(self.io, a, self.base, path) catch |err| std.log.warn("launch history: {t}", .{err});
         return true;
     }
@@ -837,7 +845,7 @@ const App = struct {
             if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
                 inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        var config = relay.Config{ .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        var config = relay.Config{ .activity = self.activity.view(), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
@@ -865,6 +873,7 @@ const App = struct {
         self.inventory.apply(&config.identity);
         inst.client = try ipc.Client.spawnGhost(self.io, self.gpa, &.{ self.exe, "__live", g.root });
         errdefer inst.client.close(self.io);
+        const started = relay.time(self.io);
         const public_name = try inst.call(a, .configure, try relay.encode(a, config));
         inst.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, inst.arena.allocator(), public_name, .{ .allocate = .alloc_always });
         self.instances[self.count] = inst;
@@ -873,6 +882,7 @@ const App = struct {
         self.manager.dirty = true;
         if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
+        self.activity.boot(self.gpa, .{ .name = g.name, .sakura = g.sakura, .kero = g.kero, .path = g.root }, balloon, reload, started) catch |err| std.log.warn("usage: {t}", .{err});
     }
 
     fn remembered(packs: []const t.Pack, path: Bytes) ?t.Pack {
@@ -898,6 +908,7 @@ const App = struct {
         self.windowsChanged(self.instances[i]);
         self.manager.dirty = true;
         self.pickers.forget(self.instances[i].id);
+        self.activity.stop(self.instances[i].g.root, relay.time(self.io));
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
     }
@@ -939,6 +950,27 @@ const App = struct {
                 continue;
             };
             peer.geometry_pending = false;
+        }
+    }
+
+    // Collapse a batch of changes into one atomic save and one shared IPC
+    // payload. No writes or broadcasts on timer ticks or surface changes.
+    fn flushActivity(self: *App, a: Allocator) void {
+        if (!self.activity.dirty and !self.activity.resync) return;
+        if (self.activity_writable and self.activity.dirty) self.activity.save(self.io, a, self.base) catch |err| std.log.warn("saving usage: {t}", .{err});
+        self.activity.dirty = false;
+        self.activity.resync = false;
+        if (self.quitting or self.count == 0) return;
+        const data = relay.encode(a, relay.Notice{ .kind = .activity, .activity = self.activity.view() }) catch |err| {
+            std.log.warn("sharing usage: {t}", .{err});
+            return;
+        };
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            _ = inst.call(a, .signal, data) catch |err| {
+                std.log.warn("sharing usage: {t}", .{err});
+                continue;
+            };
         }
     }
 
@@ -1631,6 +1663,7 @@ const App = struct {
                     try inst.send(a, .{ .kind = .asset_done, .scope = msg.scope });
                 } else try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
             },
+            .used => if (msg.used) |used| try self.activity.record(self.gpa, used, history.moment(self.io)),
             .personal => if (msg.personal) |edit| {
                 const revision = self.settings.display_revision;
                 const pinned = switch (edit) {
@@ -1813,6 +1846,7 @@ const App = struct {
                 if (msg.kind == .failed and self.opts.limit != null and self.count > 1 and !self.quitting) {
                     // A bounded diagnostic exchange must still address the dead
                     // endpoint (503), not silently send the next packet to a peer.
+                    self.activity.stop(inst.g.root, relay.time(self.io));
                     inst.disconnected = true;
                     self.windowsChanged(inst);
                     return false;
@@ -1928,6 +1962,7 @@ const App = struct {
             } else i += 1;
         }
         self.publishGeometry(a) catch |err| std.log.warn("screen notifications: {t}", .{err});
+        self.flushActivity(a);
         return active;
     }
 
@@ -1964,6 +1999,11 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx));
         const index = self.residentIndex(owner) orelse return error.GhostStopped;
         return self.instances[index].manage(a, .{ .kind = .update_query, .events = &.{event} });
+    }
+
+    fn moved(ctx: *anyopaque, from: Bytes, to: Bytes) !void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        try self.activity.move(self.gpa, from, to);
     }
 
     // Recheck after any modal prompt. An Explorer opened before a script
@@ -2272,7 +2312,9 @@ const App = struct {
                 if (job.failure) |err| {
                     _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = job.headline_depth, .events = try headline.failure(a, sensor.rss, err) });
                 } else {
-                    _ = try inst.manage(a, job.speech.?);
+                    var speech = job.speech.?;
+                    speech.headline_source = .{ .name = sensor.name, .path = sensor.root };
+                    _ = try inst.manage(a, speech);
                     try headline.delivered(self.io, a, sensor, job.headline_result.?);
                 }
             },
@@ -2347,6 +2389,7 @@ const App = struct {
             .reserve = reserve,
             .update_query = updateQuery,
             .creating = creating,
+            .moved = moved,
         }) catch |err| {
             manager.dirty = true;
             if (err == error.DialogUnavailable) manager.close();
@@ -2987,6 +3030,16 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     defer app.closeGhostOptions();
     defer app.catalog.deinit();
     defer app.purgeCache();
+    {
+        var scratch = Arena.init(gpa);
+        defer scratch.deinit();
+        app.activity.load(io, gpa, scratch.allocator(), base, ghosts) catch |err| {
+            std.log.warn("loading usage: {t}", .{err});
+            app.activity_writable = false;
+        };
+    }
+    defer app.activity.deinit(gpa);
+    defer app.flushActivity(a);
     defer while (app.count > 0) app.remove(app.count - 1);
     if (opts.roots.len == 0 and !opts.headless and (opts.explorer or saved.choose_ghost or ghosts.len == 0)) {
         try app.chooseGhosts();

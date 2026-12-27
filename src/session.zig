@@ -15,6 +15,7 @@ const Channel = @import("worker.zig").Channel;
 const reloads = @import("reload.zig");
 const Ghost = @import("ghost.zig").Ghost;
 const library = @import("library.zig");
+const history = @import("history.zig");
 const surface = @import("surface.zig");
 const events = @import("events.zig");
 const lifecycle = @import("lifecycle.zig");
@@ -360,6 +361,7 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try std.testing.expectEqualStrings("Red", chosen.name);
     try std.testing.expect(chosen.selected);
     try std.testing.expectEqualStrings(night.path, (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.shell);
+    try std.testing.expectEqualStrings(night.path, (try relay.decode(relay.Notice, a, notices.next().?)).used.?.entry.pack.path);
     try std.testing.expectEqualStrings(night.path, (try relay.decode(relay.Notice, a, notices.next().?)).personal.?.balloon);
     try std.testing.expect((try relay.decode(relay.Notice, a, notices.next().?)).personal.? == .reset_positions);
     try std.testing.expect(notices.next() == null);
@@ -1043,6 +1045,8 @@ const ExplorerTest = struct {
     answer_last: bool = false,
     appointments: usize = 0,
     transitions: std.ArrayList(u8) = .empty,
+    graph: ?Bytes = null,
+    booted: bool = false,
 
     fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
         const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -1064,6 +1068,8 @@ const ExplorerTest = struct {
         inline for (.{ "OnBoot", "OnClose", "OnGhostChanging", "OnCacheSuspend", "OnCacheRestore" }) |id| {
             if (std.mem.find(u8, frame, "\r\nID: " ++ id ++ "\r\n") != null) try self.transitions.appendSlice(self.session.lifetime, id ++ " ");
         }
+        if (std.mem.find(u8, frame, "ID: rateofusegraph\r\n") != null) self.graph = try self.session.lifetime.dupe(u8, frame);
+        if (std.mem.find(u8, frame, "ID: OnBoot\r\n") != null) self.booted = true;
         const rss = std.mem.find(u8, frame, "ID: OnRSSComplete\r\n") != null;
         const page = std.mem.find(u8, frame, "ID: OnHeadlinesense.OnFind\r\n") != null;
         if (rss or page) {
@@ -1807,7 +1813,12 @@ test "appearance checked menu choices save transient shell and balloon without r
     try s.stage.refresh(null, .{ .items = &.{} });
     try s.stage.start("\\![change,shell,Night]\\![change,balloon,Cloud]", false, 0);
     try s.advance(0);
-    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try f.bridge.poll(a))).kind);
+    var changed = std.mem.tokenizeScalar(u8, try f.bridge.poll(a), '\n');
+    try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, changed.next().?)).kind);
+    const usage = (try relay.decode(relay.Notice, a, changed.next() orelse return error.MissingUsage)).used.?;
+    try std.testing.expectEqualStrings(cloud, usage.entry.pack.path);
+    try std.testing.expect(usage.at_ns <= history.moment(io));
+    try std.testing.expect(changed.next() == null);
     const revision = s.stage.shell_revision;
     var peer = AppearancePeer{ .turns = &.{} };
     peer.attach(s);
@@ -1921,7 +1932,7 @@ test "desktop lifecycle keeps script native and forced minimize acknowledgements
     session.client = .{ .context = &recorder, .call = Recorder.exchange, .charset = "UTF-8" };
     const bridge = &fixture.bridge;
     bridge.jobs = .initBuffer(&.{});
-    var history: @import("platform/os_events.zig").History = .{};
+    var os_history: @import("platform/os_events.zig").History = .{};
     for ([_]bool{ false, true }) |restore_during_fullscreen| {
         try session.stage.start("\\![set,windowstate,minimize]", false, 0);
         try session.advance(0);
@@ -1929,8 +1940,8 @@ test "desktop lifecycle keeps script native and forced minimize acknowledgements
         var frame = bridge.take() orelse return error.MissingFrame;
         defer frame.memory.deinit();
         try std.testing.expect(frame.minimize);
-        const hide = history.observe(.{ .fullscreen = true }, false).?;
-        const show = history.observe(.{ .fullscreen = false }, false).?;
+        const hide = os_history.observe(.{ .fullscreen = true }, false).?;
+        const show = os_history.observe(.{ .fullscreen = false }, false).?;
         try bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &hide });
         try bridge.post(.{ .input = .{ .kind = .minimize } });
         if (restore_during_fullscreen) try bridge.post(.{ .input = .{ .kind = .restore } });
@@ -8321,6 +8332,116 @@ test "native drop keeps multiline text and URLs external and never installs type
     try std.testing.expectEqual(3, msg.scope);
     try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "url", Wire.url, "nar" }), msg.others);
 }
+
+test "profile activity startup notifies real boot, installed and vanished records without committing a failed launch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const base = fixture.bridge.config.base;
+    const older: t.Pack = .{ .name = "Old", .path = try std.fs.path.join(a, &.{ base, "old" }), .sakura = "X" };
+    const gone: t.Pack = .{ .name = "Gone", .path = try std.fs.path.join(a, &.{ base, "gone" }), .sakura = "Y" };
+    var log: history.Store = .{};
+    defer log.deinit(std.testing.allocator);
+    const none: t.Pack = .{ .name = "Default", .path = "" };
+    try log.boot(std.testing.allocator, older, none, false, 0);
+    log.stop(older.path, 180_000);
+    try log.boot(std.testing.allocator, gone, none, false, 0);
+    log.stop(gone.path, 60_000);
+    fixture.bridge.config.activity = log.view();
+    s.stage.info.installed = &.{older};
+    fixture.bridge.config.reserved_packages = &.{fixture.ghost.shell};
+    try std.testing.expectError(error.PackageInUse, s.startup());
+    try std.testing.expect(fixture.graph == null);
+    fixture.bridge.config.reserved_packages = &.{};
+    try s.startup();
+    const frame = try @import("protocol.zig").parse(a, fixture.graph.?);
+    try std.testing.expectEqualStrings("NOTIFY", frame.method.?);
+    try std.testing.expectEqualStrings("Old\x01X\x01\x011\x013\x0175.00\x01install", frame.get("Reference0").?);
+    try std.testing.expectEqualStrings("Gone\x01Y\x01\x011\x011\x0125.00\x01vanish", frame.get("Reference1").?);
+    try std.testing.expectEqualStrings("Test\x01A\x01\x011\x010\x010.00\x01boot", frame.get("Reference2").?);
+    try std.testing.expectEqualStrings("Test/0/1", try translate.expand(a, "%property[history.ghost.index(0).name]/%property[history.balloon.count]/%property[rateofuselist(Test).boottime]", try s.variables(a, false, null)));
+    try std.testing.expectEqual(2, log.view().ghost.len);
+}
+
+test "profile activity vanished names outside Shift_JIS do not block startup or erase other graph rows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.charset = "Shift_JIS";
+    const base = fixture.bridge.config.base;
+    fixture.bridge.config.activity = .{ .ghost = &.{
+        .{ .boots = 1, .ms = 120_000, .pack = .{ .name = "\u{1f600}", .path = try std.fs.path.join(a, &.{ base, "removed" }) } },
+        .{ .boots = 2, .ms = 60_000, .pack = .{ .name = "Other", .sakura = "あ", .kero = "\u{1f600}", .path = try std.fs.path.join(a, &.{ base, "other" }) } },
+    } };
+    try s.startup();
+    try std.testing.expect(fixture.booted);
+    const frame = try @import("protocol.zig").parse(a, fixture.graph.?);
+    try std.testing.expectEqualStrings("Other\x01\x82\xa0\x01\x012\x011\x0133.33\x01vanish", frame.get("Reference0").?);
+    try std.testing.expectEqualStrings("Test\x01A\x01\x011\x010\x010.00\x01boot", frame.get("Reference1").?);
+    try std.testing.expect(frame.get("Reference2") == null);
+    try std.testing.expectEqualStrings("\u{1f600}", try translate.expand(a, "%property[rateofuselist.index(0).name]", try s.variables(a, false, null)));
+}
+
+test "profile activity repeated sensor use survives reverse resident poll order and profile reopen" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var x: ExplorerTest = undefined;
+    try x.init(a, tmp.dir);
+    defer x.deinit();
+    var y: ExplorerTest = undefined;
+    try y.init(a, tmp.dir);
+    defer y.deinit();
+    const base = x.bridge.config.base;
+    const first: t.Pack = .{ .name = "First", .path = try std.fs.path.join(a, &.{ base, "first" }) };
+    const second: t.Pack = .{ .name = "Second", .path = try std.fs.path.join(a, &.{ base, "second" }) };
+    var supervisor: history.Store = .{};
+    defer supervisor.deinit(gpa);
+    _ = try supervisor.use(gpa, .headline, .{ .pack = first });
+    for ([_]*ExplorerTest{ &x, &y }) |resident|
+        try resident.session.notice(a, .{ .kind = .activity, .activity = supervisor.view() });
+    const pages = [_]t.Event{.{ .id = "OnRSSComplete" }};
+    _ = try x.run(a, .{ .kind = .headline, .headline_source = second, .events = &pages });
+    _ = try y.run(a, .{ .kind = .headline, .headline_source = first, .events = &pages });
+    var earlier = (try relay.decode(relay.Notice, a, try x.bridge.poll(a))).used.?;
+    var later = (try relay.decode(relay.Notice, a, try y.bridge.poll(a))).used.?;
+    // Fix the clock samples, including a receiver behind the second sender.
+    earlier.at_ns = 90;
+    later.at_ns = 120;
+    try supervisor.record(gpa, later, 100);
+    try supervisor.record(gpa, earlier, 101);
+    try supervisor.save(std.testing.io, a, base);
+    var reopened: history.Store = .{};
+    defer reopened.deinit(gpa);
+    try reopened.load(std.testing.io, gpa, a, base, &.{});
+    try x.session.notice(a, .{ .kind = .activity, .activity = reopened.view() });
+    const query = "%property[history.headline.index(0).name]/%property[history.headline.index(1).name]";
+    try std.testing.expectEqualStrings("First/Second", try translate.expand(a, query, try x.session.variables(a, false, null)));
+
+    // An ahead-of-controller sender cannot pin the top indefinitely.
+    earlier.at_ns = 101;
+    try supervisor.record(gpa, earlier, 102);
+    try y.session.notice(a, .{ .kind = .activity, .activity = supervisor.view() });
+    try std.testing.expectEqualStrings("Second/First", try translate.expand(a, query, try y.session.variables(a, false, null)));
+    earlier.at_ns = 1;
+    try reopened.record(gpa, earlier, 1);
+    try std.testing.expectEqualStrings("Second", reopened.view().headline[0].pack.name);
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8599,7 +8720,8 @@ test "asset rejected dumps complete once with zero without releasing another req
 fn explorerEdit(a: Allocator, bridge: *relay.Bridge) !Change {
     var packets = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
     try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingInvalidation)).kind);
-    const choice = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingChoice);
+    var choice = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingChoice);
+    if (choice.kind == .used) choice = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingChoice);
     try std.testing.expect(packets.next() == null);
     return choice.personal orelse error.MissingChoice;
 }
@@ -8790,6 +8912,7 @@ test "resident Explorer reservations cover boot, popup and script choices until 
     _ = try fixture.run(a, .{ .kind = .reserve });
     try std.testing.expect(try session.control(a, .{ .kind = .balloon, .value = "Cloud" }));
     try std.testing.expectEqualStrings(cloud, session.stage.info.balloon.path);
+    try std.testing.expectEqualStrings("Cloud/1", try translate.expand(a, "%property[history.balloon.index(0).name]/%property[history.balloon.count]", try session.variables(a, false, null)));
     try std.testing.expectError(error.PackageInUse, fixture.run(a, .{ .kind = .reserve, .paths = &.{cloud} }));
     _ = try fixture.run(a, .{ .kind = .reserve, .paths = &.{fixture.ghost.shell} });
     session.done = true;
@@ -9038,6 +9161,32 @@ test "calendar sensor serializes concurrent appointment reads and reminders with
         try session.scheduled(a, start + 4000);
         try std.testing.expectEqual(2, fixture.appointments);
     }
+}
+
+test "profile activity records a delivered headline sensor, never the request, failure, or article contents" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    _ = try fixture.run(a, .{ .kind = .headline, .events = &.{.{ .id = "OnHeadlinesense.OnFailure", .refs = &.{"failed"} }} });
+    try std.testing.expectEqualStrings("0", try translate.expand(a, "%property[history.headline.count]", try s.variables(a, false, null)));
+    const root = try std.fs.path.join(a, &.{ fixture.ghost.root, "headline", "weather" });
+    _ = try fixture.run(a, .{
+        .kind = .headline,
+        .headline_source = .{ .name = "Weather", .path = root },
+        .events = &.{.{ .id = "OnRSSComplete", .refs = &.{"article body"} }},
+    });
+    try std.testing.expectEqualStrings("Weather/1", try translate.expand(a, "%property[history.headline.index(0).name]/%property[history.headline.count]", try s.variables(a, false, null)));
+    const wire = try fixture.bridge.poll(a);
+    try std.testing.expect(std.mem.find(u8, wire, "article body") == null);
+    const recent = (try relay.decode(relay.Notice, a, wire)).used.?;
+    try std.testing.expectEqual(.headline, recent.kind);
+    try std.testing.expectEqualStrings(root, recent.entry.pack.path);
 }
 
 test "resident Explorer RSS alternatives, paged replies and escaped fallback never gain local authority" {
@@ -9630,7 +9779,12 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqual(-1, hidden.scene.actors[0].surface);
     try std.testing.expectEqual(-1, hidden.scene.actors[0].balloon);
     try std.testing.expectError(error.GhostStopped, s.handle(a, .{ .frame = .{ .kind = .script, .payload = "remote" } }));
-    try s.notice(a, .{ .kind = .cache_restore });
+    try s.notice(a, .{ .kind = .cache_restore, .activity = .{ .ghost = &.{
+        .{ .pack = .{ .name = "Other", .path = "/other" }, .boots = 1 },
+        .{ .pack = .{ .name = "Test", .path = fixture.ghost.root }, .boots = 3 },
+    } } });
+    const query = "%property[history.ghost.index(0).name]/%property[history.ghost.index(1).name]/%property[rateofuselist(Test).boottime]";
+    try std.testing.expectEqualStrings("Test/Other/3", try translate.expand(a, query, try s.variables(a, false, null)));
     try std.testing.expect(!s.cached and !s.done and s.close_by == null);
     try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
 }
@@ -9857,8 +10011,13 @@ const Session = struct {
         self.clock_second = Io.Clock.real.now(self.io).toSeconds();
         self.plugins.dispatcher = self.dispatcher();
         self.power.start(self.io, self.gpa) catch |err| std.log.warn("power monitor: {t}", .{err});
+        self.plugins.activity = .{ .context = self, .record = recordPlugin };
         try self.stage.activate(a, now);
-        try self.initializeEngine(a, self.stage.info.reload, true);
+        const info = self.stage.info;
+        const log = &self.properties.activity;
+        try log.replace(self.gpa, self.bridge.config.activity);
+        try log.boot(self.gpa, .{ .path = self.stage.g.root, .name = info.name, .sakura = info.sakura, .kero = info.kero }, info.balloon, info.reload, now);
+        try self.initializeEngine(a, info.reload, true, now);
         if (!self.bridge.config.headless) try self.connectivity.poll(self.io, a, self.dispatcher(), true);
         try self.boot(a);
         // Layout consumes defaults once, at the first visible Shell. Run
@@ -9878,7 +10037,7 @@ const Session = struct {
         }
     }
 
-    fn initializeEngine(self: *Session, a: Allocator, reloaded: bool, startup_name: bool) !void {
+    fn initializeEngine(self: *Session, a: Allocator, reloaded: bool, startup_name: bool, now: u64) !void {
         const monitor = self.properties.monitor(self.io);
         var info = self.stage.info;
         info.reload = reloaded;
@@ -9886,6 +10045,8 @@ const Session = struct {
         if (!info.legacy) {
             try monitor.notify(self.io, a, self.dispatcher(), self.client.charset);
             try self.mailProvider().notify(a, self.dispatcher());
+            const ranking = history.Ranking.init(self.properties.activity.view().ghost, now);
+            try ranking.notify(a, self.dispatcher(), info.installed, self.client.charset);
             try self.languageChanged(a, true);
             _ = try self.send(a, try self.stage.outfit.wardrobe.info(a));
             if (try @import("balloon/font_info.zig").event(a, self.client.charset)) |fonts| _ = try self.send(a, fonts);
@@ -9922,7 +10083,7 @@ const Session = struct {
         if (self.stage.g.transport != .shiolink) try @import("ghost.zig").checkBackend(self.io, a, self.stage.g);
         try channel.load(a, self.exe, self.stage.g, self.bridge.config.wine_prefix);
         errdefer channel.unload(a, self.stage.g) catch channel.deinit();
-        try self.initializeEngine(a, true, false);
+        try self.initializeEngine(a, true, false, relay.time(self.io));
         return true;
     }
 
@@ -10506,6 +10667,18 @@ const Session = struct {
         return false;
     }
 
+    fn recordPlugin(ctx: *anyopaque, a: Allocator, entry: history.Entry) anyerror!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        try self.used(a, .plugin, entry);
+    }
+
+    fn used(self: *Session, a: Allocator, kind: history.Kind, entry: history.Entry) !void {
+        const report = history.Used.capture(self.io, kind, entry) orelse return;
+        try self.properties.activity.record(self.gpa, report, report.at_ns);
+        // A local MRU hit can still be newer than another resident's use.
+        try self.bridge.signal(a, .{ .kind = .used, .used = report });
+    }
+
     fn explorerChanged(self: *Session) void {
         if (!self.bridge.config.headless) self.bridge.explorer_changed.store(true, .release);
     }
@@ -10543,6 +10716,7 @@ const Session = struct {
         if (!shell) {
             self.explorerChanged();
             try self.stage.changeBalloon(pack);
+            try self.used(a, .balloon, .{ .pack = pack });
             if (user) try self.persist(a, .{ .balloon = pack.path });
             try lifecycle.balloonChanged(a, self.dispatcher(), info.*);
             _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
@@ -11743,6 +11917,7 @@ const Session = struct {
                     _ = try self.fire(a, input, .replace, msg.depth);
                 }
             },
+            .activity => try self.properties.activity.replace(self.gpa, msg.activity orelse return error.InvalidHistory),
             .peers => {
                 const old = self.stage.info;
                 const unchanged = old.others.len == msg.others.len and for (msg.others, old.others) |left, right| {
@@ -11777,6 +11952,11 @@ const Session = struct {
                 self.stage.dirty = true;
                 self.clock_second = Io.Clock.real.now(self.io).toSeconds();
                 self.idle_from = relay.time(self.io);
+                if (msg.activity) |snapshot| {
+                    const info = self.stage.info;
+                    try self.properties.activity.replace(self.gpa, snapshot);
+                    try self.properties.activity.boot(self.gpa, .{ .name = info.name, .sakura = info.sakura, .kero = info.kero, .path = self.stage.g.root }, .{ .name = "", .path = "" }, true, self.idle_from);
+                }
                 _ = try self.send(a, .{ .id = "OnCacheRestore" });
                 if (msg.origin) |origin| {
                     self.stage.info.first = false;
@@ -12032,7 +12212,10 @@ const Session = struct {
                 try self.pluginScript(a, script, 1);
             },
             .reserve, .unload_plugin, .query_dialogue_mode => unreachable,
-            .headline => try self.headline(a, cmd),
+            .headline => {
+                if (cmd.headline_source) |pack| try self.used(a, .headline, .{ .pack = pack });
+                try self.headline(a, cmd);
+            },
         }
         return "";
     }
