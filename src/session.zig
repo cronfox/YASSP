@@ -9281,7 +9281,7 @@ test "site menus carry a snapshot through the input queue and use the choice rep
     const Server = struct {
         calls: usize = 0,
         chosen: Bytes = "",
-        reply: bool = false,
+        reply: enum { none, direct, nested } = .none,
 
         fn exchange(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -9292,8 +9292,11 @@ test "site menus carry a snapshot through the input queue and use the choice rep
                 return "SHIORI/3.0 200 OK\r\nValue: Run\x01script:\\0Script\r\n\r\n";
             if (std.mem.find(u8, frame, "ID: OnRecommendsiteChoice\r\n") != null) {
                 self.chosen = try a.dupe(u8, frame);
-                if (self.reply) return "SHIORI/3.0 200 OK\r\nValue: \\0Reply\r\n\r\n";
+                if (self.reply == .direct) return "SHIORI/3.0 200 OK\r\nValue: \\0Reply\r\n\r\n";
+                if (self.reply == .nested) return "SHIORI/3.0 204 No Content\r\nValueNotify: \\![raise,OnNested]\r\n\r\n";
             }
+            if (std.mem.find(u8, frame, "ID: OnNested\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\0Nested\r\n\r\n";
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
@@ -9314,9 +9317,13 @@ test "site menus carry a snapshot through the input queue and use the choice rep
     session.client.call = Server.exchange;
     // Non-coalescible input occupies the only FIFO slot throughout the test.
     try fixture.bridge.post(.{ .input = .{ .kind = .down } });
-    for ([_]Bytes{ "Fallback", "Reply", "Script" }, 0..) |expected, i| {
+    for ([_]Bytes{ "Fallback", "Reply", "Script", "Nested" }, 0..) |expected, i| {
         server.chosen = "";
-        server.reply = i == 1;
+        server.reply = switch (i) {
+            1 => .direct,
+            3 => .nested,
+            else => .none,
+        };
         session.exchanges_left = 128;
         try session.gesture(a, .{ .at = (i + 1) * 1000, .input = .{ .kind = .up, .button = 1 }, .hit = .{ .part = .shell, .scope = 0 } });
         {
@@ -15898,8 +15905,9 @@ const Session = struct {
         if (self.close_by != null or self.bridge.config.headless or !self.stage.ghost_menu or !self.stage.player.dialogue_mode.allowsUser(cmd.kind)) return;
         const site = @import("menu/sites.zig").Site.parse(cmd.value) orelse return;
         const ev = try site.choice(a, cmd);
+        const generation = self.stage.generation;
         const reply = try self.send(a, ev);
-        if (!speaks(reply)) {
+        if (!speaks(reply) and generation == self.stage.generation) {
             var source = ev;
             source.external = reply.external;
             try self.play(a, source, site.script() orelse site.talk, .replace, 0);
