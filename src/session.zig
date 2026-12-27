@@ -752,6 +752,57 @@ const ExplorerTest = struct {
     }
 };
 
+test "CP932 link callbacks keep ID fallback and omit unencodable captions and line breaks" {
+    const Peer = struct {
+        requests: std.ArrayList(Bytes) = .empty,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (std.mem.find(u8, raw, "\r\nID: OnTranslate\r\n") != null) return empty;
+            try self.requests.append(a, raw);
+            if (std.mem.find(u8, raw, "\r\nReference0: price\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: selected\r\n\r\n";
+            return empty;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "CP932", .context = &peer, .call = Peer.call };
+
+    inline for (.{
+        .{ "Choice", "\\__q[price]Pay\\&[yen]10\\__q", "Pay¥10", "" },
+        .{ "Anchor", "\\_a[price]A\\_m[13]B\\&[NewLine]\\_u[0x8868]\\_a", "AB表", "AB\x95\x5c" },
+    }) |case| {
+        peer.requests.clearRetainingCapacity();
+        try s.stage.start(case[1], true, 0);
+        try s.advance(0);
+        const hit = t.Hit{ .part = .balloon, .label = 0 };
+        try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = s.stage.generation });
+        try s.fireHover(a, s.hover.?.at.?);
+        try std.testing.expectEqualStrings(case[2], s.stage.player.link(0, 0).?.label);
+        try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = hit, .generation = s.stage.generation });
+        try std.testing.expectEqual(4, peer.requests.items.len);
+        inline for (.{ "Enter", "Hover", "SelectEx", "Select" }, 0..) |suffix, i| {
+            const frame = peer.requests.items[i];
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            const fields = if (i == 3) "Reference0: price\r\n\r\n" else "Reference0: " ++ case[3] ++ "\r\nReference1: price\r\n\r\n";
+            try std.testing.expect(std.mem.endsWith(u8, frame, "ID: On" ++ case[0] ++ suffix ++ "\r\n" ++ fields));
+        }
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings("selected", (try s.stage.player.actors(a))[0].text);
+        try std.testing.expect(s.stage.player.external);
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1689,6 +1740,18 @@ const Session = struct {
         self.restore_at = relay.time(self.io) +| 15000;
     }
 
+    // A character reference may have no reversible mapping in the Ghost's
+    // charset. Send an empty caption as for an image-only link, keeping the
+    // displayed label, ID, extra references and security level intact.
+    fn callbackLink(self: *const Session, link: t.Link) !t.Link {
+        var result = link;
+        @import("charset.zig").check(link.label, self.client.charset) catch |err| switch (err) {
+            error.UnrepresentableCharacter => result.label = "",
+            else => return err,
+        };
+        return result;
+    }
+
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, external: bool) !bool {
         if (target.script) |script| {
             try self.play(a, .{ .id = "", .external = external }, try a.dupe(u8, script), .replace, 0);
@@ -1779,7 +1842,8 @@ const Session = struct {
                     } else if (input.button == 0) {
                         if (hit.label) |index| {
                             if (player.link(hit.scope, index)) |link| {
-                                if (!try self.choose(a, try interaction.select(a, link), link.external) and !link.anchor) try self.interrupt(a);
+                                const target = try interaction.select(a, try self.callbackLink(link));
+                                if (!try self.choose(a, target, link.external) and !link.anchor) try self.interrupt(a);
                             }
                         } else if (player.waiting) self.turnPage(now) else if (!player.no_break and !player.choices()) try self.interrupt(a);
                     }
@@ -1820,7 +1884,8 @@ const Session = struct {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
                     self.hover = .{ .scope = hit.scope, .label = index, .anchor = link.anchor, .at = now +| 500 };
-                    _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, false)));
+                    const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
+                    _ = try self.send(a, try detached(a, event));
                 } else self.hover.?.at = now +| 500;
             }
         };
@@ -2161,7 +2226,8 @@ const Session = struct {
         self.hover.?.at = null;
         if (self.stage.player.critical) return;
         const link = self.stage.player.link(hover.scope, hover.label) orelse return;
-        _ = try self.send(a, try detached(a, try interaction.hover(a, link, link.anchor, true)));
+        const event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
+        _ = try self.send(a, try detached(a, event));
     }
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {

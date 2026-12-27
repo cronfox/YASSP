@@ -2,6 +2,7 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const sakura = @import("sakura.zig");
 const markup = @import("sakura/inline.zig");
+const characters = @import("sakura/characters.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
@@ -426,7 +427,7 @@ const Scope = struct {
         const start = s.text.items.len;
         const end = start + bytes.len;
         const tag = layoutTag(layout);
-        const label = if (tag == .position or is(bytes, "\n")) null else s.active;
+        const label = if (tag == .position or is(bytes, "\n") or is(bytes, "\r")) null else s.active;
         const rich = layout != null or label != null or !std.meta.eql(s.style, t.Style{});
         const last = s.spans.getLastOrNull();
         const merge = rich and layout == null and last != null and last.?.layout == null and
@@ -764,7 +765,8 @@ pub const Player = struct {
         } else if (is(name, "1") or is(name, "u")) {
             p.current = try p.slot(1);
         } else if (is(name, "p")) {
-            p.current = try p.slot(std.fmt.parseInt(u32, first, 10) catch return null);
+            if (args.len != 1 or std.mem.findScalar(u8, first, '_') != null) return null;
+            p.current = try p.slot(std.fmt.parseUnsigned(u32, first, 10) catch return null);
         } else if (is(name, "s")) {
             if (first.len == 0) return null;
             const id = if (is(first, "default") or is(first, "reset")) p.defaultPose(s.id) else std.fmt.parseInt(i32, first, 10) catch {
@@ -823,11 +825,6 @@ pub const Player = struct {
             return p.bang(args);
         } else if (is(name, "a")) {
             return .{ .directive = .{ .kind = .raise, .id = "OnAITalk", .external = p.external } };
-        } else if (is(name, "_u")) {
-            const cp = std.fmt.parseInt(u21, first, 0) catch return null;
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &buf) catch return null;
-            try p.write(buf[0..n], null);
         } else if (!p.external) {
             if (is(name, "-")) {
                 p.stop();
@@ -910,22 +907,24 @@ pub const Player = struct {
                 return .finished;
             }
             const token = &program.tokens[program.pc];
-            if (token.kind == .text) {
+            var buf: [4]u8 = undefined;
+            const visible = characters.text(token, &buf);
+            if (visible) |text| {
                 const cursor = program.byte;
                 if (p.quick or p.glyph_ms == 0) {
-                    program.byte = token.text.len;
+                    program.byte = text.len;
                 } else {
-                    while (program.byte < token.text.len and p.due <= now) {
-                        program.byte += std.unicode.utf8ByteSequenceLength(token.text[program.byte]) catch unreachable;
+                    while (program.byte < text.len and p.due <= now) {
+                        program.byte += std.unicode.utf8ByteSequenceLength(text[program.byte]) catch unreachable;
                         p.due +|= p.glyph_ms;
                     }
                 }
-                try p.write(token.text[cursor..program.byte], null);
-                if (program.byte < token.text.len) break;
+                try p.write(text[cursor..program.byte], null);
+                if (program.byte < text.len) break;
                 program.byte = 0;
             }
             program.pc += 1;
-            if (token.kind == .command) {
+            if (visible == null and token.kind == .command) {
                 if (try p.command(token)) |effect| return effect;
             }
         }
@@ -1023,6 +1022,82 @@ fn actor(p: *Player, scope: u32) !t.Actor {
     defer testing.allocator.free(list);
     for (list) |item| if (item.scope == scope) return item;
     return error.MissingActor;
+}
+
+test "player paces character references like text and keeps source and synchronized captions intact" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 10 });
+    const script =
+        \\\_s\__q[OnPick]\_m[0x41]\&[amp]\_u[8942]\&[fjlig]\__q\_s\e
+    ;
+    try p.start(script, false, 0);
+    for ([_]Bytes{ "A", "A&", "A&⋮", "A&⋮f", "A&⋮fj" }, 0..) |text, i| {
+        try testing.expect(try p.step(i * 10) == null);
+        try testing.expectEqualStrings(text, (try actor(&p, 0)).text);
+        try testing.expectEqualStrings(text, (try actor(&p, 1)).text);
+    }
+    try expectStep(&p, 50, .finished);
+    try testing.expectEqualStrings("A&⋮fj", (try present(p.link(1, 0))).label);
+    try testing.expectEqualStrings(script, p.source);
+}
+
+test "player skips malformed character references without truncation or extra waits" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_m[128]\_m[-1]\_m[0x10041]\_u[0]\_u[0xd800]\_u[0x110000]\_u[4_1]\_u[0x]\_u[65,66]\&[amp;]\&[unknown]\&[#xDC00]\&[#9999999999999999999]\_q\_m[66]\_u[0x22EE]\_u[0x20000]\&[lt]\&[quot]\&[apos]\&[gt]\&[copy]\&[alpha]\&[Alpha]\&[#65]\&[#x42]
+    , true, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("B⋮𠀀<\"'>©αΑAB", (try actor(&p, 0)).text);
+}
+
+test "player leaves decoded commands and both kinds of literal regions inert through expansion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const script = try @import("translate.zig").expand(arena.allocator(),
+        \\\_q\_m[92]![raise,Bad]\&[bsol]e\_u[37]username\_?\1\&[amp]\n%username\_?\_!\s2\e\_m[65]\_!%username
+    , .{ .username = "End" });
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(script, false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings(
+        \\\![raise,Bad]\e%username\1\&[amp]\n%username\s2\e\_m[65]End
+    , (try actor(&p, 0)).text);
+    try testing.expect(p.surface(1) == null);
+}
+
+test "player keeps character references on the selected scope across short and bracketed surface changes" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_qA\uB\hC\1D\p23\s17\&[amp]\p[12]\s[100]\_m[65]\p[2,3]\p[1_3]\_m[66]\s[-1]\0E
+    , false, 0);
+    const short = try expectStep(&p, 0, .control);
+    try testing.expectEqual(.surface, short.kind);
+    try testing.expectEqual(2, short.scope);
+    try testing.expectEqual(1, short.number);
+    const long = try expectStep(&p, 0, .control);
+    try testing.expectEqual(12, long.scope);
+    try testing.expectEqual(100, long.number);
+    const hidden = try expectStep(&p, 0, .control);
+    try testing.expectEqual(12, hidden.scope);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqual(-1, p.surface(12));
+    try testing.expectEqualStrings("ACE", (try actor(&p, 0)).text);
+    try testing.expectEqualStrings("BD", (try actor(&p, 1)).text);
+    try testing.expectEqualStrings("37&", (try actor(&p, 2)).text);
+    try testing.expectEqualStrings("AB", (try actor(&p, 12)).text);
+}
+
+test "player rejects a character reference that exceeds the remaining balloon bytes" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const prefix: [max_text - 2]u8 = @splat('A');
+    try p.start("\\_q" ++ prefix ++ "\\&[hellip]", false, 0);
+    try testing.expectError(error.ScriptLimit, p.step(0));
+    try testing.expectEqual(max_text - 2, (try actor(&p, 0)).text.len);
 }
 
 test "player paces whole UTF-8 characters and stops at raise before the suffix" {
