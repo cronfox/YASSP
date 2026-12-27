@@ -27,6 +27,7 @@
         "docs/shiori-events.md",
         "docs/taromati2.md",
         "README.md",
+        "CHANGELOGS.MD",
         "LICENSE",
     },
 }
