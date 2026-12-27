@@ -334,10 +334,12 @@ def exercise(exe, driver, click, tmp, handled):
         if not saved(music=expected, video=False):
             raise RuntimeError("Cancel changed already applied settings")
 
-    def panel(index, *, draft_music=False):
+    def panel(index, *, draft_music=False, resume=False):
         bare = sample()
         press("ctrl+comma")
         settings_window("Second", bare)
+        if not resume:
+            press("Home")
         for step in range(index):
             press("Down")
             if draft_music and step == 0:
@@ -352,7 +354,8 @@ def exercise(exe, driver, click, tmp, handled):
         # scaled for the artwork-dependent interaction checks that follow.
         if driver == "wayland":
             original = until("unscaled Shell before zoom", lambda: shell(capture(driver)))
-        bare = panel(2)
+        # No page ID: reopening must resume Playback, one step above Display.
+        bare = panel(1, resume=True)
         press("space")
         press("Tab")
         press("Right")
@@ -673,7 +676,8 @@ def exercise(exe, driver, click, tmp, handled):
             press("space")
             press("ctrl+Return")
             until("re-enabled trace", lambda: b" OnSecondChange\n" in os.pread(log.fileno(), 65536, 0))
-            press("Tab")
+            press("Tab")  # SHIORI inspector
+            press("Tab")  # Disable developer mode
             if driver == "x11":
                 # Hold Return through the native button's delayed activation.
                 # Once the button disappears, repeats must not turn into OK.
