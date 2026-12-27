@@ -182,9 +182,14 @@ pub const Snapshot = struct {
             // An active editor has already composed scope 0 in this arena.
             if (!self.input or actor.scope != 0) actor.text = try a.dupe(u8, actor.text);
             const spans = try a.dupe(t.Span, actor.spans);
-            for (spans) |*span| if (span.style.name) |name| {
-                span.style.name = try a.dupe(u8, name);
-            };
+            for (spans) |*span| {
+                if (span.style.name) |name| span.style.name = try a.dupe(u8, name);
+                if (span.layout) |*layout| {
+                    if (layout.* != .picture) continue;
+                    layout.picture.path = try a.dupe(u8, layout.picture.path);
+                    layout.picture.scaling = try a.dupe(u8, layout.picture.scaling);
+                }
+            }
             actor.spans = spans;
             const links = try a.alloc(t.Link, actor.links.len);
             // The renderer only needs labels. The actual callback targets live
@@ -194,6 +199,28 @@ pub const Snapshot = struct {
         }
     }
 };
+
+test "a frozen picture outlives the script that supplied its filename and scaling" {
+    var path = "badge.png".*;
+    var scale = "150% 200%".*;
+    const spans = [_]t.Span{.{ .start = 0, .end = 3, .layout = .{ .picture = .{ .path = &path, .scaling = &scale } } }};
+    var actors = [_]t.Actor{.{ .text = "\u{fffc}", .spans = &spans }};
+    const pack = t.Pack{ .name = "example", .path = "" };
+    var snapshot = Snapshot{
+        .memory = .init(std.testing.allocator),
+        .generation = 0,
+        .shell = pack,
+        .balloon = pack,
+        .scene = .{ .actors = &actors, .shell = "", .balloon = "" },
+    };
+    defer snapshot.memory.deinit();
+    try snapshot.freeze(&actors);
+    @memset(&path, 0);
+    @memset(&scale, 0);
+    const image = snapshot.scene.actors[0].spans[0].layout.?.picture;
+    try std.testing.expectEqualStrings("badge.png", image.path);
+    try std.testing.expectEqualStrings("150% 200%", image.scaling);
+}
 
 pub const Bridge = struct {
     io: Io,

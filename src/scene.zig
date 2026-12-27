@@ -335,7 +335,8 @@ fn alternateBalloon(io: Io, a: Allocator, path: t.Bytes, scope: u32, requested: 
     return best orelse error.BalloonNotFound;
 }
 
-fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
+fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Actor, facing: ?balloon.Facing) !balloon.Result {
+    const path = scene.balloon;
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
         label.* = .{ .text = link.label, .kind = if (link.anchor) .anchor else .choice };
@@ -344,6 +345,7 @@ fn renderSpeech(io: Io, a: Allocator, path: t.Bytes, actor: *const t.Actor, faci
         .scope = actor.scope,
         .text = actor.text,
         .spans = actor.spans,
+        .pictures = try @import("balloon/inline.zig").load(io, a, scene.master, actor.spans),
         .labels = labels,
         .selected = actor.selected,
         .scroll = actor.scroll,
@@ -503,7 +505,7 @@ pub const Renderer = struct {
                     .center, .bottom => null,
                     .none => .{ .right = actor.balloon_right, .automatic = true },
                 };
-                bubble = renderSpeech(io, arena, scene.balloon, actor, facing) catch |err| switch (err) {
+                bubble = renderSpeech(io, arena, &scene, actor, facing) catch |err| switch (err) {
                     error.BalloonNotFound => null,
                     else => return err,
                 };
@@ -647,6 +649,48 @@ test "scene signed shell hits survive arena reset; a same-size surface swap upda
     try testing.expect(hidden.frames[0].bitmap == null and hidden.frames[1].bitmap == null);
     try testing.expectEqual(.empty, hidden.hit(.{}, .{ .x = 2, .y = 1 }).part);
     try testing.expectEqual(null, hidden.local(.{}, .{}));
+}
+
+test "scene paints image-only choices from the Ghost master and hits the top layer at display scale" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,4\norigin.y,4\n" });
+    try swatch(a, tmp.dir, "surface0.png", 12, 12, blue);
+    try swatch(a, tmp.dir, "balloons0.png", 100, 80, blue);
+    const master = try tmp.dir.createDirPathOpen(io, "ghost/master", .{});
+    defer master.close(io);
+    try swatch(a, master, "button.png", 6, 4, red);
+    try swatch(a, master, "back.png", 20, 8, blue);
+    const center = t.Cursor{ .x = .{ .unit = .center }, .y = .{ .unit = .center } };
+    const actors = [_]t.Actor{.{
+        .text = "\u{fffc}\u{fffc}\u{fffc}",
+        .spans = &.{
+            .{ .start = 0, .end = 3, .label = 0, .layout = .{ .picture = .{ .path = "missing.png" } } },
+            .{ .start = 3, .end = 6, .label = 1, .layout = .{ .picture = .{ .path = "button.png", .at = center, .alpha = .self, .scaling = "200% 200%", .foreground = true } } },
+            .{ .start = 6, .end = 9, .label = 2, .layout = .{ .picture = .{ .path = "back.png", .at = center, .alpha = .self } } },
+        },
+        .links = &.{ .{ .id = "missing", .label = "" }, .{ .id = "button", .label = "" }, .{ .id = "back", .label = "" } },
+    }};
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const view = try renderer.draw(io, testing.allocator, a, .{
+        .actors = &actors,
+        .shell = path,
+        .master = try master.realPathFileAlloc(io, ".", a),
+        .balloon = path,
+        .balloon_scale = 150,
+    });
+    const id = t.WindowId{ .part = .balloon };
+    try testing.expectEqual(red, view.frames[1].bitmap.?.at(75, 60).*);
+    try testing.expectEqual(1, view.hit(id, .{ .x = 66, .y = 54 }).label);
+    try testing.expectEqual(1, view.hit(id, .{ .x = 83, .y = 65 }).label);
+    try testing.expectEqual(2, view.hit(id, .{ .x = 84, .y = 60 }).label);
+    try testing.expectEqual(null, view.hit(id, .{ .x = 75, .y = 66 }).label);
 }
 
 test "scene routes local hits to the requested scaled window and only visible inline text" {

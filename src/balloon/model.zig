@@ -106,6 +106,8 @@ pub const Options = struct {
     /// Ordered half-open byte ranges. With spans, labels supply link metadata
     /// only; without spans, labels follow the body on separate lines.
     spans: []const t.Span = &.{},
+    pictures: []const ?@import("../surface/model.zig").Bitmap = &.{},
+    canvas: t.Point = .{},
     labels: []const Label = &.{},
     selected: ?u32 = null,
     disabled: bool = false,
@@ -129,9 +131,10 @@ pub const Run = struct {
     bounds: Rect,
     label: ?u32 = null,
     span: ?u32 = null,
+    picture: ?u32 = null,
 };
 pub const Page = struct {
-    runs: []const Run = &.{},
+    runs: []Run = &.{},
     lines: u32 = 0,
     first: u32 = 0,
     visible: u32 = 0,

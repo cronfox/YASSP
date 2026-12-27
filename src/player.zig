@@ -1,6 +1,7 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const sakura = @import("sakura.zig");
+const markup = @import("sakura/inline.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const directives = @import("directives.zig");
@@ -116,6 +117,88 @@ const Program = struct {
     }
 };
 
+// A link normally borrows its text directly. Only labels broken up by
+// controls or pictures need joined storage. An image alone is a valid body.
+const Caption = struct {
+    offset: ?usize = null,
+    joined: bool = false,
+
+    fn contiguous(c: Caption, len: usize, start: usize) bool {
+        return len == 0 or (!c.joined and c.offset.? + len == start);
+    }
+};
+
+fn layoutTag(layout: ?t.Inline) ?std.meta.Tag(t.Inline) {
+    return std.meta.activeTag(layout orelse return null);
+}
+
+fn character(layout: ?t.Inline) bool {
+    return switch (layout orelse return true) {
+        .position => false,
+        .picture => |picture| picture.at == null,
+        .newline => true,
+    };
+}
+
+// Script order matters for \c, not the final XY positions or wrapping.
+// A cursor move starts a line even if no text follows. Repeated LFs don't.
+const Units = struct {
+    text: Bytes,
+    spans: []const t.Span,
+    lines: bool,
+    pos: usize = 0,
+
+    const Range = struct { start: usize, end: usize };
+
+    fn layout(it: *Units) ?t.Inline {
+        while (it.spans.len != 0 and it.spans[0].end <= it.pos) it.spans = it.spans[1..];
+        return if (it.spans.len != 0 and it.spans[0].start == it.pos) it.spans[0].layout else null;
+    }
+
+    fn next(it: *Units) ?Range {
+        if (it.lines) {
+            while (it.pos < it.text.len and it.text[it.pos] == '\n') it.pos += 1;
+            if (it.pos == it.text.len) return null;
+            const start = it.pos;
+            while (it.pos < it.text.len) {
+                if (it.text[it.pos] == '\n') {
+                    it.pos += 1;
+                    break;
+                }
+                if (it.pos != start and layoutTag(it.layout()) == .position) break;
+                it.pos += std.unicode.utf8ByteSequenceLength(it.text[it.pos]) catch unreachable;
+            }
+            return .{ .start = start, .end = it.pos };
+        }
+        while (it.pos < it.text.len) {
+            const start = it.pos;
+            const count = character(it.layout());
+            it.pos += std.unicode.utf8ByteSequenceLength(it.text[it.pos]) catch unreachable;
+            if (count) return .{ .start = start, .end = it.pos };
+        }
+        return null;
+    }
+
+    fn range(units: Units, count: usize, offset: ?usize) ?Range {
+        if (count == 0) return null;
+        var it = units;
+        const first = offset orelse blk: {
+            var total: usize = 0;
+            while (it.next() != null) total += 1;
+            it = units;
+            break :blk total -| count;
+        };
+        for (0..first) |_| _ = it.next() orelse return null;
+        var result = it.next() orelse return null;
+        if (offset == null) {
+            result.end = units.text.len;
+        } else {
+            for (1..count) |_| result.end = (it.next() orelse break).end;
+        }
+        return result;
+    }
+};
+
 const Scope = struct {
     id: u32,
     pose: i32,
@@ -125,7 +208,9 @@ const Scope = struct {
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
     links: std.ArrayList(t.Link) = .empty,
-    starts: std.ArrayList(usize) = .empty,
+    captions: std.ArrayList(Caption) = .empty,
+    joined: std.ArrayList(u8) = .empty,
+    position_bytes: usize = 0,
     metadata: std.heap.ArenaAllocator,
     style: t.Style = .{},
     active: ?u32 = null,
@@ -139,18 +224,21 @@ const Scope = struct {
         s.text.deinit(gpa);
         s.spans.deinit(gpa);
         s.links.deinit(gpa);
-        s.starts.deinit(gpa);
+        s.captions.deinit(gpa);
+        s.joined.deinit(gpa);
     }
 
     fn visible(s: *const Scope) bool {
-        return s.balloon >= 0 and (s.text.items.len != 0 or s.marker);
+        return s.balloon >= 0 and (s.text.items.len != s.position_bytes or s.marker);
     }
 
     fn clear(s: *Scope) void {
         s.text.clearRetainingCapacity();
         s.spans.clearRetainingCapacity();
         s.links.clearRetainingCapacity();
-        s.starts.clearRetainingCapacity();
+        s.captions.clearRetainingCapacity();
+        s.joined.clearRetainingCapacity();
+        s.position_bytes = 0;
         s.marker = false;
         s.active = null;
         s.style = .{};
@@ -168,35 +256,6 @@ const Scope = struct {
         s.style = style;
     }
 
-    fn skip(text: Bytes, units: usize, lines: bool) usize {
-        var pos: usize = 0;
-        for (0..units) |_| {
-            if (lines) {
-                while (pos < text.len and text[pos] == '\n') pos += 1;
-                pos = (std.mem.findScalarPos(u8, text, pos, '\n') orelse return text.len) + 1;
-            } else {
-                if (pos == text.len) break;
-                pos += std.unicode.utf8ByteSequenceLength(text[pos]) catch unreachable;
-            }
-        }
-        return pos;
-    }
-
-    fn back(text: Bytes, units: usize, lines: bool) usize {
-        var pos = text.len;
-        for (0..units) |_| {
-            if (pos == 0) break;
-            if (lines) {
-                while (pos > 0 and text[pos - 1] == '\n') pos -= 1;
-                while (pos > 0 and text[pos - 1] != '\n') pos -= 1;
-            } else {
-                pos -= 1;
-                while (pos > 0 and text[pos] & 0xc0 == 0x80) pos -= 1;
-            }
-        }
-        return pos;
-    }
-
     fn shifted(pos: usize, from: usize, to: usize) usize {
         return pos - (@min(pos, to) -| from);
     }
@@ -207,51 +266,40 @@ const Scope = struct {
             try s.clearText(gpa);
             return changed;
         }
-        const count = std.fmt.parseInt(usize, arg(args, 1), 10) catch return false;
+        const count = if (arg(args, 1).len == 0) 1 else std.fmt.parseInt(usize, args[1], 10) catch return false;
+        const offset = if (arg(args, 2).len == 0) null else std.fmt.parseInt(usize, args[2], 10) catch return false;
         const text = s.text.items;
-        const lines = is(args[0], "line");
-        const from = if (args.len >= 3)
-            skip(text, std.fmt.parseInt(usize, args[2], 10) catch return false, lines)
-        else
-            back(text, count, lines);
-        const to = if (args.len >= 3) from + skip(text[from..], count, lines) else text.len;
-        if (from == to) return false;
-        if (from == 0 and to == text.len) {
-            try s.clearText(gpa);
-            return s.balloon >= 0;
-        }
-        std.mem.copyForwards(u8, text[from..], text[to..]);
-        s.text.shrinkRetainingCapacity(text.len - (to - from));
-
-        // Links and spans are both in display order. Compact each once,
-        // reindexing labels from their new byte offsets as we go.
+        const units: Units = .{ .text = text, .spans = s.spans.items, .lines = is(args[0], "line") };
+        const remove = units.range(count, offset) orelse return false;
+        var from = remove.start;
+        const to = remove.end;
+        // A character deletion leaves cursor moves and positioned art intact.
         var n: usize = 0;
-        for (s.links.items, s.starts.items, 0..) |item, offset, i| {
-            const left = shifted(offset, from, to);
-            const right = shifted(offset + item.label.len, from, to);
-            if (s.active != null and s.active.? == i) s.active = @intCast(n) else if (left == right) continue;
-            s.starts.items[n] = left;
-            s.links.items[n] = item;
-            s.links.items[n].label = s.text.items[left..right];
-            n += 1;
-        }
-        s.links.shrinkRetainingCapacity(n);
-        s.starts.shrinkRetainingCapacity(n);
-        var label: usize = 0;
-        n = 0;
+        s.position_bytes = 0;
         for (s.spans.items) |old| {
             var span = old;
-            span.start = shifted(old.start, from, to);
-            span.end = shifted(old.end, from, to);
-            if (span.start == span.end) continue;
-            if (span.label != null) {
-                while (label + 1 < s.starts.items.len and s.starts.items[label + 1] <= span.start) label += 1;
-                span.label = @intCast(label);
+            if (!units.lines and old.start >= remove.start and old.start < to and !character(old.layout)) {
+                std.mem.copyForwards(u8, text[from..], text[old.start..old.end]);
+                span.start = from;
+                from += old.end - old.start;
+                span.end = from;
+            } else {
+                span.start = shifted(old.start, from, to);
+                span.end = shifted(old.end, from, to);
+                if (span.start == span.end) continue;
             }
+            if (layoutTag(span.layout) == .position) s.position_bytes += span.end - span.start;
             s.spans.items[n] = span;
             n += 1;
         }
         s.spans.shrinkRetainingCapacity(n);
+        std.mem.copyForwards(u8, text[from..], text[to..]);
+        s.text.shrinkRetainingCapacity(text.len - (to - from));
+        if (s.text.items.len == 0 and s.active == null) {
+            try s.clearText(gpa);
+        } else {
+            s.rebuildLinks();
+        }
         return s.balloon >= 0;
     }
 
@@ -286,9 +334,9 @@ const Scope = struct {
 
     fn endLink(s: *Scope) void {
         if (s.active) |index| {
-            if (s.links.items[index].label.len == 0) {
+            if (s.captions.items[index].offset == null) {
                 _ = s.links.pop();
-                _ = s.starts.pop();
+                _ = s.captions.pop();
             }
             s.active = null;
         }
@@ -298,7 +346,7 @@ const Scope = struct {
         s.endLink();
         if (s.links.items.len >= 4096 or s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
         try s.links.ensureUnusedCapacity(gpa, 1);
-        try s.starts.ensureUnusedCapacity(gpa, 1);
+        try s.captions.ensureUnusedCapacity(gpa, 1);
         const arena = s.metadata.allocator();
         var owned = target;
         owned.id = try arena.dupe(u8, target.id);
@@ -307,38 +355,111 @@ const Scope = struct {
         owned.refs = refs;
         s.active = @intCast(s.links.items.len);
         s.links.appendAssumeCapacity(owned);
-        s.starts.appendAssumeCapacity(s.text.items.len);
+        s.captions.appendAssumeCapacity(.{});
     }
 
     fn shownLinks(s: *const Scope) []const t.Link {
         const items = s.links.items;
-        return if (items.len > 0 and items[items.len - 1].label.len == 0) items[0 .. items.len - 1] else items;
+        return if (items.len > 0 and s.captions.getLast().offset == null) items[0 .. items.len - 1] else items;
     }
 
-    fn append(s: *Scope, gpa: Allocator, bytes: Bytes) !void {
+    fn extendCaption(s: *Scope, index: u32, start: usize, end: usize, picture: bool) void {
+        const caption = &s.captions.items[index];
+        const label = &s.links.items[index].label;
+        if (picture) {
+            if (caption.offset == null) caption.offset = start;
+        } else if (caption.contiguous(label.len, start)) {
+            if (label.len == 0) caption.offset = start;
+            label.* = s.text.items[caption.offset.?..end];
+        } else {
+            if (!caption.joined) {
+                caption.joined = true;
+                caption.offset = s.joined.items.len;
+                s.joined.appendSliceAssumeCapacity(label.*);
+            }
+            s.joined.appendSliceAssumeCapacity(s.text.items[start..end]);
+            label.* = s.joined.items[caption.offset.?..];
+        }
+    }
+
+    // Surviving spans remain in link order. Deletion cannot introduce a
+    // new gap in a label, so joined storage never needs to grow here.
+    fn rebuildLinks(s: *Scope) void {
+        s.joined.clearRetainingCapacity();
+        var n: u32 = 0;
+        var last: ?u32 = null;
+        for (s.spans.items) |*span| {
+            const old = span.label orelse continue;
+            if (last != old) {
+                last = old;
+                s.links.items[n] = s.links.items[old];
+                s.links.items[n].label = "";
+                s.captions.items[n] = .{};
+                n += 1;
+            }
+            span.label = n - 1;
+            s.extendCaption(n - 1, span.start, span.end, layoutTag(span.layout) == .picture);
+        }
+        if (s.active) |index| {
+            if (last != index) {
+                s.links.items[n] = s.links.items[index];
+                s.links.items[n].label = "";
+                s.captions.items[n] = .{};
+                n += 1;
+            }
+            s.active = n - 1;
+        }
+        s.links.shrinkRetainingCapacity(n);
+        s.captions.shrinkRetainingCapacity(n);
+    }
+
+    fn rebind(s: *Scope, joined: bool) void {
+        const text = if (joined) s.joined.items else s.text.items;
+        for (s.links.items, s.captions.items) |*target, caption| {
+            if (caption.joined != joined or target.label.len == 0) continue;
+            target.label = text[caption.offset.?..][0..target.label.len];
+        }
+    }
+
+    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline) !void {
         if (bytes.len > max_text - s.text.items.len) return error.ScriptLimit;
         const start = s.text.items.len;
         const end = start + bytes.len;
-        const rich = s.active != null or !std.meta.eql(s.style, t.Style{});
+        const tag = layoutTag(layout);
+        const label = if (tag == .position or is(bytes, "\n")) null else s.active;
+        const rich = layout != null or label != null or !std.meta.eql(s.style, t.Style{});
         const last = s.spans.getLastOrNull();
-        const merge = rich and last != null and last.?.end == start and
-            last.?.label == s.active and std.meta.eql(last.?.style, s.style);
+        const merge = rich and layout == null and last != null and last.?.layout == null and
+            last.?.end == start and last.?.label == label and std.meta.eql(last.?.style, s.style);
         if (rich and !merge) {
             if (s.spans.items.len >= 8192) return error.ScriptLimit;
             try s.spans.ensureUnusedCapacity(gpa, 1);
         }
-        const capacity = s.text.capacity;
-        try s.text.appendSlice(gpa, bytes);
-        if (capacity != s.text.capacity) {
-            for (s.links.items, s.starts.items) |*target, offset| {
-                target.label = s.text.items[offset..][0..target.label.len];
+        if (label) |index| {
+            const caption = s.captions.items[index];
+            const len = s.links.items[index].label.len;
+            if (tag != .picture and !caption.contiguous(len, start)) {
+                const capacity = s.joined.capacity;
+                try s.joined.ensureUnusedCapacity(gpa, bytes.len + if (caption.joined) 0 else len);
+                if (capacity != s.joined.capacity) s.rebind(true);
             }
         }
-        if (s.active) |index| s.links.items[index].label = s.text.items[s.starts.items[index]..];
+        var owned = layout;
+        if (tag == .picture) {
+            if (s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+            const img = &owned.?.picture;
+            img.path = try s.metadata.allocator().dupe(u8, img.path);
+            img.scaling = try s.metadata.allocator().dupe(u8, img.scaling);
+        }
+        const capacity = s.text.capacity;
+        try s.text.appendSlice(gpa, bytes);
+        if (capacity != s.text.capacity) s.rebind(false);
+        if (label) |index| s.extendCaption(index, start, end, tag == .picture);
+        if (tag == .position) s.position_bytes += bytes.len;
         if (merge) {
             s.spans.items[s.spans.items.len - 1].end = end;
         } else if (rich) {
-            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = s.active, .style = s.style });
+            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = label, .style = s.style, .layout = owned });
         }
     }
 };
@@ -433,7 +554,7 @@ pub const Player = struct {
         const i = try p.slot(scope);
         const s = &p.scopes[i];
         if (s.balloon == id) return;
-        if (s.text.items.len != 0 or s.marker or (p.waiting and i == p.current)) p.revision +%= 1;
+        if (s.text.items.len != s.position_bytes or s.marker or (p.waiting and i == p.current)) p.revision +%= 1;
         s.balloon = id;
     }
 
@@ -447,8 +568,8 @@ pub const Player = struct {
                 .balloon_position = s.balloon_position,
                 .marker = s.marker,
                 .wait = p.waiting and i == p.current,
-                .text = s.text.items,
-                .spans = s.spans.items,
+                .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
+                .spans = if (s.text.items.len == s.position_bytes) &.{} else s.spans.items,
                 .links = s.shownLinks(),
             };
         }
@@ -576,11 +697,11 @@ pub const Player = struct {
         p.epoch = now;
     }
 
-    fn write(p: *Player, bytes: Bytes) !void {
+    fn write(p: *Player, bytes: Bytes, layout: ?t.Inline) !void {
         if (bytes.len == 0) return;
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.target(i)) continue;
-            try s.append(p.gpa, bytes);
+            try s.append(p.gpa, bytes, layout);
             if (s.visible()) p.revision +%= 1;
         }
     }
@@ -624,13 +745,13 @@ pub const Player = struct {
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
-                    try s.append(p.gpa, label);
+                    try s.append(p.gpa, label, null);
                     if (s.visible()) p.revision +%= 1;
                 }
                 s.endLink();
             }
         }
-        if (token.legacy_choice) try p.write("\n");
+        if (token.legacy_choice) try p.write("\n", null);
     }
 
     fn command(p: *Player, token: *const sakura.Token) !?t.Effect {
@@ -657,7 +778,14 @@ pub const Player = struct {
             const id = if (is(first, "default") or is(first, "reset")) 0 else std.fmt.parseInt(i32, first, 10) catch return null;
             try p.setBalloon(s.id, id);
         } else if (is(name, "n")) {
-            try p.write("\n");
+            try p.write("\n", markup.newline(first));
+        } else if (is(name, "_l")) {
+            const pos = markup.position(args) orelse return null;
+            try p.write("\u{fffc}", .{ .position = pos });
+        } else if (is(name, "_b")) {
+            if (p.external) return null;
+            const img = markup.picture(token) orelse return null;
+            try p.write("\u{fffc}", .{ .picture = img });
         } else if (is(name, "c")) {
             if (try s.erase(p.gpa, args)) p.revision +%= 1;
         } else if (is(name, "f")) {
@@ -699,7 +827,7 @@ pub const Player = struct {
             const cp = std.fmt.parseInt(u21, first, 0) catch return null;
             var buf: [4]u8 = undefined;
             const n = std.unicode.utf8Encode(cp, &buf) catch return null;
-            try p.write(buf[0..n]);
+            try p.write(buf[0..n], null);
         } else if (!p.external) {
             if (is(name, "-")) {
                 p.stop();
@@ -792,7 +920,7 @@ pub const Player = struct {
                         p.due +|= p.glyph_ms;
                     }
                 }
-                try p.write(token.text[cursor..program.byte]);
+                try p.write(token.text[cursor..program.byte], null);
                 if (program.byte < token.text.len) break;
                 program.byte = 0;
             }
@@ -1217,6 +1345,140 @@ test "player preserves animation play, wait and stop, but skips invalid IDs" {
         try testing.expectEqual(1, c.scope);
     }
     try expectStep(&p, 0, .finished);
+}
+
+test "player keeps cursor units and signed line heights scoped, unpaced and distinct from glyphs" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start(
+        \\\1\f[height,22]\_l[12]\_l[0,-]\_l[,2.5em]\_l[-,@-0.5lh]\_l[@-125.5%,+2px]\_l[centerx,centery]\n[half]\n[-250]\n[150]\nA
+    , false, 0);
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("", (try actor(&p, 0)).text);
+    const a = try actor(&p, 1);
+    try testing.expectEqualStrings("\u{fffc}\u{fffc}\u{fffc}\u{fffc}\u{fffc}\u{fffc}\n\n\n\nA", a.text);
+    const coords = [_]t.Cursor{
+        .{ .x = .{ .value = 12 } },
+        .{ .x = .{ .value = 0 } },
+        .{ .y = .{ .value = 2.5, .unit = .em } },
+        .{ .y = .{ .value = -0.5, .unit = .lh, .relative = true } },
+        .{ .x = .{ .value = -125.5, .unit = .percent, .relative = true }, .y = .{ .value = 2 } },
+        .{ .x = .{ .unit = .center }, .y = .{ .unit = .center } },
+    };
+    for (coords, 0..) |want, i| {
+        const span = a.spans[i];
+        try testing.expectEqualDeep(want, (try present(span.layout)).position);
+        try testing.expectEqual(22, span.style.height);
+        try testing.expectEqualStrings("\u{fffc}", a.text[span.start..span.end]);
+    }
+    for ([_]i32{ 50, -250, 150 }, 6..) |want, i| {
+        const span = a.spans[i];
+        try testing.expectEqual(want, (try present(span.layout)).newline);
+        try testing.expectEqualStrings("\n", a.text[span.start..span.end]);
+    }
+    try testing.expect(a.spans[9].layout == null);
+    try expectStep(&p, 40, .finished);
+}
+
+test "player keeps embedded image-only choices actionable without synthetic label bytes" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\_q\\1\\f[bold,1]\\![embed,Menu]\\q[Last,done]", false, 0);
+    _ = try expectStep(&p, 0, .directive);
+    try p.embed(
+        \\\__q[pick,,"a,b"]\_b["icons\a,b.png",inline,--clipping=1  2 9 10,--scaling=-50% 0,--option=use_self_alpha,--option=foreground,--option=fixed]\__q
+    , false, false);
+    try expectStep(&p, 0, .finished);
+    const a = try actor(&p, 1);
+    try testing.expectEqualStrings("\u{fffc}Last", a.text);
+    try testing.expectEqual(0, a.spans[0].label);
+    try testing.expectEqual(true, a.spans[0].style.bold);
+    try testing.expectEqualDeep(t.Picture{
+        .path = "icons\\a,b.png",
+        .alpha = .self,
+        .clip = .{ 1, 2, 9, 10 },
+        .scaling = "-50% 0",
+        .foreground = true,
+    }, (try present(a.spans[0].layout)).picture);
+    const item = try present(p.link(1, 0));
+    try testing.expectEqualStrings("", item.label);
+    try testing.expectEqualStrings("pick", item.id);
+    try testing.expectEqualDeep(@as([]const Bytes, &.{ "", "a,b" }), item.refs);
+    try testing.expectEqualStrings("Last", (try present(p.link(1, 1))).label);
+    try p.start("\\C\\1\\c[char,4]", false, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expect(p.choices());
+    try testing.expectEqualStrings("pick", (try present(p.link(1, 0))).id);
+    try p.start("\\C\\1\\c[char]", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expect(!p.choices());
+    try testing.expectEqualStrings("", (try actor(&p, 1)).text);
+}
+
+test "player retains positioned picture options and omits external image requests" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const script =
+        \\\__q[icon]\_b[a.png,centerx,centery,opaque]\__q\_b[b.png,,-7,--option=fixed,--option=opaque,--scaling=32 longmax]\_b[c.png,,]
+    ;
+    try p.start(script, false, 0);
+    try expectStep(&p, 0, .finished);
+    const a = try actor(&p, 0);
+    try testing.expectEqualStrings("\u{fffc}\u{fffc}\u{fffc}", a.text);
+    try testing.expectEqualDeep(t.Picture{
+        .path = "a.png",
+        .at = .{ .x = .{ .unit = .center }, .y = .{ .unit = .center } },
+        .alpha = .@"opaque",
+    }, (try present(a.spans[0].layout)).picture);
+    try testing.expectEqualDeep(t.Picture{
+        .path = "b.png",
+        .at = .{ .y = .{ .value = -7 } },
+        .alpha = .@"opaque",
+        .fixed = true,
+        .scaling = "32 longmax",
+    }, (try present(a.spans[1].layout)).picture);
+    try testing.expectEqualDeep(t.Picture{ .path = "c.png", .at = .{} }, (try present(a.spans[2].layout)).picture);
+    try p.start(script ++ "\\_b[d.png,inline]", true, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqualStrings("", (try actor(&p, 0)).text);
+    try testing.expect(!p.choices());
+}
+
+test "player compacts mixed labels after UTF-8 edits without exposing pen controls or dangling links" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start(
+        \\\_q\__q[empty]\_l[12,-]\__q\q[削,old]\_a[help]春\_b[x.png,inline]夏\_l[,2em]秋\n[half]冬\_a\__q[OnIcon,42]\_b[i.png,inline]\__q\c[char,1,0]
+    , false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("春夏秋冬", (try present(p.link(0, 0))).label);
+    try testing.expect((try present(p.link(0, 0))).anchor);
+    try testing.expectEqualStrings("OnIcon", (try present(p.link(0, 1))).id);
+    const suffix: [256]u8 = @splat('x');
+    try p.start("\\C\\c[char,2,1]\\_q" ++ suffix, false, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqualStrings("春秋冬", (try present(p.link(0, 0))).label);
+    try testing.expectEqualStrings("42", (try present(p.link(0, 1))).refs[0]);
+    const a = try actor(&p, 0);
+    try testing.expectEqual(1, a.spans[a.spans.len - 1].label);
+    try p.start("\\C\\c\\__q[none]\\_l[1]\\__q", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expect(!p.choices());
+    try testing.expectEqualStrings("", (try actor(&p, 0)).text);
+}
+
+test "player counts cursor-separated lines and inline images but not position changes as characters" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_qA\\_l[32]B\\_l[64]\\_b[x.png,inline]\\c[line,1,1]\\c[char,1]", false, 0);
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("A\u{fffc}", (try actor(&p, 0)).text);
+    try p.start("\\C\\c[line]", false, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqualStrings("A", (try actor(&p, 0)).text);
+    try p.start("\\C\\_q\\_l[,]B\\c[line]", false, 2);
+    try expectStep(&p, 2, .finished);
+    try testing.expectEqualStrings("A", (try actor(&p, 0)).text);
 }
 
 test "player keeps UTF-8 spans and labels aligned through text edits" {

@@ -82,7 +82,29 @@ pub const Style = struct {
     underline: ?bool = null,
     strike: ?bool = null,
 };
-pub const Span = struct { start: usize, end: usize, label: ?u32 = null, style: Style = .{} };
+pub const Axis = struct {
+    value: f64 = 0,
+    unit: enum { px, em, lh, percent, center } = .px,
+    relative: bool = false,
+};
+pub const Cursor = struct { x: ?Axis = null, y: ?Axis = null };
+pub const Picture = struct {
+    path: Bytes,
+    at: ?Cursor = null,
+    alpha: enum { key, @"opaque", self } = .key,
+    clip: ?[4]i32 = null,
+    scaling: Bytes = "",
+    foreground: bool = false,
+    fixed: bool = false,
+};
+pub const Inline = union(enum) { position: Cursor, newline: i32, picture: Picture };
+pub const Span = struct {
+    start: usize,
+    end: usize,
+    label: ?u32 = null,
+    style: Style = .{},
+    layout: ?Inline = null,
+};
 pub const Link = struct {
     label: Bytes,
     id: Bytes,
@@ -94,8 +116,8 @@ pub const Link = struct {
 pub const max_scopes = 16;
 pub const BalloonPosition = struct {
     pub const Axis = struct { value: i32, relative: bool };
-    x: ?Axis = null,
-    y: ?Axis = null,
+    x: ?@This().Axis = null,
+    y: ?@This().Axis = null,
     alignment: ?enum { left, right, center, bottom, none } = null,
     locked: bool = false,
 };
@@ -122,6 +144,7 @@ pub const Scene = struct {
     actors: []const Actor,
     moves: []const @import("window_move.zig").Request = &.{},
     ghost_descriptor: Bytes = "",
+    master: Bytes = "",
     shell: Bytes,
     balloon: Bytes,
     shell_revision: u64 = 0,

@@ -482,6 +482,7 @@ pub const Stage = struct {
         data.scene.shell = data.shell.path;
         data.scene.balloon = data.balloon.path;
         data.scene.ghost_descriptor = self.g.balloon_descriptor;
+        data.scene.master = self.g.master;
         data.scene.moves = try self.moves.snapshot(a);
         const actors = try self.player.actors(a);
         if (data.input) {

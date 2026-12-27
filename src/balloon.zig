@@ -179,6 +179,15 @@ const BodyMetrics = struct {
     }
 };
 
+fn layer(spans: []const t.Span, run: model.Run) u2 {
+    const index = run.picture orelse return 1;
+    return if (spans[index].layout.?.picture.foreground) 2 else 0;
+}
+
+fn below(spans: []const t.Span, lhs: model.Run, rhs: model.Run) bool {
+    return layer(spans, lhs) < layer(spans, rhs);
+}
+
 fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options, theme: *const model.Styles, indent: u32) !model.Page {
     if (opt.text.len == 0 and opt.labels.len == 0) return .{};
     var spec = if (opt.input) theme.box else if (opt.disabled) theme.disabled else theme.body;
@@ -189,11 +198,29 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     var fonts = BodyFonts{ .arena = arena, .base = spec, .vertical = vertical, .spans = opt.spans };
     defer fonts.deinit();
     const metrics: BodyMetrics = .{ .fonts = &fonts, .line_height = @as(u32, spec.height) + 2 };
-    const page = try flow.layout(arena, geo, opt, metrics, indent);
+    var layout = opt;
+    layout.canvas = .{ .x = @intCast(dst.width), .y = @intCast(dst.height) };
+    const page = try flow.layout(arena, geo, layout, metrics, indent);
+    // The hit map consumes this same order: foreground wins, and later
+    // elements within a layer win without reordering text during layout.
+    if (opt.pictures.len != 0) std.mem.sort(model.Run, page.runs, opt.spans, below);
     const clip = if (opt.input) geo.box else geo.valid;
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     for (page.runs) |run| {
+        if (run.picture) |index| {
+            const picture = &opt.spans[index].layout.?.picture;
+            @import("balloon/inline.zig").paint(dst, opt.pictures[index].?, run.bounds, clip, picture.foreground);
+            if (run.label) |label| if (opt.selected == label) {
+                var style = decoration(theme, opt, label);
+                if (!paint.usesRasterOp(style)) {
+                    style.square = false;
+                    style.underline = true;
+                }
+                paint.decorate(dst, run.bounds, clip, style, vertical);
+            };
+            continue;
+        }
         defer _ = scratch.reset(.retain_capacity);
         var font = fonts.font(run.span);
         const face = try fonts.get(font);

@@ -12,13 +12,19 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     if (face.line_height == 0 or face.line_height > 1 << 20) return error.InvalidFontMetrics;
     var min_step = face.line_height;
     var previous: usize = 0;
-    for (opt.spans) |span| {
+    var rich = false;
+    for (opt.spans) |*span| {
         if (span.start < previous or span.start >= span.end or span.end > opt.text.len or
             opt.text[span.start] & 0xc0 == 0x80 or (span.end < opt.text.len and opt.text[span.end] & 0xc0 == 0x80) or
             (span.label != null and span.label.? >= opt.labels.len)) return error.InvalidSpan;
         if (span.style.height) |height| {
             if (height == 0 or height > 512) return error.InvalidFontHeight;
             min_step = @min(min_step, @as(u32, height) + 2);
+        }
+        if (span.layout) |*control| {
+            const marker: Bytes = if (control.* == .newline) "\n" else "\u{fffc}";
+            if (!std.mem.eql(u8, opt.text[span.start..span.end], marker)) return error.InvalidSpan;
+            rich = true;
         }
         previous = span.end;
     }
@@ -42,6 +48,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
         .first_extent = if (indent == 0) null else remaining,
         .spans = opt.spans,
     };
+    if (rich) return Rich.layoutPage(&window, &opt, face, origin, clip, wrap, indent);
     if (opt.text.len > 0) try window.add(face, opt.text, null);
     if (opt.spans.len == 0) {
         for (opt.labels, 0..) |label, i| try window.add(face, label.text, @intCast(i));
@@ -88,12 +95,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
                 pen += @intCast(width);
             } else {
                 const left = origin.x - offset - @divTrunc(size + step, 2);
-                var it = std.unicode.Utf8View.initUnchecked(text).iterator();
-                while (it.nextCodepointSlice()) |glyph| : (pen += step) {
-                    if (pen >= clip.bottom) break;
-                    if (pen + step <= clip.top) continue;
-                    try appendRun(arena, &runs, clip, glyph, label, part.span, left, pen, step, try style.measure(glyph), true);
-                }
+                pen = try appendColumn(arena, &runs, clip, style, text, label, part.span, left, pen, step);
             }
             if (pen >= edge) break;
         }
@@ -111,7 +113,7 @@ const Cursor = struct {
 
     fn next(self: *Cursor, spans: []const t.Span, end: usize, step: u32) Part {
         while (self.index < spans.len) : (self.index += 1) {
-            const span = spans[self.index];
+            const span = &spans[self.index];
             if (self.offset >= span.end) continue;
             if (self.offset < span.start) return .{ .end = @min(end, span.start), .step = step };
             return .{
@@ -155,6 +157,285 @@ fn appendRun(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, text: 
         .bounds = .{ .left = left, .right = left + w, .top = y, .bottom = y + step },
     });
 }
+
+fn appendColumn(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, style: anytype, text: Bytes, label: ?u32, span: ?u32, left: i32, top: i32, step: i32) !i32 {
+    var pen = top;
+    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+    while (it.nextCodepointSlice()) |glyph| : (pen += step) {
+        if (pen >= clip.bottom) break;
+        if (pen + step <= clip.top) continue;
+        try appendRun(arena, runs, clip, glyph, label, span, left, pen, step, try style.measure(glyph), true);
+    }
+    return pen;
+}
+
+// Absolute cursor moves and backwards breaks can revisit an earlier row.
+// Lay out these pages in document coordinates and scroll only after the last
+// move. The ordinary path above still needs just its rolling window.
+const Rich = struct {
+    window: *const Window,
+    opt: *const m.Options,
+    origin: m.Point,
+    pen: m.Point,
+    wrap: i32,
+    occupied: bool,
+    size: i32 = 0,
+    start: usize = 0,
+    // A vertical text entry represents one span of upright cells until the
+    // viewport is known. Only then do we measure its visible glyphs.
+    items: std.ArrayList(m.Run) = .empty,
+    rows: std.ArrayList(Row) = .empty,
+    reordered: bool = false,
+
+    const Row = struct {
+        offset: i32,
+        end: i32,
+
+        fn before(_: void, a: Row, b: Row) bool {
+            return a.offset < b.offset;
+        }
+    };
+
+    fn layoutPage(window: *const Window, opt: *const m.Options, face: anytype, origin: m.Point, clip: m.Rect, wrap: i32, indent: u32) !m.Page {
+        if (!std.unicode.utf8ValidateSlice(opt.text)) return error.InvalidUtf8;
+        var self: Rich = .{
+            .window = window,
+            .opt = opt,
+            .origin = origin,
+            .pen = origin,
+            .wrap = wrap,
+            .occupied = indent != 0,
+        };
+        self.along().* += @intCast(@min(indent, 1 << 20));
+        var cursor: Cursor = .{};
+        for (opt.spans, 0..) |*span, i| {
+            if (span.layout == null) continue;
+            try self.text(face, cursor, span.start);
+            cursor = .{ .offset = span.end, .index = i + 1 };
+            const step: i32 = if (span.style.height) |height| @as(i32, height) + 2 else @intCast(face.line_height);
+            switch (span.layout.?) {
+                .position => |at| {
+                    if (at.x == null and at.y == null) continue;
+                    try self.finish(0);
+                    self.pen = try self.position(at, origin, .{}, step);
+                },
+                .newline => |percent| try self.newline(step, percent),
+                .picture => |*pic| try self.picture(@intCast(i), pic, step),
+            }
+        }
+        try self.text(face, cursor, opt.text.len);
+        try self.finish(@intCast(face.line_height));
+        return self.page(face, clip);
+    }
+
+    fn along(self: *Rich) *i32 {
+        return if (self.window.vertical) &self.pen.y else &self.pen.x;
+    }
+
+    // Leave room for image extents, the scroll translation and signed
+    // differences. Script units and their products need not fit an i32.
+    fn coordinate(value: f64) !i32 {
+        const limit = 1 << 29;
+        if (!(@abs(value) <= limit)) return error.InvalidBalloonCoordinate;
+        return @intFromFloat(@round(value));
+    }
+
+    fn position(self: *const Rich, at: t.Cursor, base: m.Point, image: t.Point, step: i32) !m.Point {
+        var result = self.pen;
+        inline for (.{ "x", "y" }) |key| {
+            if (@field(at, key)) |axis| {
+                const em: f64 = @floatFromInt(@max(1, step - 2));
+                const from: f64 = @floatFromInt(@field(if (axis.relative) self.pen else base, key));
+                @field(result, key) = switch (axis.unit) {
+                    .center => @divFloor(@field(self.opt.canvas, key) - @field(image, key), 2),
+                    .px => try coordinate(from + axis.value),
+                    .em => try coordinate(from + axis.value * em),
+                    .lh => try coordinate(from + axis.value * @as(f64, @floatFromInt(step))),
+                    .percent => try coordinate(from + axis.value * em / 100),
+                };
+            }
+        }
+        return result;
+    }
+
+    fn text(self: *Rich, face: anytype, start: Cursor, stop: usize) !void {
+        const bytes = self.opt.text[0..stop];
+        const step: i32 = @intCast(face.line_height);
+        var cursor = start;
+        while (cursor.offset < stop) {
+            const end = std.mem.findAnyPos(u8, bytes, cursor.offset, "\r\n") orelse stop;
+            while (cursor.offset < end) {
+                const remaining: u32 = @intCast(@max(0, self.wrap - self.along().*));
+                const fit = try self.window.fitLine(face, bytes, cursor, end, remaining, self.occupied);
+                if (fit.end == 0) {
+                    try self.newline(step, 100);
+                    continue;
+                }
+                const br = wordBreak(bytes[cursor.offset..end], fit.end);
+                const last = cursor.offset + br.end;
+                const next = cursor.offset + br.next;
+                while (cursor.offset < last) {
+                    const part = cursor.next(self.opt.spans, last, face.line_height);
+                    const piece = bytes[cursor.offset..part.end];
+                    const height: i32 = @intCast(part.step);
+                    const advance = if (br.end == fit.end) fit.width else null;
+                    const width = advance orelse if (self.window.vertical)
+                        @as(u32, @intCast(try std.unicode.utf8CountCodepoints(piece))) * part.step
+                    else
+                        try (try selectFace(face, part.span)).measure(piece);
+                    if (width > 1 << 20) return error.InvalidFontMetrics;
+                    const n: i32 = @intCast(width);
+                    try self.place(part.span, null, piece, self.pen, if (self.window.vertical) height else n, if (self.window.vertical) n else height);
+                    cursor.offset = part.end;
+                }
+                cursor.offset = next;
+                if (next < end) try self.newline(step, 100);
+            }
+            if (end == stop) break;
+            try self.newline(step, 100);
+            cursor.offset = end + 1;
+            if (bytes[end] == '\r' and cursor.offset < stop and bytes[cursor.offset] == '\n') cursor.offset += 1;
+        }
+    }
+
+    fn picture(self: *Rich, id: u32, pic: *const t.Picture, step: i32) !void {
+        if (id >= self.opt.pictures.len) return;
+        const image = self.opt.pictures[id] orelse return;
+        if (image.width > 32768 or image.height > 32768) return error.InvalidImageSize;
+        const w: i32 = @intCast(image.width);
+        const h: i32 = @intCast(image.height);
+        if (pic.at) |at| {
+            const pos = try self.position(at, .{ .x = 0, .y = 0 }, .{ .x = w, .y = h }, step);
+            return self.place(id, id, "", pos, w, h);
+        }
+        const advance = if (self.window.vertical) h else w;
+        if (self.occupied and advance > self.wrap - self.along().*) try self.newline(step, 100);
+        try self.place(id, id, "", self.pen, w, h);
+    }
+
+    fn positioned(self: *const Rich, run: m.Run) ?*const t.Picture {
+        const pic = &self.opt.spans[run.picture orelse return null].layout.?.picture;
+        return if (pic.at != null) pic else null;
+    }
+
+    fn place(self: *Rich, span: ?u32, image: ?u32, bytes: Bytes, pen: m.Point, w: i32, h: i32) !void {
+        var run: m.Run = .{
+            .text = bytes,
+            .label = if (span) |id| self.opt.spans[id].label else null,
+            .span = span,
+            .picture = image,
+            .bounds = .{ .left = pen.x, .top = pen.y, .right = pen.x + w, .bottom = pen.y + h },
+        };
+        if (self.positioned(run) == null) {
+            if (self.window.vertical) {
+                run.bounds.left -= w;
+                run.bounds.right -= w;
+            }
+            self.size = @max(self.size, if (self.window.vertical) w else h);
+            self.along().* += if (self.window.vertical) h else w;
+            self.occupied = true;
+        }
+        try self.items.append(self.window.arena, run);
+    }
+
+    fn newline(self: *Rich, fallback: i32, percent: i32) !void {
+        const size = if (self.size == 0) fallback else self.size;
+        try self.finish(fallback);
+        const delta = @as(f64, @floatFromInt(size)) * @as(f64, @floatFromInt(percent)) / 100;
+        if (self.window.vertical) {
+            self.pen.x = try coordinate(@as(f64, @floatFromInt(self.pen.x)) - delta);
+            self.pen.y = self.origin.y;
+        } else {
+            self.pen.x = self.origin.x;
+            self.pen.y = try coordinate(@as(f64, @floatFromInt(self.pen.y)) + delta);
+        }
+    }
+
+    fn shift(rect: *m.Rect, dx: i32, dy: i32) void {
+        rect.left += dx;
+        rect.right += dx;
+        rect.top += dy;
+        rect.bottom += dy;
+    }
+
+    fn finish(self: *Rich, fallback: i32) !void {
+        const vertical = self.window.vertical;
+        const size = if (self.size == 0) fallback else self.size;
+        for (self.items.items[self.start..]) |*run| {
+            if (self.positioned(run.*) != null) continue;
+            const b = &run.bounds;
+            if (vertical) shift(b, -@divTrunc(size - b.width(), 2), 0) else shift(b, 0, size - b.height());
+        }
+        self.size = 0;
+        self.occupied = false;
+        self.start = self.items.items.len;
+        if (size == 0) return;
+        const delta = if (vertical) self.origin.x - self.pen.x else self.pen.y - self.origin.y;
+        const row: Row = .{ .offset = @max(0, delta), .end = delta + size };
+        if (self.rows.getLastOrNull()) |prev| {
+            if (row.offset < prev.offset) self.reordered = true;
+            if (row.offset == prev.offset) {
+                self.rows.items[self.rows.items.len - 1].end = @max(prev.end, row.end);
+                return;
+            }
+        } else if (row.offset > 0) {
+            try self.rows.append(self.window.arena, .{ .offset = 0, .end = 0 });
+        }
+        try self.rows.append(self.window.arena, row);
+    }
+
+    fn page(self: *Rich, face: anytype, clip: m.Rect) !m.Page {
+        const vertical = self.window.vertical;
+        const room = if (vertical) self.origin.x - clip.left else clip.bottom - self.origin.y;
+        var rows = self.rows.items;
+        if (self.reordered) {
+            std.mem.sortUnstable(Row, rows, {}, Row.before);
+            var n: usize = 0;
+            for (rows) |row| {
+                if (n > 0 and rows[n - 1].offset == row.offset) {
+                    rows[n - 1].end = @max(rows[n - 1].end, row.end);
+                } else {
+                    rows[n] = row;
+                    n += 1;
+                }
+            }
+            rows = rows[0..n];
+        }
+        const lines: u32 = @intCast(rows.len);
+        if (self.window.capacity == 0) return .{ .lines = lines };
+        var first = @min(self.window.scroll, lines - 1);
+        var end = first + 1;
+        var bottom = rows[first].end;
+        while (end < lines and rows[end].end <= rows[first].offset + room) : (end += 1)
+            bottom = @max(bottom, rows[end].end);
+        if (end == lines) while (first > 0 and @max(bottom, rows[first - 1].end) <= rows[first - 1].offset + room) {
+            first -= 1;
+            bottom = @max(bottom, rows[first].end);
+        };
+        const offset = rows[first].offset;
+        var columns: std.ArrayList(m.Run) = .empty;
+        var count: usize = 0;
+        for (self.items.items) |item| {
+            var run = item;
+            const pic = self.positioned(run);
+            const b = &run.bounds;
+            if (pic == null or !pic.?.fixed)
+                shift(b, if (vertical) offset else 0, if (vertical) 0 else -offset);
+            if (b.bottom <= clip.top or b.top >= clip.bottom) continue;
+            if (vertical and run.picture == null) {
+                _ = try appendColumn(self.window.arena, &columns, clip, try selectFace(face, run.span), run.text, run.label, run.span, b.left, b.top, b.width());
+            } else if (b.left < clip.right and b.right > clip.left and b.width() != 0) {
+                if (vertical) {
+                    try columns.append(self.window.arena, run);
+                } else {
+                    self.items.items[count] = run;
+                    count += 1;
+                }
+            }
+        }
+        return .{ .runs = if (vertical) columns.items else self.items.items[0..count], .first = first, .lines = lines, .visible = end - first };
+    }
+};
 
 // Keep a rolling page until the requested scroll position. This also gives
 // us the last page when the request is past EOF, without a second layout.
@@ -730,4 +1011,165 @@ test "long paragraphs never measure every remaining suffix" {
     try std.testing.expectEqual(1025, page.lines);
     try std.testing.expectEqualStrings("Z", page.runs[0].text);
     try std.testing.expect(face.measured_bytes < text.len * 32);
+}
+
+test "rich cursor uses the active em, line spacing, original axes, and canvas center" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.wrap = geo.valid.right;
+    const page = try layout(arena.allocator(), geo, .{
+        .canvas = .{ .x = 60, .y = 80 },
+        .text = "AV\u{fffc}𠮷\u{fffc}B\u{fffc}中",
+        .spans = &.{
+            .{ .start = 2, .end = 5, .style = .{ .height = 12 }, .layout = .{ .position = .{
+                .x = .{ .value = -25, .unit = .percent, .relative = true },
+                .y = .{ .value = 1.5, .unit = .lh },
+            } } },
+            .{ .start = 5, .end = 9, .label = 0 },
+            .{ .start = 9, .end = 12, .layout = .{ .position = .{ .x = .{ .value = 0.5, .unit = .em } } } },
+            .{ .start = 13, .end = 16, .layout = .{ .position = .{ .x = .{ .unit = .center }, .y = .{ .unit = .center } } } },
+        },
+        .labels = &.{.{ .text = "𠮷" }},
+    }, &face, 0);
+    try std.testing.expectEqual(4, page.runs.len);
+    try std.testing.expectEqualStrings("𠮷", page.runs[1].text);
+    try std.testing.expectEqual(@as(?u32, 1), page.runs[1].span);
+    try std.testing.expectEqual(@as(?u32, 0), page.runs[1].label);
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 26, .right = 17, .bottom = 36 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 26, .right = 11, .bottom = 36 }, page.runs[2].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 30, .top = 40, .right = 40, .bottom = 50 }, page.runs[3].bounds);
+}
+
+test "rich pure image link keeps scaled half-open edges even across the clip and wrap point" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bitmap = try @import("../surface/model.zig").Bitmap.init(a, 9, 6);
+    var face: TestFace = .{};
+    const page = try layout(a, testGeometry(), .{
+        .text = "\u{fffc}\u{fffc}",
+        .labels = &.{.{ .text = "" }},
+        .spans = &.{
+            .{ .start = 0, .end = 3, .layout = .{ .position = .{ .x = .{ .value = 32 }, .y = .{ .value = 5 } } } },
+            .{ .start = 3, .end = 6, .label = 0, .layout = .{ .picture = .{ .path = "icon.png", .scaling = "150% 150%" } } },
+        },
+        .pictures = &.{ null, bitmap },
+    }, &face, 0);
+    try std.testing.expectEqual(1, page.runs.len);
+    const run = page.runs[0];
+    try std.testing.expectEqualStrings("", run.text);
+    try std.testing.expectEqual(@as(?u32, 1), run.picture);
+    try std.testing.expectEqual(@as(?u32, 1), run.span);
+    try std.testing.expectEqual(@as(?u32, 0), run.label);
+    try std.testing.expectEqual(m.Rect{ .left = 35, .top = 10, .right = 44, .bottom = 16 }, run.bounds);
+}
+
+test "rich inline images advance the shaped pen, wrap, and set the row height; explicit images do not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bitmap = try @import("../surface/model.zig").Bitmap.init(a, 8, 14);
+    var face: TestFace = .{};
+    const page = try layout(a, testGeometry(), .{
+        .canvas = .{ .x = 60, .y = 80 },
+        .text = "A\u{fffc}\u{fffc}V\u{fffc}字",
+        .spans = &.{
+            .{ .start = 1, .end = 4, .layout = .{ .picture = .{ .path = "a" } } },
+            .{ .start = 4, .end = 7, .layout = .{ .picture = .{ .path = "b", .at = .{ .x = .{ .unit = .center }, .y = .{ .unit = .center } } } } },
+            .{ .start = 8, .end = 11, .layout = .{ .picture = .{ .path = "c" } } },
+        },
+        .pictures = &.{ bitmap, bitmap, bitmap },
+    }, &face, 0);
+    try std.testing.expectEqual(6, page.runs.len);
+    try std.testing.expectEqual(9, page.runs[0].bounds.top);
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 15, .bottom = 19 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 26, .top = 33, .right = 34, .bottom = 47 }, page.runs[2].bounds);
+    try std.testing.expectEqual(15, page.runs[3].bounds.left);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 19, .right = 11, .bottom = 33 }, page.runs[4].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 11, .top = 23, .right = 21, .bottom = 33 }, page.runs[5].bounds);
+}
+
+test "rich scrolling follows physical rows through signed breaks and keeps fixed art stationary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bitmap = try @import("../surface/model.zig").Bitmap.init(a, 5, 5);
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.valid.bottom = 25;
+    var opt: m.Options = .{
+        .text = "\u{fffc}\u{fffc}A\nB\nC\nD\nE",
+        .spans = &.{
+            .{ .start = 0, .end = 3, .layout = .{ .picture = .{ .path = "a", .at = .{}, .fixed = true } } },
+            .{ .start = 3, .end = 6, .layout = .{ .picture = .{ .path = "b", .at = .{ .x = .{ .value = 12 }, .y = .{ .value = 15 } } } } },
+            .{ .start = 7, .end = 8, .layout = .{ .newline = 50 } },
+            .{ .start = 9, .end = 10, .layout = .{ .newline = 150 } },
+            .{ .start = 11, .end = 12, .layout = .{ .newline = -100 } },
+        },
+        .pictures = &.{ bitmap, bitmap, null, null, null },
+    };
+    const top = try layout(a, geo, opt, &face, 0);
+    try std.testing.expectEqual(4, top.lines);
+    try std.testing.expectEqual(3, top.visible);
+    try std.testing.expectEqual(5, top.runs.len);
+    try std.testing.expectEqual(10, top.runs[3].bounds.top);
+    try std.testing.expectEqualStrings("D", top.runs[4].text);
+    try std.testing.expectEqual(15, top.runs[4].bounds.top);
+    opt.scroll = std.math.maxInt(u32);
+    const end = try layout(a, geo, opt, &face, 0);
+    try std.testing.expectEqual(2, end.first);
+    try std.testing.expectEqual(2, end.visible);
+    try std.testing.expectEqual(5, end.runs[0].bounds.top);
+    try std.testing.expectEqual(5, end.runs[1].bounds.top);
+    try std.testing.expectEqual(12, end.runs[1].bounds.left);
+    const last = end.runs[end.runs.len - 1];
+    try std.testing.expectEqualStrings("E", last.text);
+    try std.testing.expectEqual(15, last.bounds.top);
+}
+
+test "rich vertical text moves left by a line, advances by image height, then wraps upright" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bitmap = try @import("../surface/model.zig").Bitmap.init(a, 6, 12);
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 33;
+    geo.wrap = 29;
+    const page = try layout(a, geo, .{
+        .text = "甲\u{fffc}\u{fffc}A乙",
+        .spans = &.{
+            .{ .start = 3, .end = 6, .layout = .{ .position = .{ .x = .{ .value = -1, .unit = .lh, .relative = true }, .y = .{} } } },
+            .{ .start = 6, .end = 9, .label = 0, .layout = .{ .picture = .{ .path = "a" } } },
+            .{ .start = 9, .end = 13, .label = 0 },
+        },
+        .labels = &.{.{ .text = "A乙" }},
+        .pictures = &.{ null, bitmap, null },
+    }, &face, 0);
+    try std.testing.expectEqual(4, page.runs.len);
+    try std.testing.expectEqual(m.Rect{ .left = 15, .top = 5, .right = 21, .bottom = 17 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 16, .top = 17, .right = 20, .bottom = 27 }, page.runs[2].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 5, .right = 13, .bottom = 15 }, page.runs[3].bounds);
+    try std.testing.expectEqual(@as(?u32, 0), page.runs[3].label);
+}
+
+test "rich absent pictures leave no fake glyph or target, and controls cannot swallow ordinary text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var opt: m.Options = .{
+        .text = "\u{fffc}字",
+        .labels = &.{.{ .text = "" }},
+        .spans = &.{.{ .start = 0, .end = 3, .label = 0, .layout = .{ .picture = .{ .path = "missing" } } }},
+    };
+    const page = try layout(arena.allocator(), testGeometry(), opt, &face, 0);
+    try std.testing.expectEqual(1, page.runs.len);
+    try std.testing.expectEqualStrings("字", page.runs[0].text);
+    try std.testing.expectEqual(null, page.runs[0].label);
+    try std.testing.expectEqual(3, page.runs[0].bounds.left);
+    opt.text = "abc";
+    try std.testing.expectError(error.InvalidSpan, layout(arena.allocator(), testGeometry(), opt, &face, 0));
 }

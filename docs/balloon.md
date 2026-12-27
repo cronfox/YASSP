@@ -83,6 +83,15 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 
 正文按底图的 `origin`、`validrect` 和 `wordwrappoint` 确定起点、裁剪区域和折行位置。例如 `watersurface` 的 `wordwrappoint.x,-32` 表示在距右边缘 32 像素处折行。竖排按字符自上而下、从右向左排列，不等同于完整的日文竖排字形处理。状态图的有无和位置也由素材决定；例如 `watersurface` 的下箭头和等待图标在同一位置，宜分开查看。
 
+## 常驻对话中的定位与图片
+
+以下指令由运行中的 Ghost 发送，静态预览的 `--text` 不执行脚本。
+
+- `\_l[12,8]` 把文字起点移到正文原点右侧 12 像素、下方 8 像素。`@` 表示相对当前笔位，省略的轴保持不变。`\n[half]` 换半行，`\n[150]` 换一行半。
+- `\_b[icons/button.png,inline,--option=use_self_alpha]` 随正文排版；把 `inline` 换成 `centerx,centery` 可按底图大小居中。可指定 `--clipping`、`--scaling`、`--option=foreground` 或定位图片的 `--option=fixed`。
+- `\__q[OnPick]\_b[icons/button.png,inline]\__q` 是纯图片选项。点击范围随滚动、裁剪和气球缩放调整，回调文字不含内部定位标记。
+- 只允许本地脚本读取当前 `ghost/master` 内的相对 PNG 路径。图片缺失或超限时跳过该图；不从 URL、可执行文件、符号链接或其他目录取图。
+
 ## 输入框与合成立绘
 
 加 `--input` 后，`ID` 改指 `ballooncID.png`，不再表示左右。`0` 至 `5` 依次是 Send、Communicate、Teach、Input、Address Bar、Textarea。只有 `5` 缺图时回退到说话角色的普通 `0` 号底图。输入区用 `communicatebox.*` 布局，横排显示。`--placeholder` 将给出的文字按提示文字样式显示；`--pressed ok`、`--pressed cancel` 或 `--pressed mode` 选择按下的按钮图。这些输入状态须配合 `--input`，按钮外观取决于包内资源。
