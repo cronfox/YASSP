@@ -30,6 +30,7 @@ pub const Effect = union(enum) {
     none,
     refresh,
     settings,
+    ghost_options: ?t.Pack,
     install: Bytes,
     import_language,
     language: lang.Code,
@@ -199,6 +200,11 @@ pub const Manager = struct {
             if (inst.state != null) break inst;
         } else @as(?model.Active, null);
         self.owner = if (owner) |inst| inst.id else null;
+        self.wine_prefix = null;
+        if (self.kind == .headline) if (owner) |inst| {
+            const memory = self.memory.allocator();
+            if (inst.wine_prefix) |prefix| self.wine_prefix = try memory.dupe(u8, prefix);
+        };
         var foreign_name: Bytes = "";
         if (self.foreign.len != 0) {
             if (library.match(ghosts, self.foreign)) |ghost| {
@@ -247,6 +253,7 @@ pub const Manager = struct {
             c.YEX_INSTALL => return .{ .effect = .{ .install = "" } },
             c.YEX_DROP => return .{ .effect = .{ .install = try a.dupe(u8, value) } },
             c.YEX_PREFERENCES => return .{ .effect = .settings },
+            c.YEX_WINE => return .{ .effect = .{ .ghost_options = null } },
             c.YEX_IMPORT_LANGUAGE => return .{ .effect = .import_language },
             c.YEX_TYPE => {
                 self.kind = std.meta.stringToEnum(model.Kind, value) orelse return error.InvalidSelection;
@@ -281,6 +288,7 @@ pub const Manager = struct {
         switch (action) {
             c.YEX_PRIMARY => return self.primary(a, selected, guard),
             c.YEX_CALL => return .{ .call = try paths(a, selected) },
+            c.YEX_GHOST_OPTIONS => return .{ .ghost_options = p },
             c.YEX_SHELLS => {
                 self.clearForeign();
                 self.foreign = try self.gpa.dupe(u8, p.path);

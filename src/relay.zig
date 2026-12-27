@@ -27,10 +27,12 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, wine_prefix },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh },
+    overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
     display_revision: ?Settings.DisplayRevision = null,
+    display_epoch: ?Settings.DisplayRevision = null,
     settings: ?Settings = null,
     reload_language: bool = false,
     result: ?@import("nar/types.zig").Result = null,
@@ -218,6 +220,7 @@ pub const Bridge = struct {
     pending_menu: ?Snapshot = null,
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
+    display_pins: ?personal.Pins = null,
     outbox: std.ArrayList(u8) = .empty,
     open_settings: std.atomic.Value(bool) = .init(false),
     explorer_changed: std.atomic.Value(bool) = .init(false),
@@ -381,7 +384,8 @@ pub const Bridge = struct {
             if (job.* == .input) if (job.input.value.control) |cmd| switch (cmd.kind) {
                 inline .topmost, .shell_scale, .balloon_scale => |kind| {
                     const field = @tagName(kind);
-                    if (@field(before, field) != @field(after, field)) {
+                    const pinned = self.display_pins orelse self.config.personal.pinned;
+                    if (!@field(pinned, field) and @field(before, field) != @field(after, field)) {
                         job.input.memory.deinit();
                         continue;
                     }

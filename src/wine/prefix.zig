@@ -74,6 +74,14 @@ pub fn usable(io: Io, dir: Bytes) !bool {
     return try candidate(io, .cwd(), absolute(dir) orelse return false, &buf) != null;
 }
 
+/// An alias may be explicitly selected, but a previously canonical path
+/// pointing somewhere else is no longer the environment the user chose.
+pub fn savedUsable(io: Io, dir: Bytes) !bool {
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    const real = try candidate(io, .cwd(), absolute(dir) orelse return false, &buf) orelse return false;
+    return std.mem.eql(u8, dir, real);
+}
+
 /// Only Lutris' ordinary block-style game mapping is supported. Do not treat
 /// a nested prefix, another runner's option or a duplicate key as game.prefix.
 fn gamePrefix(text: Bytes) ?Bytes {

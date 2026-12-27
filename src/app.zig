@@ -15,6 +15,7 @@ const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
+const GhostOptions = @import("settings/ghost.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
@@ -136,6 +137,9 @@ const Instance = struct {
     ids: [2]i32,
     replacement: ?t.Pack = null,
     playback: media.History,
+    wine_prefix: ?Bytes,
+    pins: personal.Pins,
+    display_epoch: Settings.DisplayRevision,
     closing: bool = false,
     disconnected: bool = false,
 
@@ -198,7 +202,7 @@ const App = struct {
     balloons: []const t.Pack,
     selected: ?t.Pack,
     env: *const std.process.Environ.Map,
-    wine_prefix: ?Bytes = null,
+    ghost_window: ?GhostOptions = null,
     saved: Settings,
     settings: Settings,
     unsaved: bool = false,
@@ -258,21 +262,25 @@ const App = struct {
             remembered(self.balloons, self.manager.store.data.balloon) orelse
             if (self.balloons.len > 0) self.balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
         if (self.manager.reserved(balloon.path)) return error.PackageBusy;
-        if (builtin.os.tag == .linux and self.wine_prefix == null and g.transport == .dll and
-            try @import("wrapper.zig").needsWine(self.io, g.dll))
-        {
-            const prefix = try @import("wine.zig").select(self.io, a, .{ .profile = self.base }, self.env, !self.opts.headless);
-            self.wine_prefix = try self.gpa.dupe(u8, prefix);
-            self.manager.wine_prefix = self.wine_prefix;
+        inst.pins = choices.pinned;
+        inst.display_epoch = .{};
+        inst.wine_prefix = null;
+        if (builtin.os.tag == .linux and g.transport == .dll and try @import("wrapper.zig").needsWine(self.io, g.dll)) {
+            const prefix = @import("wine.zig").select(self.io, a, .{ .ghost = .{
+                .base = self.base,
+                .root = g.root,
+                .name = g.name,
+            } }, self.env, !self.opts.headless) catch |err| {
+                if (!self.opts.headless and err == error.StoredWinePrefixMissing) alert(lang.text(.wine_missing));
+                return err;
+            };
+            inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
             if (self.opts.trace) std.debug.print("Wine prefix: {s}\n", .{prefix});
-            // A native Ghost already on the desktop may later invoke a PE
-            // plugin. Reuse the user's choice without prompting on its worker.
-            for (self.instances[0..self.count]) |peer| {
-                if (!peer.closing and !peer.disconnected)
-                    peer.send(a, .{ .kind = .wine_prefix, .target = prefix }) catch |err| std.log.warn("Wine selection: {t}", .{err});
-            }
+        } else if (builtin.os.tag == .linux) {
+            if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
+                inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = self.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        const config = relay.Config{ .base = self.base, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .selfname2 = g.selfname2,
             .name = g.name,
@@ -528,6 +536,52 @@ const App = struct {
         self.settings_window = try SettingsWindow.open(self.settings);
     }
 
+    fn openGhostOptions(self: *App, a: Allocator, pack: ?t.Pack) !void {
+        if (self.opts.headless or self.quitting) return;
+        if (self.ghost_window) |*window| {
+            if (!library.samePath(window.root, if (pack) |p| p.path else "")) alert(lang.text(.ghost_pending));
+            return window.raise();
+        }
+        self.ghost_window = try GhostOptions.open(self.io, self.gpa, a, self.env, self.base, pack, self.settings);
+    }
+
+    fn closeGhostOptions(self: *App) void {
+        if (self.ghost_window) |*window| window.deinit();
+        self.ghost_window = null;
+    }
+
+    fn pumpGhostOptions(self: *App, net: *Network, a: Allocator) !void {
+        const window = if (self.ghost_window) |*value| value else return;
+        var modal = Modal{ .app = self, .net = net };
+        const result = window.poll(self.io, a, self.base, if (self.count == 0)
+            .{ .context = null, .stop = null }
+        else
+            .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+            if (err == error.DialogUnavailable or err == error.StaleSelection) self.closeGhostOptions();
+            std.log.warn("Ghost settings: {t}", .{err});
+            alert(lang.text(switch (err) {
+                error.InvalidWinePrefix => .wine_invalid,
+                error.StaleSelection => .ex_stale,
+                else => .settings_failed,
+            }));
+            return;
+        };
+        if (modal.failure) |err| return err;
+        if (result.display) |display| {
+            for (self.instances[0..self.count]) |inst| {
+                if (inst.closing or inst.disconnected or !library.samePath(window.root, inst.g.root)) continue;
+                const next = display.advance(inst.display_epoch);
+                inst.send(a, .{ .kind = .ghost_options, .overrides = display, .settings = self.settings, .display_epoch = next }) catch |err| {
+                    std.log.warn("Ghost settings: {s}: {t}", .{ inst.g.name, err });
+                    continue;
+                };
+                inst.display_epoch = next;
+                display.updatePins(&inst.pins);
+            }
+        }
+        if (result.close) self.closeGhostOptions();
+    }
+
     fn closeSettings(self: *App) void {
         if (SettingsWindow == void) return;
         if (self.settings_window) |*window| window.deinit();
@@ -565,7 +619,7 @@ const App = struct {
     fn pumpSettings(self: *App, net: *Network, a: Allocator) !void {
         if (SettingsWindow == void) return;
         const window = if (self.settings_window) |*value| value else {
-            if (!self.manager.visible()) ui.wx.idle();
+            if (!self.manager.visible() and self.ghost_window == null) ui.wx.idle();
             return;
         };
         const next = window.poll() catch |err| {
@@ -579,6 +633,7 @@ const App = struct {
             var modal = Modal{ .app = self, .net = net };
             self.handleImport(window, a, &modal) catch |err| std.log.warn("language import: {t}", .{err});
             if (modal.failure) |err| return err;
+            if (builtin.os.tag == .linux and window.takeWine()) self.openGhostOptions(a, null) catch |err| self.explorerError(a, err);
         }
         if (next) |value| self.applySettings(a, value);
     }
@@ -608,6 +663,9 @@ const App = struct {
             self.configureMedia();
         }
         if (self.unsaved or !std.meta.eql(saved_before, self.saved)) self.saveSettings(a);
+        if (self.ghost_window) |*window| {
+            if (!std.meta.eql(before.display_revision, next.display_revision)) window.defaults(next);
+        }
         const tracing_changed = before.trace_shiori != next.trace_shiori or before.developer != next.developer;
         if (switching or before.developer != next.developer) self.manager.dirty = true;
         if (switching and self.manager.calendar_open) self.manager.showCalendar(a) catch |err| std.log.warn("calendar: {t}", .{err});
@@ -665,10 +723,17 @@ const App = struct {
             .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
             .personal => if (msg.personal) |edit| {
                 const revision = self.settings.display_revision;
-                if (!personal.current(edit, msg.display_revision orelse .{}, revision)) return false;
+                const pinned = switch (edit) {
+                    inline .topmost, .shell_scale, .balloon_scale => |_, tag| blk: {
+                        if (!personal.current(edit, msg.display_epoch orelse .{}, inst.display_epoch)) return false;
+                        break :blk @field(inst.pins, @tagName(tag));
+                    },
+                    else => false,
+                };
+                if (!pinned and !personal.current(edit, msg.display_revision orelse .{}, revision)) return false;
                 // A dependent override must never outlive an uncommitted
                 // revision and reappear when a later edit reuses that number.
-                if (self.unsaved) switch (edit) {
+                if (self.unsaved and !pinned) switch (edit) {
                     .topmost, .shell_scale, .balloon_scale => {
                         self.saveSettings(a);
                         if (self.unsaved) {
@@ -682,6 +747,9 @@ const App = struct {
                     std.log.warn("cannot save Ghost preferences: {t}", .{err});
                     if (!self.opts.headless) alert(lang.text(.settings_failed));
                 };
+            },
+            .open_ghost_options => if (!inst.closing) {
+                self.openGhostOptions(a, .{ .name = inst.g.name, .path = inst.g.root }) catch |err| self.explorerError(a, err);
             },
             .explorer_changed => self.manager.dirty = true,
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
@@ -833,6 +901,7 @@ const App = struct {
                 .root = inst.g.root,
                 .name = inst.g.name,
                 .state = null,
+                .wine_prefix = inst.wine_prefix,
                 .replacement = if (inst.replacement) |pack| pack.path else "",
             };
             if (inst.closing or inst.disconnected) continue;
@@ -916,6 +985,7 @@ const App = struct {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
             if (try self.guard.activated(self.io)) self.activated(a) catch |err| self.explorerError(a, err);
+            try self.pumpGhostOptions(&net, a);
             try self.pumpExplorer(&net, a);
             if (self.manager.view != null and self.count == 0) try self.io.sleep(.fromMilliseconds(16), .awake);
         }
@@ -971,6 +1041,7 @@ const App = struct {
             .none => {},
             .refresh => self.manager.rescan = true,
             .settings => try self.openSettings(),
+            .ghost_options => |pack| try self.openGhostOptions(a, pack),
             .install => |drop| try self.selectFiles(net, a, false, drop),
             .import_language => try self.selectFiles(net, a, true, ""),
             .language => |code| {
@@ -1072,6 +1143,7 @@ const App = struct {
 
     fn pumpWindows(self: *App, net: *Network, a: Allocator) !void {
         try self.pumpSettings(net, a);
+        if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
     }
@@ -1095,13 +1167,13 @@ const App = struct {
             if (self.count == 0) break;
             if (self.quitting) self.closeSettings() else try self.playback(a);
             if (!active) {
-                if ((self.settings_window == null and !self.manager.visible()) or self.quitting) {
+                if ((self.settings_window == null and self.ghost_window == null and !self.manager.visible()) or self.quitting) {
                     try self.io.sleep(.fromMilliseconds(70), .awake);
                 } else {
                     // Keep UI latency independent of the cross-process polling rate.
                     for (0..4) |_| {
                         try self.io.sleep(.fromMilliseconds(16), .awake);
-                        if ((self.settings_window == null and !self.manager.visible()) or self.quitting or self.count == 0) break;
+                        if ((self.settings_window == null and self.ghost_window == null and !self.manager.visible()) or self.quitting or self.count == 0) break;
                         try self.pumpWindows(&net, a);
                     }
                 }
@@ -1260,7 +1332,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.manager.deinit();
-    defer if (app.wine_prefix) |prefix| gpa.free(prefix);
+    defer app.closeGhostOptions();
     defer app.catalog.deinit();
     defer while (app.count > 0) app.remove(app.count - 1);
     if (opts.roots.len == 0 and !opts.headless and (opts.explorer or saved.choose_ghost or ghosts.len == 0)) {

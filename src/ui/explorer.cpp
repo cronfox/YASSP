@@ -558,6 +558,7 @@ struct YasspExplorer {
     }
     void functionMenu(wxMenu& menu) {
         add(menu, ActionId + YEX_PRIMARY, primaryKey());
+        if (kind == Ghost) add(menu, ActionId + YEX_GHOST_OPTIONS, "menu_ghost_preferences");
         if (startup) return;
         if (kind == Ghost) {
             add(menu, ActionId + YEX_CALL, "ex_call");
@@ -600,6 +601,9 @@ struct YasspExplorer {
         add(*file, ActionId + YEX_REFRESH, "ex_refresh");
         add(*file, ActionId + YEX_INSTALL, "ex_install");
         if (!startup) add(*file, ActionId + YEX_CALENDAR, "ex_calendar");
+#ifdef __linux__
+        if (startup) add(*file, ActionId + YEX_WINE, "wine_settings");
+#endif
         file->AppendSeparator();
         add(*file, ActionId + YEX_CLOSE, "ex_close");
         auto *edit = new wxMenu;
@@ -649,7 +653,7 @@ struct YasspExplorer {
             result.logging &= entry.logging;
             if (indices) indices->push_back(index);
         }
-        if (startup) result.actions &= kind == Ghost ? bit(YEX_PRIMARY) : 0;
+        if (startup) result.actions &= kind == Ghost ? bit(YEX_PRIMARY) | (result.count == 1 ? bit(YEX_GHOST_OPTIONS) : 0) : 0;
         else if (result.count > 1) result.actions &= multiple;
         if (!owner.empty()) result.actions &= ~bit(YEX_PRIMARY);
         if (busy) result.actions = 0;

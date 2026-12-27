@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "explorer.h"
+#include "ghost.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,7 +75,7 @@ typedef struct {
     int (*confirm)(const YasspWxTerms *, const char *text, size_t length);
     // Zero-based choice, -1 cancel, -2 unavailable.
     int (*prefix)(const char *title, const char *heading, const char *cancel, const char *ok,
-                  const char *const *paths, size_t count);
+                  const char *const *paths, size_t count, const char *global_label, int *global);
     // Files: 1 selected, 0 cancel, -1 failure.
     int (*files)(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
                  void *context, YasspWxPath receive);
@@ -84,6 +85,7 @@ typedef struct {
     int (*menu_result)(YasspWxMenu *);
     void (*menu_destroy)(YasspWxMenu *);
     const YasspExplorerApi *explorer;
+    const YasspGhostOptionsApi *ghost_options;
 } YasspWxApi;
 
 #ifdef _WIN32
@@ -91,7 +93,7 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v3(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v4(void);
 
 #ifdef __cplusplus
 }

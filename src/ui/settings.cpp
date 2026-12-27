@@ -303,7 +303,8 @@ struct YasspWxView {
             dialog.SetTitle(caption);
         } else {
             const auto& field = fields.at(id);
-            field.caption->SetLabelText(caption);
+            if (std::string_view(id) == "wine_settings") field.caption->SetLabel(caption);
+            else field.caption->SetLabelText(caption);
             if (field.note) {
                 // The CJK fallback face can be taller than the UI font.
                 const int line = std::max(field.caption->GetCharHeight(), field.caption->GetTextExtent(caption).y);
@@ -632,7 +633,7 @@ wxWindow *yassp::settingsParent() noexcept {
     return settingsWindow;
 }
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v3() {
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v4() {
     // The first UI in a process can be a popup, installation terms or a
     // Wine prefix choice, with no settings window open.
     try {
@@ -655,6 +656,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v3() {
         yassp::alert, yassp::confirm, yassp::prefix, yassp::files,
         yassp::menu, yassp::menuResult, yassp::menuDestroy,
         yassp::explorerApi(),
+        yassp::ghostOptions(),
     };
     return &api;
 }

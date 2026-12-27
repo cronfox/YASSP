@@ -17,6 +17,7 @@ pub const Window = struct {
     list: model.Languages,
     done: bool = false,
     import_requested: bool = false,
+    wine_requested: bool = false,
 
     pub fn open(initial: Settings) !Window {
         var self = Window{
@@ -64,6 +65,12 @@ pub const Window = struct {
         try self.native.categories(self.state.pages(), self.state.page, labels);
         self.native.showPage(self.state.page);
         try self.native.message(if (self.state.message) |key| labels.text(key) else "");
+    }
+
+    pub fn takeWine(self: *Window) bool {
+        const requested = self.wine_requested;
+        self.wine_requested = false;
+        return requested;
     }
 
     pub fn takeImport(self: *Window, a: Allocator, pulse: wx.Pulse) !?[]const u8 {
@@ -143,6 +150,7 @@ pub const Window = struct {
             .apply, .ok => return try self.apply(action == .ok),
             .language_changed => try self.native.importStatus(""),
             .import_language => self.import_requested = true,
+            .wine_settings => self.wine_requested = true,
             .invalid_drop => try self.imported(.invalid),
             .help => self.native.openUrl(project ++ "/blob/master/docs/usage.md") catch try self.native.importStatus(lang.text(.link_failed)),
             inline .general, .playback, .display, .dialogue, .developer, .about => |which| {

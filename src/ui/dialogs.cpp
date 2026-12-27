@@ -41,7 +41,7 @@ struct Choice {
         return true;
     }
 
-    bool layout(wxWindow& content) {
+    bool layout(wxWindow& content, wxCheckBox *scope = nullptr) {
         const auto *owner = dialog.GetParent();
         const auto work = dialog.WindowToClientSize(wxDisplay(owner ? owner : &dialog).GetClientArea().GetSize());
         const int pad = dialog.FromDIP(12);
@@ -62,6 +62,7 @@ struct Choice {
         layout->Add(&heading, 0, wxEXPAND | wxALL, pad);
         content.SetMinSize(dialog.FromDIP(wxSize(240, 100)));
         layout->Add(&content, 1, wxEXPAND | wxLEFT | wxRIGHT, pad);
+        if (scope) layout->Add(scope, 0, wxLEFT | wxRIGHT | wxTOP, pad);
         auto *actions = new wxBoxSizer(stack ? wxVERTICAL : wxHORIZONTAL);
         layout->Add(actions, 0, wxALIGN_RIGHT | wxALL, pad);
         actions->Add(&cancel, 0, wxEXPAND);
@@ -231,7 +232,7 @@ int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcep
 }
 
 int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
-           const char *const *paths, size_t count) noexcept try {
+           const char *const *paths, size_t count, const char *global_label, int *global) noexcept try {
 #ifdef __WXMSW__
     DialogDpi dpi;
 #endif
@@ -250,13 +251,27 @@ int prefix(const char *title, const char *heading, const char *cancel, const cha
         if (!covers(list, paths[i])) return -2;
 #endif
     }
-    if (!choice.layout(list)) return -2;
+    wxCheckBox scope;
+    if (global_label && global) {
+        const auto label = wxString::FromUTF8(global_label);
+        if (label.empty() || !scope.Create(&choice.dialog, wxID_ANY, wxEmptyString)) return -2;
+        scope.SetLabelText(label);
+        if (scope.GetLabelText() != label) return -2;
+#ifdef __WXGTK3__
+        if (!covers(scope, global_label)) return -2;
+#endif
+    }
+    if (!choice.layout(list, global_label && global ? &scope : nullptr)) return -2;
     list.Bind(wxEVT_LISTBOX_DCLICK, [&choice](wxCommandEvent&) { choice.dialog.EndModal(wxID_YES); });
     list.SetSelection(0);
     list.SetFocus();
     choice.accept.SetDefault();
     switch (choice.dialog.ShowModal()) {
-        case wxID_YES: return list.GetSelection();
+        case wxID_YES: {
+            const int selected = list.GetSelection();
+            if (selected != wxNOT_FOUND && global_label && global) *global = scope.GetValue();
+            return selected;
+        }
         case wxID_CANCEL: return -1;
         default: return -2;
     }

@@ -81,6 +81,14 @@ test "install feedback displays a bracketed translation and literal script chara
     try std.testing.expectEqualStrings("NAR[OK]: \\e%username", (try player.actors(a))[0].text);
 }
 
+fn drainGestures(a: Allocator, session: *Session) !void {
+    while (session.bridge.next()) |job| {
+        var input = job.input;
+        defer input.memory.deinit();
+        try session.gesture(a, input.value);
+    }
+}
+
 test "session dispatches changed display defaults per field and defers dialogue settings until the next talk" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -204,11 +212,7 @@ test "session dispatches changed display defaults per field and defers dialogue 
     settings.ghost_menu = false;
     bridge.queueSettings(.{ .settings = settings });
     try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
-    while (bridge.next()) |job| {
-        var input = job.input;
-        defer input.memory.deinit();
-        try session.gesture(a, input.value);
-    }
+    try drainGestures(a, &session);
     try stage.publish(&session.properties, null, 0, &.{});
     var combined = bridge.take() orelse return error.MissingFrame;
     defer combined.memory.deinit();
@@ -269,6 +273,7 @@ test "only accepted manual choices persist and survive a round trip between Shel
             .personal = .{
                 .topmost = false,
                 .shell_scale = 150,
+                .pinned = .{ .shell_scale = true },
                 .dress = &.{.{ .shell = path, .scope = 1, .id = 2, .category = "Hat", .name = "Blue", .selected = true }},
             },
         },
@@ -345,6 +350,14 @@ test "only accepted manual choices persist and survive a round trip between Shel
     try stage.outfit.wardrobe.apply(a, &actor);
     try std.testing.expectEqual(0, actor.binds.len);
     try std.testing.expectEqual(.explorer_changed, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+
+    // A pin loaded at launch still applies to this Ghost after changing Shells.
+    stage.applySettings(&.{
+        .settings = .{ .shell_scale = 100, .balloon_scale = 110, .display_revision = .{ .shell_scale = 7 } },
+        .changed = .{ .shell_scale = true, .balloon_scale = true },
+    });
+    try std.testing.expectEqual(150, stage.display.shell_scale);
+    try std.testing.expectEqual(110, stage.display.balloon_scale);
 }
 
 test "move waits for its own result; async motion survives new speech and signals only once" {
@@ -564,6 +577,90 @@ const ExplorerTest = struct {
         return self.session.handle(a, .{ .signal = &.{ .kind = .explorer, .explorer = command } });
     }
 };
+
+test "resident Ghost options pin only selected fields and reset to current and future defaults" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const bridge = &fixture.bridge;
+    const session = &fixture.session;
+    const stage = &session.stage;
+    var jobs: [2]relay.Job = undefined;
+    bridge.jobs = .initBuffer(&jobs);
+    defer bridge.finish();
+
+    try session.userControl(a, .{ .kind = .ghost_options });
+    try std.testing.expectEqual(.open_ghost_options, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try session.userControl(a, .{ .kind = .shell_scale, .number = 125 });
+    try stage.publish(&session.properties, null, 0, &.{});
+    var initial = bridge.take() orelse return error.MissingFrame;
+    defer initial.memory.deinit();
+    try std.testing.expectEqual(125, initial.scene.shell_scale);
+
+    var defaults = bridge.config.settings;
+    defaults.language = lang.currentCode();
+    defaults.ghost_menu = false;
+    _ = try session.handle(a, .{ .signal = &.{
+        .kind = .ghost_options,
+        .settings = defaults,
+        .overrides = .{ .values = .{ .topmost = false, .balloon_scale = 75 }, .fields = .{ .topmost = true, .balloon_scale = true } },
+        .display_epoch = .{ .topmost = 1, .balloon_scale = 1 },
+    } });
+    try stage.publish(&session.properties, null, 0, &.{});
+    var pinned = bridge.take() orelse return error.MissingFrame;
+    defer pinned.memory.deinit();
+    try std.testing.expectEqual(125, pinned.scene.shell_scale);
+    try std.testing.expectEqual(75, pinned.scene.balloon_scale);
+    try std.testing.expect(stage.ghost_menu);
+
+    // A queued adjustment of the pinned field survives the new defaults.
+    // A queued quick adjustment to the inherited field is superseded.
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .shell_scale, .number = 150 } });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon_scale, .number = 90 } });
+    defaults.topmost = true;
+    defaults.shell_scale = 110;
+    defaults.balloon_scale = 130;
+    defaults.display_revision = .{ .topmost = 1, .shell_scale = 1, .balloon_scale = 1 };
+    bridge.queueSettings(.{ .settings = defaults });
+    try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
+    try std.testing.expect(!stage.display.topmost);
+    try std.testing.expectEqual(75, stage.display.balloon_scale);
+    try drainGestures(a, session);
+    try std.testing.expectEqual(110, stage.display.shell_scale);
+    try std.testing.expectEqual(90, stage.display.balloon_scale);
+    // The controller can distinguish a menu choice still in flight at Apply.
+    var outbox = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    const stale = try relay.decode(relay.Notice, a, outbox.next().?);
+    try std.testing.expectEqual(125, stale.personal.?.shell_scale);
+    try std.testing.expectEqual(0, stale.display_epoch.?.shell_scale);
+    const edit = try relay.decode(relay.Notice, a, outbox.next().?);
+    try std.testing.expectEqual(90, edit.personal.?.balloon_scale);
+    try std.testing.expectEqual(1, edit.display_revision.?.balloon_scale);
+    try std.testing.expectEqual(1, edit.display_epoch.?.balloon_scale);
+    try std.testing.expectEqual(0, edit.display_epoch.?.shell_scale);
+    try std.testing.expect(outbox.next() == null);
+
+    _ = try session.handle(a, .{ .signal = &.{ .kind = .ghost_options, .settings = defaults, .overrides = .{}, .display_epoch = .{ .topmost = 2, .balloon_scale = 2, .shell_scale = 1 } } });
+    try std.testing.expect(stage.display.topmost);
+    try std.testing.expectEqual(130, stage.display.balloon_scale);
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = .{ .kind = .balloon_scale, .number = 90 } });
+    defaults.topmost = false;
+    defaults.balloon_scale = 105;
+    defaults.display_revision = .{ .topmost = 2, .shell_scale = 1, .balloon_scale = 2 };
+    bridge.queueSettings(.{ .settings = defaults });
+    try session.applySettings(a, (bridge.next() orelse return error.MissingSettings).settings);
+    try drainGestures(a, session);
+    try std.testing.expect(!stage.display.topmost);
+    try std.testing.expectEqual(105, stage.display.balloon_scale);
+    bridge.config.headless = true;
+    try session.userControl(a, .{ .kind = .ghost_options });
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+}
 
 test "resident Explorer rejects stale dress rows and non-path shell selectors, including after a silent bind" {
     var tmp = std.testing.tmpDir(.{});
@@ -1278,7 +1375,12 @@ const Session = struct {
             .reset => if (cmd.value.len == 0) .reset_positions else return,
             else => return,
         };
-        try self.bridge.signal(a, .{ .kind = .personal, .personal = change, .display_revision = stage.display_revision });
+        try self.bridge.signal(a, .{
+            .kind = .personal,
+            .personal = change,
+            .display_revision = stage.display_revision,
+            .display_epoch = stage.display_epoch,
+        });
     }
 
     fn control(self: *Session, a: Allocator, c: t.Control) anyerror!bool {
@@ -1288,6 +1390,11 @@ const Session = struct {
             .none => {},
             .install => return error.NativeMenuOnly,
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
+            .ghost_options => {
+                if (self.bridge.config.headless) return false;
+                try self.bridge.signal(a, .{ .kind = .open_ghost_options });
+                return true;
+            },
             .explorer => {
                 if (self.bridge.config.headless or self.close_by != null) return false;
                 try self.bridge.signal(a, .{ .kind = if (is(c.value, "calendar")) .open_calendar else .open_explorer, .target = c.value, .scope = c.scope });
@@ -1596,8 +1703,17 @@ const Session = struct {
                     _ = try self.send(a, .{ .id = "OnMusicPlay", .external = true, .confidential = true, .refs = event.refs[0..2] });
                 }
             },
-            .wine_prefix => if (self.plugins.wine_prefix == null) {
-                self.plugins.wine_prefix = try self.lifetime.dupe(u8, msg.target);
+            .ghost_options => {
+                if (self.close_by != null) return;
+                const settings = msg.settings orelse return error.InvalidSettings;
+                const overrides = msg.overrides orelse return error.InvalidSettings;
+                self.stage.applyGhostOptions(&settings, overrides, msg.display_epoch orelse return error.InvalidSettings);
+                // This synchronous request separates older menu actions from
+                // newer ones. The pipe reader needs the same pins when it
+                // coalesces global updates ahead of the gesture queue.
+                self.bridge.mutex.lockUncancelable(self.io);
+                defer self.bridge.mutex.unlock(self.io);
+                self.bridge.display_pins = self.stage.pinned;
             },
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const lang = @import("i18n.zig");
 const library = @import("library.zig");
+const personal = @import("settings/personal.zig");
 const prefixes = @import("wine/prefix.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -64,30 +65,70 @@ fn dedicated(io: Io, a: Allocator, dir: Bytes, base: Bytes, env: *const Env) !bo
     return std.mem.eql(u8, path.dirname(dir) orelse return false, owner);
 }
 
-/// A Wine runner may update the registry even at startup. A managed game
-/// prefix is never implicit permission to run a Ghost there.
-pub fn select(io: Io, a: Allocator, origin: union(enum) { executable: Bytes, profile: Bytes }, env: *const Env, interactive: bool) !Bytes {
+pub const Target = struct { base: Bytes, root: Bytes, name: Bytes = "" };
+
+/// A path chosen in the GUI must be an existing usable prefix. Only the
+/// explicit environment override and our dedicated default can create one.
+pub fn canonical(io: Io, a: Allocator, path_name: Bytes) !Bytes {
+    if (!try prefixes.usable(io, path_name)) return error.InvalidWinePrefix;
+    return Io.Dir.realPathFileAbsoluteAlloc(io, path_name, a);
+}
+
+/// Capture the choice for a native Ghost without searching or initializing
+/// Wine. A PE plugin or HEADLINE sensor can require it much later.
+pub fn deferred(io: Io, a: Allocator, ghost: Target, env: *const Env) !?Bytes {
+    if (env.get("WINEPREFIX")) |explicit| if (explicit.len != 0) return null;
+    const saved = (try personal.prefixFor(io, a, ghost.base, ghost.root)).effective();
+    return if (saved.len != 0) saved else null;
+}
+
+pub fn forModule(io: Io, a: Allocator, base: Bytes, saved: ?Bytes, env: *const Env) !Bytes {
+    const explicit: Bytes = env.get("WINEPREFIX") orelse "";
+    if (explicit.len != 0) return destination(io, explicit, true);
+    const dir = saved orelse return select(io, a, .{ .profile = base }, env, false);
+    if (!try prefixes.savedUsable(io, dir)) return error.StoredWinePrefixMissing;
+    return dir;
+}
+
+/// Resolve each Ghost independently. Never infer permission for a different
+/// prefix after a selected one disappears, even if just one candidate remains.
+pub fn select(io: Io, a: Allocator, origin: union(enum) { executable: Bytes, profile: Bytes, ghost: Target }, env: *const Env, interactive: bool) !Bytes {
     if (env.get("WINEPREFIX")) |explicit| {
         if (explicit.len != 0) return destination(io, explicit, true);
     }
     const base = switch (origin) {
         .executable => |exe| try library.dataLocation(io, a, exe, env),
         .profile => |root| root,
+        .ghost => |ghost| ghost.base,
     };
+    const saved = if (origin == .ghost) try personal.prefixFor(io, a, base, origin.ghost.root) else personal.Prefix{};
+    const preferred = saved.effective();
+    const missing = preferred.len != 0;
+    if (missing) {
+        if (try prefixes.savedUsable(io, preferred)) return preferred;
+        if (!interactive) return error.StoredWinePrefixMissing;
+    }
     const paths = try prefixes.discover(io, a, base, env);
     if (paths.len == 0) {
+        if (missing) return error.StoredWinePrefixMissing;
         const dir = try path.join(a, &.{ base, "wineprefix" });
         const parent = try Io.Dir.cwd().createDirPathOpen(io, base, .{});
         parent.close(io);
         return destination(io, dir, false);
     }
-    if (paths.len == 1 and try dedicated(io, a, paths[0], base, env)) return paths[0];
-    if (interactive) {
-        const choice = @import("wine/picker.zig").choose(a, paths) catch |err| switch (err) {
+    if (!missing and paths.len == 1 and try dedicated(io, a, paths[0], base, env)) return paths[0];
+    if (interactive and origin == .ghost) {
+        const ghost = origin.ghost;
+        const choice = @import("wine/picker.zig").choose(a, paths, ghost.name, missing) catch |err| switch (err) {
             error.DialogUnavailable => return requireChoice(paths),
             else => return err,
-        };
-        return paths[choice orelse return error.WinePrefixCancelled];
+        } orelse return error.WinePrefixCancelled;
+        const selected = try canonical(io, a, paths[choice.index]);
+        if (choice.global)
+            try personal.chooseGlobal(io, a, base, ghost.root, selected)
+        else
+            try personal.configure(io, a, base, ghost.root, null, selected);
+        return selected;
     }
     return requireChoice(paths);
 }
@@ -120,15 +161,35 @@ test "Wine resolution honors explicit selection over multiple candidates, never 
         }
     }
     try testing.expectError(error.WinePrefixRequired, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
+    const ghost = Target{ .base = root, .root = try path.join(a, &.{ root, "ghost", "first" }) };
+    const other = Target{ .base = root, .root = try path.join(a, &.{ root, "ghost", "second" }) };
+    try personal.configure(io, a, root, "", null, two);
+    try personal.configure(io, a, root, ghost.root, null, one);
+    try testing.expectEqualStrings(one, try select(io, a, .{ .ghost = ghost }, &env, false));
+    try testing.expectEqualStrings(two, try select(io, a, .{ .ghost = other }, &env, false));
+    const launch = try deferred(io, a, ghost, &env);
+    try personal.configure(io, a, root, ghost.root, null, two);
+    try testing.expectEqualStrings(one, try forModule(io, a, root, launch, &env));
+    try personal.configure(io, a, root, ghost.root, null, one);
+    try tmp.dir.rename("wineprefix", tmp.dir, "old", io);
+    try tmp.dir.symLink(io, ".wine", "wineprefix", .{ .is_directory = true });
+    try testing.expectError(error.StoredWinePrefixMissing, select(io, a, .{ .ghost = ghost }, &env, false));
+    try testing.expectError(error.StoredWinePrefixMissing, forModule(io, a, root, launch, &env));
+    try tmp.dir.deleteFile(io, "wineprefix");
+    try tmp.dir.rename("old", tmp.dir, "wineprefix", io);
     try env.put("WINEPREFIX", two);
-    try testing.expectEqualStrings(two, try select(io, a, .{ .profile = root }, &env, false));
+    try testing.expectEqualStrings(two, try select(io, a, .{ .ghost = ghost }, &env, false));
+    try testing.expectEqualStrings(one, (try personal.prefixFor(io, a, root, ghost.root)).individual);
     try env.put("WINEPREFIX", "relative");
     try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try tmp.dir.deleteFile(io, ".wine/dosdevices/z:");
     try env.put("WINEPREFIX", two);
     try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
     try env.put("WINEPREFIX", "");
-    try testing.expectEqualStrings(one, try select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
+    try testing.expectError(error.StoredWinePrefixMissing, select(io, a, .{ .ghost = other }, &env, false));
+    try testing.expectEqualStrings(one, try select(io, a, .{ .ghost = ghost }, &env, false));
+    try personal.configure(io, a, root, "", null, "");
+    try testing.expectEqualStrings(one, try select(io, a, .{ .ghost = other }, &env, false));
 }
 
 test "dedicated Wine locations resolve profile aliases and absolute XDG without HOME, but not redirected entries" {

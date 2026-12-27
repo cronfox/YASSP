@@ -48,7 +48,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
     endfunction()
 
     check_machine("${YASSP_BRIDGE}")
-    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v3$" LIMIT_COUNT 1)
+    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v4$" LIMIT_COUNT 1)
     if(NOT api)
         message(FATAL_ERROR "Incompatible YASSP wxWidgets bridge: ${YASSP_BRIDGE}")
     endif()
@@ -107,7 +107,7 @@ endif()
 
 project(yassp-wx LANGUAGES CXX)
 add_library(yassp-wx SHARED settings.cpp files.cpp dialogs.cpp menu.cpp
-    explorer.cpp calendar.cpp shortcuts.cpp bridge.h explorer.h private.hpp)
+    explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp bridge.h explorer.h ghost.h private.hpp)
 target_compile_features(yassp-wx PRIVATE cxx_std_17)
 set_target_properties(yassp-wx PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
 

@@ -40,6 +40,7 @@ pub const Active = struct {
     name: Bytes,
     root: Bytes,
     state: ?live.State,
+    wine_prefix: ?Bytes = null,
     replacement: Bytes = "",
 };
 
@@ -175,6 +176,7 @@ pub const Context = struct {
         }
         if (self.busy) return row;
         if (kind != .shell) row.allow(c.YEX_FAVORITE);
+        if (kind == .ghost) row.allow(c.YEX_GHOST_OPTIONS);
         row.allow(c.YEX_FOLDER);
         if (webAddress(item.url)) row.allow(c.YEX_SITE);
         if (kind == .headline and webAddress(item.website)) row.allow(c.YEX_WEBSITE);

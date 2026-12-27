@@ -50,6 +50,7 @@ const items = [_]Item{
     } },
     .{ .id = button("configurationrootbutton"), .label = .menu_settings, .children = &.{
         .{ .kind = .settings, .id = button("configurationbutton"), .label = .menu_preferences },
+        .{ .kind = .ghost_options, .id = button("ghostconfigurationbutton"), .label = .menu_ghost_preferences },
         .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
     } },
     .{ .kind = .switch_ghost, .id = button("ghostrootbutton"), .label = .menu_switch, .group = .packages },
@@ -210,7 +211,7 @@ fn commandList(space: *[]Row, o: *const Options, entries: []const Item, brief: b
     var last: ?@FieldType(Item, "group") = null;
     for (entries) |item| {
         if (brief and !item.brief) continue;
-        if (item.kind == .settings and o.scope != 0) continue;
+        if ((item.kind == .settings or item.kind == .ghost_options) and o.scope != 0) continue;
         if (std.mem.eql(u8, resource(o, item.id.visible), "0")) continue;
         const submenu = if (item.children.len != 0)
             commandList(space, o, item.children, false)

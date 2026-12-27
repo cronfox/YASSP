@@ -6,7 +6,9 @@ const relay = @import("relay.zig");
 const Menu = @import("menu.zig");
 const Player = @import("player.zig").Player;
 const Wardrobe = @import("wardrobe.zig").Wardrobe;
-const Dress = @import("settings/personal.zig").Dress;
+const Settings = @import("settings.zig");
+const preferences = @import("settings/personal.zig");
+const Dress = preferences.Dress;
 const Motion = @import("motion.zig").Motion;
 const Moves = @import("window_move.zig").Moves;
 const Prompt = @import("prompt.zig").Prompt;
@@ -180,6 +182,16 @@ fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
     return out;
 }
 
+// Launch includes remembered menu choices; explicit overrides use the same
+// fallback to the current profile's display defaults.
+fn effectiveDisplay(settings: *const Settings, choices: anytype) relay.Display {
+    var display = relay.Display.from(settings);
+    inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
+        if (@field(choices, field)) |value| @field(display, field) = value;
+    }
+    return display;
+}
+
 pub const Stage = struct {
     bridge: *relay.Bridge,
     g: *const Ghost,
@@ -192,7 +204,9 @@ pub const Stage = struct {
     prompt: Prompt = .{},
     ghost_menu: bool,
     display: relay.Display,
-    display_revision: @import("settings.zig").DisplayRevision = .{},
+    pinned: preferences.Pins,
+    display_revision: Settings.DisplayRevision = .{},
+    display_epoch: Settings.DisplayRevision = .{},
     dirty: bool = true,
     reset: bool = false,
     reset_balloons: bool = false,
@@ -217,10 +231,6 @@ pub const Stage = struct {
         var info = bridge.config.identity;
         const settings = &bridge.config.settings;
         const personal = &bridge.config.personal;
-        var display = relay.Display.from(settings);
-        inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
-            if (@field(personal, field)) |value| @field(display, field) = value;
-        }
         var outfit = Outfit.load(bridge.io, bridge.gpa, info.shell) catch |err| fallback: {
             if (err == error.OutOfMemory or err == error.Canceled) return err;
             // A valid catalog descriptor doesn't guarantee readable resources.
@@ -236,7 +246,8 @@ pub const Stage = struct {
             .bridge = bridge,
             .g = g,
             .ghost_menu = settings.ghost_menu,
-            .display = display,
+            .display = effectiveDisplay(settings, personal),
+            .pinned = personal.pinned,
             .display_revision = settings.display_revision,
             .info = info,
             .catalog = .init(bridge.gpa),
@@ -246,13 +257,26 @@ pub const Stage = struct {
         };
     }
 
+    pub fn applyGhostOptions(self: *Stage, settings: *const Settings, edit: preferences.DisplayEdit, epoch: Settings.DisplayRevision) void {
+        edit.updatePins(&self.pinned);
+        self.display_revision = settings.display_revision;
+        self.display_epoch = epoch;
+        const display = effectiveDisplay(settings, &edit.values);
+        inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
+            if (@field(edit.fields, field) and @field(self.display, field) != @field(display, field)) {
+                @field(self.display, field) = @field(display, field);
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn applySettings(self: *Stage, update: *const relay.SettingsUpdate) void {
         const settings = &update.settings;
         self.display_revision = settings.display_revision;
         self.ghost_menu = settings.ghost_menu;
         self.player.configure(settings);
         inline for (comptime std.meta.fieldNames(relay.Display)) |field| {
-            if (@field(update.changed, field)) {
+            if (@field(update.changed, field) and !@field(self.pinned, field)) {
                 @field(self.display, field) = @field(settings, field);
                 self.dirty = true;
             }

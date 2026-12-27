@@ -1,5 +1,6 @@
 #include "private.hpp"
 
+#include <wx/dirdlg.h>
 #include <wx/filedlg.h>
 #include <wx/filefn.h>
 #include <wx/filename.h>
@@ -180,6 +181,11 @@ public:
 private:
     virtual void dismiss() {
         if (dialog.IsModal()) dialog.EndModal(wxID_CANCEL);
+#if defined(__WXGTK3__) && wxCHECK_VERSION(3, 3, 0)
+        // GtkFileChooserNative runs its own loop, not wxDialog's modal
+        // loop. wxDirDialog::EndModal also dismisses that native picker.
+        else if (wxDynamicCast(&dialog, wxDirDialog)) dialog.EndModal(wxID_CANCEL);
+#endif
     }
 
     void Notify() override {

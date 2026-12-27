@@ -20,7 +20,7 @@ wxWindow *settingsParent() noexcept;
 void alert(const char *title, const char *message) noexcept;
 int confirm(const YasspWxTerms *labels, const char *text, size_t length) noexcept;
 int prefix(const char *title, const char *heading, const char *cancel, const char *ok,
-           const char *const *paths, size_t count) noexcept;
+           const char *const *paths, size_t count, const char *global_label, int *global) noexcept;
 int files(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
           void *context, YasspWxPath receive) noexcept;
 int runModal(wxDialog& dialog, YasspWxPulse pulse);

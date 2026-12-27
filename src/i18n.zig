@@ -19,6 +19,7 @@ pub const Key = enum {
     menu_explorer,
     menu_calendar,
     menu_preferences,
+    menu_ghost_preferences,
     menu_install,
     menu_switch,
     menu_call,
@@ -99,6 +100,24 @@ pub const Key = enum {
     apply,
     settings_failed,
     settings_open_failed,
+    ghost_options_title,
+    ghost_display_group,
+    ghost_use_defaults,
+    ghost_override_help,
+    ghost_restore,
+    ghost_pending,
+    wine_settings,
+    wine_global_title,
+    wine_global_label,
+    wine_inherit,
+    wine_automatic,
+    wine_browse,
+    wine_current,
+    wine_restart,
+    wine_missing,
+    wine_invalid,
+    wine_save_failed,
+    wine_env_override,
     wine_title,
     wine_heading,
     wine_required,
@@ -980,6 +999,17 @@ test "embedded English works before startup, including unknown language fallback
     try testing.expectEqualStrings("en", choices()[0].code.slice());
     try testing.expectEqualStrings("zh-CN", choices()[1].code.slice());
     try testing.expectEqualStrings("ja", choices()[2].code.slice());
+}
+
+test "switching bundled languages preserves the settings keyboard shortcuts" {
+    for (bundled_list) |choice| {
+        for ([_]Key{ .menu_settings, .menu_preferences, .menu_ghost_preferences, .wine_settings }, "NPGW") |key, shortcut| {
+            const label = inLanguage(choice.code, key);
+            const marker = std.mem.findScalar(u8, label, '&') orelse return error.MissingMnemonic;
+            try testing.expect(marker + 1 < label.len);
+            try testing.expectEqual(shortcut, std.ascii.toUpper(label[marker + 1]));
+        }
+    }
 }
 
 test "system locale priority respects explicit C and falls back by language, not prefix" {

@@ -1,5 +1,6 @@
 //! The ordered sections of each settings page. Identifiers are stable across
 //! languages; only the native toolkit decides how big each control must be.
+const builtin = @import("builtin");
 const lang = @import("../i18n.zig");
 const Settings = @import("../settings.zig");
 const Page = @import("model.zig").Page;
@@ -28,6 +29,11 @@ fn slider(comptime field: Settings.Numeric) Row {
     return .{ .kind = .slider, .id = @tagName(field), .min = bounds.min, .max = bounds.max };
 }
 
+const startup = [_]Row{
+    .{ .kind = .check, .id = "choose_ghost" },
+    .{ .kind = .check, .id = "ghost_menu" },
+} ++ if (builtin.os.tag == .linux) [_]Row{.{ .kind = .button, .id = "wine_settings" }} else [_]Row{};
+
 pub fn sections(comptime page: Page) []const Section {
     return switch (page) {
         .general => &.{
@@ -35,10 +41,7 @@ pub fn sections(comptime page: Page) []const Section {
                 .{ .kind = .language, .id = "language", .other = "import_language" },
                 .{ .kind = .note, .id = "language_help" },
             } },
-            .{ .title = .menu_group, .rows = &.{
-                .{ .kind = .check, .id = "choose_ghost" },
-                .{ .kind = .check, .id = "ghost_menu" },
-            } },
+            .{ .title = .menu_group, .rows = &startup },
         },
         .playback => &.{
             .{ .title = .media_group, .rows = &.{

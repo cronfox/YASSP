@@ -119,10 +119,11 @@ pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, 
         error.FileNotFound => return error.MissingWineWrapper,
         else => return err,
     };
-    const prefix = selection.prefix orelse blk: {
+    const prefix = if (selection.profile == null and selection.prefix != null) selection.prefix.? else blk: {
         const wine = @import("wine.zig");
         const env = try wine.environment(arena);
-        break :blk try wine.select(io, arena, if (selection.profile) |root| .{ .profile = root } else .{ .executable = exe }, &env, false);
+        if (selection.profile) |base| break :blk try wine.forModule(io, arena, base, selection.prefix, &env);
+        break :blk try wine.select(io, arena, .{ .executable = exe }, &env, false);
     };
     return ipc.Client.spawnWithEnv(io, gpa, argv, "WINEPREFIX", prefix) catch |err| switch (err) {
         error.FileNotFound => return error.WineNotFound,

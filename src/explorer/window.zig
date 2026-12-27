@@ -21,7 +21,7 @@ fn z(a: Allocator, s: Bytes) !String {
     return (try a.dupeSentinel(u8, s, 0)).ptr;
 }
 
-fn label(key: [*c]const u8) callconv(.c) [*c]const u8 {
+pub fn label(key: [*c]const u8) callconv(.c) [*c]const u8 {
     const name = std.mem.span(key);
     return lang.text(std.meta.stringToEnum(lang.Key, name) orelse return key).ptr;
 }

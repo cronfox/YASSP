@@ -203,8 +203,10 @@ raw, CRLF-terminated message. `module` calls an isolated `shiori`, `saori`,
 On Linux, `zig build wine` installs the native host and the Windows i386
 helper. For an x86 DLL only the helper runs under `wine` from `PATH`.
 `yassp wine-prefixes` lists usable prefixes, including Bottles and Lutris.
-Set `WINEPREFIX` to select one explicitly. Otherwise the desktop prompts
-before using a shared prefix or choosing between candidates. With none,
+An explicit `WINEPREFIX` overrides the saved per-Ghost choice, then the
+profile default. The desktop remembers your selection for that Ghost unless
+you choose to set the global default. Change it in **Ghost settings** or
+**Preferences → General → Wine prefix**. With no saved choice or candidates,
 Wine initializes `wineprefix/` inside the YASSP data directory. A `Z:`
 mapping to `/` is required. See [Wine setup](docs/usage.md#linuxwine-前缀).
 Native shared objects do not need Wine. A native build without `wine` does

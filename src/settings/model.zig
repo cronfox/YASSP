@@ -19,6 +19,7 @@ pub const Action = enum(usize) {
     about,
     language_changed,
     import_language,
+    wine_settings,
     invalid_drop,
     version,
     disable_developer,

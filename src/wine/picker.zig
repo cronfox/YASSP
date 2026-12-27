@@ -6,7 +6,7 @@ const Bytes = []const u8;
 
 test "a headless chooser cannot silently use the first prefix" {
     if (std.c.getenv("DISPLAY") != null or std.c.getenv("WAYLAND_DISPLAY") != null) return error.SkipZigTest;
-    try std.testing.expectError(error.DialogUnavailable, choose(std.testing.allocator, &.{ "/a", "/b" }));
+    try std.testing.expectError(error.DialogUnavailable, choose(std.testing.allocator, &.{ "/a", "/b" }, "Example", false));
 }
 
 test "a path cannot inject extra lines, bidi overrides or invalid UTF-8 into a row" {
@@ -34,7 +34,7 @@ test "prefix labels keep the distinguishing suffix of long literal UTF-8 paths" 
 
 // Linux filenames are byte strings. Keep ordinary text (including markup)
 // literal, and give unsafe bytes distinct, reversible labels.
-fn displayPath(a: Allocator, out: *std.ArrayList(u8), path: Bytes) ![:0]const u8 {
+pub fn displayPath(a: Allocator, out: *std.ArrayList(u8), path: Bytes) ![:0]const u8 {
     out.clearRetainingCapacity();
     var start: usize = 0;
     var i: usize = 0;
@@ -57,8 +57,10 @@ fn displayPath(a: Allocator, out: *std.ArrayList(u8), path: Bytes) ![:0]const u8
     return out.items[0 .. out.items.len - 1 :0];
 }
 
-/// Standalone, before the supervisor starts a child or enters an IPC loop.
-pub fn choose(a: Allocator, paths: []const []const u8) !?usize {
+pub const Choice = struct { index: usize, global: bool };
+
+/// The unchecked choice is private to the Ghost whose engine is starting.
+pub fn choose(a: Allocator, paths: []const []const u8, name: Bytes, missing: bool) !?Choice {
     if (paths.len == 0) return null;
     const api = try wx.get();
     var arena = std.heap.ArenaAllocator.init(a);
@@ -69,14 +71,19 @@ pub fn choose(a: Allocator, paths: []const []const u8) !?usize {
         var buf: std.ArrayList(u8) = .empty;
         label.* = (try displayPath(scratch, &buf, path)).ptr;
     }
+    var global: c_int = 0;
+    const heading = try scratch.printSentinel("{s} — {s}", .{ lang.text(if (missing) .wine_missing else .wine_heading), name }, 0);
     const result = api.prefix.?(
         lang.text(.wine_title).ptr,
-        lang.text(.wine_heading).ptr,
+        heading.ptr,
         lang.text(.cancel).ptr,
         lang.text(.ok).ptr,
         @ptrCast(labels.ptr),
         labels.len,
+        lang.text(.wine_global_label).ptr,
+        &global,
     );
     if (result == -1) return null;
-    return std.math.cast(usize, result) orelse error.DialogUnavailable;
+    if (result < 0 or result >= paths.len) return error.DialogUnavailable;
+    return .{ .index = @intCast(result), .global = global != 0 };
 }
