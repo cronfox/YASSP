@@ -7,6 +7,7 @@ const manifest = @import("nar/manifest.zig");
 const target = @import("nar/target.zig");
 const transaction = @import("nar/commit.zig");
 const library = @import("library.zig");
+const Pack = @import("live_types.zig").Pack;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = n.Bytes;
@@ -67,8 +68,35 @@ fn authorize(a: Allocator, text: Bytes, opt: Options, feedback: *Feedback) !void
 pub fn owner(io: Io, a: Allocator, base: Bytes, name: ?Bytes) !?Bytes {
     const selector = name orelse return null;
     const installed = try library.list(io, a, base, .ghost);
-    if (library.match(installed, selector)) |pack| return pack.path;
-    for (installed) |pack| if (std.mem.eql(u8, pack.sakura, selector)) return pack.path;
+    return try selectOwner(installed, selector);
+}
+
+fn selectOwner(installed: []const Pack, selector: Bytes) !Bytes {
+    if (selector.len == 0) return error.GhostNotFound;
+    if (std.fs.path.isAbsolute(selector)) {
+        for (installed) |pack| if (library.samePath(pack.path, selector)) return pack.path;
+        return error.GhostNotFound;
+    }
+    // Preserve catalog precedence, but never resolve a tie by installation order.
+    const tiers = .{
+        .{ "folder", false },
+        .{ "name", false },
+        .{ "folder", true },
+        .{ "name", true },
+        .{ "sakura", false },
+    };
+    inline for (tiers) |tier| {
+        const field, const folded = tier;
+        var match: ?Bytes = null;
+        for (installed) |pack| {
+            const value = @field(pack, field);
+            const matches = if (folded) std.ascii.eqlIgnoreCase(value, selector) else std.mem.eql(u8, value, selector);
+            if (!matches) continue;
+            if (match != null) return error.AmbiguousTarget;
+            match = pack.path;
+        }
+        if (match) |path| return path;
+    }
     return error.GhostNotFound;
 }
 
@@ -162,6 +190,20 @@ pub fn format(a: Allocator, result: Result) !Bytes {
     var text: std.ArrayList(u8) = .empty;
     for (result.items) |item| try text.print(a, "{s} {s}: {s}\n", .{ item.kind.name(), item.name, item.path });
     return text.items;
+}
+
+test "explicit install owner requires a unique match at the winning tier across groups" {
+    const first = if (@import("builtin").os.tag == .windows) "C:\\ghost\\a\\fox" else "/ghost/a/fox";
+    const second = if (@import("builtin").os.tag == .windows) "C:\\ghost\\b\\fox" else "/ghost/b/fox";
+    const packs = [_]Pack{
+        .{ .path = first, .folder = "fox", .name = "Fox Tales", .sakura = "Fennec" },
+        .{ .path = second, .folder = "fox", .name = "Fox tales", .sakura = "Fennec" },
+    };
+    try std.testing.expectError(error.AmbiguousTarget, selectOwner(&packs, "fox"));
+    try std.testing.expectError(error.AmbiguousTarget, selectOwner(&packs, "FOX TALES"));
+    try std.testing.expectError(error.AmbiguousTarget, selectOwner(&packs, "Fennec"));
+    try std.testing.expectEqualStrings(first, try selectOwner(&packs, "Fox Tales"));
+    try std.testing.expectEqualStrings(second, try selectOwner(&packs, second));
 }
 
 test "a drop on another Ghost keeps the bundled Shell with its named owner" {

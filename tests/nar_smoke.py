@@ -69,6 +69,12 @@ def build_archives(tmp):
             "water/install.txt": "name,Water\ntype,balloon\ndirectory,second\n",
         }, [("coat/", ghost / "shell/master"), ("water/", balloon)])
     # No unpacked source package is present when the host starts.
+    archive(tmp / "supplement.nar", {
+        ".nar_icon/common.ico": b"metadata",
+        "extras/install.txt": SUPPLEMENT + "directory,ghost/master\n",
+        "extras/data/greeting.txt": "hello",
+        "extras/profile/record.db": b"packaged default",
+    })
 
 
 def invoke(exe, tmp, *args, installed=(), reject=False):
@@ -89,9 +95,13 @@ def invoke(exe, tmp, *args, installed=(), reject=False):
             raise AssertionError(f"{args}: missing installed path {path} in {out!r}")
     if reject or installed:
         expect(f"{args}: installation launched the Ghost", list(tmp.rglob("events.jsonl")), [])
+    return err
 
 
 def reinstall(exe, tmp, ghost, balloon):
+    err = invoke(exe, tmp, "--install", "supplement.nar", reject=True)
+    expect("supplement needs an installed owner", b"GhostNotFound" in err, True)
+    expect("unknown owner created a Ghost", list(ghost.parent.glob("*")), [])
     invoke(exe, tmp, "Loop 雪.nar", installed=[ghost, balloon])
     expect("first install", (ghost / "revision").read_bytes(), b"one")
     expect("companion not duplicated inside Ghost", (ghost / "art").exists(), False)
@@ -165,18 +175,25 @@ def consent(exe, tmp, name, *, change=False):
     """Exercise explicit agreement on a locally authored ZIP-LZMA package only."""
     target = tmp / "data/balloon" / name
     package = tmp / f"{name}.nar"
+    targets = (target, target.with_name(name + "-second")) if change else (target,)
     env = dict(os.environ, YASSP_HOME=str(tmp / "data"))
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         env.pop(key, None)
 
     def write_terms(text):
-        archive(package, {
-            ".nar_icon/common.ico": b"metadata",
-            "top/install.txt": f"name,{name}\ntype,balloon\ndirectory,{name}\n",
-            "top/descript.txt": f"name,{name}\ntype,balloon\n",
-            "top/terms.md": f"charset,UTF-8\r\n{text}\r\n",
-            "top/balloons0.png": (tmp / "data/balloon/second/balloons0.png").read_bytes(),
-        }, compression=ZIP_LZMA)
+        entries = {".nar_icon/common.ico": b"metadata"}
+        if change:
+            entries["top/install.txt"] = "name,Pair\ntype,package\n"
+            entries["top/terms.txt"] = "Pair conditions"
+        image = (tmp / "data/balloon/second/balloons0.png").read_bytes()
+        for item in targets:
+            root = f"top/{item.name}" if change else "top"
+            body = "First conditions" if change and item == target else text
+            entries[f"{root}/install.txt"] = f"name,{item.name}\ntype,balloon\ndirectory,{item.name}\n"
+            entries[f"{root}/descript.txt"] = f"name,{item.name}\ntype,balloon\n"
+            entries[f"{root}/terms.md"] = f"charset,UTF-8\r\n{body}\r\n"
+            entries[f"{root}/balloons0.png"] = image
+        archive(package, entries, compression=ZIP_LZMA)
 
     def install(*args):
         return subprocess.run([exe, "--install", *args, package], cwd=tmp, env=env,
@@ -185,12 +202,15 @@ def consent(exe, tmp, name, *, change=False):
     def review(text):
         result = install()
         token = re.search(rb"--accept-terms ([0-9a-f]{64})", result.stderr)
-        if result.returncode != 1 or text.encode() not in result.stderr or not token or target.exists():
+        if result.returncode != 1 or text.encode() not in result.stderr or not token or any(p.exists() for p in targets):
+            raise AssertionError(result)
+        if change and (b"Pair conditions" not in result.stderr or b"First conditions" not in result.stderr):
             raise AssertionError(result)
         positional = subprocess.run([exe, package, "--ghost", "loop"], cwd=tmp, env=env,
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
         if (positional.returncode != 1 or token[1] not in positional.stderr or
-                b"--ghost" not in positional.stderr or text.encode() not in positional.stderr or target.exists()):
+                b"--ghost" not in positional.stderr or text.encode() not in positional.stderr or
+                any(p.exists() for p in targets)):
             raise AssertionError(positional)
         return token[1].decode()
 
@@ -201,13 +221,14 @@ def consent(exe, tmp, name, *, change=False):
         text += " revised"
         write_terms(text)
         result = install("--accept-terms", token)
-        if result.returncode != 1 or b"TermsChanged" not in result.stderr or target.exists():
+        if result.returncode != 1 or b"TermsChanged" not in result.stderr or any(p.exists() for p in targets):
             raise AssertionError(result)
         token = review(text)
     result = install("--accept-terms", token)
-    if (result.returncode or os.fsencode(target) not in result.stdout or
-            not (target / "balloons0.png").is_file() or (target / ".nar_icon").exists()):
-        raise AssertionError(result)
+    for item in targets:
+        if (result.returncode or os.fsencode(item) not in result.stdout or
+                not (item / "balloons0.png").is_file() or (item / ".nar_icon").exists()):
+            raise AssertionError(result)
     return target
 
 
@@ -225,12 +246,19 @@ def resident(exe, tmp, ghost):
         try:
             port = listener_port(proc)
             target = consent(exe, tmp, "hot")
-            archive(tmp / "supplement.nar", {"install.txt": SUPPLEMENT, "revision": "patched"})
-            for package in ("update.nar", "supplement.nar"):
-                rejected = subprocess.run([exe, "--install", package], cwd=tmp, env=env,
-                                          capture_output=True, timeout=TIMEOUT)
-                if rejected.returncode != 1 or b"GhostRunning" not in rejected.stderr:
-                    raise AssertionError(rejected)
+            # The engine can keep its database open across both refused installs.
+            save = master / "profile/record.db"
+            with save.open("ab") as writer:
+                for package in ("update.nar", "supplement.nar"):
+                    rejected = subprocess.run([exe, "--install", package], cwd=tmp, env=env,
+                                              capture_output=True, timeout=TIMEOUT)
+                    if rejected.returncode != 1 or b"GhostRunning" not in rejected.stderr:
+                        raise AssertionError(rejected)
+                writer.write(b" saved")
+            expect("open save still belongs to live Ghost", save.read_bytes(), b"user data saved")
+            for backup in (tmp / "data/.yassp-backups").rglob("record.db"):
+                expect("live writes did not reach backup", backup.read_bytes(), b"user data")
+            expect("active supplement not merged", (master / "data/greeting.txt").exists(), False)
             expect("active Ghost not overwritten", (ghost / "revision").read_bytes(), b"three")
             with socket.create_connection(("127.0.0.1", port), TIMEOUT) as connection:
                 connection.sendall(b"EXECUTE SSTP/1.4\r\nSender: installer\r\nCommand: GetGhostName\r\n\r\n")
@@ -253,6 +281,32 @@ def resident(exe, tmp, ghost):
     if not any(e["ID"] == "installedballoonname" and "hot" in e.values() for e in events):
         raise AssertionError("resident catalog did not refresh")
     (master / "events.jsonl").unlink()
+
+
+def supplement(exe, tmp, ghost):
+    master = ghost / "ghost/master"
+    original = (ghost / "install.txt").read_bytes()
+    save = master / "profile/record.db"
+    saved = save.read_bytes()
+    with tempfile.TemporaryDirectory(dir=ghost.parent) as directory:
+        other = Path(directory) / "ghost/master"
+        other.mkdir(parents=True)
+        descriptor = other / "descript.txt"
+        descriptor.write_text("name,Neighbor\nsakura.name,Other\ninstall.accept,Old,Kitsune\n")
+        err = invoke(exe, tmp, "--install", "supplement.nar", reject=True)
+        expect("alias and character both match", b"AmbiguousTarget" in err, True)
+        descriptor.write_text("name,Loop\nsakura.name,Kitsune\n")
+        for selector in ("Kitsune", "Loop"):
+            err = invoke(exe, tmp, "--install", "supplement.nar", "--ghost", selector, reject=True)
+            expect(f"duplicate selector {selector}", b"AmbiguousTarget" in err, True)
+        expect("ambiguous supplement wrote a payload", list(ghost.parent.rglob("greeting.txt")), [])
+        invoke(exe, tmp, "--install", "supplement.nar", "--ghost", "loop", installed=[ghost])
+        expect("only selected master received data", list(ghost.parent.rglob("greeting.txt")),
+               [master / "data/greeting.txt"])
+        expect("supplement contents", (master / "data/greeting.txt").read_bytes(), b"hello")
+        expect("supplement manifest not mounted", (master / "install.txt").exists(), False)
+        expect("preserved Ghost manifest", (ghost / "install.txt").read_bytes(), original)
+        expect("packaged default did not replace save", save.read_bytes(), saved)
 
 
 def launch(exe, tmp, ghost):
@@ -283,5 +337,6 @@ if __name__ == "__main__":
         rejections(binary, tmp, ghost)
         consent(binary, tmp, "agreement", change=True)
         resident(binary, tmp, ghost)
+        supplement(binary, tmp, ghost)
         launch(binary, tmp, ghost)
     print("NAR smoke passed: ZIP install, merge, refresh, companions, refusal and installed Ghost boot")

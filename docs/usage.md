@@ -171,6 +171,8 @@ Y=./zig-out/bin/yassp
 
 Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，或把文件拖到可执行文件上。桌面运行时，也可把包拖到角色，或在主角右键菜单选择安装。另一进程的 `--install` 会交给正在管理该目录的实例，成功后刷新菜单。`--ghost` 在安装命令中指定接收追加内容的目标，不启动角色。**重装 Ghost 或安装补充包前请先关闭目标 Ghost**，以免引擎继续把存档写入旧目录。只更换 Shell 或 Balloon 无需先关闭。
 
+安装命令按目录名、Ghost 名、主角名依次匹配。如果同一优先级有多个匹配项，安装会返回 `AmbiguousTarget`。改用 `--ghost` 指定已安装 Ghost 的绝对目录路径，尤其是不同分组中有同名目录时。
+
 若包内有 `terms.txt` 或 `terms.md`，桌面安装会在写入前以纯文本显示条款，默认取消。`--install` 不弹窗：先输出条款与 `--accept-terms` 后需要的摘要，返回 `TermsRequired`，不写入包。阅读并同意后，用 `yassp --install --accept-terms 摘要 文件.nar` 安装这一个包；条款变动需重新确认。摘要标识显示的条款，不验证作者身份或包的来源。
 
 - 支持本地 `.nar` / `.zip` 的未加密存储、DEFLATE 和 ZIP-LZMA（方法 14，有或无结束标记）条目。接受单一包装目录及同级 `.nar_icon`。解包检查路径、文件类型、展开大小和 CRC；拒绝外部路径、链接或重名冲突，不从 URL 自动下载。
