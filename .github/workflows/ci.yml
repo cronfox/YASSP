@@ -12,20 +12,21 @@ defaults:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-linux-gnu
+            runner: ubuntu-26.04
             format: '^ELF 64-bit .*x86-64'
           - target: aarch64-linux-gnu
+            runner: ubuntu-26.04-arm
             format: '^ELF 64-bit .*aarch64'
           - target: x86_64-windows-gnu
+            runner: ubuntu-26.04
             format: '^PE32[+] .*x86-64'
-          - target: aarch64-windows-gnu
-            format: '^PE32[+] .*(aarch64|arm64)'
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,22 +37,45 @@ jobs:
         name: Install Zig 0.17.1
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o zig.tar.xz
-          echo '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz' | sha256sum -c -
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
+            aarch64) sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
+            *) exit 1 ;;
+          esac
+          archive="zig-$arch-linux-0.17.1"
+          curl -fsSL "https://ziglang.org/download/0.17.1/$archive.tar.xz" -o zig.tar.xz
+          echo "$sha  zig.tar.xz" | sha256sum -c -
           tar -xJf zig.tar.xz
-          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
-      - name: Cross-compile and verify executable architectures
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Install wxGTK development files
+        if: contains(matrix.target, 'linux')
+        run: &wxgtk |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libgtk-3-dev libwxgtk3.2-dev patchelf
+      - name: Verify native desktop or cross-compiled Windows host architectures
         env:
           TARGET: ${{ matrix.target }}
           FORMAT: ${{ matrix.format }}
         run: |
-          zig build -Dtarget="$TARGET"
-          host=zig-out/bin/yassp
           if [[ "$TARGET" == *-windows-gnu ]]; then
-            host+=.exe
+            zig build host -Dtarget="$TARGET"
+            file -b zig-out/bin/yassp.exe | grep -Ei "$FORMAT"
             file -b zig-out/bin/yassp-wrapper-i386.exe | grep -Ei '^PE32 .*Intel (i386|80386)'
+          else
+            zig build wine -Dtarget="$TARGET" -Doptimize=ReleaseSafe
+            file -b zig-out/bin/yassp | grep -Ei "$FORMAT"
+            file -b zig-out/bin/libyassp-wx.so | grep -Ei "$FORMAT"
+            python3 .github/package.py "$TARGET"
           fi
-          file -b "$host" | grep -Ei "$FORMAT"
+      - name: Upload Linux desktop
+        if: github.ref == 'refs/heads/master' && contains(matrix.target, 'linux')
+        uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
 
   test:
     name: Unit and library input fuzzing
@@ -66,7 +90,7 @@ jobs:
       - run: zig build fuzz-test --fuzz=1000
       - name: Host, DLL isolation and direct STDIO interoperability
         run: |
-          zig build install fixtures
+          zig build host fixtures
           python3 tests/host_smoke.py zig-out/bin/yassp zig-out/fixtures/libfixture.so
           python3 tests/stdio_smoke.py zig-out/bin/yassp
           python3 tests/loop_smoke.py zig-out/bin/yassp
@@ -102,7 +126,7 @@ jobs:
     steps:
       - *checkout
       - *zig
-      - run: zig build
+      - run: zig build host
       - name: Check out the engine and its pinned dependencies
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -128,7 +152,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - *checkout
-      - name: Install Zig 0.17.1
+      - &zig_windows
+        name: Install Zig 0.17.1
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
@@ -139,11 +164,26 @@ jobs:
           }
           Expand-Archive zig.zip -DestinationPath $env:RUNNER_TEMP
           "$env:RUNNER_TEMP\$archive" >> $env:GITHUB_PATH
+      - name: Build the native wxMSW desktop and fixtures
+        shell: pwsh
+        run: |
+          ./.github/wx-msw.ps1 x64
+          zig build install fixtures -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+      - name: Initialize wxMSW from the installed bridge and its local DLLs
+        run: |
+          python - <<'PY'
+          import ctypes
+          from pathlib import Path
+          for runtime in ("vcruntime140.dll", "msvcp140.dll"):
+              ctypes.WinDLL(runtime)
+          bind = ctypes.CDLL(str(Path("zig-out/bin/yassp-wx.dll").resolve(strict=True))).yassp_wx_api_v2
+          bind.restype = ctypes.c_void_p
+          if not bind():
+              raise RuntimeError("wxMSW failed to initialize")
+          PY
       - name: Test the six engines and Minato's official template only
         shell: pwsh
         run: |
-          zig build install fixtures -Dtarget=x86_64-windows-gnu
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/engine_smoke.py zig-out/bin/yassp.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/windows_smoke.py zig-out/bin/yassp.exe zig-out/fixtures/fixture-i386.dll
@@ -158,6 +198,54 @@ jobs:
           zig build-exe tests/windows_pointer.zig -target x86_64-windows-gnu -lc -luser32 -lgdi32 '-femit-bin=zig-out/windows-pointer.exe'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/pointer_smoke.py zig-out/bin/yassp.exe windows --probe zig-out/windows-pointer.exe
+      - run: python .github/package.py x86_64-windows-gnu
+      - name: Upload Windows x64 desktop
+        if: github.ref == 'refs/heads/master'
+        uses: *upload
+        with:
+          name: desktop-x86_64-windows-gnu
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  windows-arm:
+    name: Build aarch64-windows-gnu
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *zig_windows
+      - name: Cross-compile the wxMSW desktop with MSVC and Zig
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./.github/wx-msw.ps1 arm64
+          $bridge = "$env:RUNNER_TEMP\bridge"
+          cmake -S src/ui -B $bridge -A ARM64
+          cmake --build $bridge --config Release --parallel
+          zig build -Dtarget=aarch64-windows-gnu -Doptimize=ReleaseSafe "-Dwx-bridge=$bridge\Release\yassp-wx.dll"
+      - name: Verify ARM64 package and i386 wrapper architectures
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tests")
+          from windows_smoke import check_machine
+          root = Path("zig-out/bin")
+          check_machine(root / "yassp-wrapper-i386.exe", 0x14c)
+          for pattern in ("yassp.exe", "yassp-wx.dll", "wxmsw*u_core_*.dll", "wxbase*u_*.dll"):
+              image, = root.glob(pattern)
+              check_machine(image, 0xaa64)
+          PY
+      - run: python .github/package.py aarch64-windows-gnu
+      - name: Upload Windows ARM64 desktop
+        if: github.ref == 'refs/heads/master'
+        uses: *upload
+        with:
+          name: desktop-aarch64-windows-gnu
+          path: dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
 
   gui:
     name: GUI smoke and fuzz (${{ matrix.backend }})
@@ -173,12 +261,13 @@ jobs:
     steps:
       - *checkout
       - *zig
-      - run: zig build
-      - name: Install GTK, SDL3 input witness and display tools
+      - name: Install wxGTK development files
+        run: *wxgtk
+      - name: Install SDL3 input witness and display tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-0t64 'libsdl3-0=3.4.*' imagemagick \
+          sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
             xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk
+      - run: zig build
       - name: X11 on bare Xvfb
         if: matrix.backend == 'x11'
         run: |
