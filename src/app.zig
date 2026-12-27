@@ -31,6 +31,7 @@ const management = @import("explorer/live.zig");
 const vanish = @import("vanish.zig");
 const jobs = @import("explorer/jobs.zig");
 const asset_request = @import("explorer/asset_request.zig");
+const package_update = @import("explorer/update/request.zig");
 const headline = @import("explorer/headline.zig");
 const sensing = @import("explorer/headline/request.zig");
 const lang = @import("i18n.zig");
@@ -938,6 +939,7 @@ const App = struct {
     diagnostics_owner: ?model.Id = null,
     manager: explorer.Manager,
     pending_headline: ?sensing.Pending = null,
+    pending_update: ?package_update.Pending = null,
     reserved_packages: []const Bytes = &.{},
     download: ?*Download = null,
     monitor: media.Monitor = .{},
@@ -1946,6 +1948,10 @@ const App = struct {
         const before = self.settings;
         const next = change.resolve(before);
         const switching = change == .apply and (!std.meta.eql(before.language, next.language) or lang.needsApply(next.language));
+        if (switching and self.manager.reserved(lang.choicePath(next.language))) {
+            self.explorerError(a, error.PackageInUse);
+            return;
+        }
         if (!self.unsaved and !switching and std.meta.eql(before, next)) return;
         self.purgeCache();
         const saved_before = self.saved;
@@ -2275,8 +2281,14 @@ const App = struct {
                 }
             },
             .calendar => self.manager.schedules.acknowledge(inst.id, msg.calendar_cancelled orelse false),
+            .package_update => if (!inst.closing and !self.opts.headless and !self.quitting and msg.depth == 1) {
+                const request = package_update.Request.parse(msg.others);
+                if (request.invalid or self.pending_update != null or self.pending_headline != null or self.manager.job != null) {
+                    try rejectUpdate(a, inst, &request, if (request.invalid) error.InvalidSelection else error.PackageBusy);
+                } else self.pending_update = try package_update.Pending.init(self.gpa, inst.id, request);
+            },
             .sense_headline => if (!inst.closing and !self.opts.headless and !self.quitting) {
-                if (self.pending_headline == null and self.manager.job == null) {
+                if (self.pending_headline == null and self.pending_update == null and self.manager.job == null) {
                     self.pending_headline = sensing.Pending.init(inst.id, msg.depth, msg.target);
                 } else {
                     _ = inst.manage(a, .{ .kind = .headline, .headline_depth = msg.depth, .events = try headline.failure(a, false, error.PackageBusy) }) catch |err| std.log.warn("headline: {t}", .{err});
@@ -2571,7 +2583,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
-                if ((msg.kind == .web_permission or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
+                if ((msg.kind == .web_permission or msg.kind == .package_update or msg.kind == .empty_recycle_bin or msg.kind == .request_install or msg.kind == .ukagaka_link or msg.kind == .messenger_reply or msg.kind == .open_messenger) and relay.endedReport(report)) continue;
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
                     i += 1;
@@ -2643,17 +2655,20 @@ const App = struct {
         const active = try self.currentResidents(a);
         for (selected) |row| {
             try row.verify(self.io, a);
-            const path = row.entry.pack.path;
-            if (model.protected(active, path)) return error.PackageInUse;
-            switch (self.manager.kind) {
-                .plugin => {
-                    if ((try management.pluginSettings(self.io, a, self.base, path)).enabled) return error.PackageInUse;
-                    try self.unloadPlugin(a, path);
-                },
-                .language => if (model.contains(path, lang.currentDirectory())) return error.PackageInUse,
-                .calendar_skin => if (library.samePath(self.manager.store.data.skin, path)) return error.PackageInUse,
-                else => {},
-            }
+            try self.checkPackage(a, active, self.manager.kind.package(), row.entry.pack.path);
+        }
+    }
+
+    fn checkPackage(self: *App, a: Allocator, active: []const model.Active, kind: n.Kind, path: Bytes) !void {
+        if (model.protected(active, path)) return error.PackageInUse;
+        switch (kind) {
+            .plugin => {
+                if ((try management.pluginSettings(self.io, a, self.base, path)).enabled) return error.PackageInUse;
+                try self.unloadPlugin(a, path);
+            },
+            .language => if (model.contains(path, lang.currentDirectory())) return error.PackageInUse,
+            .calendar_skin => if (library.samePath(self.manager.store.data.skin, path)) return error.PackageInUse,
+            else => {},
         }
     }
 
@@ -2829,6 +2844,64 @@ const App = struct {
         schedules.pending.?.cancelling = true;
     }
 
+    fn rejectUpdate(a: Allocator, inst: *Instance, req: *const package_update.Request, err: anyerror) !void {
+        for (try req.failures(a, err)) |event| {
+            inst.send(a, .{ .kind = .event, .event = event, .depth = 1 }) catch |failure| std.log.warn("update rejection: {t}", .{failure});
+        }
+    }
+
+    fn explorerGuard(self: *App, owner: ?model.Id) explorer.Guard {
+        return .{
+            .context = self,
+            .owner_name = if (self.residentIndex(owner)) |index| self.instances[index].g.name else "",
+            .check = checkSelection,
+            .check_dialogue = checkDialogue,
+            .reserve = reserve,
+            .update_query = updateQuery,
+            .creating = creating,
+            .moved = moved,
+        };
+    }
+
+    fn startUpdate(self: *App, net: *Network, a: Allocator, pending: *const package_update.Pending) !void {
+        const index = self.residentIndex(pending.owner) orelse return;
+        if (self.manager.job != null) return error.PackageBusy;
+        const inst = self.instances[index];
+        const owner: model.Active = .{
+            .id = inst.id,
+            .name = inst.g.name,
+            .root = inst.g.root,
+            .state = try relay.decode(management.State, a, try inst.manage(a, .{ .kind = .query })),
+        };
+        const guard = self.explorerGuard(owner.id);
+        const plan = try package_update.prepare(self.io, self.gpa, a, self.base, self.exe, owner, &pending.request, guard);
+        errdefer plan.job.destroy();
+        const borrowed = self.manager.view != null;
+        var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
+        defer if (!borrowed) view.deinit();
+        var modal = Modal{ .app = self, .net = net, .owner = owner.id };
+        view.pulse = .{ .context = &modal, .stop = Modal.stop };
+        try plan.confirm(a, view);
+        if (modal.failure) |err| return err;
+        if (self.quitting or self.residentIndex(owner.id) == null) return error.GhostStopped;
+        if (self.manager.job != null) return error.PackageBusy;
+        // Consent pins the selection, not an assumption that the paths are
+        // still idle. A live package can be compared but never swapped.
+        if (!plan.check and !plan.job.options.test_only) {
+            const active = try self.currentResidents(a);
+            for (plan.job.packages) |*pkg| {
+                if (pkg.rejected != null) continue;
+                self.checkPackage(a, active, pkg.kind, pkg.path) catch |err| switch (err) {
+                    error.PackageInUse => pkg.occupied = true,
+                    else => pkg.rejected = err,
+                };
+            }
+        }
+        try plan.start(a, guard);
+        self.manager.job = plan.job;
+        self.manager.dirty = true;
+    }
+
     fn startHeadline(self: *App, net: *Network, a: Allocator, pending: *sensing.Pending) !void {
         const index = self.residentIndex(pending.owner) orelse return;
         // Another Explorer confirmation may have started work while its
@@ -2919,7 +2992,10 @@ const App = struct {
                 "";
             self.assetDone(a, job.owner, slot, result);
         }
-        self.manager.finish(a, job) catch |err| self.explorerError(a, err);
+        self.manager.finish(a, job) catch |err| {
+            // Script jobs already report individual failures and a summary.
+            if (job.options.source == .explorer or job.failure != err) self.explorerError(a, err);
+        };
         // Revoke the old credit before a synchronous sensor status can
         // wake the interpreter and resume an obsolete appointment.
         try self.invalidateCalendar(a);
@@ -2958,7 +3034,7 @@ const App = struct {
                 // never hand the original selection to a replacement owner.
                 if (self.residentIndex(job.owner)) |index| {
                     defer job.progress.release(self.io);
-                    self.instances[index].send(a, .{ .kind = .event, .event = event }) catch |err| std.log.warn("update event {s}: {t}", .{ event.id, err });
+                    self.instances[index].send(a, .{ .kind = .event, .event = event, .depth = @intFromBool(job.options.source != .explorer) }) catch |err| std.log.warn("update event {s}: {t}", .{ event.id, err });
                 } else job.progress.close(self.io);
             }
         }
@@ -2988,6 +3064,17 @@ const App = struct {
                 return err;
             };
         }
+        if (self.pending_update) |*pending| {
+            defer {
+                pending.memory.deinit();
+                self.pending_update = null;
+            }
+            self.startUpdate(net, a, pending) catch |err| {
+                const inst = self.instances[self.residentIndex(pending.owner) orelse return];
+                try rejectUpdate(a, inst, &pending.request, err);
+            };
+            return;
+        }
         if (self.pending_headline) |*pending| {
             defer self.pending_headline = null;
             self.startHeadline(net, a, pending) catch |err| {
@@ -2999,16 +3086,7 @@ const App = struct {
         if (!manager.visible()) return;
         modal.owner = manager.owner;
         const had_results = manager.store.data.results.len != 0;
-        const pending = manager.poll(a, .{
-            .context = self,
-            .owner_name = if (self.residentIndex(manager.owner)) |index| self.instances[index].g.name else "",
-            .check = checkSelection,
-            .check_dialogue = checkDialogue,
-            .reserve = reserve,
-            .update_query = updateQuery,
-            .creating = creating,
-            .moved = moved,
-        }) catch |err| {
+        const pending = manager.poll(a, self.explorerGuard(manager.owner)) catch |err| {
             manager.dirty = true;
             if (err == error.DialogUnavailable) manager.close();
             self.explorerError(a, err);
@@ -4047,6 +4125,36 @@ test "local messenger busy and closing residents leave unread headlines out of t
     try std.testing.expectEqualSlices(u8, &next, try tmp.dir.readFile(io, ".yassp-rss", &buf));
 }
 
+test "script update queues only a direct request and never authorizes a successor in the same slot" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var app: App = undefined;
+    app.gpa = std.testing.allocator;
+    app.opts = .{};
+    app.quitting = false;
+    app.pending_headline = null;
+    app.pending_update = null;
+    app.manager.job = null;
+    var net: Network = undefined;
+    var inst: Instance = undefined;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    app.instances[0] = &inst;
+    app.count = 1;
+    var msg: relay.Notice = .{ .kind = .package_update, .others = &.{ "updatebymyself", "testonly" }, .depth = 2 };
+    _ = try app.message(&net, a, 0, msg);
+    try std.testing.expect(app.pending_update == null);
+    msg.depth = 1;
+    _ = try app.message(&net, a, 0, msg);
+    const pending = if (app.pending_update) |*item| item else return error.MissingUpdate;
+    defer pending.memory.deinit();
+    inst.id = @splat('b');
+    try app.startUpdate(&net, a, pending);
+    try std.testing.expect(app.manager.job == null);
+}
+
 test "system dialogs never open for or deliver a path to a replacement in the same resident slot" {
     if (ui == void) return error.SkipZigTest;
     var pool = Arena.init(std.testing.allocator);
@@ -4459,6 +4567,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     };
     defer app.manager.deinit();
     defer app.status_source.close(io);
+    defer if (app.pending_update) |*pending| pending.memory.deinit();
     defer app.pickers.deinit();
     defer app.bin.close();
     defer app.closeGhostOptions();

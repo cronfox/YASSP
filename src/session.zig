@@ -11466,6 +11466,85 @@ test "Explorer lifecycle legacy owner retains the descriptor URL for unrepresent
     try std.testing.expect(!fixture.session.stage.player.busy);
 }
 
+test "script update accepts only direct local commands and treats useorigin1 as inert legacy data" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const script = "\\![updatebymyself,checkonly]\\![update,ghost+shell,testonly,recovery]\\![updateother,--plugin=Clock,--option=checkonly]";
+    try session.stage.start(script, true, 0);
+    try session.advance(0);
+    try session.restricted(a, script, false, 0, false);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try session.play(a, .{ .id = "OnPeer", .sender_type = "external,raise", .notranslate = true }, script, .replace, 1);
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try session.play(a, .{ .id = "OnMenu", .notranslate = true }, script, .replace, 0);
+    try session.advance(session.stage.player.due);
+    var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]Bytes{ "checkonly", "ghost+shell", "--plugin=Clock" }) |expected| {
+        const msg = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingUpdate);
+        try std.testing.expectEqual(.package_update, msg.kind);
+        try std.testing.expectEqualStrings(expected, msg.others[1]);
+    }
+    try std.testing.expect(packets.next() == null);
+    session.client.legacy = "2.3";
+    session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.startsWith(u8, frame, "GET String SHIORI/2.3\r\n"));
+            try std.testing.expect(std.mem.find(u8, frame, "ID: useorigin1\r\n") != null);
+            return "SHIORI/2.3 200 OK\r\nString: 1\r\nValueNotify: \\![raise,OnNested]\r\n\r\n";
+        }
+    }.exchange;
+    try std.testing.expectEqualStrings("1", try fixture.run(a, .{ .kind = .update_query, .events = &.{.{ .id = "useorigin1" }} }));
+    try std.testing.expect(!session.stage.player.busy);
+}
+
+test "script update resumes the local root after inline text but rejects embedded and restarted commands" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnMenu\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![embed,OnIntro]\\![updatebymyself,checkonly]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnIntro\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Intro\\![embed,OnInner]\\![update,shell,testonly]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnInner\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: Inner\\![updateother,--plugin=Nested]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    _ = try session.send(a, .{ .id = "OnMenu" });
+    try session.advance(session.stage.player.due);
+    try std.testing.expectEqualStrings("IntroInner", (try session.stage.player.actors(a))[0].text);
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.package_update, request.kind);
+    try std.testing.expectEqual(1, request.depth);
+    try std.testing.expectEqualStrings("updatebymyself", request.others[0]);
+    try std.testing.expectEqualStrings("checkonly", request.others[1]);
+
+    // Replacing the root via a nested event does not make its reply local.
+    for ([_]Bytes{ "embedrestart", "raise" }) |command| {
+        try session.play(a, .{ .id = "OnStart" }, try a.print("\\![{s},OnIntro]", .{command}), .replace, 0);
+        try session.advance(session.stage.player.due);
+        try session.advance(session.stage.player.due);
+        try std.testing.expectEqualStrings("IntroInner", (try session.stage.player.actors(a))[0].text);
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    }
+}
+
 test "Explorer lifecycle uses text resources without speaking and only a script takes over manual updates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12492,7 +12571,7 @@ const Session = struct {
     web_root: ?u64 = null,
     bin_allowed: ?u64 = null,
     bin_pending: ?struct { generation: u64, at: u64 } = null,
-    web_caller: struct { depth: u8, confidential: bool } = undefined,
+    web_caller_confidential: bool = false,
     asset_requests: assets.PendingList = .{},
     peers: Arena,
     movement_peers: []const window_move.Peer = &.{},
@@ -13186,8 +13265,9 @@ const Session = struct {
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
-            self.web_caller = .{ .depth = self.depth, .confidential = self.stage.player.confidential };
+            self.web_caller_confidential = self.stage.player.confidential;
             self.stage.player.confidential = true;
+            self.stage.player.programs[self.stage.player.depth - 1].event_depth = depth;
             self.depth = depth;
             return;
         }
@@ -13203,6 +13283,7 @@ const Session = struct {
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
+        player.programs[player.depth - 1].event_depth = depth;
         self.depth = depth;
     }
 
@@ -13231,6 +13312,7 @@ const Session = struct {
         try self.finishTalk(a, true);
         if (talk.external or confidential) try self.savePublic();
         try self.stage.start(talk.script, talk.external, relay.time(self.io));
+        self.stage.player.programs[0].event_depth = talk.depth;
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
@@ -14039,6 +14121,18 @@ const Session = struct {
         switch (c.kind) {
             .none => {},
             .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .package_update => {
+                // Neither an inline frame nor a root installed by a nested
+                // raise/restart, peer, timer or ValueNotify can ask for consent.
+                const player = &stage.player;
+                if (player.external or player.depth != 1 or player.programs[0].event_depth != 0 or self.close_by != null) return false;
+                const req = @import("explorer/update/request.zig").Request.parse(c.args);
+                if (req.invalid or self.bridge.config.headless) {
+                    const err = if (req.invalid) error.InvalidSelection else error.Headless;
+                    for (try req.failures(a, err)) |event| _ = try self.send(a, event);
+                } else try self.bridge.signal(a, .{ .kind = .package_update, .others = c.args, .depth = self.cause });
+                return true;
+            },
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -15368,8 +15462,10 @@ const Session = struct {
                     const answer = try self.send(a, .{ .id = event.id, .refs = event.refs, .update_talk = true });
                     return if (speaks(answer)) "handled" else "";
                 }
-                if (!is(event.id, "homeurl") and !is(event.id, "other_homeurl_override")) return error.InvalidWorkerCommand;
-                const answer = self.send(a, .{ .id = event.id, .refs = event.refs, .confidential = true, .external = event.refs.len != 0 }) catch |err| {
+                if (!is(event.id, "homeurl") and !is(event.id, "useorigin1") and !is(event.id, "other_homeurl_override")) return error.InvalidWorkerCommand;
+                // A URL or numbering preference is data, not a new talk or a
+                // grant to execute a nested ValueNotify during authorization.
+                const answer = self.client.request(a, .{ .id = event.id, .refs = event.refs, .status = try self.status(a), .confidential = true, .external = event.refs.len != 0 }) catch |err| {
                     // A legacy Ghost may not encode another package's author.
                     // Only the optional override may fall back to descript.txt.
                     if (err == error.UnrepresentableCharacter and is(event.id, "other_homeurl_override")) return "";
@@ -15755,11 +15851,11 @@ const Session = struct {
                 return err;
             };
             self.invalidateStaleHover();
+            // step can pop multiple embeds and immediately return an effect
+            // from their caller. Attribute it to the actual executing frame.
+            if (stage.player.busy) self.depth = stage.player.programs[stage.player.depth - 1].event_depth;
             const resumed = callback and stage.player.web_parent == null and stage.player.busy;
-            if (resumed) {
-                self.depth = self.web_caller.depth;
-                stage.player.confidential = self.web_caller.confidential;
-            }
+            if (resumed) stage.player.confidential = self.web_caller_confidential;
             const prior_private = self.confidential_context;
             self.confidential_context = stage.player.confidential;
             defer self.confidential_context = prior_private;

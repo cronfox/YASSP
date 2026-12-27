@@ -13,7 +13,7 @@ const views = @import("explorer/window.zig");
 const catalog = @import("explorer/catalog.zig");
 const files = @import("explorer/files.zig");
 const jobs = @import("explorer/jobs.zig");
-const http = @import("explorer/http.zig");
+const update_request = @import("explorer/update/request.zig");
 const publishing = @import("explorer/publish.zig");
 const calendar = @import("explorer/calendar.zig");
 const headline = @import("explorer/headline.zig");
@@ -76,36 +76,14 @@ fn describe(a: Allocator, selected: Selection, network: ?*const jobs.Job) !Bytes
 }
 
 fn confirmNetwork(a: Allocator, job: *jobs.Job, action: Action, selected: Selection, guard: Guard, view: anytype) !bool {
-    for (selected, job.packages) |row, *pkg| {
-        const entry = row.entry;
-        if (std.mem.findAny(u8, pkg.name, "\x00\x01\r\n") != null) return error.InvalidDescriptor;
-        if (entry.homeurl.len != 0) {
-            _ = try http.parse(entry.homeurl);
-            if (std.mem.findAny(u8, entry.homeurl, "?#") != null) return error.InvalidUrl;
-        }
-        const override = if (job.owner) |owner| blk: {
-            if (job.kind == .ghost) {
-                if (entry.homeurl.len != 0 or !row.current) break :blk "";
-                break :blk try guard.update_query(guard.context, a, owner, .{ .id = "homeurl" });
-            }
-            const author = if (entry.craftmanname.len == 0) entry.author else entry.craftmanname;
-            break :blk try guard.update_query(guard.context, a, owner, .{
-                .id = "other_homeurl_override",
-                .refs = &.{ job.kind.name(), pkg.name, author, entry.pack.folder, entry.homeurl },
-            });
-        } else "";
-        if (override.len != 0) {
-            const uri = try http.parse(override);
-            if (std.mem.findAny(u8, override, "?#") != null) return error.InvalidUrl;
-            if (std.ascii.startsWithIgnoreCase(entry.homeurl, "https:") and !std.mem.eql(u8, uri.scheme, "https")) return error.InsecureRedirect;
-            pkg.address = try job.memory.allocator().dupe(u8, override);
-        } else if (entry.homeurl.len == 0) return error.InvalidUrl;
-    }
+    for (selected, 0..) |row, index| try update_request.address(a, job, index, row, guard);
     // The destination in the modal is the exact validated, job-owned one.
     if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, job))) return false;
     const owner = job.owner orelse return true;
     const handled = try guard.update_query(guard.context, a, owner, .{ .id = "OnUpdateProcessExec", .refs = &.{"manual"} });
-    return handled.len == 0;
+    if (handled.len != 0) return false;
+    if (action == c.YEX_UPDATE) job.options.origin1 = try update_request.origin1(a, owner, guard);
+    return true;
 }
 
 pub fn confirmPlugin(io: Io, a: Allocator, base: Bytes, root: Bytes, key: t.RecentKey, view: anytype) !?live.Command {
@@ -178,6 +156,7 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
                 self.processed = true;
                 return if (self.intercepted) "handled" else "";
             }
+            if (std.mem.eql(u8, event.id, "useorigin1")) return "1";
             try testing.expectEqualStrings("other_homeurl_override", event.id);
             for ([_]Bytes{ "shell", "Rain", "Author", "rain", "https://example.org/" }, event.refs) |want, got|
                 try testing.expectEqualStrings(want, got.?);
@@ -204,6 +183,8 @@ test "Explorer lifecycle confirms the validated override, honors cancellation an
     try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
     try testing.expect(fixture.processed);
     fixture.intercepted = false;
+    try testing.expect(try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
+    try testing.expect(job.options.origin1);
     fixture.override = "file:///tmp/unsafe";
     try testing.expectError(error.InvalidUrl, confirmNetwork(a, job, c.YEX_CHECK, &.{&row}, guard, &fixture));
     fixture.override = "http://example.org/";
@@ -676,7 +657,13 @@ pub const Manager = struct {
         self.dirty = true;
         switch (job.action) {
             .check, .update => {
-                if (job.action == .update) self.rescan = true;
+                if (job.results.len == 0) return;
+                for (job.results) |result| {
+                    if (result.status == .updated and result.count != 0) {
+                        self.rescan = true;
+                        break;
+                    }
+                }
                 var draft = self.store.data;
                 const completed = std.Io.Clock.real.now(self.io).toSeconds();
                 for (job.results) |*result| result.time = completed;

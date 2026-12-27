@@ -120,6 +120,7 @@ const Changes = struct {
         // Controls can authorize removals after transfers have started.
         // Only the fixed download list participates in transfer numbering.
         progress.download(io, index, changes.downloads.items.len);
+        try progress.checkpoint(io);
         const body = try http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status);
         if (record.size) |size| if (body.len != size) return error.SizeMismatch;
         const actual = std.fmt.bytesToHex(Md5.hashResult(body), .lower);
@@ -141,6 +142,7 @@ const Changes = struct {
         var controls: usize = 0;
         var declared: u64 = 0;
         for (records) |*record| {
+            try progress.checkpoint(io);
             progress.file = manifest.format.name();
             const present = try files.incoming(record.path);
             progress.file = record.path;
@@ -169,6 +171,9 @@ const Changes = struct {
         }
         progress.file = "";
         const jobs = changes.downloads.items;
+        // Script checks never fetch changed controls. Locally verified lists
+        // still participate in the removal plan, even alongside new files.
+        if (progress.occupied or (progress.check and progress.options.source != .explorer)) controls = 0;
         // Checks only fetch manifest-listed, hashed control files. Never
         // report payload or local inventory comparisons as downloads.
         for (jobs[0..controls], 0..) |*job, index| {
@@ -180,7 +185,9 @@ const Changes = struct {
             job.data = data;
         }
         progress.file = "";
-        if (list_budget == policy.max_delete_bytes) return;
+        // Recovery disregards *all* old definitions, so there is no trusted
+        // local inventory authorizing a removal.
+        if (progress.options.recovery or list_budget == policy.max_delete_bytes) return;
         // A delete directive is not evidence of ownership. Only a prior local
         // inventory AND an unchanged digest authorize removing an old file.
         for ([_]Format{ .dau, .txt }) |format| {
@@ -255,6 +262,7 @@ fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode,
     }
     // Network operations may have yielded for a long time. Revalidate all
     // spelling and identity constraints before handing off to the swap.
+    try changes.progress.checkpoint(io);
     const current = try tree.openRoot(io, a, base, dest, inode);
     current.close(io);
     const target: nar.Target = .{
@@ -282,6 +290,7 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
         defer dir.close(io);
         var files: tree.Inventory = .{ .a = a };
         try files.scan(io, dir, "", 0);
+        try progress.checkpoint(io);
         const remote = try Manifest.get(io, a, prefix, progress);
         try changes.plan(io, a, dir, prefix, remote, &files);
         break :blk remote;
@@ -297,7 +306,19 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
         progress.files = try std.mem.join(a, ",", names);
         progress.ready(io, count);
     }
-    if (progress.check or count == 0) {
+    if (progress.occupied and count != 0) return error.PackageInUse;
+    if (progress.options.test_only and !progress.check) {
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        for (changes.downloads.items, 0..) |job, index| {
+            if (job.data != null) continue;
+            defer _ = scratch.reset(.free_all);
+            progress.file = job.record.path;
+            _ = try changes.fetch(io, scratch.allocator(), prefix, index, max_payload);
+        }
+        progress.file = "";
+    }
+    if (progress.check or progress.options.test_only or progress.occupied or count == 0) {
         const current = try tree.openRoot(io, a, base, dest, inode);
         current.close(io);
     } else {

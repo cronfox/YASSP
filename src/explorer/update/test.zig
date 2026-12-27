@@ -78,6 +78,10 @@ const Fixture = struct {
     }
 
     fn events(f: *Fixture, action: jobs.Action, pages: []const Page, kind: @import("../../nar/types.zig").Kind) ![]const Event {
+        return f.eventsWithOptions(action, pages, kind, .{});
+    }
+
+    fn eventsWithOptions(f: *Fixture, action: jobs.Action, pages: []const Page, kind: @import("../../nar/types.zig").Kind, options: @import("events.zig").Options) ![]const Event {
         const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var listener = try addr.listen(io, .{});
         defer listener.deinit(io);
@@ -99,8 +103,17 @@ const Fixture = struct {
         const job = try jobs.Job.prepare(io, testing.allocator, try f.tmp.dir.realPathFileAlloc(io, ".", a), "", @splat(1), &owner, kind, &.{&row});
         defer job.destroy();
         @memset(&owner, 'x');
+        job.options = options;
+        return capture(a, job, action);
+    }
+
+    fn capture(a: std.mem.Allocator, job: *jobs.Job, action: jobs.Action) ![]const Event {
         job.action = action;
         try job.start();
+        return collect(a, job);
+    }
+
+    fn collect(a: std.mem.Allocator, job: *jobs.Job) ![]const Event {
         defer job.join();
         var result: std.ArrayList(Event) = .empty;
         const start = relay.time(io);
@@ -117,6 +130,203 @@ const Fixture = struct {
         return result.items;
     }
 };
+
+test "script update full check compares real bytes, applies one-based numbering only to ordinals and never publishes" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const manifest = "read%20me.txt" ++ new ++ "extra" ++ old;
+    var task = try io.concurrent(serve, .{ &listener, &[_]Page{ .{ "updates2.dau", manifest }, .{ "read%20me.txt", "new" }, .{ "extra", "old" } } });
+    defer _ = task.cancel(io) catch {};
+    const base = try f.tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try f.tmp.dir.realPathFileAlloc(io, location, a);
+    const row: model.Row = .{ .key = root, .entry = .{
+        .pack = .{ .name = "Demo", .path = root },
+        .inode = @bitCast((try f.tmp.dir.statFile(io, location, .{})).inode),
+        .homeurl = try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}),
+    } };
+    const job = try jobs.Job.prepare(io, testing.allocator, base, "", @splat(1), "Demo", .ghost, &.{&row});
+    defer job.destroy();
+    job.options = .{ .source = .script, .test_only = true, .origin1 = true };
+    const ev = try Fixture.capture(a, job, .update);
+    try testing.expectEqual(10, ev.len);
+    for (ev, 0..) |event, index| {
+        try testing.expect(event.external);
+        try testing.expectEqual(index == 0, event.update_started);
+        if (index < 9) try testing.expectEqualStrings("script", event.refs[4].?);
+    }
+    try testing.expectEqualStrings("OnUpdateBegin", ev[0].id);
+    try testing.expectEqualStrings("2", ev[1].refs[0].?);
+    try testing.expectEqualStrings("1", ev[2].refs[1].?);
+    try testing.expectEqualStrings("2", ev[2].refs[2].?);
+    try testing.expectEqualStrings("22af645d1859cb5ca6da0c484f1f37ea", ev[4].refs[2].?);
+    try testing.expectEqualStrings("2", ev[5].refs[1].?);
+    try testing.expectEqualStrings("OnUpdateResult", ev[9].id);
+    try testing.expectEqualStrings("ghost\x01OK\x012", ev[9].refs[0].?);
+    try testing.expectEqual(.checked, job.results[0].status);
+    try f.expect("read me.txt", "old");
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, location ++ "/extra", .{}));
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, location ++ "/updates2.dau", .{}));
+
+    const live = try jobs.Job.prepare(io, testing.allocator, base, "", @splat(1), "Demo", .ghost, &.{&row});
+    defer live.destroy();
+    live.options.source = .script;
+    live.packages[0].occupied = true;
+    const locked = try Fixture.capture(a, live, .update);
+    try testing.expectEqualStrings("OnUpdateFailure", locked[locked.len - 2].id);
+    try testing.expectEqualStrings("ghost\x01NG\x01executing", locked[locked.len - 1].refs[0].?);
+    try f.expect("read me.txt", "old");
+}
+
+test "script update named batch checks mixed installed packages without fetching payloads or recording unresolved selectors" {
+    const script = @import("request.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    // Even the changed deletion list is intentionally not served.
+    const pages = [_]Page{.{ "updates2.dau", "delete.txt" ++ old }};
+    var task = try io.concurrent(serve, .{ &listener, &pages });
+    defer _ = task.cancel(io) catch {};
+    const base = try f.tmp.dir.realPathFileAlloc(io, ".", a);
+    const url = try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()});
+    inline for (.{ "balloon/cloud", location ++ "/shell/rain" }, .{ "Cloud", "Rain" }) |path, name| {
+        try f.tmp.dir.createDirPath(io, path);
+        try f.tmp.dir.writeFile(io, .{ .sub_path = path ++ "/descript.txt", .data = try a.print("name,{s}\nhomeurl,{s}\n", .{ name, url }) });
+    }
+    const owner: model.Active = .{ .root = try f.tmp.dir.realPathFileAlloc(io, location, a), .id = @splat(5), .name = "Demo", .state = null };
+    const FixtureView = struct {
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: model.Id, event: Event) !Bytes {
+            try testing.expectEqualStrings("other_homeurl_override", event.id);
+            return "";
+        }
+        pub fn confirm(_: @This(), _: std.mem.Allocator, key: @import("../../i18n.zig").Key, text: Bytes) !bool {
+            try testing.expectEqual(.ex_confirm_network, key);
+            try testing.expect(std.mem.find(u8, text, "[balloon] Cloud") != null);
+            try testing.expect(std.mem.find(u8, text, "[shell] Rain") != null);
+            return true;
+        }
+    };
+    var view: FixtureView = .{};
+    const guard: @import("../../explorer.zig").Guard = .{ .context = &view, .owner_name = owner.name, .check = undefined, .check_dialogue = undefined, .creating = undefined, .moved = undefined, .reserve = undefined, .update_query = FixtureView.query };
+    var name = "--shell=Rain".*;
+    const req = script.Request.parse(&.{ "updateother", "--balloon=Cloud", "--plugin=Missing", &name, "--option=checkonly" });
+    var pending = try script.Pending.init(testing.allocator, owner.id, req);
+    defer pending.memory.deinit();
+    @memset(&name, 'x');
+    const plan = try script.prepare(io, testing.allocator, a, base, "", owner, &pending.request, guard);
+    defer plan.job.destroy();
+    try plan.confirm(a, view);
+    try plan.start(a, guard);
+    const ev = try Fixture.collect(a, plan.job);
+    try testing.expectEqual(4, ev.len);
+    try testing.expectEqualStrings("OnUpdateCheckComplete", ev[0].id);
+    try testing.expectEqualStrings("delete.txt", ev[0].refs[1].?);
+    try testing.expectEqualStrings("OnUpdateCheckFailure", ev[1].id);
+    try testing.expectEqualStrings("OnUpdateCheckComplete", ev[2].id);
+    try testing.expectEqualStrings("OnUpdateCheckResultEx", ev[3].id);
+    try testing.expectEqualStrings("Cloud\x01balloon\x01OK\x011", ev[3].refs[0].?);
+    try testing.expectEqualStrings("Missing\x01plugin\x01NG\x01paramerror", ev[3].refs[1].?);
+    try testing.expectEqualStrings("Rain\x01shell\x01OK\x011", ev[3].refs[2].?);
+    try testing.expectEqual(2, plan.job.results.len);
+    try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, location ++ "/shell/rain", a), plan.job.results[1].path);
+}
+
+test "script update publishes a named inactive shell only after reservation and does not follow a replaced installation" {
+    const script = @import("request.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const pages = [_]Page{ .{ "updates2.dau", "art" ++ new }, .{ "art", "new" } };
+    var task = try io.concurrent(serve, .{ &listener, &pages });
+    defer _ = task.cancel(io) catch {};
+    const base = try f.tmp.dir.realPathFileAlloc(io, ".", a);
+    const path = location ++ "/shell/rain";
+    try f.put("shell/rain/descript.txt", try a.print("name,Rain\nhomeurl,http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}));
+    try f.put("shell/rain/art", "old");
+    const owner: model.Active = .{ .root = try f.tmp.dir.realPathFileAlloc(io, location, a), .id = @splat(5), .name = "Demo", .state = null };
+    const FixtureView = struct {
+        root: Bytes,
+        in_use: bool = true,
+
+        fn reserve(ctx: *anyopaque, _: std.mem.Allocator, paths: []const Bytes) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try testing.expectEqual(1, paths.len);
+            try testing.expectEqualStrings(self.root, paths[0]);
+            if (self.in_use) return error.PackageInUse;
+        }
+
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: model.Id, _: Event) !Bytes {
+            return "";
+        }
+
+        pub fn confirm(_: @This(), _: std.mem.Allocator, key: @import("../../i18n.zig").Key, _: Bytes) !bool {
+            try testing.expectEqual(.ex_confirm_script_update, key);
+            return true;
+        }
+    };
+    var view: FixtureView = .{ .root = try f.tmp.dir.realPathFileAlloc(io, path, a) };
+    const guard: @import("../../explorer.zig").Guard = .{ .context = &view, .owner_name = owner.name, .check = undefined, .check_dialogue = undefined, .creating = undefined, .moved = undefined, .reserve = FixtureView.reserve, .update_query = FixtureView.query };
+    const req = script.Request.parse(&.{ "updateother", "--shell=Rain" });
+    const plan = try script.prepare(io, testing.allocator, a, base, "", owner, &req, guard);
+    defer plan.job.destroy();
+    try plan.confirm(a, view);
+    try testing.expectError(error.PackageInUse, plan.start(a, guard));
+    try f.expect("shell/rain/art", "old");
+    view.in_use = false;
+    try plan.start(a, guard);
+    const ev = try Fixture.collect(a, plan.job);
+    try testing.expectEqualStrings("OnUpdateOtherBegin", ev[0].id);
+    try testing.expect(ev[0].update_started);
+    try testing.expectEqualStrings("Demo", ev[0].refs[0].?);
+    try testing.expectEqualStrings("OnUpdateResultEx", ev[ev.len - 1].id);
+    try testing.expectEqualStrings("Rain\x01shell\x01OK\x011", ev[ev.len - 1].refs[0].?);
+    try f.expect("shell/rain/art", "new");
+
+    const stale = try script.prepare(io, testing.allocator, a, base, "", owner, &req, guard);
+    defer stale.job.destroy();
+    try stale.confirm(a, view);
+    try f.tmp.dir.rename(path, f.tmp.dir, path ++ "-old", io);
+    try f.put("shell/rain/art", "other");
+    try stale.start(a, guard);
+    const denied = try Fixture.collect(a, stale.job);
+    try testing.expectEqual(2, denied.len);
+    try testing.expectEqualStrings("OnUpdateOtherFailure", denied[0].id);
+    try testing.expect(!denied[0].update_started);
+    try testing.expectEqualStrings("Rain\x01shell\x01NG\x01paramerror", denied[1].refs[0].?);
+    try f.expect("shell/rain/art", "other");
+}
+
+test "script update recovery ignores obsolete local manifests even when a remote deletion list exists" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("updates2.dau", "corrupt local manifest");
+    try f.put("delete.txt", "old.txt");
+    try f.put("old.txt", "old");
+    const pages = [_]Page{
+        .{ "updates2.dau", "delete.txt\x0105bef20a8f26b8f57160876836f53388\r\nread%20me.txt" ++ new },
+        .{ "read%20me.txt", "new" },
+    };
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    var task = try io.concurrent(serve, .{ &listener, &pages });
+    defer _ = task.cancel(io) catch {};
+    const a = f.arena.allocator();
+    var progress: Progress = .{ .kind = .ghost, .options = .{ .source = .script, .recovery = true } };
+    const count = try run(io, a, try f.tmp.dir.realPathFileAlloc(io, ".", a), try f.tmp.dir.realPathFileAlloc(io, location, a), (try f.tmp.dir.statFile(io, location, .{})).inode, try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}), &progress);
+    try testing.expectEqual(1, count);
+    try f.expect("read me.txt", "new");
+    try f.expect("old.txt", "old");
+}
 
 test "Explorer lifecycle reports real downloads, both MD5 operands, applied files and a subsequent no-op" {
     var f = try Fixture.init();
@@ -187,6 +397,26 @@ test "Explorer lifecycle preserves the failing filename, including MD5 failures 
     try testing.expectEqualStrings("OnUpdateOther.OnDownloadBegin", other[2].id);
     try testing.expectEqualStrings("OnUpdateOtherFailure", other[3].id);
     try testing.expectEqualStrings("Demo\x01balloon\x01NG\x01404\x01read me.txt", other[5].refs[0].?);
+}
+
+test "script update checks include locally verified removals alongside new files without fetching changed controls" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("old.txt", "old");
+    try f.put("updates2.dau", "old.txt" ++ old);
+    try f.put("delete.txt", "old.txt");
+    const manifest = "delete.txt\x0105bef20a8f26b8f57160876836f53388\r\nnew.txt" ++ new;
+    const checked = try f.eventsWithOptions(.check, &.{.{ "updates2.dau", manifest }}, .ghost, .{ .source = .script });
+    try testing.expectEqual(2, checked.len);
+    try testing.expectEqualStrings("OnUpdateCheckComplete", checked[0].id);
+    try testing.expectEqualStrings("new.txt,old.txt", checked[0].refs[1].?);
+    try testing.expectEqualStrings("OnUpdateCheckResult", checked[1].id);
+    try testing.expectEqualStrings("ghost\x01OK\x012", checked[1].refs[0].?);
+    const mixed = try f.eventsWithOptions(.check, &.{.{ "updates2.dau", manifest ++ "delete2.txt" ++ new }}, .ghost, .{ .source = .script });
+    try testing.expectEqualStrings("delete2.txt,new.txt,old.txt", mixed[0].refs[1].?);
+    try testing.expectEqualStrings("ghost\x01OK\x013", mixed[1].refs[0].?);
+    try f.expect("old.txt", "old");
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, location ++ "/new.txt", .{}));
 }
 
 test "Explorer lifecycle Ready counts verified removals without pretending to download them" {

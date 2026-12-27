@@ -39,6 +39,13 @@ pub const Channel = struct {
     }
 };
 
+pub const Options = struct {
+    source: enum { explorer, script, other } = .explorer,
+    origin1: bool = false,
+    test_only: bool = false,
+    recovery: bool = false,
+};
+
 pub const Progress = struct {
     kind: Kind,
     check: bool = false,
@@ -46,6 +53,20 @@ pub const Progress = struct {
     files: Bytes = "",
     file: Bytes = "",
     status: u16 = 0,
+    options: Options = .{},
+    occupied: bool = false,
+    deadline: ?u64 = null,
+
+    pub fn checkpoint(self: *const Progress, io: Io) !void {
+        if (self.deadline) |limit| {
+            if (self.channel) |channel| if (channel.state.load(.acquire) == .closed) return error.Canceled;
+            if (@import("../../relay.zig").time(io) >= limit) return error.Timeout;
+        }
+    }
+
+    fn source(self: *const Progress) Bytes {
+        return if (self.options.source == .explorer) "manual" else "script";
+    }
 
     fn emit(self: *Progress, io: Io, id: Bytes, refs: []const ?Bytes, started: bool) void {
         const channel = self.channel orelse return;
@@ -56,7 +77,7 @@ pub const Progress = struct {
     fn update(self: *Progress, io: Io, comptime suffix: Bytes, first: ?Bytes, second: Bytes, third: ?Bytes) void {
         if (self.check) return;
         const id = if (self.kind == .ghost) "OnUpdate" ++ suffix else "OnUpdateOther" ++ suffix;
-        self.emit(io, id, &.{ first, second, third, self.kind.name(), "manual" }, comptime std.mem.eql(u8, suffix, "Begin"));
+        self.emit(io, id, &.{ first, second, third, self.kind.name(), self.source() }, comptime std.mem.eql(u8, suffix, "Begin"));
     }
 
     pub fn begin(self: *Progress, io: Io, name: Bytes, root: Bytes) void {
@@ -66,14 +87,15 @@ pub const Progress = struct {
     pub fn ready(self: *Progress, io: Io, count: usize) void {
         if (self.check or count == 0) return;
         var last: [20]u8 = undefined;
-        self.update(io, "Ready", number(&last, count - 1), self.files, null);
+        self.update(io, "Ready", number(&last, count - 1 + @intFromBool(self.options.origin1)), self.files, null);
     }
 
     pub fn download(self: *Progress, io: Io, index: usize, count: usize) void {
         if (self.check or self.channel == null) return;
         var current: [20]u8 = undefined;
         var last: [20]u8 = undefined;
-        self.update(io, ".OnDownloadBegin", self.file, number(&current, index), number(&last, count - 1));
+        const base: usize = @intFromBool(self.options.origin1);
+        self.update(io, ".OnDownloadBegin", self.file, number(&current, index + base), number(&last, count - 1 + base));
     }
 
     pub fn compare(self: *Progress, io: Io, expected: Bytes, actual: Bytes) bool {
@@ -93,13 +115,23 @@ pub const Progress = struct {
         } else self.update(io, "Complete", result, self.files, null);
     }
 
+    pub fn failed(self: *const Progress, why: Bytes, refs: *[5]?Bytes) t.Event {
+        const ghost = self.kind == .ghost;
+        // OtherFailure lists published files. The private tree was not swapped.
+        refs.* = if (self.check)
+            .{ why, null, null, null, "script" }
+        else
+            .{ why, if (ghost) self.file else "", null, self.kind.name(), self.source() };
+        return .{
+            .id = if (self.check) "OnUpdateCheckFailure" else if (ghost) "OnUpdateFailure" else "OnUpdateOtherFailure",
+            .external = true,
+            .refs = refs,
+        };
+    }
+
     pub fn failure(self: *Progress, io: Io, why: Bytes) void {
-        if (self.check) {
-            self.emit(io, "OnUpdateCheckFailure", &.{ why, null, null, null, "script" }, false);
-        } else {
-            // OtherFailure lists published files. The private tree was not swapped.
-            self.update(io, "Failure", why, if (self.kind == .ghost) self.file else "", null);
-        }
+        var refs: [5]?Bytes = undefined;
+        if (self.channel) |channel| channel.send(io, self.failed(why, &refs));
     }
 
     pub fn reason(self: *Progress, err: anyerror, buffer: *[20]u8) Bytes {
@@ -111,9 +143,9 @@ pub const Progress = struct {
             error.HashMismatch, error.Md5Mismatch => "md5 miss",
             error.ReadOnlyFileSystem => "readonly",
             error.NoSpaceLeft, error.AccessDenied, error.PermissionDenied, error.DiskQuota, error.InputOutput => "fileio",
-            error.InvalidUrl, error.InsecureRedirect => "paramerror",
-            error.Canceled => "artificial",
-            error.PackageBusy => "executing",
+            error.InvalidUrl, error.InsecureRedirect, error.InvalidSelection, error.StaleSelection => "paramerror",
+            error.Canceled, error.TermsDeclined, error.Headless, error.DialogUnavailable => "artificial",
+            error.PackageBusy, error.PackageInUse => "executing",
             else => "parse",
         };
     }

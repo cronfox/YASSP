@@ -19,6 +19,9 @@ const Arena = std.heap.ArenaAllocator;
 const testing = std.testing;
 
 const Package = struct {
+    kind: n.Kind,
+    rejected: ?anyerror = null,
+    occupied: bool = false,
     name: Bytes,
     path: Bytes,
     inode: u64,
@@ -43,6 +46,7 @@ pub const Job = struct {
     kind: n.Kind,
     packages: []Package,
     progress: events.Channel = .{},
+    options: events.Options = .{},
     action: Action,
     memory: Arena,
     thread: std.Thread,
@@ -65,6 +69,7 @@ pub const Job = struct {
         const packages = try a.alloc(Package, rows.len);
         for (rows, packages) |row, *p| {
             p.* = .{
+                .kind = kind,
                 .name = try a.dupe(u8, row.entry.pack.name),
                 .path = try a.dupe(u8, row.entry.pack.path),
                 .inode = row.entry.inode,
@@ -72,7 +77,7 @@ pub const Job = struct {
             };
         }
         const results = try a.alloc(profile.Result, rows.len);
-        const ghost_name = if (kind == .ghost) "" else try a.dupe(u8, owner_name);
+        const ghost_name = try a.dupe(u8, owner_name);
         job.* = .{
             .memory = job.memory,
             .io = io,
@@ -153,18 +158,24 @@ pub const Job = struct {
     }
 
     pub fn reserves(self: *const Job, path: Bytes) bool {
-        if (self.action != .update) return false;
+        if (self.action != .update or self.options.test_only) return false;
         for (self.packages) |p| {
+            if (p.rejected != null or p.occupied) continue;
             if (model.contains(p.path, path) or model.contains(path, p.path)) return true;
         }
         return false;
     }
 
     fn fetch(self: *Job, a: Allocator, p: Package, progress: *events.Progress) !usize {
+        if (p.rejected) |err| return err;
+        try progress.checkpoint(self.io);
         const stat = try Io.Dir.cwd().statFile(self.io, p.path, .{ .follow_symlinks = false });
         if (stat.kind != .directory or @as(u64, @bitCast(stat.inode)) != p.inode) return error.StaleSelection;
         switch (self.action) {
-            .check, .update => return update.run(self.io, a, self.base, p.path, stat.inode, p.address, progress),
+            .check, .update => {
+                if (progress.channel != null) progress.begin(self.io, if (p.kind == .ghost) p.name else self.owner_name, p.path);
+                return update.run(self.io, a, self.base, p.path, stat.inode, p.address, progress);
+            },
             .create => |req| {
                 try publish.create(self.io, a, p.path, self.kind, req.mode, req.output);
                 return 1;
@@ -187,7 +198,9 @@ pub const Job = struct {
         const report = self.owner != null and (self.action == .update or self.action == .check);
         const memory = self.memory.allocator();
         var batch: Batch = .{};
-        for (self.packages, self.results) |p, *result| {
+        const deadline = if (self.options.source == .explorer) null else @import("../relay.zig").time(self.io) +| 300_000;
+        var recorded: usize = 0;
+        for (self.packages) |p| {
             // Requests are bounded and serialized. Stop between items, never
             // tear down a thread halfway through a package publication.
             if (self.stop.load(.acquire)) {
@@ -196,17 +209,23 @@ pub const Job = struct {
             }
             defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = if (self.action == .headline) self.memory.allocator() else scratch.allocator();
+            const result = &self.results[recorded];
+            // Rejected selectors belong in the SHIORI batch, never in the
+            // profile's persistent list of checked installations.
+            if (p.rejected == null) recorded += 1;
             var progress: events.Progress = .{
-                .kind = self.kind,
+                .kind = p.kind,
                 .check = self.action == .check,
+                .options = self.options,
+                .occupied = p.occupied,
+                .deadline = deadline,
                 .channel = if (report) &self.progress else null,
             };
-            if (report) progress.begin(self.io, if (self.kind == .ghost) p.name else self.owner_name, p.path);
             if (self.fetch(a, p, &progress)) |count| {
-                result.* = .{ .path = p.path, .status = if (self.action == .check) .checked else .updated, .count = count };
+                result.* = .{ .path = p.path, .status = if (self.action == .check or self.options.test_only or p.occupied) .checked else .updated, .count = count };
                 if (report) {
                     progress.complete(self.io, count);
-                    batch.add(memory, self.kind, p.name, .{ .count = count }) catch |err| std.log.warn("update result: {t}", .{err});
+                    batch.add(memory, p.kind, p.name, .{ .count = count }) catch |err| std.log.warn("update result: {t}", .{err});
                 }
             } else |err| {
                 result.* = .{ .path = p.path, .status = .failed, .reason = @errorName(err) };
@@ -215,15 +234,22 @@ pub const Job = struct {
                     var code: [20]u8 = undefined;
                     const reason = progress.reason(err, &code);
                     progress.failure(self.io, reason);
-                    batch.add(memory, self.kind, p.name, .{ .failure = .{ .reason = reason, .file = progress.file } }) catch |e| std.log.warn("update result: {t}", .{e});
+                    batch.add(memory, p.kind, p.name, .{ .failure = .{ .reason = reason, .file = progress.file } }) catch |e| std.log.warn("update result: {t}", .{e});
                 }
             }
         }
-        if (report and batch.full.items.len == self.results.len) batch.send(self.io, &self.progress, self.action == .check);
+        self.results = self.results[0..recorded];
+        if (report and batch.full.items.len == self.packages.len) {
+            const check = self.action == .check;
+            if (self.options.source != .other) self.progress.send(self.io, batch.event(check, false));
+            if (self.options.source != .script) self.progress.send(self.io, batch.event(check, true));
+            if (!check and self.options.source == .explorer)
+                self.progress.send(self.io, .{ .id = "OnUpdateResultExplorer", .refs = batch.short.items, .external = true });
+        }
     }
 };
 
-const Batch = struct {
+pub const Batch = struct {
     full: std.ArrayList(?Bytes) = .empty,
     short: std.ArrayList(?Bytes) = .empty,
 
@@ -234,7 +260,7 @@ const Batch = struct {
 
     // The two formats share the same bytes after the name and SOH. Copy
     // before the next package resets the worker's manifest arena.
-    fn add(self: *Batch, a: Allocator, kind: n.Kind, name: Bytes, outcome: Outcome) !void {
+    pub fn add(self: *Batch, a: Allocator, kind: n.Kind, name: Bytes, outcome: Outcome) !void {
         try self.full.ensureUnusedCapacity(a, 1);
         try self.short.ensureUnusedCapacity(a, 1);
         const entry = switch (outcome) {
@@ -247,10 +273,11 @@ const Batch = struct {
         self.short.appendAssumeCapacity(entry[name.len + 1 ..]);
     }
 
-    fn send(self: Batch, io: Io, channel: *events.Channel, check: bool) void {
-        channel.send(io, .{ .id = if (check) "OnUpdateCheckResult" else "OnUpdateResult", .refs = self.short.items, .external = true });
-        channel.send(io, .{ .id = if (check) "OnUpdateCheckResultEx" else "OnUpdateResultEx", .refs = self.full.items, .external = true });
-        if (!check) channel.send(io, .{ .id = "OnUpdateResultExplorer", .refs = self.short.items, .external = true });
+    pub fn event(self: Batch, check: bool, extended: bool) t.Event {
+        return if (extended)
+            .{ .id = if (check) "OnUpdateCheckResultEx" else "OnUpdateResultEx", .refs = self.full.items, .external = true }
+        else
+            .{ .id = if (check) "OnUpdateCheckResult" else "OnUpdateResult", .refs = self.short.items, .external = true };
     }
 };
 

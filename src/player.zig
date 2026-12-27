@@ -124,6 +124,9 @@ const Program = struct {
     byte: usize = 0,
     parent_confidential: bool = false,
     parent_suppress_log: bool = false,
+    // Causal SHIORI depth belongs to the program, not to the last event
+    // that happened to run. A nested replacement is still not a local root.
+    event_depth: u8 = 0,
 
     fn init(gpa: Allocator, source: Bytes) !Program {
         if (source.len > max_input) return error.ScriptLimit;
@@ -1543,6 +1546,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "reset") and is(subject, "position")) {
         c.kind = .reset;
         c.value = "";
+    } else if (is(verb, "updatebymyself") or is(verb, "updateother") or (is(verb, "update") and !is(subject, "platform"))) {
+        c.kind = .package_update;
     } else if (is(verb, "biff") and (args.len == 1 or (args.len == 2 and subject.len != 0))) {
         c.kind = .check_biff;
         c.value = subject;
