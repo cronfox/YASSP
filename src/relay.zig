@@ -170,6 +170,7 @@ pub const Input = struct {
         errdefer result.memory.deinit();
         const a = result.memory.allocator();
         result.value.input.text = try a.dupe(u8, gesture.input.text);
+        if (gesture.input.drop_paths.len != 0) result.value.input.drop_paths = try a.dupe(u8, gesture.input.drop_paths);
         result.value.input.key = try a.dupe(u8, gesture.input.key);
         result.value.input.handles = try a.dupe(t.WindowHandles, gesture.input.handles);
         if (gesture.input.geometry) |data| result.value.input.geometry = try data.copy(a);

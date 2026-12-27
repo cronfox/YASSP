@@ -8,6 +8,7 @@ const model = @import("../surface/model.zig");
 const win = std.os.windows;
 const user = @import("../platform/win32.zig");
 const OsSource = @import("../platform/os_windows.zig").Source;
+const ole = @import("win32_drop.zig");
 const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -434,17 +435,6 @@ const Keys = struct {
     }
 };
 
-fn appendPath(gpa: std.mem.Allocator, paths: *std.ArrayList(u8), path: []const u16) !bool {
-    for (path) |unit| if (unit == 0 or unit == 1 or unit == '\r' or unit == '\n') return false;
-    const sep: usize = @intFromBool(paths.items.len != 0);
-    try paths.ensureUnusedCapacity(gpa, sep + path.len * 3);
-    const dest = paths.unusedCapacitySlice();
-    const written = std.unicode.utf16LeToUtf8(dest[sep..], path) catch return false;
-    if (sep != 0) dest[0] = 1;
-    paths.items.len += sep + written;
-    return true;
-}
-
 // Sent notifications (including WM_CHAR generated synchronously by an IME)
 // can arrive inside another Win32 call. Only the outer pump enters the driver.
 // The procedure reads only the window's retained DIB, never a borrowed frame.
@@ -645,6 +635,7 @@ const Part = struct {
     custom: ?win.HCURSOR = null,
     tooltip: usize = 0,
     tip_text: ?[:0]u16 = null,
+    drop_target: ?*ole.Target = null,
 
     fn init(self: *Part, app: *Live, id: t.WindowId, owner: usize) !void {
         const primary = id.scope == 0 and id.part == .shell;
@@ -671,6 +662,8 @@ const Part = struct {
         self.signals.layer = &self.layer;
         _ = setWindowLong(hwnd, 0, @intFromPtr(&self.signals));
         if (user.getWindowLong(hwnd, 0) != @intFromPtr(&self.signals)) return error.WindowCreationFailed;
+        // Keep WM_DROPFILES as a fallback for non-OLE sources.
+        if (app.ole_ready) self.drop_target = try ole.Target.register(app.gpa, hwnd);
     }
 
     fn clearInk(self: *Part) void {
@@ -679,6 +672,7 @@ const Part = struct {
     }
 
     fn deinit(self: *Part) void {
+        if (self.drop_target) |target| target.unregister();
         self.clearTip();
         if (self.custom) |cursor| {
             if (self.tracking) _ = SetCursor(self.app.arrow);
@@ -889,25 +883,22 @@ const Part = struct {
         defer DragFinish(hdrop);
         var point: Point = undefined;
         _ = DragQueryPoint(hdrop, &point);
-        const count = DragQueryFileW(hdrop, 0xffffffff, null, 0);
-        var paths: std.ArrayList(u8) = .empty;
-        defer paths.deinit(self.app.gpa);
-        var path: std.ArrayList(u16) = .empty;
-        defer path.deinit(self.app.gpa);
-        for (0..count) |i| {
-            const n = DragQueryFileW(hdrop, @intCast(i), null, 0);
-            if (n == 0 or n == std.math.maxInt(u32)) return;
-            try path.resize(self.app.gpa, n + 1);
-            if (DragQueryFileW(hdrop, @intCast(i), path.items.ptr, n + 1) != n) return;
-            if (!try appendPath(self.app.gpa, &paths, path.items[0..n])) return;
-        }
-        if (paths.items.len != 0) _ = try self.send(.{ .kind = .drop, .point = .{ .x = point.x, .y = point.y }, .text = paths.items });
+        const paths = try ole.files(self.app.gpa, hdrop) orelse return;
+        defer self.app.gpa.free(paths);
+        _ = try self.send(.{ .kind = .drop, .point = .{ .x = point.x, .y = point.y }, .text = paths });
     }
 
     fn notifications(self: *Part) !void {
         if (self.signals.focused) {
             self.signals.focused = false;
             self.app.stack.refresh = true;
+        }
+        if (self.drop_target) |target| {
+            while (target.next()) |input| {
+                defer target.free(input);
+                _ = try self.send(input);
+                if (self.app.done) return;
+            }
         }
         if (self.signals.work_changed) {
             self.signals.work_changed = false;
@@ -1073,6 +1064,7 @@ const Live = struct {
     parts: [2 * t.max_scopes]Part = undefined,
     frame_parts: [2 * t.max_scopes]*Part = undefined,
     pending_drag: ?*Part = null,
+    ole_ready: bool,
     monitor: ?MonitorInfo = null,
     observations: geometry.Storage = .{},
     handles: Handles = .{},
@@ -1363,10 +1355,14 @@ const Live = struct {
         defer popup.deinit();
         const pulse: wx.Pulse = .{ .context = self, .stop = stop };
         const owner = self.byId(.{ .scope = model_popup.options.scope }) orelse self.foreground() orelse return;
-        for (self.windows()) |*part| part.signals.modal = true;
-        defer {
-            for (self.windows()) |*part| part.signals.modal = false;
+        for (self.windows()) |*part| {
+            part.signals.modal = true;
+            if (part.drop_target) |target| target.enable(false);
         }
+        defer for (self.windows()) |*part| {
+            part.signals.modal = false;
+            if (part.drop_target) |target| target.enable(true);
+        };
         try popup.show(self.gpa, owner.hwnd, model_popup, pulse);
         if (popup.handle == null) return;
         // Quarantine keys held across either modal loop until a fresh press.
@@ -1381,7 +1377,7 @@ const Live = struct {
         if (!try popup.dispatch(self.driver)) return;
         const paths = menu.archive(self.gpa, owner.hwnd, pulse) orelse return;
         defer self.gpa.free(paths);
-        _ = try owner.send(.{ .kind = .drop, .text = paths });
+        _ = try owner.send(.{ .kind = .drop, .drop_kind = .archives, .text = paths });
     }
 
     fn pump(self: *Live) !void {
@@ -1473,7 +1469,10 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     };
     if (RegisterClassW(&class) == 0) return error.WindowClassRegistrationFailed;
     defer _ = UnregisterClassW(class.name, class.instance);
+    const ole_ready = ole.OleInitialize(null) >= 0;
+    defer if (ole_ready) ole.OleUninitialize();
     var state = Live{
+        .ole_ready = ole_ready,
         .gpa = gpa,
         .driver = driver,
         .class = &class,
@@ -1535,7 +1534,6 @@ extern "user32" fn GetCapture() callconv(.winapi) usize;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "shell32" fn DragFinish(usize) callconv(.winapi) void;
 extern "shell32" fn DragQueryPoint(usize, *Point) callconv(.winapi) i32;
-extern "shell32" fn DragQueryFileW(usize, u32, ?[*]u16, u32) callconv(.winapi) u32;
 
 const WindowClass = extern struct {
     style: u32 = 0,
@@ -1827,13 +1825,23 @@ test "translated text joins split UTF-16 pairs, never inserts control keys or st
     try std.testing.expect(keys.character(0xdfb7, &buf) == null);
 }
 
+test "native drop decodes only terminated Windows Unicode text without trailing allocation slack" {
+    const a = std.testing.allocator;
+    const text = try ole.textFromBlock(a, &.{ '桜', '\r', '\n', 0xd83d, 0xde00, 0, 'x' }) orelse return error.InvalidText;
+    defer a.free(text);
+    try std.testing.expectEqualStrings("桜\r\n\u{1f600}", text);
+    try std.testing.expect(try ole.textFromBlock(a, &.{0}) == null);
+    try std.testing.expect(try ole.textFromBlock(a, &.{'x'}) == null);
+    try std.testing.expect(try ole.textFromBlock(a, &.{ 0xd800, 0 }) == null);
+}
+
 test "file drop joins Windows paths with SOH and rejects SHIORI delimiters" {
     var paths: std.ArrayList(u8) = .empty;
     defer paths.deinit(std.testing.allocator);
-    try std.testing.expect(try appendPath(std.testing.allocator, &paths, wide("C:\\桜.txt")));
-    try std.testing.expect(try appendPath(std.testing.allocator, &paths, wide("D:\\two")));
-    try std.testing.expect(!try appendPath(std.testing.allocator, &paths, wide("bad\r\nID: Other")));
-    try std.testing.expect(!try appendPath(std.testing.allocator, &paths, wide("bad\x01next")));
+    try std.testing.expect(try ole.appendPath(std.testing.allocator, &paths, wide("C:\\桜.txt")));
+    try std.testing.expect(try ole.appendPath(std.testing.allocator, &paths, wide("D:\\two")));
+    try std.testing.expect(!try ole.appendPath(std.testing.allocator, &paths, wide("bad\r\nID: Other")));
+    try std.testing.expect(!try ole.appendPath(std.testing.allocator, &paths, wide("bad\x01next")));
     try std.testing.expectEqualStrings("C:\\桜.txt\x01D:\\two", paths.items);
 }
 

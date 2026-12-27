@@ -24,6 +24,7 @@ const translate = @import("translate.zig");
 const sakura = @import("sakura.zig");
 const interaction = @import("interaction.zig");
 const pointing = @import("pointer.zig");
+const drops = @import("drop.zig");
 const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const lang = @import("i18n.zig");
@@ -6691,6 +6692,498 @@ test "vanish legacy selecting waits for its script and a failed selected callbac
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     try std.testing.expect(!s.done);
 }
+
+test "native drop through the input queue partitions packages and directories and falls back per file on the receiving scope" {
+    const Wire = struct {
+        const Expected = struct { id: Bytes, value: Bytes, reply: bool = false };
+        expected: []const Expected,
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnTranslate")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (self.expected.len == 0) return error.UnexpectedDrop;
+            const next = self.expected[0];
+            try std.testing.expectEqualStrings(next.id, id);
+            try std.testing.expectEqualStrings(next.value, msg.get("Reference0").?);
+            try std.testing.expectEqualStrings("42", msg.get("Reference1").?);
+            self.expected = self.expected[1..];
+            return if (next.reply) "SHIORI/3.0 200 OK\r\nValue: handled\r\n\r\n" else "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [4]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    try tmp.dir.createDir(io, "目录.nar", .default_dir);
+    const directory = try tmp.dir.realPathFileAlloc(io, "目录.nar", a);
+    var files: [4]Bytes = undefined;
+    for ([_]Bytes{ "桜.txt", "one.NaR", "two.ZIP", "カ ナ.png" }, &files) |name, *file| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        file.* = try tmp.dir.realPathFileAlloc(io, name, a);
+    }
+    const combined = try std.mem.join(a, "\x01", &.{ files[0], files[3] });
+    var wire: Wire = .{ .expected = &.{
+        .{ .id = "OnFileDropping", .value = files[1] },
+        .{ .id = "OnDirectoryDrop", .value = directory },
+        .{ .id = "OnFileDropEx", .value = combined },
+        .{ .id = "OnFileDrop2", .value = combined },
+        .{ .id = "OnFileDrop", .value = files[0] },
+        .{ .id = "OnFileDropped", .value = files[0] },
+        .{ .id = "OnFileDrop", .value = files[3], .reply = true },
+        .{ .id = "OnFileDropEx", .value = combined },
+        .{ .id = "OnFileDrop2", .value = combined, .reply = true },
+        .{ .id = "OnFileDropEx", .value = combined, .reply = true },
+    } };
+    fixture.session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    const window: t.WindowId = .{ .scope = 42, .part = .balloon };
+    try fixture.bridge.post(.{ .input = .{ .kind = .drop, .window = window, .text = files[1], .drop_enter = true } });
+    try drainGestures(a, &fixture.session);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    const mixed = try std.mem.join(a, "\x01", &.{ files[0], files[1], directory, files[2], files[3] });
+    for ([_]Bytes{ mixed, combined, combined }) |paths|
+        try fixture.bridge.post(.{ .input = .{ .kind = .drop, .window = window, .text = paths } });
+    @memset(mixed, 0);
+    try drainGestures(a, &fixture.session);
+    try std.testing.expectEqual(0, wire.expected.len);
+    const install = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.install, install.kind);
+    try std.testing.expectEqual(2, install.others.len);
+    try std.testing.expectEqualStrings(files[1], install.others[0]);
+    try std.testing.expectEqualStrings(files[2], install.others[1]);
+
+    // The explicit archive chooser has no SHIORI event fan-out. The
+    // per-gesture fallback budget must not truncate a large selection.
+    const selected: [64]Bytes = @splat(files[1]);
+    try fixture.bridge.post(.{ .input = .{ .kind = .drop, .window = window, .drop_kind = .archives, .text = try std.mem.join(a, "\x01", &selected) } });
+    try drainGestures(a, &fixture.session);
+    const batch = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.install, batch.kind);
+    try std.testing.expectEqual(selected.len, batch.others.len);
+    for (batch.others) |path| try std.testing.expectEqualStrings(files[1], path);
+}
+
+test "native drop retains ordered directory URL and per-file replies beyond input lifetime until interrupted" {
+    const Wire = struct {
+        files: [2]Bytes,
+        turns: usize = 0,
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate") or is(id, "OnNetworkStatusChange") or is(id, "OnSecondChange") or is(id, "OnHourTimeSignal") or is(id, "OnMinuteChange")) return empty;
+            try std.testing.expectEqualStrings("7", msg.get("Reference1").?);
+            try std.testing.expectEqualStrings("external", msg.get("SecurityLevel").?);
+            if (is(id, "OnFileDropEx") or is(id, "OnFileDrop2")) {
+                try std.testing.expectEqual(2, self.turns);
+                return empty;
+            }
+            const turn = self.turns;
+            self.turns += 1;
+            switch (turn) {
+                0, 4 => try std.testing.expectEqualStrings("OnDirectoryDrop", id),
+                1 => {
+                    try std.testing.expectEqualStrings("OnURLQuery", id);
+                    try std.testing.expectEqualStrings("https://example.org/a", msg.get("Reference0").?);
+                },
+                2, 3 => {
+                    try std.testing.expectEqualStrings("OnFileDrop", id);
+                    try std.testing.expectEqualStrings(self.files[turn - 2], msg.get("Reference0").?);
+                },
+                else => return error.UnexpectedDrop,
+            }
+            return a.print("SHIORI/3.0 200 OK\r\nValue: reply{d}\r\n\r\n", .{turn});
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = "" });
+    var wire: Wire = .{ .files = .{ try tmp.dir.realPathFileAlloc(io, "descript.txt", a), try tmp.dir.realPathFileAlloc(io, "extra", a) } };
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    const paths = try std.mem.join(a, "\x01", &.{ fixture.ghost.root, "https://example.org/a", wire.files[0], wire.files[1] });
+    const input: t.Input = .{ .window = .{ .scope = 7 }, .kind = .drop, .text = paths };
+    {
+        var request = Arena.init(std.testing.allocator);
+        defer request.deinit();
+        try fixture.bridge.post(.{ .input = input });
+        try drainGestures(request.allocator(), session);
+    }
+    const now = session.stage.player.due;
+    for ([_]Bytes{ "reply0", "reply1", "reply2", "reply3" }, 0..) |expected, index| {
+        if (index != 0) try session.scheduled(a, now + index * 1000);
+        try std.testing.expectEqual(index + 1, wire.turns);
+        try session.advance(@max(session.stage.player.due, now + index * 1000));
+        try std.testing.expectEqualStrings(expected, (try session.stage.player.actors(a))[0].text);
+        try std.testing.expect(session.stage.player.external and session.stage.player.confidential);
+    }
+    try session.gesture(a, .{ .input = input });
+    try session.advance(session.stage.player.due);
+    try session.interrupt(a);
+    try session.scheduled(a, now + 5000);
+    try std.testing.expectEqual(5, wire.turns);
+}
+
+test "native drop plays a mixed gesture through its final file before unrelated installation feedback" {
+    const Wire = struct {
+        count: usize = 0,
+
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID").?;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate") or is(id, "OnNetworkStatusChange") or is(id, "OnSecondChange") or is(id, "OnHourTimeSignal") or is(id, "OnMinuteChange")) return empty;
+            const order = [_]Bytes{ "OnDirectoryDrop", "OnInstallBegin", "OnInstallFailure", "OnFileDropEx", "OnInstallBegin" };
+            if (self.count >= order.len) return error.UnexpectedEvent;
+            try std.testing.expectEqualStrings(order[self.count], id);
+            self.count += 1;
+            if (is(id, "OnInstallFailure")) {
+                try std.testing.expectEqualStrings("extraction", msg.get("Reference0").?);
+                return empty;
+            }
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{id});
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{};
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zip", .data = "not a zip" });
+    const package = try tmp.dir.realPathFileAlloc(io, "bad.zip", a);
+    const paths = try std.mem.join(a, "\x01", &.{ fixture.ghost.root, try tmp.dir.realPathFileAlloc(io, "descript.txt", a), package });
+    try session.gesture(a, .{ .input = .{ .kind = .drop, .text = paths } });
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqualStrings(package, notice.others[0]);
+    const now = session.stage.player.due;
+    {
+        var request = Arena.init(std.testing.allocator);
+        defer request.deinit();
+        const arena = request.allocator();
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .install_begin } });
+        try std.testing.expectEqual(2, wire.count);
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .install_error, .reason = try arena.dupe(u8, "extraction"), .target = "ZipBadFile" } });
+        try std.testing.expectEqual(3, wire.count);
+    }
+    try session.advance(now);
+    try std.testing.expectEqualStrings("OnDirectoryDrop", (try session.stage.player.actors(a))[0].text);
+    try session.scheduled(a, now + 1000);
+    try session.advance(now + 1000);
+    try std.testing.expectEqualStrings("OnFileDropEx", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(4, wire.count);
+    try session.scheduled(a, now + 2000);
+    try session.advance(now + 2000);
+    try std.testing.expectEqualStrings("OnInstallBegin", (try session.stage.player.actors(a))[0].text);
+    try session.scheduled(a, now + 2001);
+    try session.advance(now + 2001);
+    try std.testing.expectEqualStrings("OnInstallBegin", (try session.stage.player.actors(a))[0].text);
+    try session.scheduled(a, now + 3000);
+    try session.advance(now + 3000);
+    try std.testing.expect(std.mem.endsWith(u8, (try session.stage.player.actors(a))[0].text, "ZipBadFile"));
+    // Another package can arrive after the last queued reply was taken.
+    // Its event is synchronous, but it must not erase that visible result.
+    _ = try session.handle(a, .{ .signal = &.{ .kind = .install_begin } });
+    try std.testing.expectEqual(5, wire.count);
+    try session.advance(now + 3001);
+    try std.testing.expect(std.mem.endsWith(u8, (try session.stage.player.actors(a))[0].text, "ZipBadFile"));
+    try session.scheduled(a, now + 4000);
+    try session.advance(now + 4000);
+    try std.testing.expectEqualStrings("OnInstallBegin", (try session.stage.player.actors(a))[0].text);
+}
+
+test "native drop survives synchronous active shell refresh, reroute and completion and plays only their replies later" {
+    const Wire = struct {
+        count: usize = 0,
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID").?;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(msg.method.?, "NOTIFY") or is(id, "OnTranslate") or is(id, "OnNetworkStatusChange") or is(id, "OnSecondChange") or is(id, "OnHourTimeSignal") or is(id, "OnMinuteChange")) return empty;
+            const order = [_]Bytes{ "OnDirectoryDrop", "OnInstallBegin", "OnShellChanged", "OnInstallReroute", "OnInstallCompleteEx", "OnFileDropEx" };
+            if (self.count >= order.len) return error.UnexpectedEvent;
+            try std.testing.expectEqualStrings(order[self.count], id);
+            self.count += 1;
+            if (is(id, "OnInstallBegin")) return empty;
+            return a.print("SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: {s}\r\n\r\n", .{id});
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{};
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    const paths = try std.mem.join(a, "\x01", &.{ fixture.ghost.root, try tmp.dir.realPathFileAlloc(io, "descript.txt", a) });
+    try session.gesture(a, .{ .input = .{ .kind = .drop, .text = paths } });
+    const now = session.stage.player.due;
+    {
+        var request = Arena.init(std.testing.allocator);
+        defer request.deinit();
+        const arena = request.allocator();
+        const result: nar.Result = .{ .items = &.{.{ .kind = .shell, .name = "Day", .path = try arena.dupe(u8, fixture.ghost.root), .replaced = true }} };
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .install_begin } });
+        try std.testing.expectEqual(2, wire.count);
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .refresh, .result = result } });
+        try std.testing.expectEqual(3, wire.count);
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .install_reroute, .item = .{ .kind = .shell, .name = "Day", .accept = "Test", .source = "" } } });
+        try std.testing.expectEqual(4, wire.count);
+        _ = try session.handle(arena, .{ .signal = &.{ .kind = .install_success, .result = result } });
+        try std.testing.expectEqual(5, wire.count);
+    }
+    try session.stage.refresh(null, .{ .items = &.{} });
+    for ([_]Bytes{ "OnDirectoryDrop", "OnFileDropEx", "OnShellChanged", "OnInstallReroute", "OnInstallCompleteEx" }, 0..) |reply, i| {
+        if (i != 0) try session.scheduled(a, now + 1000 * i);
+        try session.advance(now + 1000 * i);
+        try std.testing.expectEqualStrings(reply, (try session.stage.player.actors(a))[0].text);
+        try std.testing.expect(session.stage.player.external);
+    }
+    try session.scheduled(a, now + 5000);
+    try session.advance(now + 5000);
+    try std.testing.expectEqualStrings("OnInstallCompleteEx", (try session.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(6, wire.count);
+}
+
+test "native drop does not attach a new text gesture to an abandoned same-scope file hover" {
+    const Wire = struct {
+        fn call(_: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID").?;
+            if (is(id, "OnFileDropping")) return "SHIORI/3.0 200 OK\r\nValue: hover\\xmore\r\n\r\n";
+            if (is(id, "OnTextDrop")) return "SHIORI/3.0 200 OK\r\nValue: replacement\r\n\r\n";
+            if (is(id, "OnTranslate") or is(id, "OnNetworkStatusChange") or is(id, "OnSecondChange") or is(id, "OnHourTimeSignal") or is(id, "OnMinuteChange")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return error.UnexpectedDrop;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &fixture, .call = Wire.call };
+    const file_drag = drops.newGesture();
+    const text_drag = drops.newGesture();
+    const paths = try std.mem.join(a, "\x01", &.{ fixture.ghost.root, "https://example.org/abandoned" });
+    try session.gesture(a, .{ .input = .{ .kind = .drop, .drop_id = file_drag, .drop_enter = true, .text = paths } });
+    try session.advance(session.stage.player.due);
+    try std.testing.expect(session.stage.player.waiting);
+    for ([_]bool{ true, false }) |entering| {
+        try session.gesture(a, .{ .input = .{ .kind = .drop, .drop_id = text_drag, .drop_enter = entering, .drop_kind = .text, .text = "text" } });
+    }
+    const now = session.stage.player.due;
+    try session.advance(now);
+    try std.testing.expectEqualStrings("replacement", (try session.stage.player.actors(a))[0].text);
+    try session.interrupt(a);
+    try session.scheduled(a, now + 2000);
+    try std.testing.expect(!session.stage.player.busy);
+}
+
+test "native drop queued commit waits for every entry event and its reply" {
+    const Wire = struct {
+        count: usize = 0,
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID").?;
+            const empty = "SHIORI/3.0 204 No Content\r\n\r\n";
+            if (is(id, "OnTranslate") or is(id, "OnNetworkStatusChange") or is(id, "OnSecondChange") or is(id, "OnHourTimeSignal") or is(id, "OnMinuteChange")) return empty;
+            const expected = [_]Bytes{ "OnFileDropping", "OnURLDragDropping", "OnURLQuery", "OnFileDropEx" };
+            if (self.count >= expected.len) return error.UnexpectedEvent;
+            try std.testing.expectEqualStrings(expected[self.count], id);
+            try std.testing.expectEqualStrings("12", msg.get("Reference1").?);
+            if (self.count == 1 or self.count == 2) try std.testing.expectEqualStrings("https://example.org/a", msg.get("Reference0").?);
+            self.count += 1;
+            if (is(id, "OnURLQuery")) return empty;
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\n\r\n", .{id});
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{};
+    const session = &fixture.session;
+    session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    {
+        var request = Arena.init(std.testing.allocator);
+        defer request.deinit();
+        const arena = request.allocator();
+        const paths = try std.mem.join(arena, "\x01", &.{ try tmp.dir.realPathFileAlloc(std.testing.io, "descript.txt", arena), "https://example.org/a" });
+        const gesture_id = drops.newGesture();
+        for ([_]bool{ true, false }) |entering| {
+            try fixture.bridge.post(.{ .input = .{ .kind = .drop, .text = paths, .drop_id = gesture_id, .drop_enter = entering, .window = .{ .scope = 12 } } });
+        }
+        try drainGestures(arena, session);
+    }
+    const now = session.stage.player.due;
+    try session.advance(now);
+    try std.testing.expectEqual(1, wire.count);
+    try std.testing.expectEqualStrings("OnFileDropping", (try session.stage.player.actors(a))[0].text);
+    try session.scheduled(a, now + 1000);
+    try session.advance(now + 1000);
+    try std.testing.expectEqual(2, wire.count);
+    try std.testing.expectEqualStrings("OnURLDragDropping", (try session.stage.player.actors(a))[0].text);
+    try session.scheduled(a, now + 2000);
+    try session.advance(now + 2000);
+    try std.testing.expectEqual(4, wire.count);
+    try std.testing.expectEqualStrings("OnFileDropEx", (try session.stage.player.actors(a))[0].text);
+}
+
+test "native drop keeps mixed Shell files and archives when CP932 cannot represent adjacent entries" {
+    const Wire = struct {
+        file: Bytes,
+        index: usize = 0,
+        fn call(context: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            switch (self.index) {
+                0 => {
+                    try std.testing.expectEqualStrings("OnOtherObjectDropped", id);
+                    try std.testing.expectEqualStrings("PC", msg.get("Reference1").?);
+                    try std.testing.expectEqualStrings("::{a}", msg.get("Reference2").?);
+                },
+                1 => {
+                    try std.testing.expectEqualStrings("OnFileDropEx", id);
+                    try std.testing.expectEqualStrings(self.file, msg.get("Reference0").?);
+                },
+                2 => try std.testing.expectEqualStrings("OnFileDrop2", id),
+                3 => try std.testing.expectEqualStrings("OnFileDrop", id),
+                4 => try std.testing.expectEqualStrings("OnFileDropped", id),
+                else => return error.UnexpectedDrop,
+            }
+            self.index += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var jobs: [2]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    try tmp.dir.createDir(io, "\u{10000}", .default_dir);
+    const dir = try tmp.dir.realPathFileAlloc(io, "\u{10000}", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "\u{10000}.nar", .data = "" });
+    const package = try tmp.dir.realPathFileAlloc(io, "\u{10000}.nar", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "\u{10000}.txt", .data = "" });
+    const skipped = try tmp.dir.realPathFileAlloc(io, "\u{10000}.txt", a);
+    var wire: Wire = .{ .file = try tmp.dir.realPathFileAlloc(io, "descript.txt", a) };
+    fixture.session.client = .{ .charset = "CP932", .context = &wire, .call = Wire.call };
+    const paths = try std.mem.join(a, "\x01", &.{ dir, package, skipped, wire.file });
+    try fixture.bridge.post(.{ .input = .{ .kind = .drop, .drop_kind = .objects, .text = "PC\x01\u{10000}", .key = "::{a}\x01::{b}", .drop_paths = paths } });
+    @memset(paths, 0);
+    try drainGestures(a, &fixture.session);
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.install, notice.kind);
+    try std.testing.expectEqual(1, notice.others.len);
+    try std.testing.expectEqualStrings(package, notice.others[0]);
+    try std.testing.expectEqual(5, wire.index);
+}
+
+test "native drop keeps multiline text and URLs external and never installs typed paths or hover data" {
+    const Wire = struct {
+        const url = "https://example.org/桜.nar";
+        const fields = [_]Bytes{
+            "ID: OnTextDrop\r\nReference0: 甲\x01乙\x01ID: OnClose\x01\x01\r\nReference1: 3\r\n",
+            "ID: OnTextDrop\r\nReference0: /tmp/one.nar\r\nReference1: 3\r\n",
+            "ID: OnURLDragDropping\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\n",
+            "ID: OnURLQuery\r\nReference0: " ++ url ++ "\r\nReference1: 3\r\nReference2: \r\nReference3: unknown\r\n",
+            "ID: OnOtherObjectDropping\r\nReference0: 3\r\nReference1: PC\x01ごみ箱\r\nReference2: ::{a}\x01::{b}\r\n",
+            "ID: OnOtherObjectDropped\r\nReference0: 3\r\nReference1: PC\x01ごみ箱\r\nReference2: ::{a}\x01::{b}\r\n",
+        };
+        index: usize = 0,
+        fn call(context: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.index == fields.len) return error.UnexpectedEvent;
+            try std.testing.expect(std.mem.find(u8, raw, fields[self.index]) != null);
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            self.index += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var wire: Wire = .{};
+    fixture.session.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    var jobs: [4]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&jobs);
+    for ([_]t.Input{
+        .{ .kind = .drop, .drop_kind = .text, .text = "甲\r\n乙\rID: OnClose\n\n" },
+        .{ .kind = .drop, .drop_kind = .text, .text = "/tmp/one.nar" },
+        .{ .kind = .drop, .drop_kind = .text, .text = Wire.url, .drop_enter = true },
+        .{ .kind = .drop, .text = Wire.url },
+        .{ .kind = .drop, .drop_kind = .objects, .text = "PC\x01ごみ箱", .key = "::{a}\x01::{b}", .drop_enter = true },
+        .{ .kind = .drop, .drop_kind = .objects, .text = "PC\x01ごみ箱", .key = "::{a}\x01::{b}" },
+        .{ .kind = .drop, .drop_kind = .objects, .text = "PC\x01ごみ箱", .key = "::{a}" },
+        .{ .kind = .drop, .drop_kind = .text, .text = "preview", .drop_enter = true },
+        .{ .kind = .drop, .drop_kind = .text, .text = "bad\x00text" },
+        .{ .kind = .drop, .drop_kind = .text, .text = "bad\xff" },
+        .{ .kind = .drop, .text = "https://user:secret@example.org/pkg.nar" },
+        .{ .kind = .drop, .text = "file://remote/tmp/pkg.nar" },
+        .{ .kind = .drop, .text = "relative.zip" },
+        .{ .kind = .drop, .text = "/tmp/missing\r\nID: OnClose" },
+    }) |input| {
+        var scoped = input;
+        scoped.window.scope = 3;
+        try fixture.bridge.post(.{ .input = scoped });
+        try drainGestures(a, &fixture.session);
+    }
+    try std.testing.expectEqual(Wire.fields.len, wire.index);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7879,6 +8372,12 @@ const Session = struct {
     talk: ?t.Event = null,
     calendar_speaking: bool = false,
     calendar_resume: ?u64 = null,
+    pending_drop: ?drops.Pending = null,
+    install_feedback: std.Deque(Bytes) = .empty,
+    install_feedback_bytes: usize = 0,
+    install_feedback_at: ?u64 = null,
+    capturing_install: bool = false,
+    playing_install: bool = false,
     headlines: ?struct {
         memory: Arena,
         pages: []const t.Event,
@@ -7944,6 +8443,9 @@ const Session = struct {
         self.vanish.reset(self.gpa);
         self.cancelHeadlines();
         self.cancelBiff();
+        drops.cancel(&self.pending_drop);
+        self.cancelInstallation();
+        self.install_feedback.deinit(self.gpa);
         self.releasePackages();
         self.timers.deinit(self.gpa);
         self.plugins.deinit(self.io, self.gpa);
@@ -8102,6 +8604,7 @@ const Session = struct {
         if (command == .ghost) {
             try self.finishTalk(a, true);
             self.cancelShell();
+            self.cancelInstallation();
             self.placed_scopes = 0;
             self.timers.deinit(self.gpa);
             self.properties.deinit(self.gpa);
@@ -8346,11 +8849,9 @@ const Session = struct {
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
         const private = state.confidential or privateScript(script) or privateReferences(ev.refs);
         if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
-            try self.replaceTalk(a, script, state.external, private);
-            self.web_root = if (mode == .web_reply) self.stage.generation else null;
-            self.stage.player.biff = biff.privateEvent(ev);
-            self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
-            if (!private and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
+            var event = ev;
+            event.confidential = private;
+            return self.replaceTalk(a, .{ .event = event, .script = script, .external = state.external, .depth = depth, .web_reply = mode == .web_reply });
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
@@ -8364,16 +8865,43 @@ const Session = struct {
         self.depth = depth;
     }
 
-    fn replaceTalk(self: *Session, a: Allocator, script: Bytes, external: bool, confidential: bool) !void {
+    const Playback = struct {
+        event: ?t.Event = null,
+        script: Bytes,
+        external: bool,
+        depth: u8 = 0,
+        web_reply: bool = false,
+    };
+
+    fn replaceTalk(self: *Session, a: Allocator, talk: Playback) !void {
+        // Installation and active-Shell refresh must reach SHIORI before
+        // the supervisor proceeds. Only the translated playback is delayed.
+        if (self.capturing_install and (self.pending_drop != null or self.playing_install or self.install_feedback.len != 0)) {
+            const data = try relay.encode(a, talk);
+            if (data.len > ipc.max_payload - self.install_feedback_bytes) return error.OutboxFull;
+            const owned = try self.gpa.dupe(u8, data);
+            errdefer self.gpa.free(owned);
+            try self.install_feedback.pushBack(self.gpa, owned);
+            self.install_feedback_bytes += owned.len;
+            return;
+        }
+        const confidential = if (talk.event) |ev| ev.confidential else false;
         try self.finishTalk(a, true);
-        if (external or confidential) try self.savePublic();
-        try self.stage.start(script, external, relay.time(self.io));
+        if (talk.external or confidential) try self.savePublic();
+        try self.stage.start(talk.script, talk.external, relay.time(self.io));
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
+        self.web_root = if (talk.web_reply) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
         self.timeout_at = null;
-        // A silent timeout handler must not postpone surface restoration.
+        if (talk.event) |ev| {
+            self.stage.player.biff = biff.privateEvent(ev);
+            self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
+            if (!confidential and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
+        }
+        self.depth = talk.depth;
+        self.playing_install = self.capturing_install;
     }
 
     fn observe(self: *Session, a: Allocator, ev: t.Event, script: Bytes, external: bool, depth: u8) !void {
@@ -8391,6 +8919,9 @@ const Session = struct {
         if (interrupted) {
             self.cancelHeadlines();
             self.cancelShell();
+            drops.cancel(&self.pending_drop);
+            self.playing_install = false;
+            self.install_feedback_at = null;
             self.calendar_speaking = false;
             self.calendar_resume = null;
             self.cancelBiff();
@@ -9430,23 +9961,8 @@ const Session = struct {
                 const response = try self.send(a, try interaction.key(a, input, input.window.scope));
                 if (!speaks(response) and input.vk == 27 and can_break and g.generation == self.stage.generation) try self.dismiss(a, input.window.scope);
             },
-            .drop => if (input.text.len != 0 and std.mem.findAny(u8, input.text, "\r\n\x00") == null) {
-                if (player.dialogue_mode != .normal) return;
-                var packages: std.ArrayList(Bytes) = .empty;
-                var files: std.ArrayList(Bytes) = .empty;
-                var paths = std.mem.tokenizeScalar(u8, input.text, 1);
-                while (paths.next()) |path| {
-                    if (std.fs.path.isAbsolute(path) and nar.isArchive(path)) {
-                        try packages.append(a, path);
-                    } else try files.append(a, path);
-                }
-                if (packages.items.len != 0) try self.bridge.signal(a, .{ .kind = .install, .others = packages.items });
-                if (files.items.len != 0) {
-                    const names = try std.mem.join(a, "\x01", files.items);
-                    const result = try self.send(a, .{ .id = "OnFileDropEx", .refs = &.{names} });
-                    if (!speaks(result)) _ = try self.send(a, .{ .id = "OnFileDrop", .refs = &.{names} });
-                }
-            },
+            .drop => if (player.dialogue_mode == .normal)
+                try drops.dispatch(a, self.bridge, self.dispatcher(), input, self.client.charset, &self.pending_drop),
             .move, .leave, .focus_lost => {
                 if (input.kind != .move or player.critical) {
                     self.pointer_at = null;
@@ -9588,12 +10104,33 @@ const Session = struct {
         self.pointer_touch = input.touch;
     }
 
+    fn cancelInstallation(self: *Session) void {
+        while (self.install_feedback.popFront()) |data| self.gpa.free(data);
+        self.install_feedback_bytes = 0;
+        self.install_feedback_at = null;
+        self.playing_install = false;
+    }
+
+    fn resumeInstallation(self: *Session, a: Allocator, now: u64) !void {
+        if (self.pending_drop != null or self.stage.player.busy or now < (self.install_feedback_at orelse 0)) return;
+        self.playing_install = false;
+        self.install_feedback_at = null;
+        const data = self.install_feedback.popFront() orelse return;
+        defer self.gpa.free(data);
+        self.install_feedback_bytes -= data.len;
+        try self.replaceTalk(a, try relay.decode(Playback, a, data));
+        self.playing_install = true;
+    }
+
     fn installation(self: *Session, a: Allocator, msg: relay.Notice) !void {
         // A package opened through the desktop may still be installed, but
         // neither its events nor YASSP's fallback talk interrupt the Ghost.
         if (self.stage.player.dialogue_mode != .normal) return;
         const d = self.dispatcher();
         const prior = self.stage.generation;
+        const queued = self.install_feedback.len;
+        self.capturing_install = true;
+        defer self.capturing_install = false;
         switch (msg.kind) {
             .install_begin => _ = try self.send(a, try nar.events.begin(a, "")),
             .install_success => try nar.events.success(a, d, msg.result orelse return error.InvalidInstallResult),
@@ -9602,14 +10139,13 @@ const Session = struct {
             .install_error => if (msg.item) |item| try nar.events.refuse(a, d, item) else try nar.events.failed(a, d, msg.reason),
             else => unreachable,
         }
-        if (self.bridge.config.headless or self.stage.generation != prior) return;
+        if (self.bridge.config.headless or self.stage.generation != prior or self.install_feedback.len != queued) return;
         if (msg.kind != .install_error and msg.kind != .install_success) return;
         // Use literal, application-owned text only. Package names are never
         // parsed as commands, even when the receiving Ghost has no handler.
         const key: lang.Key = if (msg.kind == .install_success) .installed else if (is(msg.target, "GhostRunning")) .ghost_running else .install_failed;
         const script = try installScript(a, lang.text(key), if (key == .install_failed) msg.target else null);
-        try self.replaceTalk(a, script, true, false);
-        self.depth = 0;
+        try self.replaceTalk(a, .{ .script = script, .external = true });
     }
 
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
@@ -9676,6 +10212,8 @@ const Session = struct {
             .refresh => {
                 const installed = msg.result orelse return error.InvalidInstallResult;
                 const notify = installed.items.len == 0 or self.stage.player.dialogue_mode == .normal;
+                self.capturing_install = true;
+                defer self.capturing_install = false;
                 try self.stage.refresh(msg.inventory, installed);
                 try self.replaceUpdates(msg);
                 for (installed.items) |item| {
@@ -9763,6 +10301,7 @@ const Session = struct {
         self.bridge.revokeSites();
         self.abortVanish(a);
         self.close_by = relay.time(self.io) +| 10000;
+        self.cancelInstallation();
         errdefer self.close_by = null;
         if (msg.kind == .switch_ghost) self.bridge.sound.stop(self.io, self.gpa) else self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.archives.cancel();
@@ -10045,7 +10584,7 @@ const Session = struct {
 
     fn canTalk(self: *Session) bool {
         const player = &self.stage.player;
-        return self.vanish.phase == .idle and !player.busy and self.headlines == null and self.pending_biff == null and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
+        return self.vanish.phase == .idle and !player.busy and self.headlines == null and self.pending_biff == null and self.pending_drop == null and self.install_feedback.len == 0 and !player.choices() and player.dialogue_mode == .normal and !self.minimized and !self.stage.prompt.active();
     }
 
     fn timeEvent(self: *Session, a: Allocator, now: u64, id: Bytes) !void {
@@ -10068,8 +10607,12 @@ const Session = struct {
         _ = try self.send(a, ev);
     }
 
+    fn balloonDeadline(self: *const Session) ?u64 {
+        return if (self.pending_drop == null) self.timeout_at else null;
+    }
+
     fn expiredBeforeInput(self: *Session, a: Allocator, now: u64) !bool {
-        if (now < (self.timeout_at orelse return false)) return false;
+        if (now < (self.balloonDeadline() orelse return false)) return false;
         // Match scheduled(): a speaking headline replaces the page and its
         // timeout. A silent tail still leaves the old deadline to consume.
         try self.resumeHeadlines(a, now);
@@ -10127,7 +10670,7 @@ const Session = struct {
         }
         if (self.stage.player.dialogue_mode != .normal or self.bridge.calendar.pending.load(.acquire) == null) return;
         const player = &self.stage.player;
-        if (player.busy or player.choices() or self.headlines != null or self.pending_biff != null or self.stage.prompt.active()) return;
+        if (player.busy or player.choices() or self.headlines != null or self.pending_biff != null or self.pending_drop != null or self.install_feedback.len != 0 or self.stage.prompt.active()) return;
         const item = self.bridge.calendar.take() orelse return;
         defer item.destroy();
         if (item.expires) |expires| if (Io.Clock.real.now(self.io).toSeconds() >= expires) return;
@@ -10157,10 +10700,12 @@ const Session = struct {
             _ = try self.fire(a, delivery.event, .web_reply, delivery.depth);
         }
         try self.resumeHeadlines(a, now);
+        try drops.resumeDue(a, self.bridge, self.dispatcher(), &self.pending_drop, now);
+        try self.resumeInstallation(a, now);
         try self.resumeBiff(a, now);
         try self.resumeCalendar(a, now);
         if (self.stage.prompt.deadline()) |due| if (now >= due) try self.edit(a, .{ .kind = .tick });
-        if (self.timeout_at) |due| if (now >= due) try self.expireBalloon(a);
+        if (self.balloonDeadline()) |due| if (now >= due) try self.expireBalloon(a);
         if (self.restoreDeadline()) |due| if (now >= due) {
             self.restore_at = null;
             if (self.stage.player.hasBalloon() and !self.stage.player.keep_balloon) {
@@ -10269,6 +10814,8 @@ const Session = struct {
                         // choice deadline (including an indefinite wait).
                         pending.due = if (stage.player.choices()) self.timeout_at else now +| @min(duration orelse 1000, 1000);
                     }
+                    if (self.pending_drop) |*pending| pending.due = now +| @min(duration orelse 1000, 1000);
+                    if (self.playing_install or self.install_feedback.len != 0) self.install_feedback_at = now +| @min(duration orelse 1000, 1000);
                     if (self.close_by != null) self.done = true;
                 },
                 .close => {
@@ -10316,11 +10863,16 @@ const Session = struct {
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
+        const drop_at: ?u64 = if (self.pending_drop) |pending| pending.due else null;
+        const feedback_at: ?u64 = if (self.pending_drop == null and self.install_feedback.len != 0 and !player.busy)
+            self.install_feedback_at orelse now
+        else
+            null;
         const biff_at: ?u64 = if (self.pending_biff) |pending| pending.due else null;
         for ([_]?u64{ self.stage.outfit.motion.next(), self.scaling_due, self.close_by, self.vanish.turn_due }) |at| if (at) |due| {
             next = @min(next, due);
         };
-        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.timeout_at, self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, self.pointer_at, headline_at, biff_at, self.calendar_resume }) |at| if (at) |due| {
+        if (self.close_by == null) for ([_]?u64{ self.timers.next(), self.balloonDeadline(), self.restoreDeadline(), self.stage.prompt.deadline(), hover_at, self.pointer_at, headline_at, biff_at, self.calendar_resume, drop_at, feedback_at }) |at| if (at) |due| {
             next = @min(next, due);
         };
         const ms = next -| relay.time(self.io);
@@ -10334,6 +10886,7 @@ const Session = struct {
             self.abortVanish(a);
             self.cancelHeadlines();
             self.cancelBiff();
+            drops.cancel(&self.pending_drop);
             self.stage.player.stop();
             self.stage.dirty = true;
             self.stage.waiting = null;

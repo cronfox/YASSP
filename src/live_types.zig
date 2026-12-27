@@ -382,6 +382,14 @@ pub const Input = struct {
     shift: bool = false,
     alt: bool = false,
     text: Bytes = "",
+    // .drop: paths/URIs or object names are SOH-separated; objects carry
+    // their parallel parsing names in key. Plain text is never a local file.
+    drop_kind: enum { paths, text, objects, archives } = .paths,
+    drop_enter: bool = false,
+    // Per native drag, never a platform pointer. Zero means commit-only.
+    drop_id: u64 = 0,
+    // A Shell IDList may include both virtual objects and filesystem items.
+    drop_paths: Bytes = "",
     screen: Point = .{},
     // On tick, supply the work area (including on the first tick) and
     // optional primary area. A native move can also supply the destination area.

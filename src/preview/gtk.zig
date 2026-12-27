@@ -3,6 +3,7 @@ const lang = @import("../i18n.zig");
 const model = @import("../surface/model.zig");
 const t = @import("../live_types.zig");
 const geometry = @import("../screen.zig");
+const drops = @import("../drop.zig");
 const Bitmap = model.Bitmap;
 
 const gtk = @import("../platform/gtk.zig");
@@ -168,6 +169,13 @@ const Api = struct {
     gtk_key_snooper_remove: *const fn (u32) callconv(.c) void,
     gtk_drag_dest_set: *const fn (*W, c_int, ?Handle, c_int, c_int) callconv(.c) void,
     gtk_drag_dest_add_uri_targets: *const fn (*W) callconv(.c) void,
+    gtk_drag_dest_add_text_targets: *const fn (*W) callconv(.c) void,
+    gtk_drag_dest_find_target: *const fn (*W, Handle, ?Handle) callconv(.c) ?Handle,
+    gtk_drag_get_data: *const fn (*W, Handle, Handle, u32) callconv(.c) void,
+    gtk_drag_finish: *const fn (Handle, c_int, c_int, u32) callconv(.c) void,
+    gdk_drag_context_get_actions: *const fn (Handle) callconv(.c) c_int,
+    gtk_selection_data_get_length: *const fn (Handle) callconv(.c) c_int,
+    gtk_selection_data_get_text: *const fn (Handle) callconv(.c) ?[*:0]u8,
     gtk_selection_data_get_uris: *const fn (Handle) callconv(.c) ?Strings,
     g_filename_from_uri: *const fn ([*:0]const u8, *?[*:0]u8, ?Handle) callconv(.c) ?[*:0]u8,
     g_strfreev: *const fn (Strings) callconv(.c) void,
@@ -221,6 +229,51 @@ fn diagnosticStream() ?std.Io.File {
     const stderr = std.Io.File.stderr();
     return if (std.c.fcntl(stderr.handle, std.c.F.GETFD) < 0) null else stderr;
 }
+
+// GTK sends drag-leave before drag-drop. A selection requested on entry
+// may still be in flight then; it must never install anything on its own.
+const DragSelection = struct {
+    id: u64 = 0,
+    entry_context: ?Handle = null,
+    hovering: ?Handle = null,
+    pending: ?Handle = null,
+    committed: bool = false,
+    pending_entry: bool = false,
+
+    fn motion(self: *DragSelection, context: Handle) bool {
+        if (self.committed or self.hovering == context) return false;
+        self.id = drops.newGesture();
+        self.entry_context = context;
+        self.hovering = context;
+        if (self.pending == context) return false;
+        self.pending = context;
+        return true;
+    }
+
+    fn leave(self: *DragSelection, context: Handle) void {
+        if (self.hovering == context) self.hovering = null;
+    }
+
+    fn commit(self: *DragSelection, context: Handle) bool {
+        const request = self.pending != context;
+        const id = if (self.entry_context == context) self.id else drops.newGesture();
+        self.* = .{ .id = id, .pending = context, .committed = true, .pending_entry = !request };
+        return request;
+    }
+
+    // Each element is a drop_enter flag. A quick release reuses the data
+    // requested on entry, not the event: deliver both phases in order.
+    fn receive(self: *DragSelection, context: Handle) ?[]const bool {
+        if (self.pending != context) return null;
+        self.pending = null;
+        if (self.committed) {
+            const both = self.pending_entry;
+            self.* = .{};
+            return if (both) &.{ true, false } else &.{false};
+        }
+        return if (self.hovering == context) &.{true} else null;
+    }
+};
 
 fn appendDrop(gpa: std.mem.Allocator, paths: *std.ArrayList(u8), path: []const u8) !void {
     if (path.len == 0 or std.mem.findAny(u8, path, "\r\n\x00\x01") != null) return;
@@ -790,7 +843,7 @@ const Pump = struct {
             break :blk selection orelse return;
         };
         defer self.gpa.free(paths);
-        try owner.send(.{ .kind = .drop, .text = paths });
+        try owner.send(.{ .kind = .drop, .drop_kind = .archives, .text = paths });
     }
 
     fn cursorPosition(self: *const Pump, origin: t.Point) ?t.Point {
@@ -992,6 +1045,7 @@ const Window = struct {
     pending: PendingDrag = .{},
     has_pointer: bool = false,
     animation: ?Handle = null,
+    selection: DragSelection = .{},
     visible: bool = false,
     mapped: bool = false,
     configured: bool = false,
@@ -1032,8 +1086,12 @@ const Window = struct {
         if (self.pump.mode == .desktop and !self.is_task) {
             self.setListed(self.pump.show_taskbar and self.pump.layer == null and self.id.scope == 0 and parent == null);
             self.setTopmost();
-            self.api.gtk_drag_dest_set(widget, 1 | 4, null, 0, 2); // motion + drop, copy only
+            self.api.gtk_drag_dest_set(widget, 1, null, 0, 2); // default motion, copy only
             self.api.gtk_drag_dest_add_uri_targets(widget);
+            self.api.gtk_drag_dest_add_text_targets(widget);
+            gtk.connect(widget, "drag-motion", dragMotion, self);
+            gtk.connect(widget, "drag-leave", dragLeave, self);
+            gtk.connect(widget, "drag-drop", dragDrop, self);
             gtk.connect(widget, "drag-data-received", received, self);
         }
         gtk.connect(widget, "draw", draw, self);
@@ -1585,14 +1643,52 @@ const Window = struct {
         return @intFromBool(handled);
     }
 
-    fn drop(self: *Window, selection: Handle, point: t.Point) !void {
+    fn dropTarget(self: *Window, context: Handle) ?Handle {
         const pump = self.pump;
-        const uris = self.api.gtk_selection_data_get_uris(selection) orelse return;
+        if (pump.done or pump.choosing or pump.updating or pump.popup.handle != null) return null;
+        if (self.api.gdk_drag_context_get_actions(context) & 2 == 0) return null;
+        return self.api.gtk_drag_dest_find_target(self.widget, context, null);
+    }
+
+    fn dragMotion(widget: *W, context: Handle, _: c_int, _: c_int, time: u32, self: *Window) callconv(.c) c_int {
+        const target = self.dropTarget(context) orelse return 0;
+        if (self.selection.motion(context)) self.api.gtk_drag_get_data(widget, context, target, time);
+        return 1;
+    }
+
+    fn dragLeave(_: *W, context: Handle, _: u32, self: *Window) callconv(.c) void {
+        self.selection.leave(context);
+    }
+
+    fn dragDrop(widget: *W, context: Handle, _: c_int, _: c_int, time: u32, self: *Window) callconv(.c) c_int {
+        const target = self.dropTarget(context) orelse return 0;
+        if (self.selection.commit(context)) self.api.gtk_drag_get_data(widget, context, target, time);
+        return 1;
+    }
+
+    fn drop(self: *Window, selection: Handle, point: t.Point, phases: []const bool, id: u64) !bool {
+        const pump = self.pump;
+        const length = self.api.gtk_selection_data_get_length(selection);
+        if (length <= 0 or length > drops.max_bytes) return false;
+        const uris = self.api.gtk_selection_data_get_uris(selection) orelse {
+            const utf8 = self.api.gtk_selection_data_get_text(selection) orelse return false;
+            defer gtk.api.g_free(utf8);
+            const text = std.mem.span(utf8);
+            if (text.len == 0 or text.len > drops.max_bytes) return false;
+            for (phases) |entering| try self.send(.{ .kind = .drop, .drop_id = id, .drop_kind = .text, .drop_enter = entering, .point = point, .text = text });
+            return true;
+        };
         defer pump.api.g_strfreev(uris);
         var paths: std.ArrayList(u8) = .empty;
         defer paths.deinit(pump.gpa);
         var i: usize = 0;
         while (uris[i]) |uri| : (i += 1) {
+            if (i == drops.max_items) return false;
+            const value = std.mem.span(uri);
+            if (std.ascii.startsWithIgnoreCase(value, "https://") or std.ascii.startsWithIgnoreCase(value, "http://")) {
+                try appendDrop(pump.gpa, &paths, value);
+                continue;
+            }
             var host: ?[*:0]u8 = null;
             defer if (host) |h| gtk.api.g_free(h);
             const path = self.api.g_filename_from_uri(uri, &host, null) orelse continue;
@@ -1600,13 +1696,22 @@ const Window = struct {
             if (host) |h| if (h[0] != 0 and !std.ascii.eqlIgnoreCase(std.mem.span(h), "localhost")) continue;
             try appendDrop(self.pump.gpa, &paths, std.mem.span(path));
         }
-        if (paths.items.len != 0) try self.send(.{ .kind = .drop, .point = point, .text = paths.items });
+        if (paths.items.len == 0 or paths.items.len > drops.max_bytes) return false;
+        for (phases) |entering| try self.send(.{ .kind = .drop, .drop_id = id, .drop_enter = entering, .point = point, .text = paths.items });
+        return true;
     }
 
-    fn received(_: *W, _: Handle, x: c_int, y: c_int, selection: Handle, _: u32, _: u32, self: *Window) callconv(.c) void {
+    fn received(_: *W, context: Handle, x: c_int, y: c_int, selection: Handle, _: u32, time: u32, self: *Window) callconv(.c) void {
+        const id = self.selection.id;
+        const phases = self.selection.receive(context) orelse return;
         const pump = self.pump;
-        if (pump.done or pump.choosing or pump.popup.handle != null) return;
-        self.drop(selection, .{ .x = x, .y = y }) catch |err| pump.fail(err);
+        var accepted = false;
+        defer if (!phases[phases.len - 1]) pump.api.gtk_drag_finish(context, @intFromBool(accepted), 0, time);
+        if (pump.done or pump.choosing or pump.updating or pump.popup.handle != null) return;
+        accepted = self.drop(selection, .{ .x = x, .y = y }, phases, id) catch |err| {
+            pump.fail(err);
+            return;
+        };
     }
 };
 
@@ -1790,6 +1895,37 @@ test "live input preserves clicks but suppresses the up after a double click or 
     const end = buttons.release(0, p) orelse return error.MissingDragEnd;
     try std.testing.expectEqual(.drag_end, end.kind);
     try std.testing.expect(buttons.release(0, p) == null);
+}
+
+test "native drop requires a matching GTK drop before selection data can commit" {
+    var drag: DragSelection = .{};
+    var first: u8 = 0;
+    var next: u8 = 0;
+    try std.testing.expect(drag.motion(&first));
+    try std.testing.expect(!drag.motion(&first));
+    drag.leave(&first);
+    try std.testing.expect(drag.motion(&next));
+    try std.testing.expect(drag.receive(&first) == null);
+    try std.testing.expectEqualSlices(bool, &.{true}, drag.receive(&next).?);
+    const first_id = drag.id;
+    drag.leave(&next);
+    try std.testing.expect(drag.commit(&next));
+    try std.testing.expectEqual(first_id, drag.id);
+    try std.testing.expectEqualSlices(bool, &.{false}, drag.receive(&next).?);
+    try std.testing.expect(drag.receive(&next) == null);
+    try std.testing.expect(drag.motion(&first));
+    drag.leave(&first);
+    try std.testing.expect(!drag.commit(&first));
+    try std.testing.expect(drag.id != first_id);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, drag.receive(&first).?);
+    try std.testing.expect(drag.motion(&first));
+    const canceled_id = drag.id;
+    drag.leave(&first);
+    try std.testing.expect(drag.receive(&first) == null);
+    try std.testing.expect(drag.motion(&first));
+    try std.testing.expect(canceled_id != drag.id);
+    drag.leave(&first);
+    try std.testing.expect(drag.receive(&first) == null);
 }
 
 test "live drop keeps one file list and rejects paths that could inject another reference" {
