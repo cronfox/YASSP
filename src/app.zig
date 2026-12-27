@@ -2463,7 +2463,13 @@ const App = struct {
             },
             .request_upgrade => if (!inst.closing and !inst.disconnected and !self.opts.headless and !self.quitting and self.pending_upgrade == null) {
                 const now = relay.time(self.io);
-                if (now >= self.upgrade_retry_at) self.pending_upgrade = .{ .owner = inst.id, .scope = msg.scope, .expires = now +| 30_000 };
+                // Throttle Ghost prompts, not an explicit retry from Functions.
+                if (msg.trigger == .manual or now >= self.upgrade_retry_at) self.pending_upgrade = .{
+                    .owner = inst.id,
+                    .scope = msg.scope,
+                    .menu_scope = msg.menu_scope,
+                    .expires = now +| 30_000,
+                };
             },
             .open_explorer => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.manager.request(a, inst.id, msg.target, false) catch |err| self.explorerError(a, err);
@@ -3554,7 +3560,7 @@ const App = struct {
         if (modal.failure) |err| return err;
         if (!ready or self.quitting or self.manager.job != null or self.residentIndex(request.owner) == null or relay.time(self.io) >= deadline) return;
         net.shutdown();
-        self.finishAll(a, request.scope, null, .upgrade);
+        self.finishAll(a, request.scope, request.menu_scope, .upgrade);
     }
 
     fn tickTrays(self: *App, a: Allocator) !void {
@@ -4509,9 +4515,17 @@ test "baseware upgrade consent expires with the requesting resident and cannot b
     app.instances[0] = &inst;
     app.count = 1;
     const a = std.testing.allocator;
-    const request = relay.Notice{ .kind = .request_upgrade };
+    const request = relay.Notice{ .kind = .request_upgrade, .trigger = .manual, .scope = 2, .menu_scope = 0 };
+    app.upgrade_retry_at = std.math.maxInt(u64);
+    const script = relay.Notice{ .kind = .request_upgrade, .trigger = .script };
+    _ = try app.message(&net, a, 0, script);
+    try std.testing.expect(app.pending_upgrade == null);
     _ = try app.message(&net, a, 0, request);
-    try std.testing.expect(app.pending_upgrade != null);
+    try std.testing.expect(app.pending_upgrade != null and !app.quitting);
+    app.upgrade_retry_at = 0;
+    _ = try app.message(&net, a, 0, script);
+    try std.testing.expectEqual(2, app.pending_upgrade.?.scope);
+    try std.testing.expectEqual(0, app.pending_upgrade.?.menu_scope.?);
     inst.id = @splat('b');
     try app.pumpUpgrade(&net, a);
     try std.testing.expect(!app.quitting and app.pending_upgrade == null);

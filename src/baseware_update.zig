@@ -22,6 +22,7 @@ const file_version = blk: {
 pub const Pending = struct {
     owner: @import("explorer/model.zig").Id,
     scope: u32,
+    menu_scope: ?u32,
     expires: u64,
 };
 
@@ -70,9 +71,9 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity, previous: Bytes) !v
     try lifecycle.boot(a, d, info);
 }
 
-pub fn closing(a: Allocator, d: t.Dispatcher, scope: u32) !void {
+pub fn closing(a: Allocator, d: t.Dispatcher, scope: u32, menu_scope: ?u32) !void {
     if (!try spoke(a, d, "OnBasewareUpdating", "OnClose"))
-        try lifecycle.close(a, d, true, scope, null, "user");
+        try lifecycle.close(a, d, true, scope, menu_scope, "user");
 }
 
 test "baseware upgrade accepts only a newer stable release prepared and confirmed by the user" {

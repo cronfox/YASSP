@@ -130,6 +130,7 @@ const items = [_]Item{
         .{ .kind = .explorer, .value = "calendar", .id = button("calendarbutton"), .label = .menu_calendar },
         .{ .kind = .query_sntp, .id = button("sntpbutton"), .label = .menu_sntp },
         .{ .kind = .explorer, .id = button("ghostexplorerbutton"), .label = .menu_explorer },
+        .{ .kind = .request_upgrade, .id = button("updateplatformbutton"), .label = .menu_update_platform, .opt_in = true },
         .{ .kind = .explorer, .value = "headline", .id = button("headlinesenserootbutton"), .label = .ex_headline, .opt_in = true },
         .{ .kind = .explorer, .value = "plugin", .id = button("pluginrootbutton"), .label = .ex_plugin, .opt_in = true },
         .{ .kind = .communicate, .id = button("communicatebutton"), .label = .menu_talk },
@@ -559,7 +560,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
         if (item.kind == .check_biff) action.number = o.mail.serial;
         if (item.kind == .query_sntp) action.site_serial = o.popup_serial;
-        if (item.kind == .close or item.kind == .quit) action.menu_scope = menuScope(o);
+        if (item.kind == .close or item.kind == .quit or item.kind == .request_upgrade) action.menu_scope = menuScope(o);
         if (item.kind == .shell_movement or item.kind == .defined_only or item.kind == .ignore_seriko_move)
             action.value = o.shell.path;
         if (item.kind == .shell_movement) action.number = @backingInt(item.movement);
@@ -716,6 +717,24 @@ test "site menus use scoped titles before shared defaults and route optional com
     try std.testing.expectEqual(.reload, byLabel(tools, "Restart").?.action.kind);
     o.dialogue_mode = .passive;
     try std.testing.expectEqual(.leave_dialogue, byLabel(rootList(&rows, &o), "Resume").?.action.kind);
+}
+
+test "baseware upgrade menu is opt-in and independent of legacy Ghost updates" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{.{ .id = "updatebuttoncaption", .value = "Update Ghost" }};
+    const legacy = rootList(&rows, &o);
+    try std.testing.expectEqualStrings("check_update", byLabel(legacy, "Update Ghost").?.action.value);
+    try std.testing.expect(find(byLabel(legacy, lang.text(.menu_functions)).?.submenu.?, .request_upgrade) == null);
+    o.resources = &.{.{ .id = "updateplatformbutton.visible", .value = "1" }};
+    const tools = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+    const row = find(tools, .request_upgrade) orelse return error.MissingUpgrade;
+    try std.testing.expect(row.enabled and row.label.len != 0);
+    o.resources = &.{
+        .{ .id = "updateplatformbutton.caption", .value = "Update YASSP" },
+        .{ .id = "updateplatformbutton.visible", .value = "0" },
+    };
+    try std.testing.expect(find(byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?, .request_upgrade) == null);
 }
 
 test "site menus resolve modern and legacy commands including the confirmed removal action" {

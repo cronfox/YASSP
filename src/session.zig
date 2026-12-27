@@ -1385,6 +1385,71 @@ test "CP932 link callbacks keep ID fallback and omit unencodable captions and li
     }
 }
 
+test "baseware upgrade menu uses a user gesture without a Ghost grant or caption payload" {
+    const Server = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: char2.popupmenu.type\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: 0\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: updateplatformbutton.caption\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: &Check https://example.invalid/\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = Server.exchange;
+    try s.openMenu(a, .{}, 2);
+    var snapshot = fixture.bridge.take() orelse return error.MissingMenu;
+    defer snapshot.memory.deinit();
+    const popup = menu.Popup{ .point = .{}, .options = .{
+        .scope = snapshot.popup.?.scope,
+        .io = std.testing.io,
+        .ghost = snapshot.shell,
+        .shell = snapshot.shell,
+        .balloon = snapshot.balloon,
+        .ghosts = snapshot.ghosts,
+        .shells = snapshot.shells,
+        .balloons = snapshot.balloons,
+        .dress = snapshot.dress,
+        .resources = snapshot.resources,
+        .shell_scale = 100,
+        .balloon_scale = 100,
+        .topmost = false,
+    } };
+    var rows: menu.Rows = undefined;
+    const command = outer: for (popup.root(&rows).rows) |parent| {
+        const tools = parent.submenu orelse continue;
+        for (tools.rows) |row| {
+            if (!is(row.label, "&Check https://example.invalid/")) continue;
+            try std.testing.expect(row.enabled and row.mnemonic);
+            break :outer row.action;
+        }
+    } else return error.MissingUpgrade;
+    try std.testing.expect(!try s.control(a, command));
+    const click = relay.Gesture{ .input = .{ .kind = .tick }, .control = command };
+    s.stage.player.dialogue_mode = .passive;
+    try s.gesture(a, click);
+    s.stage.player.dialogue_mode = .normal;
+    fixture.bridge.config.headless = true;
+    try s.gesture(a, click);
+    fixture.bridge.config.headless = false;
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.gesture(a, click);
+    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_upgrade, request.kind);
+    try std.testing.expectEqual(.manual, request.trigger);
+    try std.testing.expectEqual(2, request.scope);
+    try std.testing.expectEqual(0, request.menu_scope.?);
+    try std.testing.expect(request.target.len == 0 and request.others.len == 0 and !s.done and s.close_by == null);
+}
+
 test "baseware upgrade requests require one direct local desktop talk and never inherit a relay, timer or notification" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1430,6 +1495,7 @@ test "baseware upgrade requests require one direct local desktop talk and never 
     try session.advance(session.stage.player.due);
     const message = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
     try std.testing.expectEqual(.request_upgrade, message.kind);
+    try std.testing.expectEqual(.script, message.trigger);
     try std.testing.expectEqual(1, message.scope);
     try std.testing.expectEqualStrings("after", (try session.stage.player.actors(a))[1].text);
 }
@@ -1510,6 +1576,7 @@ test "baseware upgrade delivers old and new version pairs and falls back only wi
     const Capture = struct {
         legacy: bool,
         reply: Bytes,
+        menu_scope: ?u32,
         events: std.ArrayList(Bytes) = .empty,
         arena: Allocator,
 
@@ -1530,7 +1597,7 @@ test "baseware upgrade delivers old and new version pairs and falls back only wi
                 if (is(id, "OnBoot")) try std.testing.expectEqualStrings("Day", req.get("Reference0").?);
                 if (is(id, "OnClose") or is(id, "OnCloseAll")) {
                     try std.testing.expectEqualStrings("user", req.get("Reference0").?);
-                    try std.testing.expectEqualStrings("2", req.get("Reference1").?);
+                    try std.testing.expectEqualStrings(if (self.menu_scope == null) "2" else "0", req.get("Reference1").?);
                     try std.testing.expectEqualStrings("2", req.get("Reference2").?);
                 }
             }
@@ -1551,6 +1618,7 @@ test "baseware upgrade delivers old and new version pairs and falls back only wi
         var capture = Capture{
             .legacy = legacy,
             .arena = a,
+            .menu_scope = if (scenario == 1) 0 else null,
             .reply = switch (scenario) {
                 0 => try std.mem.concat(a, u8, &.{ prefix, "handled\\e\r\n\r\n" }),
                 1 => try std.mem.concat(a, u8, &.{ prefix, "\r\n\r\n" }),
@@ -1564,7 +1632,7 @@ test "baseware upgrade delivers old and new version pairs and falls back only wi
         fixture.bridge.config.personal.baseware_version = "0.0.1";
         try session.startup();
         if (scenario == 0) try std.testing.expectEqualStrings("handled", (try session.stage.player.actors(a))[0].text);
-        try session.notice(a, .{ .kind = .baseware_updating, .scope = 2 });
+        try session.notice(a, .{ .kind = .baseware_updating, .scope = 2, .menu_scope = capture.menu_scope });
         if (scenario == 0) {
             try std.testing.expect(session.stage.player.busy and !session.done);
             try session.advance(session.stage.player.due);
@@ -14921,6 +14989,12 @@ const Session = struct {
         }
         if (cmd.recent) |key| return self.recentControl(a, cmd, key);
         if (cmd.kind == .hide_balloon and self.stage.player.no_break) return;
+        if (cmd.kind == .request_upgrade) {
+            // A native selection neither needs nor consumes the current talk's grant.
+            if (self.close_by == null and !self.done and !self.bridge.config.headless)
+                try self.bridge.signal(a, .{ .kind = .request_upgrade, .trigger = .manual, .scope = cmd.scope, .menu_scope = cmd.menu_scope });
+            return;
+        }
         if (cmd.kind == .check_biff) {
             // A native selection is independent of the currently playing
             // script. Script effects still go through control's external gate.
@@ -15186,7 +15260,7 @@ const Session = struct {
                 if (stage.player.external or stage.player.biff or stage.player.depth != 1 or self.upgrade_generation != stage.generation or
                     self.bridge.config.headless or self.close_by != null) return false;
                 self.upgrade_generation = null;
-                try self.bridge.signal(a, .{ .kind = .request_upgrade, .scope = c.scope });
+                try self.bridge.signal(a, .{ .kind = .request_upgrade, .trigger = .script, .scope = c.scope });
                 return true;
             },
             .query_sntp, .correct_sntp => {
@@ -16376,7 +16450,7 @@ const Session = struct {
             return;
         }
         if (msg.kind == .baseware_updating)
-            try upgrade.closing(a, self.dispatcher(), msg.scope)
+            try upgrade.closing(a, self.dispatcher(), msg.scope, msg.menu_scope)
         else if (!self.switching or (try ghost_peers.requested(a, self.dispatcher(), msg)).status == 204)
             try lifecycle.close(a, self.dispatcher(), msg.kind == .quit, msg.scope, msg.menu_scope, if (is(msg.reason, "system")) "system" else "user");
         self.done = !self.stage.player.busy;

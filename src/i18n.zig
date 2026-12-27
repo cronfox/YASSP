@@ -65,6 +65,7 @@ pub const Key = enum {
     menu_portal,
     menu_recommend,
     menu_update,
+    menu_update_platform,
     menu_readme,
     menu_vanish,
     menu_reset_balloon,
