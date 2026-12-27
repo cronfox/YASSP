@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const eq = std.ascii.eqlIgnoreCase;
 
-pub const Entry = struct { id: u32, name: Bytes, enabled: bool };
+pub const Entry = struct { id: u32, name: Bytes, enabled: bool, thumbnail: Bytes = "" };
 
 fn trim(s: Bytes) Bytes {
     return std.mem.trim(u8, s, " \t");
@@ -339,7 +339,7 @@ pub const Wardrobe = struct {
                 const part = s.parts.getPtr(id) orelse continue;
                 if (part.name.len == 0) continue;
                 const label = if (item.prefix.len == 0) part.name else try std.fmt.allocPrint(a, "{s} / {s}", .{ item.prefix, part.name });
-                try rows.append(a, .{ .id = id, .name = label, .enabled = part.enabled });
+                try rows.append(a, .{ .id = id, .name = label, .enabled = part.enabled, .thumbnail = part.thumbnail });
             }
             return rows.items;
         }
@@ -347,7 +347,7 @@ pub const Wardrobe = struct {
         var i: usize = 0;
         for (s.parts.keys(), s.parts.values()) |id, *part| {
             if (part.name.len == 0) continue;
-            rows[i] = .{ .id = id, .name = part.name, .enabled = part.enabled };
+            rows[i] = .{ .id = id, .name = part.name, .enabled = part.enabled, .thumbnail = part.thumbnail };
             i += 1;
         }
         return rows;

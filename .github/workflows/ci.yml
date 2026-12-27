@@ -178,7 +178,7 @@ jobs:
           from pathlib import Path
           for runtime in ("vcruntime140.dll", "msvcp140.dll"):
               ctypes.WinDLL(runtime)
-          bind = ctypes.CDLL(str(Path("zig-out/bin/yassp-wx.dll").resolve(strict=True))).yassp_wx_api_v4
+          bind = ctypes.CDLL(str(Path("zig-out/bin/yassp-wx.dll").resolve(strict=True))).yassp_wx_api_v5
           bind.restype = ctypes.c_void_p
           if not bind():
               raise RuntimeError("wxMSW failed to initialize")
@@ -277,6 +277,7 @@ jobs:
             python3 tests/gui_smoke.py zig-out/bin/yassp x11 --iterations 60 --seed 12345
             python3 tests/pointer_smoke.py zig-out/bin/yassp x11
             python3 tests/desktop_smoke.py zig-out/bin/yassp x11
+            python3 tests/desktop_resources_smoke.py zig-out/bin/yassp
             python3 tests/preferences_smoke.py zig-out/bin/yassp
             python3 tests/explorer_smoke.py zig-out/bin/yassp
           '

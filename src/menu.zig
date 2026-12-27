@@ -5,7 +5,7 @@ const t = @import("live_types.zig");
 const lang = @import("i18n.zig");
 const Kind = @FieldType(t.Control, "kind");
 
-pub const Dress = struct { id: u32, name: t.Bytes, enabled: bool };
+pub const Dress = @import("wardrobe.zig").Entry;
 pub const Options = struct {
     scope: u32,
     ghost: t.Pack,
@@ -16,6 +16,8 @@ pub const Options = struct {
     balloons: []const t.Pack,
     dress: []const Dress,
     resources: []const t.Resource,
+    io: std.Io,
+    skin_master: ?t.Bytes = null,
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
@@ -73,7 +75,7 @@ fn buttonIds(comptime entries: []const Item) []const t.Bytes {
 const button_ids = buttonIds(&items);
 pub const resource_ids: []const t.Bytes = &[_]t.Bytes{
     "sakura.popupmenu.visible", "kero.popupmenu.visible", "sakura.popupmenu.type", "kero.popupmenu.type",
-} ++ button_ids;
+} ++ button_ids ++ @import("menu/skin.zig").resource_ids;
 
 fn resource(o: *const Options, id: t.Bytes) t.Bytes {
     for (o.resources) |r| {
@@ -239,6 +241,7 @@ const test_packs = [_]t.Pack{
     .{ .name = "Other", .path = "/ghost/other" },
 };
 const test_options = Options{
+    .io = std.testing.io,
     .scope = 0,
     .ghost = test_packs[0],
     .shell = .{ .name = "Master", .path = "/shell/master" },

@@ -160,7 +160,7 @@ pub const Snapshot = struct {
     generation: u64,
     input: bool = false,
     topmost: bool = false,
-    popup: ?struct { point: t.Point, scope: u32 } = null,
+    popup: ?struct { point: t.Point, scope: u32, ghost_menu: bool } = null,
     resources: []const t.Resource = &.{},
     shells: []const t.Pack = &.{},
     ghosts: []const t.Pack = &.{},

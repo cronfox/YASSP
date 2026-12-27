@@ -26,7 +26,7 @@ pub const State = struct {
     dress: []const Dress = &.{},
 };
 
-pub const Dress = struct { scope: u32, id: u32, name: Bytes, enabled: bool };
+pub const Dress = struct { scope: u32, id: u32, name: Bytes, enabled: bool, thumbnail: Bytes = "" };
 
 const Plugin = struct { enabled: bool, logging: bool };
 const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;

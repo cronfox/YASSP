@@ -1988,7 +1988,7 @@ const Session = struct {
         for (scopes.keys(), scopes.values()) |scope, *s| {
             for (s.parts.keys(), s.parts.values()) |id, *part| {
                 if (part.name.len == 0) continue;
-                rows[i] = .{ .scope = scope, .id = id, .name = part.name, .enabled = part.enabled };
+                rows[i] = .{ .scope = scope, .id = id, .name = part.name, .enabled = part.enabled, .thumbnail = part.thumbnail };
                 i += 1;
             }
         }

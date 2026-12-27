@@ -501,7 +501,7 @@ pub const Stage = struct {
         }
         data.scene.actors = actors;
         if (popup) |point| {
-            data.popup = .{ .point = point, .scope = scope };
+            data.popup = .{ .point = point, .scope = scope, .ghost_menu = self.ghost_menu };
             var shells: std.ArrayList(t.Pack) = .empty;
             for (self.info.shells) |pack| {
                 if (self.ghost_menu and !properties.shellVisible(pack)) continue;
@@ -513,7 +513,12 @@ pub const Stage = struct {
             var dress: std.ArrayList(Menu.Dress) = .empty;
             for (try self.outfit.wardrobe.entries(a, scope)) |item| {
                 if (self.ghost_menu and !properties.dressVisible(scope, item.id)) continue;
-                try dress.append(a, .{ .id = item.id, .name = try a.dupe(u8, item.name), .enabled = item.enabled });
+                try dress.append(a, .{
+                    .id = item.id,
+                    .name = try a.dupe(u8, item.name),
+                    .enabled = item.enabled,
+                    .thumbnail = try a.dupe(u8, item.thumbnail),
+                });
             }
             data.dress = dress.items;
             const theme = try a.alloc(t.Resource, resources.len);

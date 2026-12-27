@@ -1,7 +1,11 @@
 #include "private.hpp"
+#include "thumbnail.hpp"
 
 #ifdef __WXGTK3__
 #include <gtk/gtk.h>
+#include "menu_gtk.hpp"
+#elif defined(__WXMSW__)
+#include "menu_msw.hpp"
 #endif
 #include <climits>
 #include <memory>
@@ -9,7 +13,19 @@
 
 struct YasspWxMenu {
     int selected = 0;
+    yassp::MenuSkin skin;
+    yassp::Thumbnail preview;
+    YasspThumbnails thumbnails{};
+    uintptr_t owner = 0;
+    int highlighted = 0;
     wxMenu root;
+
+    void highlight(int id) noexcept {
+        if (id == highlighted) return;
+        highlighted = id;
+        if (id > wxID_HIGHEST) preview.show(owner, thumbnails, size_t(id - wxID_HIGHEST - 1));
+        else preview.hide();
+    }
 };
 
 namespace yassp {
@@ -73,6 +89,29 @@ struct Builder {
 };
 
 #ifdef __WXGTK3__
+void focusItem(GtkWidget* item, gpointer context) {
+    auto& popup = *static_cast<YasspWxMenu*>(context);
+    popup.highlight(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "yassp-command")));
+}
+
+void leaveItem(GtkWidget*, gpointer context) {
+    static_cast<YasspWxMenu*>(context)->highlight(0);
+}
+
+void observe(wxMenu& menu, YasspWxMenu& popup, bool enable) {
+    for (auto* item : menu.GetMenuItems()) {
+        if (auto* sub = item->GetSubMenu()) observe(*sub, popup, enable);
+        else if (!item->IsSeparator()) {
+            auto* widget = item->GetMenuItem();
+            if (enable) {
+                g_object_set_data(G_OBJECT(widget), "yassp-command", GINT_TO_POINTER(item->GetId()));
+                g_signal_connect(widget, "select", G_CALLBACK(focusItem), &popup);
+                g_signal_connect(widget, "deselect", G_CALLBACK(leaveItem), &popup);
+            } else g_signal_handlers_disconnect_by_data(widget, &popup);
+        }
+    }
+}
+
 bool attach(YasspWxMenu& popup, uintptr_t parent, int x, int y, YasspWxPulse) {
     auto* widget = reinterpret_cast<GtkWidget*>(parent);
     GdkWindow* window = gtk_widget_get_window(widget);
@@ -92,6 +131,7 @@ bool attach(YasspWxMenu& popup, uintptr_t parent, int x, int y, YasspWxPulse) {
         event = gdk_event_new(GDK_MOTION_NOTIFY);
         gdk_event_set_device(event, pointer);
     }
+    observe(popup.root, popup, true);
     const GdkRectangle rect{x, y, 1, 1};
     gtk_menu_popup_at_rect(menu, window, &rect, GDK_GRAVITY_NORTH_WEST, GDK_GRAVITY_NORTH_WEST, event);
     gdk_event_free(event);
@@ -106,18 +146,29 @@ void CALLBACK checkStop(HWND, UINT, UINT_PTR, DWORD) {
     if (tracking.stop && tracking.stop(tracking.context)) EndMenu();
 }
 
+LRESULT CALLBACK observe(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) noexcept {
+    if (msg == WM_MENUSELECT) {
+        auto& popup = *reinterpret_cast<YasspWxMenu*>(id);
+        popup.highlight(HIWORD(w) & (MF_POPUP | MF_SEPARATOR) ? 0 : LOWORD(w));
+    }
+    return DefSubclassProc(hwnd, msg, w, l);
+}
+
 bool attach(YasspWxMenu& popup, uintptr_t parent, int x, int y, YasspWxPulse pulse) {
     auto hwnd = reinterpret_cast<HWND>(parent);
     auto handle = reinterpret_cast<HMENU>(popup.root.GetHMenu());
     POINT point{x, y};
     if (!handle || !ClientToScreen(hwnd, &point)) return false;
     SetForegroundWindow(hwnd);
-    UINT flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+    UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
     if (GetSystemMetrics(SM_MENUDROPALIGNMENT)) flags |= TPM_RIGHTALIGN;
     const UINT_PTR timer = SetTimer(nullptr, 0, 50, checkStop);
     if (!timer) return false;
     tracking = pulse;
-    popup.selected = TrackPopupMenuEx(handle, flags, point.x, point.y, hwnd, nullptr);
+    const auto id = reinterpret_cast<UINT_PTR>(&popup);
+    const bool watching = SetWindowSubclass(hwnd, observe, id, 0);
+    popup.selected = popup.skin.track(hwnd, flags, point, handle);
+    if (watching) RemoveWindowSubclass(hwnd, observe, id);
     tracking = {};
     KillTimer(nullptr, timer);
     return true;
@@ -126,7 +177,8 @@ bool attach(YasspWxMenu& popup, uintptr_t parent, int x, int y, YasspWxPulse pul
 } // namespace
 
 YasspWxMenu* menu(uintptr_t parent, int x, int y, const YasspWxMenuRow* rows,
-                  size_t count, YasspWxPulse pulse) noexcept {
+                  size_t count, YasspWxPulse pulse, const YasspWxMenuStyle* style,
+                  YasspThumbnails thumbnails) noexcept {
     try {
         // Reject oversized catalogues before allocating thousands of widgets.
         constexpr int capacity = lastId - firstId + 1;
@@ -138,8 +190,12 @@ YasspWxMenu* menu(uintptr_t parent, int x, int y, const YasspWxMenuRow* rows,
         DialogDpi dpi;
 #endif
         auto popup = std::make_unique<YasspWxMenu>();
+        popup->owner = parent;
+        popup->thumbnails = thumbnails;
         Builder builder{rows, rows + count};
-        if (!builder.append(popup->root, 0) || !attach(*popup, parent, x, y, pulse)) return nullptr;
+        if (!builder.append(popup->root, 0)) return nullptr;
+        if (style) popup->skin.apply(popup->root, *style);
+        if (!attach(*popup, parent, x, y, pulse)) return nullptr;
         return popup.release();
     } catch (...) {
         return nullptr;
@@ -159,6 +215,7 @@ int menuResult(YasspWxMenu* popup) noexcept {
 
 void menuDestroy(YasspWxMenu* popup) noexcept {
 #ifdef __WXGTK3__
+    observe(popup->root, *popup, false);
     if (gtk_widget_get_visible(popup->root.m_menu)) gtk_menu_popdown(GTK_MENU(popup->root.m_menu));
 #elif defined(__WXMSW__)
     DialogDpi dpi;

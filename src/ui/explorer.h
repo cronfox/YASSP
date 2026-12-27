@@ -13,6 +13,14 @@ typedef struct {
 typedef struct YasspExplorer YasspExplorer;
 typedef const char *(*YasspLabel)(const char *key);
 
+// Resolve a single original row on demand. The pixels are straight RGBA
+// and borrowed only until the next lookup or destruction of the source.
+typedef struct { const uint8_t *rgba; uint32_t width, height; } YasspThumbnailImage;
+typedef struct {
+    void *context;
+    int (*load)(void *context, size_t index, YasspThumbnailImage *image);
+} YasspThumbnails;
+
 typedef enum {
     YEX_PRIMARY, YEX_FAVORITE, YEX_CALL, YEX_SHELLS, YEX_FOLDER, YEX_SITE,
     YEX_WEBSITE, YEX_README, YEX_TRASH, YEX_MOVE, YEX_DEFAULT, YEX_PRIORITY,
@@ -38,6 +46,7 @@ typedef struct {
     size_t count;
     uint64_t generation;
     int startup, busy, developer;
+    YasspThumbnails thumbnails;
 } YasspExplorerPage;
 
 typedef struct {

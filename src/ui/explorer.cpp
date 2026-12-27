@@ -1,5 +1,6 @@
 #include "explorer.h"
 #include "private.hpp"
+#include "thumbnail.hpp"
 
 #include <wx/clipbrd.h>
 #include <wx/dataview.h>
@@ -7,6 +8,7 @@
 #include <wx/dnd.h>
 #include <wx/evtloop.h>
 #include <wx/filename.h>
+#include <wx/timer.h>
 #include <wx/tokenzr.h>
 #include <wx/wupdlock.h>
 #ifdef __WXGTK3__
@@ -277,6 +279,13 @@ struct YasspExplorer {
     wxButton *primary = nullptr, *close = nullptr, *back = nullptr;
     wxMenu *functions = nullptr;
     std::unique_ptr<wxMenu> popup;
+    YasspThumbnails thumbnails{};
+    yassp::Thumbnail preview;
+    wxTimer hoverTimer;
+    wxPoint hoverPoint;
+    size_t hoverIndex = SIZE_MAX;
+    int hoverDelay = 400;
+    bool quickHover = false;
     // Destroy the widgets (and their bound handlers) before their data.
 #ifdef __WXMSW__
     class PopupFrame final : public wxFrame {
@@ -333,6 +342,10 @@ struct YasspExplorer {
 
     ~YasspExplorer() {
         updating = true;
+        cancelHover();
+#ifdef __WXGTK3__
+        if (list) watchScroll(false);
+#endif
         dismissPopup();
     }
 
@@ -360,6 +373,105 @@ struct YasspExplorer {
             if (failed || updating) { event.Skip(); return; }
             try { handle(event); } catch (...) { failed = true; }
         });
+    }
+
+    void cancelHover() {
+        if (hoverIndex == SIZE_MAX) return;
+        hoverTimer.Stop();
+        hoverIndex = SIZE_MAX;
+        quickHover = false;
+        preview.hide();
+    }
+
+    void hover(const wxDataViewItem& item, wxPoint point) {
+        if (busy || !thumbnails.load || !item.IsOk()) {
+            cancelHover();
+            return;
+        }
+        const size_t index = order[model->GetRow(item)];
+        if (index == hoverIndex && (!hoverTimer.IsRunning() || point == hoverPoint)) return;
+        if (quickHover && !hoverTimer.IsRunning()) preview.hide();
+        hoverIndex = index;
+        hoverPoint = point;
+        // After the first dwell, moving directly between rows is quicker.
+        hoverTimer.StartOnce(quickHover ? std::max(1, hoverDelay / 4) : hoverDelay);
+    }
+
+#ifdef __WXGTK3__
+    // GtkTreeView consumes button and motion events before the enclosing
+    // wx control. Hit-test in bin-window coordinates, excluding the header.
+    static gboolean treeEvent(GtkWidget *widget, GdkEvent *event, gpointer context) {
+        auto& view = *static_cast<YasspExplorer *>(context);
+        if (view.updating || view.failed) return FALSE;
+        if (event->type == GDK_MOTION_NOTIFY) {
+            const auto& motion = event->motion;
+            auto *tree = GTK_TREE_VIEW(widget);
+            GtkTreePath *path = nullptr;
+            if (motion.window == gtk_tree_view_get_bin_window(tree) &&
+                !(motion.state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) &&
+                gtk_tree_view_get_path_at_pos(tree, motion.x, motion.y, &path, nullptr, nullptr, nullptr)) {
+                const auto item = view.list->GTKPathToItem(path);
+                gtk_tree_path_free(path);
+                view.hover(item, wxPoint(int(motion.x), int(motion.y)));
+            } else view.cancelHover();
+        } else if (event->type == GDK_BUTTON_PRESS || event->type == GDK_LEAVE_NOTIFY ||
+                   event->type == GDK_SCROLL || event->type == GDK_KEY_PRESS) {
+            view.cancelHover();
+        }
+        return FALSE;
+    }
+
+    void watchScroll(bool enable) {
+        auto *tree = GTK_SCROLLABLE(list->GtkGetTreeView());
+        for (auto *axis : {gtk_scrollable_get_hadjustment(tree), gtk_scrollable_get_vadjustment(tree)}) {
+            if (enable) {
+                g_signal_connect(axis, "value-changed", G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
+                    static_cast<YasspExplorer *>(data)->cancelHover();
+                }), this);
+            } else g_signal_handlers_disconnect_by_data(axis, this);
+        }
+    }
+#endif
+
+    void bindHover() {
+        auto& body = *list->GetMainWindow();
+        const auto cancel = [this](wxEvent& e) { cancelHover(); e.Skip(); };
+        bind(body, wxEVT_KILL_FOCUS, cancel);
+        bind(body, wxEVT_MOUSEWHEEL, cancel);
+        bind(frame, wxEVT_MENU_OPEN, cancel);
+        bind(frame, wxEVT_ACTIVATE, [this](wxActivateEvent& e) {
+            if (!e.GetActive()) cancelHover();
+            e.Skip();
+        });
+        bind(hoverTimer, wxEVT_TIMER, [this](wxTimerEvent&) {
+            if (hoverIndex == SIZE_MAX) return;
+            quickHover = true;
+            preview.show(reinterpret_cast<uintptr_t>(frame.GetHandle()), thumbnails, hoverIndex);
+        });
+#ifdef __WXGTK3__
+        g_signal_connect(list->GtkGetTreeView(), "event", G_CALLBACK(treeEvent), this);
+        watchScroll(true);
+#else
+        UINT delay;
+        if (SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &delay, 0) && delay && delay <= INT_MAX)
+            hoverDelay = static_cast<int>(delay);
+        bind(body, wxEVT_MOTION, [this](wxMouseEvent& e) {
+            e.Skip();
+            if (e.Dragging()) { cancelHover(); return; }
+            wxDataViewItem item;
+            wxDataViewColumn *column = nullptr;
+            const auto point = e.GetPosition();
+            list->HitTest(list->ScreenToClient(list->GetMainWindow()->ClientToScreen(point)), item, column);
+            hover(item, point);
+        });
+        for (const auto& type : {wxEVT_LEAVE_WINDOW, wxEVT_LEFT_DOWN, wxEVT_RIGHT_DOWN,
+                                 wxEVT_MIDDLE_DOWN, wxEVT_AUX1_DOWN, wxEVT_AUX2_DOWN})
+            bind(body, type, cancel);
+        for (const auto& type : {wxEVT_SCROLLWIN_TOP, wxEVT_SCROLLWIN_BOTTOM, wxEVT_SCROLLWIN_LINEUP,
+                                 wxEVT_SCROLLWIN_LINEDOWN, wxEVT_SCROLLWIN_PAGEUP, wxEVT_SCROLLWIN_PAGEDOWN,
+                                 wxEVT_SCROLLWIN_THUMBTRACK, wxEVT_SCROLLWIN_THUMBRELEASE})
+            bind(*list, type, cancel);
+#endif
     }
 
 #ifdef __WXGTK3__
@@ -481,6 +593,7 @@ struct YasspExplorer {
             sync();
             dispatch(YEX_PRIMARY);
         });
+        bindHover();
         return true;
     }
 
@@ -695,6 +808,7 @@ struct YasspExplorer {
         popup.reset();
     }
     void showPopup(bool headers) {
+        cancelHover();
         if (busy) return;
         dismissPopup();
         popup = std::make_unique<wxMenu>();
@@ -724,6 +838,7 @@ struct YasspExplorer {
         return keys;
     }
     void rebuild(const Keys& keys, bool preselect = false) {
+        cancelHover();
         updating = true;
         wxWindowUpdateLocker lock(list);
         list->UnselectAll();
@@ -761,6 +876,7 @@ struct YasspExplorer {
     }
 
     int page(const YasspExplorerPage *source) {
+        cancelHover();
         if (failed || source->count > INT_MAX) return 0;
         const auto found = std::find_if(std::begin(kinds), std::end(kinds), [source](const char *key) {
             return std::string_view(key + 3) == source->kind;
@@ -787,6 +903,7 @@ struct YasspExplorer {
             keys = returning ? std::move(ghostSelection) : Keys{};
         }
         label = source->label;
+        thumbnails = source->thumbnails;
         kind = next;
         owner = nextOwner;
         generation = source->generation;
@@ -835,6 +952,7 @@ struct YasspExplorer {
         frame.Raise();
     }
     void emit(Action action, std::string value = {}, std::vector<size_t> indices = {}) {
+        cancelHover();
         if (busy && action != YEX_CLOSE) return;
         pending.push_back({action, generation, layout.stay && !startup, std::move(value), std::move(indices)});
     }
@@ -901,6 +1019,7 @@ struct YasspExplorer {
         }
     }
     void key(wxKeyEvent& e) {
+        cancelHover();
         const int code = e.GetKeyCode();
         const bool editing = search->HasFocus();
         if (!e.HasAnyModifiers()) {

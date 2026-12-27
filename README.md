@@ -128,8 +128,8 @@ Windows uses layered windows. Native Wayland uses `gtk-layer-shell` when
 the runtime and compositor support on-demand keyboard focus; otherwise a
 Balloon is a separate subsurface attached to its Shell.
 All settings, menus, file pickers and
-installation dialogs use wxWidgets. Only the Shell and Balloon are painted
-as bitmaps. Keep `libyassp-wx.so` or `yassp-wx.dll` and its runtime libraries
+installation dialogs use wxWidgets. Ghosts can supply menu artwork and
+package thumbnails. Keep `libyassp-wx.so` or `yassp-wx.dll` and its runtime libraries
 with the desktop installation. For command-line or `--headless` use,
 `zig build host` installs the same host without building the UI library.
 Linux Balloon text requires PangoCairo and installed fonts; Windows uses GDI.

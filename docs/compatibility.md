@@ -49,6 +49,8 @@
 | [开发者选项](usage.md#关于与开发者选项) | 在「关于」点击版本号 7 次开启，可单独启用本次运行的 SHIORI 跟踪 | 不等同于 SSP 调试面板；不自动启用跟踪或解除限制 |
 | [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |
 | [管理器](https://ukatech.shillest.net/ukadoc-ssp/functions/explorer/) | [启动选择、切换、呼叫、换装、检索、收藏、分组移动、回收站、默认项、快捷方式与登录启动](usage.md#管理器) | 使用配置根内的分组，不导入 SSP 的任意外部搜索目录、图标或收藏数据库 |
+| [右键菜单外观](https://ukatech.shillest.net/ukadoc-spec/dev/ownerdraw.md) | 读取 Ghost、Shell 和 SHIORI 的背景、选中图、侧栏、颜色等资源，保留系统菜单导航 | 图片限本地 PNG，实际字体、间距和选中效果随平台变化 |
+| [缩略图预览](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 切换菜单选中项及管理器悬停行时显示对应包的 PNG 或 PNR 缩略图 | 暂不读取 JPEG；无 layer-shell 时相对于所属窗口定位 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 调用 SHIORI、SAORI、PLUGIN、HEADLINE；管理器可启停插件、发送 `OnMenuExec`、获取 Headline、RSS 和 Atom | 不广播全部插件事件，不提供自动订阅轮询或通过 DirectSSTP 任意调用 SAORI |
 | [日历](https://ukatech.shillest.net/ukadoc-ssp/functions/calendar/) | 只读原生日历、手动更新 iCalendar 传感器、交给外部日历应用、皮肤配色与周起始日 | 不自建个人日程数据库；不支持旧式位图皮肤、日程 DLL、周期展开或到时提醒 |
 | [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限 |

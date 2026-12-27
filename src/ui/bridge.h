@@ -27,6 +27,22 @@ typedef struct {
     int mnemonic;
 } YasspWxMenuRow;
 
+// Borrowed until menu_destroy. Pixels are packed straight RGBA; a null
+// pointer means no image. Colors are 0xRRGGBB or -1 for the native default.
+typedef struct {
+    const uint8_t *rgba;
+    uint32_t width, height;
+    int horizontal, bottom, repeat_x, repeat_y; // 0 left, 1 center, 2 right
+    int32_t color, text_color;
+} YasspWxMenuLayer;
+
+typedef struct {
+    YasspWxMenuLayer background, foreground, sidebar;
+    int32_t disabled_color, separator_color, frame_color;
+    const char *font_name, *sidebar_text;
+    int font_height, sidebar_width;
+} YasspWxMenuStyle;
+
 typedef struct {
     const char *title, *heading, *decline, *accept;
     const char *missing_title, *missing;
@@ -80,7 +96,8 @@ typedef struct {
     int (*files)(uintptr_t owner, int archive, const char *title, const char *filter, YasspWxPulse pulse,
                  void *context, YasspWxPath receive);
     YasspWxMenu *(*menu)(uintptr_t parent, int x, int y, const YasspWxMenuRow *rows,
-                         size_t count, YasspWxPulse pulse);
+                         size_t count, YasspWxPulse pulse, const YasspWxMenuStyle *style,
+                         YasspThumbnails thumbnails);
     // -1 pending, 0 cancelled, otherwise selected row id.
     int (*menu_result)(YasspWxMenu *);
     void (*menu_destroy)(YasspWxMenu *);
@@ -93,7 +110,7 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v4(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v5(void);
 
 #ifdef __cplusplus
 }

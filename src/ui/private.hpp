@@ -27,7 +27,8 @@ int runModal(wxDialog& dialog, YasspWxPulse pulse);
 wxString saveFile(wxWindow *parent, const wxString& title, const wxString& initial,
                   const wxString& filter, YasspWxPulse pulse);
 YasspWxMenu *menu(uintptr_t parent, int x, int y, const YasspWxMenuRow *rows,
-                  size_t count, YasspWxPulse pulse) noexcept;
+                  size_t count, YasspWxPulse pulse, const YasspWxMenuStyle *style,
+                  YasspThumbnails thumbnails) noexcept;
 int menuResult(YasspWxMenu *popup) noexcept;
 void menuDestroy(YasspWxMenu *popup) noexcept;
 } // namespace yassp

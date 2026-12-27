@@ -42,8 +42,10 @@ pub fn close(self: *Assets) void {
     self.root.close(self.io);
 }
 
-fn validate(path: Bytes) !void {
-    if (path.len > 4096 or !std.ascii.endsWithIgnoreCase(path, ".png") or path[0] == '/' or path[0] == '\\')
+fn validate(path: Bytes, comptime allow_pnr: bool) !void {
+    if (!std.ascii.endsWithIgnoreCase(path, ".png") and !(allow_pnr and std.ascii.endsWithIgnoreCase(path, ".pnr")))
+        return error.UnsafePath;
+    if (path.len > 4096 or path[0] == '/' or path[0] == '\\')
         return error.UnsafePath;
     var parts = std.mem.tokenizeAny(u8, path, "/\\");
     var depth: usize = 0;
@@ -83,7 +85,17 @@ fn lookup(self: *Assets, dir: Io.Dir, name: Bytes, kind: Io.File.Kind, buf: *[25
 }
 
 pub fn read(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
-    try validate(path);
+    try validate(path, false);
+    return self.readValidated(a, path);
+}
+
+/// SSP thumbnails can also be PNGs renamed to .pnr for color keying.
+pub fn readThumbnail(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+    try validate(path, true);
+    return self.readValidated(a, path);
+}
+
+fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     var dir = self.root;
     defer if (dir.handle != self.root.handle) dir.close(self.io);
     var parts = std.mem.tokenizeAny(u8, path, "/\\");
@@ -109,7 +121,7 @@ pub fn read(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
 }
 
 test "inline PNG path grammar excludes devices, streams, absolute and URL inputs" {
-    for ([_]Bytes{ "", "C:art.png", "C:\\art.png", "\\\\host\\art.png", "/art.png", "\\art.png", "a:b.png", "../art.png", "dir/.. /art.png", "NUL.png", "CON .png", "data:image/png;base64,abc.png", "https://host/a.png" }) |path| {
-        try std.testing.expectError(error.UnsafePath, validate(path));
+    for ([_]Bytes{ "", "art.pnr", "C:art.png", "C:\\art.png", "\\\\host\\art.png", "/art.png", "\\art.png", "a:b.png", "../art.png", "dir/.. /art.png", "NUL.png", "CON .png", "data:image/png;base64,abc.png", "https://host/a.png" }) |path| {
+        try std.testing.expectError(error.UnsafePath, validate(path, false));
     }
 }

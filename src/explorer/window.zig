@@ -1,6 +1,7 @@
-//! Main-thread adapter. wx copies each page and never owns an arena pointer.
+//! Main-thread adapter. wx copies each page and borrows the window's thumbnail provider.
 const std = @import("std");
 const wx = @import("../ui/wx.zig");
+const thumbnail = @import("../ui/thumbnail.zig");
 const lang = @import("../i18n.zig");
 const model = @import("model.zig");
 const calendar = @import("calendar.zig");
@@ -26,19 +27,65 @@ pub fn label(key: [*c]const u8) callconv(.c) [*c]const u8 {
     return lang.text(std.meta.stringToEnum(lang.Key, name) orelse return key).ptr;
 }
 
+// Window is passed by value. Keep the callback context at a stable address
+// even when the controller discards its inventory before requesting a new page.
+const Previews = struct {
+    const gpa = std.heap.c_allocator;
+    memory: std.heap.ArenaAllocator = .init(gpa),
+    provider: ?thumbnail.Provider = null,
+
+    fn bind(self: *Previews, io: std.Io, kind: model.Kind, entries: []const model.Row) !c.YasspThumbnails {
+        var next: std.heap.ArenaAllocator = .init(gpa);
+        errdefer next.deinit();
+        const a = next.allocator();
+        const sources = try a.alloc(thumbnail.Source, entries.len);
+        var shell: Bytes = "";
+        for (sources, entries) |*source, *row| {
+            // Only package directories, never a language's display-only file path.
+            const path = row.entry.pack.path;
+            if (row.dress) |part| {
+                if (part.thumbnail.len == 0) {
+                    source.* = .{};
+                    continue;
+                }
+                if (shell.len == 0) shell = try a.dupe(u8, path);
+                source.* = .{ .path = shell, .filename = try a.dupe(u8, part.thumbnail) };
+            } else {
+                source.* = .{ .path = try a.dupe(u8, path), .ghost = kind == .ghost };
+            }
+        }
+        if (self.provider == null) self.provider = .init(io, gpa);
+        const callbacks = self.provider.?.bind(sources);
+        self.memory.deinit();
+        self.memory = next;
+        return callbacks;
+    }
+
+    fn deinit(self: *Previews) void {
+        if (self.provider) |*provider| provider.deinit();
+        self.memory.deinit();
+        gpa.destroy(self);
+    }
+};
+
 pub const Window = struct {
     bridge: Api,
     view: View,
+    previews: *Previews,
     pulse: wx.Pulse = .{ .context = null, .stop = null },
 
     pub fn init(a: Allocator, layout: Bytes) !Window {
         const bridge = try api();
         const view = bridge.create.?(try z(a, layout)) orelse return error.DialogUnavailable;
-        return .{ .bridge = bridge, .view = view };
+        errdefer bridge.destroy.?(view);
+        const previews = try Previews.gpa.create(Previews);
+        previews.* = .{};
+        return .{ .bridge = bridge, .view = view, .previews = previews };
     }
 
     pub fn deinit(self: Window) void {
         self.bridge.destroy.?(self.view);
+        self.previews.deinit();
     }
 
     pub fn layoutState(self: Window) ?Bytes {
@@ -91,6 +138,7 @@ pub const Window = struct {
             .startup = @intFromBool(context.startup),
             .busy = @intFromBool(context.busy),
             .developer = @intFromBool(context.developer),
+            .thumbnails = try self.previews.bind(context.io, kind, entries),
         }) == 0) return error.DialogUnavailable;
     }
 

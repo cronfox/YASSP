@@ -4,32 +4,44 @@ const std = @import("std");
 const menu = @import("../menu.zig");
 const t = @import("../live_types.zig");
 const wx = @import("../ui/wx.zig");
+const thumbnail = @import("../ui/thumbnail.zig");
 const Allocator = std.mem.Allocator;
 const Row = wx.c.YasspWxMenuRow;
 
 const Actions = struct {
-    commands: std.ArrayList(t.Control) = .empty,
+    entries: std.MultiArrayList(struct { command: t.Control, source: thumbnail.Source }) = .empty,
 
-    fn retain(self: *Actions, arena: Allocator, row: menu.Row) !c_int {
-        if (self.commands.items.len >= std.math.maxInt(c_int)) return error.TooManyMenuItems;
+    fn retain(self: *Actions, arena: Allocator, row: menu.Row, dress: ?thumbnail.Source) !c_int {
+        if (self.entries.len >= std.math.maxInt(c_int)) return error.TooManyMenuItems;
         var cmd: t.Control = if (row.enabled) row.action else .{ .kind = .none };
         // As in relay.Input.copy, menu commands have no SakuraScript tail.
         std.debug.assert(cmd.args.len == 0);
         if (cmd.value.len != 0) cmd.value = try arena.dupe(u8, cmd.value);
-        try self.commands.append(arena, cmd);
-        return @intCast(self.commands.items.len);
+        const source: thumbnail.Source = switch (cmd.kind) {
+            .switch_ghost, .call_ghost => .{ .path = cmd.value, .ghost = true },
+            .shell, .balloon => .{ .path = cmd.value },
+            .dress => dress orelse .{},
+            else => .{},
+        };
+        try self.entries.append(arena, .{ .command = cmd, .source = source });
+        return @intCast(self.entries.len);
     }
 
     fn flatten(self: *Actions, arena: Allocator, a: Allocator, rows: *std.ArrayList(Row), list: menu.List, depth: c_uint) error{ OutOfMemory, TooManyMenuItems }!void {
+        const shell = if (list.kind == .dress) try arena.dupe(u8, list.o.shell.path) else null;
         for (0..list.len) |i| {
             const row = list.at(i);
             const hint = row.hint();
+            const dress: ?thumbnail.Source = if (shell) |root| .{
+                .path = root,
+                .filename = try arena.dupe(u8, list.o.dress[i].thumbnail),
+            } else null;
             try rows.append(a, .{
                 .label = row.label.ptr,
                 .length = row.label.len,
                 .hint = hint.ptr,
                 .hint_length = hint.len,
-                .id = if (row.submenu == null) try self.retain(arena, row) else 0,
+                .id = if (row.submenu == null) try self.retain(arena, row, dress) else 0,
                 .depth = depth,
                 .divider = @intFromBool(row.divider),
                 .enabled = @intFromBool(row.enabled),
@@ -42,8 +54,8 @@ const Actions = struct {
     }
 
     fn lookup(self: *const Actions, id: c_int) ?t.Control {
-        if (id <= 0 or id > self.commands.items.len) return null;
-        const cmd = self.commands.items[@intCast(id - 1)];
+        if (id <= 0 or id > self.entries.len) return null;
+        const cmd = self.entries.items(.command)[@intCast(id - 1)];
         return if (cmd.kind == .none) null else cmd;
     }
 };
@@ -53,6 +65,8 @@ pub const Popup = struct {
     handle: ?*wx.c.YasspWxMenu = null,
     arena: ?std.heap.ArenaAllocator = null,
     actions: Actions = .{},
+    style: ?wx.c.YasspWxMenuStyle = null,
+    previews: ?thumbnail.Provider = null,
 
     pub fn show(self: *Popup, a: Allocator, parent: usize, model: menu.Popup, pulse: wx.Pulse) !void {
         self.deinit();
@@ -73,13 +87,24 @@ pub const Popup = struct {
         errdefer self.deinit();
         var rows: std.ArrayList(Row) = .empty;
         defer rows.deinit(a);
-        try self.actions.flatten(self.arena.?.allocator(), a, &rows, root, 0);
-        self.handle = self.api.menu.?(parent, model.point.x, model.point.y, rows.items.ptr, rows.items.len, pulse) orelse
+        const arena = self.arena.?.allocator();
+        try self.actions.flatten(arena, a, &rows, root, 0);
+        // A displayed menu can outlive the next SHIORI frame. Keep its
+        // decoded artwork and command payloads in the same popup arena.
+        const options = &model.options;
+        if (options.skin_master) |master| {
+            self.style = try @import("skin.zig").load(options.io, arena, master, options.shell.path, options.resources);
+        }
+        const style = if (self.style) |*value| value else null;
+        self.previews = .init(options.io, a);
+        const previews = self.previews.?.bind(self.actions.entries.items(.source));
+        self.handle = self.api.menu.?(parent, model.point.x, model.point.y, rows.items.ptr, rows.items.len, pulse, style, previews) orelse
             return error.MenuCreationFailed;
     }
 
     pub fn deinit(self: *Popup) void {
         if (self.handle) |handle| self.api.menu_destroy.?(handle);
+        if (self.previews) |*previews| previews.deinit();
         if (self.arena) |arena| arena.deinit();
         self.* = .{};
     }
@@ -139,6 +164,9 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     try std.testing.expectEqual(.switch_ghost, cmd.kind);
     try std.testing.expectEqual(2, cmd.scope);
     try std.testing.expectEqualStrings("/ghost/A", cmd.value);
+    const preview = actions.entries.items(.source)[@intCast(rows.items[2].id - 1)];
+    try std.testing.expect(preview.ghost);
+    try std.testing.expectEqualStrings("/ghost/A", preview.path);
     try std.testing.expect(actions.lookup(rows.items[1].id) == null);
     try std.testing.expect(actions.lookup(0) == null);
     try std.testing.expect(actions.lookup(999) == null);

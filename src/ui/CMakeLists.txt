@@ -48,7 +48,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
     endfunction()
 
     check_machine("${YASSP_BRIDGE}")
-    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v4$" LIMIT_COUNT 1)
+    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v5$" LIMIT_COUNT 1)
     if(NOT api)
         message(FATAL_ERROR "Incompatible YASSP wxWidgets bridge: ${YASSP_BRIDGE}")
     endif()
@@ -106,14 +106,15 @@ if(CMAKE_SCRIPT_MODE_FILE)
 endif()
 
 project(yassp-wx LANGUAGES CXX)
-add_library(yassp-wx SHARED settings.cpp files.cpp dialogs.cpp menu.cpp
-    explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp bridge.h explorer.h ghost.h private.hpp)
+add_library(yassp-wx SHARED settings.cpp files.cpp dialogs.cpp menu.cpp menu_gtk.hpp menu_msw.hpp
+    explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp thumbnail.cpp thumbnail.hpp
+    bridge.h explorer.h ghost.h private.hpp)
 target_compile_features(yassp-wx PRIVATE cxx_std_17)
 set_target_properties(yassp-wx PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
 
 if(WIN32)
     set_target_properties(yassp-wx PROPERTIES PREFIX "")
-    target_link_libraries(yassp-wx PRIVATE ole32 shell32 shlwapi uuid)
+    target_link_libraries(yassp-wx PRIVATE ole32 shell32 shlwapi uuid comctl32 gdi32)
     if(MSVC)
         target_compile_options(yassp-wx PRIVATE /utf-8)
     endif()
@@ -155,7 +156,7 @@ else()
     # Native GTK interop for the transparent windows and popup input grabs.
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
-    target_link_libraries(yassp-wx PRIVATE PkgConfig::GTK3)
+    target_link_libraries(yassp-wx PRIVATE PkgConfig::GTK3 ${CMAKE_DL_LIBS})
     target_link_options(yassp-wx PRIVATE -Wl,-z,defs)
 endif()
 

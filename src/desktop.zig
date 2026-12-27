@@ -66,10 +66,13 @@ const Desktop = struct {
         } else try self.bridge.post(.{ .input = .{ .kind = .tick }, .control = cmd });
     }
 
-    fn options(self: *const Desktop, scope: u32) menu.Options {
+    fn options(self: *const Desktop) menu.Options {
         const data = &self.current.?;
+        const opening = data.popup.?;
         return .{
-            .scope = scope,
+            .scope = opening.scope,
+            .io = self.bridge.io,
+            .skin_master = if (opening.ghost_menu) data.scene.master else null,
             .ghost = self.pack,
             .shell = data.shell,
             .balloon = data.balloon,
@@ -187,7 +190,7 @@ const Desktop = struct {
             return self.sync(input, result);
         };
         if (data.popup) |opening| {
-            result.popup = .{ .point = opening.point, .options = self.options(opening.scope) };
+            result.popup = .{ .point = opening.point, .options = self.options() };
         }
     }
 
