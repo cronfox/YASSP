@@ -624,7 +624,7 @@ const Scope = struct {
         }
     }
 
-    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline) !void {
+    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline, compact_choice: bool) !void {
         if (bytes.len > max_text - s.text.items.len) return error.ScriptLimit;
         const start = s.text.items.len;
         const end = start + bytes.len;
@@ -668,7 +668,15 @@ const Scope = struct {
         if (merge) {
             s.spans.items[s.spans.items.len - 1].end = end;
         } else if (rich) {
-            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = label, .style = s.style, .link_palette = palette, .layout = owned });
+            s.spans.appendAssumeCapacity(.{
+                .start = start,
+                .end = end,
+                .label = label,
+                .compact_choice = compact_choice and label != null,
+                .style = s.style,
+                .link_palette = palette,
+                .layout = owned,
+            });
         }
     }
 };
@@ -1077,7 +1085,7 @@ pub const Player = struct {
         if (bytes.len == 0) return;
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.target(i)) continue;
-            try s.append(p.gpa, bytes, layout);
+            try s.append(p.gpa, bytes, layout, false);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
         }
@@ -1124,7 +1132,7 @@ pub const Player = struct {
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
-                    try s.append(p.gpa, label, null);
+                    try s.append(p.gpa, label, null, !token.legacy_choice);
                     s.noteSpeech(label, p.seriko_talk);
                     if (s.visible()) p.revision +%= 1;
                 }

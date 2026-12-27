@@ -2912,6 +2912,80 @@ test "resident properties replace same-named peers and preserve private values a
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "choice wrapping moves scaled vertical targets and sends the whole title through SHIORI selection" {
+    const Peer = struct {
+        received_title: bool = false,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnChoiceSelectEx")) {
+                try std.testing.expectEqualStrings("ij", msg.get("Reference0").?);
+                try std.testing.expectEqualStrings("go", msg.get("Reference1").?);
+                try std.testing.expectEqualStrings("extra", msg.get("Reference2").?);
+                self.received_title = true;
+            } else if (is(id, "OnChoiceSelect")) {
+                try std.testing.expect(self.received_title);
+                try std.testing.expectEqualStrings("go", msg.get("Reference0").?);
+                return "SHIORI/3.0 200 OK\r\nValue: chosen\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    try tmp.dir.createDirPath(io, "paper");
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data =
+        \\use_self_alpha,1
+        \\vertical,1
+        \\origin.x,70
+        \\origin.y,8
+        \\font.height,16
+        \\wordwrappoint.y,44
+    });
+    const paper = try @import("surface/model.zig").Bitmap.init(a, 100, 80);
+    @memset(paper.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/balloons0.png", .data = try @import("surface/image.zig").encode(a, paper) });
+    try s.stage.changeBalloon(.{ .name = "Paper", .path = try tmp.dir.realPathFileAlloc(io, "paper", a) });
+    s.stage.display.balloon_scale = 150;
+    try s.stage.start("\\_a[OnRead]i\\_a\\q[ij,go,extra]\\*", false, 0);
+    try s.advance(0);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var snapshot = fixture.bridge.take() orelse return error.MissingFrame;
+    defer snapshot.memory.deinit();
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(gpa);
+    const view = try renderer.draw(io, gpa, a, snapshot.scene);
+    const id = t.WindowId{ .part = .balloon };
+    // The anchor occupies the top cell of column one. The choice must
+    // leave its second cell empty and fill [51,78) x [12,66) at 150%.
+    const anchor = view.hit(id, .{ .x = 90, .y = 12 });
+    try std.testing.expectEqual(0, anchor.label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 78, .y = 42 }).label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 50, .y = 12 }).label);
+    try std.testing.expectEqual(1, view.hit(id, .{ .x = 51, .y = 12 }).label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 77, .y = 66 }).label);
+    const choice = view.hit(id, .{ .x = 77, .y = 65 });
+    try std.testing.expectEqual(1, choice.label);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = snapshot.generation });
+    try std.testing.expect(s.stage.player.link(0, 0).?.visited);
+    try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = choice, .generation = snapshot.generation });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("chosen", (try s.stage.player.actors(a))[0].text);
+}
+
 test "script link palette freezes visited anchors after a valid release and isolates other scopes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

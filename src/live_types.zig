@@ -211,6 +211,8 @@ pub const Span = struct {
     start: usize,
     end: usize,
     label: ?u32 = null,
+    // A single \q title, unlike a \__q range or anchor, moves as a unit.
+    compact_choice: bool = false,
     style: Style = .{},
     link_palette: ?*const @import("sakura/link_style.zig").Palette = null,
     layout: ?Inline = null,
