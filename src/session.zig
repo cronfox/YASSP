@@ -4349,6 +4349,207 @@ test "resident Balloon metrics follow sparse actors, directional artwork, indepe
     try std.testing.expectEqualStrings("4294967295", try translate.expand(a, "%property[" ++ actor ++ "num]", try session.variables(a, false, null)));
 }
 
+test "speech foreground choices survive restart for the invoking Ghost alone" {
+    const personal = @import("settings/personal.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const base = fixture.bridge.config.base;
+    for ([_]Bytes{ "except_updates", "lower" }) |value| {
+        try fixture.session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .talk_window, .scope = 1, .value = value } });
+        const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try personal.remember(io, a, base, fixture.ghost.root, notice.personal.?, notice.display_revision.?);
+    }
+    fixture.bridge.config.personal = try personal.load(io, a, base, fixture.ghost.root, .{ .topmost = 2 });
+    var reopened = try Stage.init(&fixture.bridge, &fixture.ghost);
+    defer reopened.deinit();
+    try std.testing.expectEqual(.except_updates, reopened.talk_window.raise);
+    try std.testing.expect(reopened.talk_window.lower);
+    const other = try personal.load(io, a, base, "other", .{});
+    try std.testing.expectEqual(.never, other.talk_window.raise);
+    try std.testing.expect(!other.talk_window.lower);
+}
+
+test "speech foreground follows visible dialogue through updates, nested speech, interruption and topmost" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    var jobs: [8]relay.Job = undefined;
+    f.bridge.jobs = .initBuffer(&jobs);
+    defer f.bridge.finish();
+    var ui = Desktop.init(&f.bridge, .{ .name = "Test", .path = f.ghost.root });
+    defer ui.deinit();
+    const check = struct {
+        fn frame(session: *Session, desktop: *Desktop, expected: ?t.SpeechOrder, supported: bool) !void {
+            try session.advance(session.stage.player.due);
+            try session.stage.publish(&session.properties, null, 0, &.{});
+            const update = try Desktop.update(desktop, .{ .kind = .tick, .area = .{ .w = 800, .h = 600 }, .can_restack = supported });
+            try std.testing.expectEqual(expected, update.speech_order);
+            try std.testing.expect(!update.activate);
+        }
+    }.frame;
+    stage.talk_window = .{ .raise = .except_updates, .lower = true };
+    var peer = AppearancePeer{ .turns = &.{
+        .{ .id = "OnUpdateBegin" },
+        .{ .id = "OnUpdateReady", .reply = "\\![embed,OnDetails]" },
+        .{ .id = "OnDetails", .reply = "Updating" },
+        .{ .id = "OnTalk", .reply = "\\1Hi\\_w[20]\\![embed,OnMore]\\_w[20]!" },
+        .{ .id = "OnMore", .reply = "\\0More" },
+    } };
+    peer.attach(s);
+    _ = try s.send(a, .{ .id = "OnUpdateBegin", .update_started = true });
+    try check(s, &ui, null, true);
+    _ = try s.send(a, .{ .id = "OnUpdateReady", .update_talk = true });
+    try check(s, &ui, null, true);
+    try std.testing.expect(stage.player.hasBalloon());
+    _ = try s.send(a, .{ .id = "OnTalk" });
+    try check(s, &ui, .front, true);
+    try check(s, &ui, null, true);
+    try std.testing.expectEqual(0, peer.turns.len);
+    try s.interrupt(a);
+    try check(s, &ui, .back, true);
+    try check(s, &ui, null, true);
+
+    stage.talk_window.raise = .always;
+    try s.play(a, .{ .id = "OnUpdateResult", .update_talk = true }, "Done", .replace, 0);
+    try check(s, &ui, .front, true);
+    try std.testing.expect(!stage.player.busy);
+    _ = try s.control(a, .{ .kind = .topmost });
+    try check(s, &ui, null, true);
+    try s.interrupt(a);
+    try check(s, &ui, null, true);
+    try stage.start("Pinned", false, 0);
+    try check(s, &ui, null, true);
+    _ = try s.control(a, .{ .kind = .topmost });
+    try s.interrupt(a);
+    try check(s, &ui, null, true);
+
+    try stage.start("\\b[-1]Hidden", false, 0);
+    try check(s, &ui, null, true);
+    // A page wait has a rendered balloon even if it has no text or links.
+    try stage.start("\\x", false, 0);
+    try check(s, &ui, .front, true);
+    try s.interrupt(a);
+    try check(s, &ui, .back, true);
+    try stage.start("No restacking", false, 0);
+    try check(s, &ui, null, false);
+    try s.interrupt(a);
+    try check(s, &ui, null, false);
+    stage.talk_window.raise = .never;
+    try stage.start("Stay behind", false, 0);
+    try check(s, &ui, null, true);
+    try s.interrupt(a);
+    try check(s, &ui, .back, true);
+}
+
+test "speech foreground keeps the owner of retained dialogue through silent continuations and delayed unlock" {
+    const Desktop = @import("desktop.zig").Desktop;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    var jobs: [8]relay.Job = undefined;
+    f.bridge.jobs = .initBuffer(&jobs);
+    defer f.bridge.finish();
+    var ui = Desktop.init(&f.bridge, .{ .name = "Test", .path = f.ghost.root });
+    defer ui.deinit();
+    const s = &f.session;
+    const stage = &s.stage;
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    const Turn = struct { Bytes, bool, ?t.SpeechOrder };
+    for ([_]Turn{
+        .{ "Updating", true, null },
+        .{ "\\C\\e", false, null },
+        .{ "\\C\\![lock,balloonrepaint,manual] done", true, null },
+        .{ "\\C\\![unlock,balloonrepaint]\\e", false, null },
+        .{ "\\C\\1\\b[-1]Hidden", false, null },
+        .{ "\\C\\0Ready", false, .front },
+        .{ "\\C\\1\\b[0]Later", false, .front },
+        .{ "\\C\\1\\c", false, null },
+        // The older ordinary token is new to the screen, even when a
+        // newer updater balloon stays visible. Neither should replay.
+        .{ "\\0\\b[-1]Hello", false, null },
+        .{ "\\C\\1Updating", true, null },
+        .{ "\\C\\0\\b[0]", false, .front },
+        .{ "\\C\\e", false, null },
+        .{ "\\C\\0\\b[-1]", false, null },
+        .{ "\\C\\0\\b[0]", false, null },
+        .{ "\\C\\1\\c", false, null },
+        // Actor slots are append-only but rendering sorts by scope ID.
+        .{ "\\p[42]\\b[-1]Earlier", false, null },
+        .{ "\\C\\p[3]Checking", true, null },
+        .{ "\\C\\p[42]\\b[0]", false, .front },
+        .{ "\\C\\p[3]\\c", false, null },
+        // Both scopes share the ordinary utterance. The updater replaces
+        // the visible scope as it reveals the other, in both slot orders.
+        .{ "\\_q\\0A\\1\\b[-1]B", false, .front },
+        .{ "\\C\\_q\\0Update\\1\\b[0]", true, null },
+        .{ "\\_q\\1A\\0\\b[-1]B", false, .front },
+        .{ "\\C\\_q\\1Update\\0\\b[0]", true, null },
+        // The hidden owner must survive a separate intervening frame too.
+        .{ "\\_q\\0A\\1\\b[-1]B", false, .front },
+        .{ "\\C\\0Update", true, null },
+        .{ "\\C\\1\\b[0]", false, null },
+        .{ "\\C\\1\\b[-1]Fresh", false, null },
+        .{ "\\C\\0Progress\\1\\b[0]", true, .front },
+        .{ "\\C\\e", false, null },
+    }) |turn| {
+        stage.talk_window.raise = .except_updates;
+        try s.play(a, .{ .id = if (turn[1]) "OnUpdateReady" else "OnTalk", .update_talk = turn[1] }, turn[0], .replace, 0);
+        try s.advance(stage.player.due);
+        try stage.publish(&s.properties, null, 0, &.{});
+        try std.testing.expectEqual(turn[2], (try Desktop.update(&ui, tick)).speech_order);
+    }
+    stage.talk_window.raise = .always;
+    for ([_]struct { Bytes, ?t.SpeechOrder }{
+        .{ "Ordinary", .front },
+        .{ "\\C\\e", null },
+        .{ "\\C\\e", null },
+        .{ "\\C\\![lock,balloonrepaint,manual] more", null },
+        .{ "\\C\\![unlock,balloonrepaint]\\e", .front },
+        .{ "\\C\\![lock,balloonrepaint,manual]", null },
+        .{ "\\C\\![unlock,balloonrepaint]\\e", null },
+        .{ "\\C!", .front },
+    }) |turn| {
+        try s.play(a, .{ .id = "OnTalk" }, turn[0], .replace, 0);
+        try s.advance(stage.player.due);
+        try stage.publish(&s.properties, null, 0, &.{});
+        try std.testing.expectEqual(turn[1], (try Desktop.update(&ui, tick)).speech_order);
+    }
+    try std.testing.expectEqualStrings("Ordinary more!", (try stage.player.actors(a))[0].text);
+
+    // Reload replaces Player but not the native window's presentation history.
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ghost/master");
+    f.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Test\nsakura.name,A\n" });
+    for ([_]Bytes{ "\\p[42]First", "\\p[3]Second" }) |script| {
+        try stage.reread(a, .all, .ghost, 0);
+        try s.play(a, .{ .id = "OnTalk" }, script, .replace, 0);
+        try s.advance(stage.player.due);
+        try stage.publish(&s.properties, null, 0, &.{});
+        try std.testing.expectEqual(@as(?t.SpeechOrder, .front), (try Desktop.update(&ui, tick)).speech_order);
+    }
+}
+
 test "resident Balloon captions yield independently to SSTP and update traffic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6062,10 +6263,13 @@ test "editor input follows its instance across silent script replacements and re
     var ui = Desktop.init(&fixture.bridge, .{ .name = "Test", .path = fixture.ghost.root });
     defer ui.deinit();
     const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    stage.talk_window = .{ .raise = .always };
     try stage.start("\\![open,passwordinput,OnCode,-1]", false, 0);
     try s.advance(0);
     try stage.publish(&s.properties, null, 0, &.{});
-    try std.testing.expect((try Desktop.update(&ui, tick)).text_input);
+    const editor = try Desktop.update(&ui, tick);
+    try std.testing.expect(editor.text_input);
+    try std.testing.expectEqual(null, editor.speech_order);
 
     try stage.start("\\C\\_w[60000]", false, 10);
     try s.advance(10);
@@ -12010,6 +12214,7 @@ const Session = struct {
     voice_reply: ?voice.Replies = null,
     // Set only while dispatching a callback caused by a recognition talk.
     voice_origin: ?u64 = null,
+    update_context: bool = false,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
     vanish: @import("vanish.zig").Dialogue = .{},
@@ -12521,6 +12726,9 @@ const Session = struct {
         self.suppress_log = ev.suppress_log;
         defer self.suppress_log = old_suppression;
         if (ev.update_started) self.stage.clearBalloonCaption(.number);
+        const prior_update = self.update_context;
+        self.update_context = prior_update or ev.update_started or ev.update_talk;
+        defer self.update_context = prior_update;
         const prior_private = self.confidential_context;
         const private_input = ev.confidential or prior_private or privateReferences(ev.refs);
         ev.confidential = private_input or ev.confine_reply;
@@ -12618,6 +12826,7 @@ const Session = struct {
             // reply private, including one queued behind a voice menu.
             var event = ev;
             event.confidential = private;
+            event.update_talk = self.update_context or ev.update_talk;
             event.suppress_log = self.suppress_log;
             if (self.voice_reply) |*pending| {
                 if (pending.collecting) return pending.enqueue(event, script, state.external, depth);
@@ -12686,6 +12895,7 @@ const Session = struct {
         if (talk.event) |ev| {
             self.stage.player.biff = biff.privateEvent(ev);
             self.stage.player.suppress_log = ev.suppress_log;
+            self.stage.player.speech.updating = ev.update_talk;
             self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
             if (!confidential and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
         }
@@ -13301,6 +13511,16 @@ const Session = struct {
                 .scope = cmd.scope,
             });
         }
+        if (cmd.kind == .talk_window) {
+            const option = &self.stage.talk_window;
+            if (is(cmd.value, "lower")) {
+                option.lower = !option.lower;
+            } else {
+                option.raise = std.meta.stringToEnum(@FieldType(t.TalkWindow, "raise"), cmd.value) orelse return;
+            }
+            self.stage.dirty = true;
+            return self.persist(a, .{ .talk_window = option.* });
+        }
         if (!try self.control(a, cmd)) return;
         const stage = &self.stage;
         const change: Change = switch (cmd.kind) {
@@ -13386,7 +13606,7 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
             .check_biff, .sense_headline => {
                 if (stage.player.external or self.close_by != null or self.cause > max_depth) return false;
                 if (c.kind == .check_biff) {
@@ -14699,7 +14919,7 @@ const Session = struct {
                 if (cmd.events.len != 1) return error.InvalidWorkerCommand;
                 const event = cmd.events[0];
                 if (is(event.id, "OnUpdateProcessExec")) {
-                    const answer = try self.send(a, .{ .id = event.id, .refs = event.refs });
+                    const answer = try self.send(a, .{ .id = event.id, .refs = event.refs, .update_talk = true });
                     return if (speaks(answer)) "handled" else "";
                 }
                 if (!is(event.id, "homeurl") and !is(event.id, "other_homeurl_override")) return error.InvalidWorkerCommand;
@@ -15100,6 +15320,11 @@ const Session = struct {
             const old_suppression = self.suppress_log;
             self.suppress_log = old_suppression or stage.player.suppress_log or stage.player.confidential;
             defer self.suppress_log = old_suppression;
+            // Synchronous raises and embeds are still part of the root
+            // update. An unrelated event interrupting it starts afresh.
+            const prior_update = self.update_context;
+            self.update_context = stage.player.speech.updating;
+            defer self.update_context = prior_update;
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
             if (effect) |e| switch (e) {

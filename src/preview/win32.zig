@@ -737,7 +737,7 @@ const Part = struct {
         if (SetWindowPos(self.hwnd, @bitCast(z), 0, 0, 0, 0, 0x13) == 0) return error.WindowPositionFailed;
     }
 
-    fn presentFrame(self: *Part) !void {
+    fn presentFrame(self: *Part, allow_activation: bool) !void {
         // Iconic popups have synthetic coordinates. Restore from the newest
         // frame, not the one that happened to be visible at minimize time.
         if (self.signals.minimized or self.app.minimized()) return;
@@ -782,7 +782,7 @@ const Part = struct {
         self.signals.position = target;
         if (showing) {
             self.signals.visible = true;
-            const activate = !self.app.started and self.signals.primary;
+            const activate = allow_activation and self.signals.primary;
             _ = ShowWindow(self.hwnd, if (activate) 5 else 4); // SW_SHOW / SW_SHOWNOACTIVATE
             try self.syncTopmost();
         }
@@ -949,7 +949,7 @@ const Part = struct {
         if (self.signals.display_changed) {
             self.signals.display_changed = false;
             self.uploaded = 0;
-            try self.presentFrame();
+            try self.presentFrame(false);
         }
     }
 
@@ -1126,8 +1126,8 @@ const Live = struct {
         self.handles.insert(.{ .scope = scope, .shell = shell.hwnd, .balloon = balloon.hwnd });
     }
 
-    fn apply(self: *Live, frames: []const t.Frame, repaint: bool) !void {
-        if (!repaint) {
+    fn apply(self: *Live, frames: []const t.Frame, update: *const t.Update) !void {
+        if (!update.repaint) {
             // Position-only updates refer to the current scene. Resolve the
             // sorted frame order once per repaint, not once per pointer sample.
             var moving: [2 * t.max_scopes]*Part = undefined;
@@ -1155,7 +1155,7 @@ const Live = struct {
             self.frame_parts[i] = part;
             part.frame = frame;
         }
-        for (self.windows()) |*part| try part.presentFrame();
+        for (self.windows()) |*part| try part.presentFrame(!self.started and update.speech_order == null);
     }
 
     fn restack(self: *Live, plan: *const groups.Plan) !void {
@@ -1257,7 +1257,7 @@ const Live = struct {
             self.taskbar_pending = self.primary != null;
         }
         if (self.taskbar_pending and input.kind == .tick) try self.syncTaskbar();
-        if (update.frames) |frames| try self.apply(frames, update.repaint);
+        if (update.frames) |frames| try self.apply(frames, &update);
         if (update.minimize and !self.minimized()) {
             // WM_SIZE drives both the SHIORI transition and hiding independent Shells.
             if (self.primary) |owner| {
@@ -1276,6 +1276,16 @@ const Live = struct {
             }
         }
         if (self.stack.sync(input, &update)) |*plan| try self.restack(plan);
+        if (update.speech_order) |direction| {
+            const frames = update.frames.?;
+            if (!self.minimized()) for (0..frames.len) |i| {
+                const part = self.frame_parts[self.stack.visible.speechIndex(frames, direction, i)];
+                if (!part.signals.visible) continue;
+                // HWND_TOP / HWND_BOTTOM; preserve size, position, focus and
+                // owner order. A declined reorder must not stop playback.
+                _ = SetWindowPos(part.hwnd, if (direction == .front) 0 else 1, 0, 0, 0, 0, 0x0213);
+            };
+        }
         self.driver.didPresent();
         if (update.popup) |popup| self.pending_popup = popup;
         if (self.text_input and !update.text_input) {

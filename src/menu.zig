@@ -90,6 +90,7 @@ pub const Options = struct {
     can_minimize: bool = false,
     developer: bool = false,
     render_policy: @import("surface/model.zig").RenderPolicy = .{},
+    talk_window: t.TalkWindow = .{},
 };
 
 const Button = struct { caption: t.Bytes, visible: t.Bytes };
@@ -105,7 +106,7 @@ const Item = struct {
     graph: ?t.GraphAction = null,
     id: ?Button,
     label: lang.Key,
-    group: enum { install, sites, tools, packages, information, exit } = .tools,
+    group: enum { install, sites, tools, packages, information, exit, after_talk } = .tools,
     legacy_caption: Bytes = "",
     opt_in: bool = false,
     brief: bool = false,
@@ -148,6 +149,12 @@ const items = [_]Item{
         .{ .kind = .topmost, .id = button("alwaysstayontopbutton"), .label = .menu_topmost },
         .{ .kind = .talk_ghost, .id = button("switchtalkghostbutton"), .label = .menu_talk_ghost },
         .{ .kind = .compatible_mode, .id = button("switchcompatiblemodebutton"), .label = .menu_compatible_mode },
+        .{ .id = button("activaterootbutton"), .label = .menu_foreground, .children = &.{
+            .{ .kind = .talk_window, .value = "always", .id = button("switchactivatewhentalkbutton"), .label = .menu_raise_talk },
+            .{ .kind = .talk_window, .value = "except_updates", .id = button("switchactivatewhentalkexceptupdatebutton"), .label = .menu_raise_except_updates },
+            .{ .kind = .talk_window, .value = "never", .id = button("switchdontactivatebutton"), .label = .menu_raise_never },
+            .{ .kind = .talk_window, .value = "lower", .id = button("switchdeactivatebutton"), .label = .menu_lower_after_talk, .group = .after_talk },
+        } },
         .{ .id = button("alignrootbutton"), .label = .menu_movement, .children = &.{
             .{ .kind = .shell_movement, .movement = .free, .id = button("switchforcealignfreebutton"), .label = .menu_movement_free },
             .{ .kind = .shell_movement, .movement = .ghost, .id = button("switchdontforcealignbutton"), .label = .menu_movement_ghost },
@@ -290,7 +297,7 @@ pub const Row = struct {
 
     pub fn checkable(self: Row) bool {
         return switch (self.action.kind) {
-            .topmost, .quiet, .defined_only, .ignore_seriko_move, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
+            .topmost, .talk_window, .quiet, .defined_only, .ignore_seriko_move, .shell_movement, .balloon_correction, .voice_synthesis, .talk_ghost, .compatible_mode => true,
             .dress => self.submenu == null,
             else => self.checked,
         };
@@ -536,6 +543,7 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             .voice_synthesis => synthesis,
             .talk_ghost => o.talk.talk_ghost,
             .compatible_mode => o.talk.compatible_mode,
+            .talk_window => if (std.mem.eql(u8, item.value, "lower")) o.talk_window.lower else std.mem.eql(u8, item.value, @tagName(o.talk_window.raise)),
             .shell_movement => item.movement == o.drag.movement,
             .balloon_correction => o.drag.balloon_correction,
             .quiet => o.quiet,
@@ -937,6 +945,26 @@ test "Shell render switches honor Ghost captions and visibility, including unche
     try std.testing.expect(find(hidden, .defined_only) == null and find(hidden, .ignore_seriko_move) == null);
 }
 
+test "speech foreground menu honors Ghost labels and hidden modes without changing actions" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{
+        .{ .id = "activaterootbutton.caption", .value = "Front" },
+        .{ .id = "switchactivatewhentalkbutton.caption", .value = "Raise" },
+        .{ .id = "switchactivatewhentalkexceptupdatebutton.visible", .value = "0" },
+        .{ .id = "switchdontactivatebutton.caption", .value = "Never" },
+        .{ .id = "switchdeactivatebutton.caption", .value = "Sink" },
+    };
+    const options = byLabel(rootList(&rows, &o), lang.text(.menu_settings)).?.submenu.?;
+    const root = byLabel(options, "Front") orelse return error.MissingForegroundMenu;
+    const choices = root.submenu.?;
+    try std.testing.expectEqual(3, choices.len);
+    try std.testing.expectEqualStrings("always", byLabel(choices, "Raise").?.action.value);
+    try std.testing.expect(byLabel(choices, "Never").?.checked);
+    try std.testing.expect(byLabel(choices, "Sink").?.checkable());
+    try std.testing.expect(!byLabel(choices, "Sink").?.checked);
+}
+
 test "partner menu keeps non-settings commands only when full and respects popup visibility" {
     var rows: Rows = undefined;
     var model = Popup{ .point = .{}, .options = test_options };
@@ -1135,6 +1163,7 @@ test "hidden parents suppress their commands and hidden children never leave emp
         .{ .id = "switchquietbutton.visible", .value = "0" },
         .{ .id = "hidebutton.visible", .value = "0" },
         .{ .id = "switchignoreserikomovebutton.visible", .value = "0" },
+        .{ .id = "activaterootbutton.visible", .value = "0" },
     };
     const partner = rootList(&rows, &o);
     try std.testing.expect(find(partner, .window_state) == null);

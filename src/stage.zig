@@ -239,6 +239,7 @@ pub const Stage = struct {
     show_taskbar: bool,
     talk_options: t.TalkOptions,
     display: relay.Display,
+    talk_window: t.TalkWindow = .{},
     pinned: preferences.Pins,
     display_revision: Settings.DisplayRevision = .{},
     display_epoch: Settings.DisplayRevision = .{},
@@ -307,6 +308,7 @@ pub const Stage = struct {
             .talk_options = personal.talk,
             .display = effectiveDisplay(settings, personal),
             .drag = .{ .movement = personal.movementFor(info.shell.path), .balloon_correction = personal.balloon_correction },
+            .talk_window = personal.talk_window,
             .pinned = personal.pinned,
             .display_revision = settings.display_revision,
             .info = info,
@@ -494,9 +496,11 @@ pub const Stage = struct {
                 self.clear();
                 self.groups = .{};
                 const timing = self.player.preferences;
+                const speech_serial = self.player.speech.serial;
                 self.player.deinit();
                 self.player = .init(gpa, self.g.default_surface, self.g.partner_surface);
                 self.player.preferences = timing;
+                self.player.speech.serial = speech_serial;
             }
             try self.activate(scratch, now);
         } else {
@@ -826,6 +830,7 @@ pub const Stage = struct {
             .pointer_version = self.outfit.pointer_state.version,
             .input = self.prompt.active() and self.player.balloon_lock == .unlocked,
             .topmost = self.display.topmost,
+            .talk_window = self.talk_window,
             .show_taskbar = self.show_taskbar,
             .reset = self.reset,
             .reset_balloons = self.reset_balloons,

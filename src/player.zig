@@ -248,6 +248,7 @@ const Scope = struct {
     default_position: t.DefaultPosition = .{},
     alpha: u8 = 255,
     scroll_page: u64 = 0,
+    speech: t.Speech = .{},
     marker: bool = false,
     decorations: BalloonCaptions = .{},
     text: std.ArrayList(u8) = .empty,
@@ -305,6 +306,7 @@ const Scope = struct {
 
     fn clear(s: *Scope) void {
         s.scroll_page +%= 1;
+        s.speech = .{};
         s.text.clearRetainingCapacity();
         s.spans.clearRetainingCapacity();
         s.links.clearRetainingCapacity();
@@ -627,7 +629,7 @@ const Scope = struct {
         }
     }
 
-    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline, compact_choice: bool) !void {
+    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline, compact_choice: bool, owner: t.Speech) !void {
         if (bytes.len > max_text - s.text.items.len) return error.ScriptLimit;
         const start = s.text.items.len;
         const end = start + bytes.len;
@@ -665,7 +667,11 @@ const Scope = struct {
             if (s.captions.items[index].offset != null) s.links.items[index].revision = s.issueChoiceRevision();
             s.extendCaption(index, start, end, tag == .picture);
         }
-        if (tag == .position) s.position_bytes += bytes.len;
+        if (tag == .position) {
+            s.position_bytes += bytes.len;
+        } else {
+            s.speech = owner;
+        }
         if (movesCursor(layout) or tag == .newline or std.mem.findAny(u8, bytes, "\r\n") != null)
             s.alignment.horizontal = .left;
         if (merge) {
@@ -716,6 +722,7 @@ pub const Player = struct {
     // Links may outlive the talk that created them through a \C continuation.
     confidential: bool = false,
 
+    speech: t.Speech = .{},
     revision: u64 = 0,
     busy: bool = false,
     waiting: bool = false,
@@ -841,6 +848,10 @@ pub const Player = struct {
             item.* = .{
                 .scope = s.id,
                 .surface = s.pose,
+                // Hidden text can share an already presented partner's
+                // token. A prompt drawn in its place isn't that speech.
+                .speech = s.speech,
+                .speech_hidden = !visible,
                 .balloon = s.balloon,
                 .balloon_fallbacks = s.balloon_fallbacks.items,
                 .balloon_position = s.balloon_position,
@@ -1029,6 +1040,9 @@ pub const Player = struct {
             }
         }
         for (p.scopes[0..p.count]) |*s| s.spoken = null;
+        // A leading \C keeps each scope's previous owner until this
+        // program actually appends dialogue, even across a repaint lock.
+        p.speech = .{ .serial = p.speech.serial +% 1 };
         p.programs[0] = program;
         p.depth = 1;
         p.source = program.source;
@@ -1097,6 +1111,7 @@ pub const Player = struct {
         if (p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         p.waiting = false;
         if (!p.noclear) p.resetPage();
+        p.speech.serial +%= 1;
         p.due = now;
         p.epoch = now;
     }
@@ -1114,7 +1129,7 @@ pub const Player = struct {
                 link_item.suppress_log = link_item.suppress_log or p.suppress_log;
                 link_item.external = link_item.external or p.external;
             }
-            try s.append(p.gpa, bytes, layout, false);
+            try s.append(p.gpa, bytes, layout, false, p.speech);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
         }
@@ -1164,7 +1179,7 @@ pub const Player = struct {
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
-                    try s.append(p.gpa, label, null, !token.legacy_choice);
+                    try s.append(p.gpa, label, null, !token.legacy_choice, p.speech);
                     s.noteSpeech(label, p.seriko_talk);
                     if (s.visible()) p.revision +%= 1;
                 }
@@ -1237,6 +1252,7 @@ pub const Player = struct {
         } else if (is(name, "x")) {
             p.waiting = true;
             p.noclear = is(first, "noclear");
+            if (!s.visible()) s.speech = p.speech;
             if (s.balloon >= 0) p.revision +%= 1;
         } else if (is(name, "t")) {
             p.critical = true;
@@ -1306,10 +1322,14 @@ pub const Player = struct {
             p.quick = if (args.len == 1) true else boolean(subject) orelse p.quick;
         } else if (is(verb, "*")) {
             if (!s.marker and s.balloon >= 0) p.revision +%= 1;
+            if (!s.visible()) s.speech = p.speech;
             s.marker = true;
         } else if (!p.external and is(verb, "set") and (is(subject, "balloonmarker") or is(subject, "balloonnum"))) {
             const kind: BalloonCaptions.Kind = if (is(subject, "balloonmarker")) .sender else .number;
-            if (try s.decorations.set(p.gpa, kind, args[2..]) and s.balloon >= 0) p.revision +%= 1;
+            if (try s.decorations.set(p.gpa, kind, args[2..])) {
+                if (s.speech.serial == 0) s.speech = p.speech;
+                if (s.balloon >= 0) p.revision +%= 1;
+            }
         } else if (is(verb, "set") and is(subject, "choicetimeout")) {
             p.choice_timeout = duration(value, p.timing.choice_seconds, p.choice_timeout);
         } else if (is(verb, "set") and is(subject, "balloontimeout")) {

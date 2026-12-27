@@ -70,6 +70,13 @@ pub const Table = struct {
         return index;
     }
 
+    // Raising goes back to front; lowering must reverse both the pair
+    // order and its members so each Balloon stays above its Shell.
+    pub fn speechIndex(self: *const Table, frames: []const t.Frame, direction: t.SpeechOrder, i: usize) usize {
+        const slot = if (direction == .front) i else frames.len - 1 - i;
+        return self.mappingIndex(frames, slot & ~@as(usize, 1)) + slot % 2;
+    }
+
     fn inherit(self: *Table, defaults: *const Table) void {
         for (0..defaults.count) |i| _ = self.append(defaults.group(i));
     }
@@ -212,6 +219,19 @@ test "Wayland maps grouped pairs back to front without displacing a third party"
     try testing.expectEqual(4, configured.zorder.mappingIndex(&frames, 0));
     try testing.expectEqual(2, configured.zorder.mappingIndex(&frames, 2));
     try testing.expectEqual(0, configured.zorder.mappingIndex(&frames, 4));
+}
+
+test "speech foreground preserves group and balloon order when raising and lowering" {
+    const groups = Groups.descriptor("seriko.zorder,0,42\n");
+    const frames = [_]t.Frame{
+        .{ .id = .{} },              .{ .id = .{ .part = .balloon } },
+        .{ .id = .{ .scope = 2 } },  .{ .id = .{ .scope = 2, .part = .balloon } },
+        .{ .id = .{ .scope = 42 } }, .{ .id = .{ .scope = 42, .part = .balloon } },
+    };
+    for ([_]usize{ 4, 5, 2, 3, 0, 1 }, 0..) |expected, i| {
+        try testing.expectEqual(expected, groups.zorder.speechIndex(&frames, .front, i));
+        try testing.expectEqual(expected, groups.zorder.speechIndex(&frames, .back, frames.len - i - 1));
+    }
 }
 
 test "native stacking skips missing members, enforces independent orders and releases the last click" {

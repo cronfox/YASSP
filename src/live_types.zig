@@ -102,6 +102,7 @@ pub const Event = struct {
     // Local notifications may discard a malformed reply, never a failed
     // transport. This policy is not exposed as a protocol header.
     optional_reply: bool = false,
+    update_talk: bool = false,
 };
 pub const Answer = struct {
     status: u16 = 204,
@@ -254,8 +255,17 @@ pub const ShellSelection = struct {
     shell: Bytes,
     revision: u64,
 };
+/// The talk that wrote a balloon's contents, not the program currently
+/// running. Zero means there has been no dialogue in this scope.
+pub const Speech = struct {
+    serial: u64 = 0,
+    updating: bool = false,
+};
+
 pub const Actor = struct {
     scope: u32 = 0,
+    speech: Speech = .{},
+    speech_hidden: bool = false,
     surface: i32 = 0,
     balloon: i32 = 0,
     balloon_fallbacks: []const u32 = &.{},
@@ -389,6 +399,13 @@ pub const Frame = struct {
     reference: enum { top, bottom, output } = .top,
     locked: bool = false,
 };
+pub const TalkWindow = struct {
+    raise: enum { never, always, except_updates } = .never,
+    lower: bool = false,
+};
+
+pub const SpeechOrder = enum { front, back };
+
 pub const Input = struct {
     kind: enum { tick, close, focus_lost, leave, move, down, up, double_click, wheel, drag_start, drag_end, reposition, key, text, drop, minimize, restore },
     window: WindowId = .{},
@@ -421,6 +438,7 @@ pub const Input = struct {
     primary: Area = .{},
     monitors: ?Monitors = null,
     can_position: bool = true,
+    can_restack: bool = true,
     handles: []const WindowHandles = &.{},
     offscreen: bool = false,
     idle_ms: ?u64 = null,
@@ -435,6 +453,8 @@ pub const Update = struct {
     repaint: bool = false,
     done: bool = false,
     activate: bool = false,
+    // One-shot order change within the normal band, never a focus request.
+    speech_order: ?SpeechOrder = null,
     minimize: bool = false,
     restore_minimized: bool = false,
     draggable: bool = false,
@@ -516,7 +536,7 @@ pub const RecentKey = struct {
 
 pub const GraphAction = enum { ai, reload_ai, ghost, balloon };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state, check_biff, sense_headline, web_request, window_group, select_mode, collision_mode, induction, leave_dialogue, force_break, force_quit, portal, recommend, vanish_ghost, script_install, asset_export, address_bar, purge_ghost_cache, reload_info, talk_ghost, compatible_mode, statistics, settings_help, package_readme, ghost_terms, open_inspector, shiori_debug, voice_synthesis, voice_recognition, recent_headline, recent_plugin, about, system_info, empty_recycle_bin, messenger, language, charset, shell_movement, balloon_correction, quiet, defined_only, ignore_seriko_move, talk_window },
     recent: ?RecentKey = null,
     graph: ?GraphAction = null,
     scope: u32 = 0,

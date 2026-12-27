@@ -294,6 +294,7 @@ pub const Snapshot = struct {
     input: bool = false,
     editor_serial: u64 = 0,
     topmost: bool = false,
+    talk_window: t.TalkWindow = .{},
     popup: ?struct {
         point: t.Point,
         scope: u32,

@@ -105,6 +105,7 @@ const Api = struct {
     gdk_window_get_origin: *const fn (Handle, *c_int, *c_int) callconv(.c) c_int,
     gdk_window_restack: *const fn (Handle, Handle, c_int) callconv(.c) void,
     gdk_window_raise: *const fn (Handle) callconv(.c) void,
+    gdk_window_lower: *const fn (Handle) callconv(.c) void,
     gtk_widget_add_events: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_queue_draw: *const fn (*W) callconv(.c) void,
     gtk_widget_add_tick_callback: *const fn (*W, *const fn (*W, Handle, *Window) callconv(.c) c_int, *Window, ?Handle) callconv(.c) c_uint,
@@ -669,7 +670,8 @@ const Pump = struct {
         }
     }
 
-    fn sync(self: *Pump, frames: []const t.Frame, repaint: bool, mapping: ?*const groups.Table) !void {
+    fn sync(self: *Pump, frames: []const t.Frame, update: *const t.Update, mapping: ?*const groups.Table) !void {
+        const repaint = update.repaint;
         if (!repaint) {
             // No bitmap or membership changed. A Wayland subsurface still
             // needs a new *relative* offset if its parent moved underneath it.
@@ -683,6 +685,11 @@ const Pump = struct {
             return;
         }
         if (!self.sameWindows(frames)) try self.reconcile(frames);
+        // The primary Shell normally accepts focus on map. A speech
+        // restack may coincide with its first appearance or a remap.
+        const primary = if (update.speech_order != null) self.find(.{}) else null;
+        if (primary) |w| self.api.gtk_window_set_focus_on_map(w.widget, 0);
+        defer if (primary) |w| self.api.gtk_window_set_focus_on_map(w.widget, 1);
         var pair: usize = 0;
         while (pair < frames.len) : (pair += 2) {
             // Wayland has no sibling-restack protocol for layer surfaces.
@@ -764,7 +771,7 @@ const Pump = struct {
         }
         if (update.show_taskbar) |enabled| try self.switcher(enabled);
         const plan = self.stack.sync(input, &update);
-        if (update.frames) |frames| try self.sync(frames, update.repaint, if (self.x11 or plan == null) null else &plan.?.order);
+        if (update.frames) |frames| try self.sync(frames, &update, if (self.x11 or plan == null) null else &plan.?.order);
         const source = if (input.kind != .tick) self.find(input.window) else null;
         if (source) |w| {
             if (input.kind == .down or input.kind == .double_click)
@@ -793,6 +800,15 @@ const Pump = struct {
             }
         }
         if (plan) |*changes| self.restack(changes);
+        if (update.speech_order) |direction| {
+            const frames = update.frames.?;
+            for (0..frames.len) |i| {
+                const w = self.order[self.stack.visible.speechIndex(frames, direction, i)];
+                if (!w.visible or !w.mapped) continue;
+                const native = gtk.api.gtk_widget_get_window(w.widget) orelse continue;
+                if (direction == .front) self.api.gdk_window_raise(native) else self.api.gdk_window_lower(native);
+            }
+        }
         self.mode.desktop.didPresent();
         if (update.text_input != self.text_input) {
             self.text_input = update.text_input;
@@ -901,6 +917,8 @@ const Pump = struct {
             .area = workArea(bounds_now),
             .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
             .can_position = self.x11 or self.layer != null,
+            // Layer-shell can pin a layer, not perform a one-shot restack.
+            .can_restack = self.x11,
             .idle_ms = if (self.x11 and self.mode == .desktop) gtk.x11IdleMs(self.display) else null,
             .cursor = self.cursorPosition(origin),
         };

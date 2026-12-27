@@ -137,6 +137,8 @@ const HitMap = struct {
 /// Borrows the frame arena and the renderer until the next draw.
 pub const View = struct {
     frames: []t.Frame,
+    // Player slot bits, independent of the sorted native frame order.
+    speech_slots: u16 = 0,
     sizes: []const Size,
     hits: []const HitMap,
 
@@ -798,16 +800,17 @@ pub const Renderer = struct {
         self.* = .{};
     }
 
-    fn before(_: void, lhs: *const t.Actor, rhs: *const t.Actor) bool {
-        return lhs.scope < rhs.scope;
+    fn before(actors: []const t.Actor, lhs: u8, rhs: u8) bool {
+        return actors[lhs].scope < actors[rhs].scope;
     }
 
     pub fn draw(self: *Renderer, io: Io, gpa: Allocator, arena: Allocator, scene: t.Scene) !View {
-        var order: [t.max_scopes]*const t.Actor = undefined;
+        var order: [t.max_scopes]u8 = undefined;
         if (scene.actors.len > order.len) return error.TooManyScopes;
-        const actors = order[0..scene.actors.len];
-        for (actors, scene.actors) |*ptr, *actor| ptr.* = actor;
-        std.mem.sort(*const t.Actor, actors, {}, before);
+        const actors = scene.actors;
+        const indices = order[0..actors.len];
+        for (indices, 0..) |*slot, i| slot.* = @intCast(i);
+        std.mem.sort(u8, indices, actors, before);
 
         if (self.shell_text) |cached| {
             if (cached.revision != (scene.shell_descriptor_revision orelse scene.shell_revision) or !std.mem.eql(u8, cached.path, scene.shell)) {
@@ -833,7 +836,9 @@ pub const Renderer = struct {
         if (!scene.balloon_locked) _ = pool.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const speech_arena = pool.allocator();
         var embedded: artwork.Budget = .{};
-        for (actors, hits, 0..) |actor, *map, index| {
+        var speech_slots: u16 = 0;
+        for (indices, hits, 0..) |actor_index, *map, index| {
+            const actor = &actors[actor_index];
             const entry = try self.slots.getOrPut(gpa, actor.scope);
             const slot = entry.value_ptr;
             if (!entry.found_existing) slot.* = .{};
@@ -944,6 +949,7 @@ pub const Renderer = struct {
                 .height = if (visible) meta.height else 0,
             };
             if (bubble) |b| {
+                if (actor.speech.serial != 0 and !actor.speech_hidden) speech_slots |= @as(u16, 1) << @intCast(actor_index);
                 const percent = displayScale(b.canvas.bitmap, balloon_scale);
                 const bitmap = try transform(&self.engine, gpa, speech_arena, b.canvas.bitmap, Axes.uniform(percent), 255);
                 var geo = b.geometry;
@@ -1017,7 +1023,7 @@ pub const Renderer = struct {
                 self.slots.swapRemoveAt(i);
             }
         }
-        return .{ .frames = frames, .sizes = sizes.items, .hits = hits };
+        return .{ .frames = frames, .sizes = sizes.items, .hits = hits, .speech_slots = speech_slots };
     }
 };
 

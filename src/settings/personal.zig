@@ -86,6 +86,7 @@ pub const Personal = struct {
     shell: Bytes = "",
     balloon: Bytes = "",
     quiet: bool = false,
+    talk_window: t.TalkWindow = .{},
     topmost: ?bool = null,
     shell_scale: ?u16 = null,
     balloon_scale: ?u16 = null,
@@ -158,6 +159,7 @@ pub const Change = union(enum) {
     shell: Bytes,
     balloon: Bytes,
     quiet: bool,
+    talk_window: t.TalkWindow,
     topmost: bool,
     shell_scale: u16,
     balloon_scale: u16,
@@ -576,7 +578,7 @@ pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) 
 fn update(a: Allocator, choices: *Personal, change: Change) !void {
     switch (change) {
         .encoding => |value| choices.encoding = value.label(),
-        inline .shell, .balloon, .quiet, .topmost, .shell_scale, .balloon_scale, .talk, .balloon_correction => |value, tag| @field(choices, @tagName(tag)) = value,
+        inline .shell, .balloon, .quiet, .talk_window, .topmost, .shell_scale, .balloon_scale, .talk, .balloon_correction => |value, tag| @field(choices, @tagName(tag)) = value,
         .shell_movement => |value| {
             var list: std.ArrayList(ShellMovement) = .empty;
             for (choices.movements) |old| {

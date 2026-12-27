@@ -582,6 +582,8 @@ pub const Desktop = struct {
     canvas: Arena,
     current: ?relay.Snapshot = null,
     balloon_generation: u64 = 0,
+    presented_speech: [t.max_scopes]u64 = @splat(0),
+    speech_visible: bool = false,
     editor_visible: bool = false,
     view: scene.View = empty_view,
     layout: Layout,
@@ -671,6 +673,7 @@ pub const Desktop = struct {
             .drag = data.scene.drag,
             .quiet = opening.quiet,
             .can_minimize = opening.can_minimize,
+            .talk_window = data.talk_window,
         };
     }
 
@@ -834,6 +837,44 @@ pub const Desktop = struct {
         self.slider_press = null;
     }
 
+    // Follow the rendered page, not Player.busy: instant text and choices
+    // stay on screen beyond \e, and a locked balloon still shows old pixels.
+    fn speechOrder(self: *Desktop, input: t.Input, result: *const t.Update) ?t.SpeechOrder {
+        const data = &self.current.?;
+        const policy = data.talk_window;
+        if (self.suppressed or self.os_history.manual or result.minimize) {
+            self.speech_visible = false;
+            return null;
+        }
+        if (data.scene.balloon_locked) return null;
+
+        const was_visible = self.speech_visible;
+        const visible = self.view.speech_slots;
+        self.speech_visible = visible != 0;
+        var raise = false;
+        // Decide against the entire previous frame before replacing any
+        // slot. A hidden partner can retain a token after its speaker moves
+        // on, but its own unpresented dialogue must remain eligible.
+        var remember: u16 = 0;
+        for (data.scene.actors, 0..) |*actor, slot| {
+            const speech = actor.speech;
+            if (speech.serial == 0 or self.presented_speech[slot] == speech.serial) continue;
+            const bit = @as(u16, 1) << @intCast(slot);
+            if (std.mem.findScalar(u64, &self.presented_speech, speech.serial) == null) {
+                if (visible & bit == 0) continue;
+                if (policy.raise == .always or (policy.raise == .except_updates and !speech.updating)) raise = true;
+            }
+            remember |= bit;
+        }
+        while (remember != 0) : (remember &= remember - 1) {
+            const slot = @ctz(remember);
+            self.presented_speech[slot] = data.scene.actors[slot].speech.serial;
+        }
+        if (!input.can_restack or data.topmost or result.activate or result.topmost != null) return null;
+        if (raise) return .front;
+        return if (was_visible and !self.speech_visible and policy.lower) .back else null;
+    }
+
     pub fn update(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
@@ -865,6 +906,7 @@ pub const Desktop = struct {
                 result.frames = blank;
             }
         }
+        if (input.kind == .tick and result.repaint) result.speech_order = self.speechOrder(input, &result);
         return result;
     }
 

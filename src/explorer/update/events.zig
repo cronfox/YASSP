@@ -15,6 +15,9 @@ pub const Channel = struct {
     pub fn send(self: *Channel, io: Io, event: t.Event) void {
         self.consumed.reset();
         self.event = event;
+        // Includes progress, checks and batch summaries. An arbitrary
+        // SHIORI or SSTP event with the same ID isn't updater traffic.
+        self.event.update_talk = true;
         if (self.state.cmpxchgStrong(.empty, .ready, .release, .monotonic) != null) return;
         self.consumed.waitUncancelable(io);
     }
