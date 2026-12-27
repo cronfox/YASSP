@@ -32,7 +32,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
-const Mode = enum { replace, embed, restart };
+const Mode = enum { replace, embed, restart, web_reply };
 const max_depth = 64;
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -3198,6 +3198,113 @@ test "resident BIFF retained links keep script selections, fallback and hover pr
     }
 }
 
+test "resident web consent pauses only sync playback, rejects stale answers and preserves external authority" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Replies = struct {
+        calls: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null) {
+                try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+                try std.testing.expect(std.mem.find(u8, raw, "Reference4: artificial\r\n") != null);
+                self.calls += 1;
+                return "SHIORI/3.0 200 OK\r\nValue: failed\\e\r\n\r\n";
+            }
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var replies: Replies = .{};
+    s.client.context = &replies;
+    s.client.call = Replies.exchange;
+    const script = "\\_q\\![execute,http-get,https://news.example/feed,--sync=OnRead,--nofile]next\\e";
+    try s.play(a, .{ .id = "", .external = true }, script, .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.advance(relay.time(s.io));
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.web_permission, msg.kind);
+    try s.notice(a, .{ .kind = .web_decision, .scope = msg.scope + 1, .web_allowed = true });
+    try s.advance(relay.time(s.io));
+    try std.testing.expect(s.stage.player.busy);
+    try s.notice(a, .{ .kind = .web_decision, .scope = msg.scope });
+    try s.scheduled(a, relay.time(s.io));
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqual(1, replies.calls);
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectEqualStrings("failednext", (try s.stage.player.actors(a))[0].text);
+    try s.play(a, .{ .id = "OnBoot" }, "\\_q\\![execute,rss-get,https://news.example/feed,--async=OnRead]done\\e", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expect(!s.stage.player.busy);
+    const second = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try s.notice(a, .{ .kind = .web_decision, .scope = second.scope });
+    try s.scheduled(a, relay.time(s.io));
+    try std.testing.expectEqual(2, replies.calls);
+    fixture.bridge.config.headless = true;
+    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqual(3, replies.calls);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "resident web sync plays each progress reply before the next one and before resuming the caller" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Replies = struct {
+        progress: usize = 0,
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnReadProgress\r\n") != null) {
+                const letter: u8 = 'A' + @as(u8, @intCast(self.progress));
+                self.progress += 1;
+                return arena.print("SHIORI/3.0 200 OK\r\nValue: {c}\\w1.\\e\r\n\r\n", .{letter});
+            }
+            if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: F\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var replies: Replies = .{};
+    s.client.context = &replies;
+    s.client.call = Replies.exchange;
+    try s.play(a, .{ .id = "OnBoot" }, "\\_q\\![execute,http-get,https://news.example/,--sync=OnRead,--progress-notify,--nofile]next\\e", .replace, 0);
+    var now = relay.time(s.io);
+    try s.advance(now);
+    const job = s.web.jobs[0].?;
+    job.interim = .{ .id = "OnReadProgress", .external = true, .confidential = true };
+    job.pending.set(s.io);
+    const expected = "A.B.C.D.E.F.G.H.I.J.K.L.M.N.O.P.Q.";
+    for (0..17) |i| {
+        try s.scheduled(a, now);
+        try s.advance(now);
+        if (i < 16) job.pending.set(s.io) else s.web.decide("", s.stage.generation, job.id, false);
+        try s.scheduled(a, now);
+        try std.testing.expectEqual(i + 1, replies.progress);
+        now += 100;
+        try s.advance(now);
+        try std.testing.expectEqualStrings(expected[0 .. (i + 1) * 2], (try s.stage.player.actors(a))[0].text);
+    }
+    try s.scheduled(a, now);
+    try s.advance(now);
+    try std.testing.expectEqualStrings(expected ++ "Fnext", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expect(!s.stage.player.external and !s.confidential_talk and s.depth == 0);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4043,6 +4150,9 @@ const Session = struct {
     plugins: Plugins = .{},
     timers: directives.Timers = .{},
     archives: @import("script_archive.zig").Queue = .{},
+    web: @import("web.zig").Manager = .{},
+    web_root: ?u64 = null,
+    web_caller: struct { depth: u8, confidential: bool } = undefined,
     peers: Arena,
     observer: Arena,
     reserved_packages: []const Bytes = &.{},
@@ -4097,6 +4207,7 @@ const Session = struct {
         self.cancelShell();
         self.bridge.sound.stop(self.io, self.gpa);
         self.archives.deinit();
+        self.web.deinit();
         self.cancelHeadlines();
         self.cancelBiff();
         self.releasePackages();
@@ -4322,15 +4433,21 @@ const Session = struct {
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
         const now = relay.time(self.io);
         const private = state.confidential or std.mem.find(u8, script, "--password") != null or privateReferences(ev.refs);
-        if (mode == .replace) {
+        if (mode == .replace or (mode == .web_reply and !self.stage.player.busy)) {
             try self.finishTalk(a, true);
             try self.stage.start(script, state.external, now);
+            self.web_root = if (mode == .web_reply) self.stage.generation else null;
             self.confidential_talk = private;
             self.stage.player.biff = biff.privateEvent(ev);
             self.hover = null;
             self.timeout_at = null;
             self.restore_at = null;
             if (!self.confidential_talk and self.stage.info.others.len > 0) try self.observe(a, ev, script, state.external, depth);
+        } else if (mode == .web_reply) {
+            if (script.len == 0) return;
+            try self.stage.player.webReply(script);
+            self.web_caller = .{ .depth = self.depth, .confidential = self.confidential_talk };
+            self.confidential_talk = true;
         } else {
             try self.stage.player.embed(script, state.external, mode == .restart);
             // Only embedrestart changes the script repeated in timeout events.
@@ -4732,6 +4849,13 @@ const Session = struct {
                 }
                 return true;
             },
+            .web_request => {
+                if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
+                if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..])) |failure| {
+                    _ = try self.fire(a, try detached(a, failure), .web_reply, self.depth + 1);
+                }
+                return true;
+            },
             .settings => if (!self.bridge.config.headless) self.bridge.open_settings.store(true, .release),
             .ghost_options => {
                 if (self.bridge.config.headless) return false;
@@ -5088,6 +5212,7 @@ const Session = struct {
     fn notice(self: *Session, a: Allocator, msg: relay.Notice) !void {
         switch (msg.kind) {
             .activate => self.bridge.activate.set(self.io),
+            .web_decision => if (self.close_by == null) self.web.decide(self.exe, self.stage.generation, msg.scope, msg.web_allowed orelse false),
             .recover_shell => {
                 const stage = &self.stage;
                 if (stage.shell_revision != 0 or !library.samePath(stage.info.shell.path, self.bridge.config.personal.shell) or
@@ -5187,6 +5312,7 @@ const Session = struct {
         self.close_by = relay.time(self.io) +| 10000;
         self.bridge.sound.beginShutdown(self.io, self.gpa);
         self.archives.cancel();
+        self.web.deinit();
         self.reload = msg.kind == .reload;
         self.stage.prompt.deinit(self.gpa);
         self.stage.moves.discard(self.gpa);
@@ -5465,7 +5591,20 @@ const Session = struct {
         self.calendar_speaking = self.stage.generation != generation;
     }
 
+    fn webPlaying(self: *const Session) bool {
+        return self.stage.player.web_parent != null or (self.stage.player.busy and self.web_root == self.stage.generation);
+    }
+
+    fn webBlocked(self: *const Session) bool {
+        return self.stage.player.web_parent == null and self.web.waiting(self.stage.generation);
+    }
+
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
+        if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
+            defer delivery.finish();
+            if (delivery.sync) self.stage.player.due = @max(now, self.stage.player.due);
+            _ = try self.fire(a, delivery.event, .web_reply, delivery.depth);
+        }
         try self.resumeHeadlines(a, now);
         try self.resumeBiff(a, now);
         try self.resumeCalendar(a, now);
@@ -5525,11 +5664,18 @@ const Session = struct {
             return;
         };
         for (0..64) |_| {
-            if (!stage.player.busy or self.done or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
+            if (!stage.player.busy or self.done or self.webBlocked() or self.archives.blocked(stage.generation) or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
+            const callback = stage.player.web_parent != null;
             const effect = try stage.player.step(now);
+            const resumed = callback and stage.player.web_parent == null and stage.player.busy;
+            if (resumed) {
+                self.depth = self.web_caller.depth;
+                self.confidential_talk = self.web_caller.confidential;
+            }
             stage.updateSpeech(now, if (effect) |e| e == .finished else false);
+            if (resumed) continue;
             switch (effect orelse break) {
                 .finished => {
                     try self.finishTalk(a, false);
@@ -5590,7 +5736,8 @@ const Session = struct {
         const wall = Io.Clock.real.now(self.io).toMilliseconds();
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
-        if (player.busy and !player.waiting and self.stage.waiting == null and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
+        if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
+        if (player.busy and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;

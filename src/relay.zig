@@ -30,11 +30,12 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision },
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
     calendar_cancelled: ?bool = null,
+    web_allowed: ?bool = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -291,6 +292,13 @@ test "a frozen picture outlives the script that supplied its filename and scalin
     try std.testing.expectEqualStrings("150% 200%", image.scaling);
 }
 
+const stopped_notice = "{\"kind\":\"stopped\"}\n";
+const failed_notice = "{\"kind\":\"failed\"}\n";
+
+pub fn endedReport(report: Bytes) bool {
+    return std.mem.endsWith(u8, report, stopped_notice) or std.mem.endsWith(u8, report, failed_notice);
+}
+
 pub const Bridge = struct {
     io: Io,
     gpa: Allocator,
@@ -358,7 +366,7 @@ pub const Bridge = struct {
     pub fn poll(self: *Bridge, a: Allocator) !Bytes {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const suffix: Bytes = if (!self.ended.isSet()) "" else if (self.failure != null) "{\"kind\":\"failed\"}\n" else "{\"kind\":\"stopped\"}\n";
+        const suffix: Bytes = if (!self.ended.isSet()) "" else if (self.failure != null) failed_notice else stopped_notice;
         const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
         const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
         const consumed: Bytes = switch (self.calendar.consumed.swap(.none, .acq_rel)) {

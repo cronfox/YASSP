@@ -32,6 +32,17 @@ fn decision(result: c_int) !bool {
     };
 }
 
+/// The read-only details view verifies the entire request is visible and
+/// makes Decline the default. Permission is for this one request only.
+pub fn confirmWeb(text: []const u8) !bool {
+    if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
+    var labels = try termsLabels(lang.text(.decline), lang.text(.accept));
+    labels.title = "YASSP - HTTP (×1)";
+    labels.heading = lang.text(.ex_confirm_network).ptr;
+    const api = try wx.get();
+    return decision(api.confirm.?(&labels, text.ptr, text.len));
+}
+
 pub fn confirm(a: std.mem.Allocator, text: []const u8) !bool {
     _ = a; // The modal call borrows the complete byte slice, not a C string.
     const labels = try termsLabels(lang.text(.decline), lang.text(.accept));

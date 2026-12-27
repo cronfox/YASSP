@@ -1,0 +1,508 @@
+//! Interpreter-owned permission tickets and bounded worker lifetimes. Workers
+//! never invoke SHIORI. Intermediate replies borrow their arena until the
+//! interpreter acknowledges them; terminal delivery owns the entire job.
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const mem = std.mem;
+const testing = std.testing;
+const Arena = std.heap.ArenaAllocator;
+const Allocator = mem.Allocator;
+const Bytes = []const u8;
+const t = @import("live_types.zig");
+const relay = @import("relay.zig");
+const request = @import("web_request.zig");
+const transport = @import("web_transport.zig");
+const charset = @import("charset.zig");
+const feed = @import("explorer/headline/feed.zig");
+const http = @import("explorer/http.zig");
+const Ghost = @import("ghost.zig").Ghost;
+
+fn save(io: Io, root: Bytes, master: Bytes, name: Bytes, body: Bytes) !void {
+    const options: Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    const package = try Io.Dir.openDirAbsolute(io, root, options);
+    defer package.close(io);
+    const ghost = try package.openDir(io, std.fs.path.basename(std.fs.path.dirname(master) orelse return error.UnsafePath), options);
+    defer ghost.close(io);
+    const dir = try ghost.openDir(io, std.fs.path.basename(master), options);
+    defer dir.close(io);
+    dir.createDir(io, "var", .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+    const dest = try dir.openDir(io, "var", options);
+    defer dest.close(io);
+    const permissions: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+    var tmp = try dest.createFileAtomic(io, name, .{ .replace = false, .permissions = permissions });
+    defer tmp.deinit(io);
+    try tmp.file.writePositionalAll(io, body, 0);
+    try tmp.link(io);
+}
+
+fn inlineText(a: Allocator, raw: Bytes, encoding: Bytes) !Bytes {
+    const decoded = try charset.decode(a, raw, encoding);
+    if (mem.findScalar(u8, decoded, 0) != null) return error.InvalidEncoding;
+    if (mem.findAny(u8, decoded, "\r\n") == null) return decoded;
+    const text = try a.alloc(u8, decoded.len);
+    var n: usize = 0;
+    for (decoded, 0..) |c, i| {
+        if (c == '\n' and i != 0 and decoded[i - 1] == '\r') continue;
+        text[n] = if (c == '\n' or c == '\r') 1 else c;
+        n += 1;
+    }
+    return text[0..n];
+}
+
+fn event(a: Allocator, id: Bytes, refs: []const ?Bytes) !t.Event {
+    return .{ .id = id, .refs = try a.dupe(?Bytes, refs), .external = true, .sender_type = "external,http", .confidential = true };
+}
+
+fn rssRefs(a: Allocator, url: Bytes, raw: Bytes) ![]const ?Bytes {
+    const data = if (mem.startsWith(u8, raw, "\u{feff}")) raw[3..] else raw;
+    const xml = try charset.decode(a, data, try feed.encoding(data));
+    const items = try feed.parse(a, xml, try http.parse(url), 128);
+    const refs = try a.alloc(?Bytes, items.len);
+    for (items, refs) |item, *ref| {
+        ref.* = try mem.join(a, "\x01", &.{ item.title, item.url, item.date, item.author, item.summary });
+    }
+    return refs;
+}
+
+const Kind = enum { success, failure, progress };
+
+fn callback(a: Allocator, req: request.Request, kind: Kind) !Bytes {
+    if (mem.startsWith(u8, req.id, "On")) return switch (kind) {
+        .success => req.id,
+        .failure => mem.concat(a, u8, &.{ req.id, "Failure" }),
+        .progress => mem.concat(a, u8, &.{ req.id, "Progress" }),
+    };
+    return switch (kind) {
+        .success => if (req.rss) "OnExecuteRSSComplete" else "OnExecuteHTTPComplete",
+        .failure => if (req.rss) "OnExecuteRSSFailure" else "OnExecuteHTTPFailure",
+        .progress => "OnExecuteHTTPProgress",
+    };
+}
+
+fn httpEvent(a: Allocator, req: request.Request, kind: Kind, code: Bytes, content: Bytes, headers: Bytes) !t.Event {
+    const method: Bytes = switch (req.method) {
+        .GET => "get",
+        .POST => "post",
+        .HEAD => "head",
+        .PUT => "put",
+        .DELETE => "delete",
+        else => unreachable,
+    };
+    return event(a, try callback(a, req, kind), &.{ method, req.id, req.url, content, code, "", headers });
+}
+
+fn representable(ev: t.Event, encoding: Bytes) bool {
+    for (ev.refs) |ref| if (ref) |text| {
+        if (mem.findAny(u8, text, "\r\n\x00") != null) return false;
+        charset.check(text, encoding) catch return false;
+    };
+    return true;
+}
+
+const Job = struct {
+    memory: Arena,
+    request: request.Request,
+    command: Bytes = "",
+    response: transport.Response = .{},
+    path: Bytes = "",
+    id: u32 = 0,
+    depth: u8 = 0,
+    generation: u64 = 0,
+    bridge: *relay.Bridge = undefined,
+    ghost: *const Ghost = undefined,
+    encoding: Bytes = "UTF-8",
+    future: ?Io.Future(anyerror!t.Event) = null,
+    started: u64 = 0,
+    last: std.atomic.Value(u64) = .init(0),
+    reason: ?Bytes = null,
+    reported_timeout: bool = false,
+    done: Io.Event = .unset,
+    pending: Io.Event = .unset,
+    ack: Io.Event = .unset,
+    interim: t.Event = undefined,
+    bytes: std.ArrayList(u8) = .empty,
+    next_progress: usize = 1,
+
+    fn destroy(self: *Job) void {
+        const bridge = self.bridge;
+        if (self.future) |*task| _ = task.cancel(bridge.io) catch {};
+        self.bytes.deinit(bridge.gpa);
+        self.memory.deinit();
+        bridge.gpa.destroy(self);
+    }
+
+    fn ssl(self: *const Job, a: Allocator) !t.Event {
+        const r = self.response;
+        // Keep the certificate slots empty rather than misrepresenting the
+        // request's host as the peer's subject or issuer.
+        return event(a, if (self.request.rss) "OnExecuteRSS_SSLInfo" else "OnExecuteHTTPSSLInfo", &.{ self.request.id, self.request.url, try a.print("{d}", .{r.status}), r.version, r.cipher, "", "", "", "", "" });
+    }
+
+    fn failed(self: *const Job, a: Allocator, reason: Bytes) !t.Event {
+        return httpEvent(a, self.request, .failure, reason, "", "");
+    }
+
+    fn progress(self: *const Job, a: Allocator, body: Bytes) !t.Event {
+        const content = if (self.request.filename != null) self.path else if (self.request.rss) "" else inlineText(a, body, self.request.encoding) catch "";
+        return httpEvent(a, self.request, .progress, try a.print("{d}", .{self.response.status}), content, self.response.headers);
+    }
+
+    fn complete(self: *Job, a: Allocator, body: Bytes, encoding: Bytes) !t.Event {
+        const status = self.response.status;
+        const success = status >= 200 and status < 300;
+        const req = self.request;
+        const code = try a.print("{d}", .{status});
+        const headers = self.response.headers;
+        if (req.rss and success) {
+            const refs = rssRefs(a, req.url, body) catch return self.failed(a, "parse");
+            const ev = try event(a, try callback(a, req, .success), refs);
+            if (!representable(ev, encoding)) return self.failed(a, "parse");
+            return ev;
+        }
+        var content: Bytes = "";
+        if (req.filename) |name| {
+            if (success) {
+                charset.check(self.path, encoding) catch return self.failed(a, "fileio");
+                save(self.bridge.io, self.ghost.root, self.ghost.master, name, body) catch return self.failed(a, "fileio");
+                content = self.path;
+            }
+        } else if (!req.rss) {
+            content = inlineText(a, body, req.encoding) catch {
+                if (success) return self.failed(a, "parse");
+                return httpEvent(a, req, .failure, code, "", "");
+            };
+        }
+        const ev = try httpEvent(a, req, if (success) .success else .failure, code, content, headers);
+        if (!representable(ev, encoding)) return self.failed(a, if (success) "parse" else code);
+        return ev;
+    }
+
+    fn publish(self: *Job, ev: t.Event) !void {
+        if (!representable(ev, self.encoding)) return;
+        const io = self.bridge.io;
+        self.interim = ev;
+        self.ack.reset();
+        self.pending.set(io);
+        self.bridge.wake.set(io);
+        try self.ack.wait(io);
+        self.last.store(relay.time(io), .release);
+    }
+
+    pub fn head(self: *Job, response: transport.Response) !void {
+        self.response = response;
+        self.last.store(relay.time(self.bridge.io), .release);
+        if (response.version.len != 0) try self.publish(try self.ssl(self.memory.allocator()));
+    }
+
+    pub fn data(self: *Job, bytes: Bytes) !void {
+        self.last.store(relay.time(self.bridge.io), .release);
+        if (self.bytes.items.len + bytes.len > self.request.limit()) return error.StreamTooLong;
+        try self.bytes.appendSlice(self.bridge.gpa, bytes);
+        if (self.request.progress and self.bytes.items.len >= self.next_progress) {
+            self.next_progress = self.bytes.items.len + self.request.limit() / 16;
+            var scratch = Arena.init(self.bridge.gpa);
+            defer scratch.deinit();
+            try self.publish(try self.progress(scratch.allocator(), self.bytes.items));
+        }
+    }
+
+    fn run(self: *Job, exe: Bytes) anyerror!t.Event {
+        defer {
+            self.done.set(self.bridge.io);
+            self.bridge.wake.set(self.bridge.io);
+        }
+        const a = self.memory.allocator();
+        try transport.run(self.bridge.io, a, exe, self.command, self);
+        return self.complete(a, self.bytes.items, self.encoding);
+    }
+
+    fn deadline(self: *const Job) u64 {
+        return self.last.load(.acquire) +| @as(u64, self.request.timeout) * 1000;
+    }
+};
+
+pub const Delivery = struct {
+    job: *Job,
+    event: t.Event,
+    terminal: bool,
+    depth: u8,
+    sync: bool,
+
+    pub fn finish(self: Delivery) void {
+        if (self.terminal) return self.job.destroy();
+        if (self.job.reported_timeout) return;
+        self.job.pending.reset();
+        self.job.ack.set(self.job.bridge.io);
+    }
+};
+
+pub const Manager = struct {
+    jobs: [4]?*Job = @splat(null),
+    serial: u32 = 0,
+
+    pub fn deinit(self: *Manager) void {
+        for (&self.jobs) |*slot| if (slot.*) |job| {
+            job.destroy();
+            slot.* = null;
+        };
+    }
+
+    pub fn waiting(self: *const Manager, generation: u64) bool {
+        for (self.jobs) |slot| if (slot) |job| {
+            if (job.request.sync and job.generation == generation) return true;
+        };
+        return false;
+    }
+
+    pub fn next(self: *const Manager, generation: u64, playing: bool) ?u64 {
+        var due: ?u64 = null;
+        for (self.jobs) |slot| if (slot) |job| {
+            if (job.reason == null and job.request.sync and generation != job.generation) return 0;
+            if (job.reason != null or job.pending.isSet() or job.done.isSet()) {
+                if (!playing) return 0;
+                continue;
+            }
+            due = @min(due orelse std.math.maxInt(u64), job.deadline());
+        };
+        return due;
+    }
+
+    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, depth: u8, args: []const Bytes) !?t.Event {
+        const slot = for (&self.jobs) |*slot| {
+            if (slot.* == null) break slot;
+        } else null;
+        var memory = Arena.init(bridge.gpa);
+        var moved = false;
+        defer if (!moved) memory.deinit();
+        const owner = memory.allocator();
+        const command = try relay.encode(owner, args);
+        const owned = try relay.decode([]const Bytes, owner, command);
+        const req = request.parse(owner, owned) catch {
+            var invalid = request.basic(args);
+            if (request.target(a, invalid.url)) |_| {} else |_| invalid.url = "";
+            return try httpEvent(a, invalid, .failure, "paramerror", "", "");
+        };
+        if (bridge.config.headless or slot == null) {
+            var denied = request.basic(args);
+            denied.url = try a.dupe(u8, req.url);
+            return try httpEvent(a, denied, .failure, if (slot == null) "executing" else "artificial", "", "");
+        }
+        const path = if (req.filename) |name| try std.fs.path.join(owner, &.{ ghost.master, "var", name }) else "";
+        const job = try bridge.gpa.create(Job);
+        errdefer bridge.gpa.destroy(job);
+        self.serial +%= 1;
+        job.* = .{
+            .memory = memory,
+            .request = req,
+            .command = command,
+            .path = path,
+            .id = self.serial,
+            .generation = generation,
+            .depth = depth,
+            .bridge = bridge,
+            .ghost = ghost,
+            .encoding = ghost.charset,
+        };
+        // Do not start the network deadline while the native dialog is open.
+        job.last.store(relay.time(bridge.io) +| 300_000, .release);
+        try bridge.signal(a, .{ .kind = .web_permission, .target = try req.describe(a, ghost.name), .scope = job.id });
+        moved = true;
+        slot.?.* = job;
+        return null;
+    }
+
+    pub fn decide(self: *Manager, exe: Bytes, generation: u64, serial: u32, allowed: bool) void {
+        for (self.jobs) |slot| if (slot) |job| {
+            if (job.id != serial or job.future != null or job.reason != null) continue;
+            const io = job.bridge.io;
+            if (!allowed or job.bridge.config.headless or (job.request.sync and generation != job.generation) or relay.time(io) >= job.deadline()) {
+                job.reason = "artificial";
+                return;
+            }
+            job.started = relay.time(io);
+            job.last.store(job.started, .release);
+            job.future = io.concurrent(Job.run, .{ job, exe }) catch {
+                job.reason = "network";
+                return;
+            };
+            return;
+        };
+    }
+
+    pub fn poll(self: *Manager, a: Allocator, now: u64, generation: u64, playing: bool) !?Delivery {
+        for (&self.jobs) |*slot| {
+            const job = slot.* orelse continue;
+            const io = job.bridge.io;
+            const stale = job.request.sync and job.generation != generation;
+            if (stale) job.reason = "artificial";
+            if (job.reason == null and job.pending.isSet()) {
+                if (playing) continue;
+                return .{ .job = job, .event = job.interim, .terminal = false, .depth = job.depth, .sync = job.request.sync };
+            }
+            if (job.reason == null and !job.done.isSet()) {
+                if (now < job.deadline()) continue;
+                job.reason = if (job.future == null) "artificial" else "timeout";
+            }
+            // A previous reply can still be displaying. Keep this event in
+            // its owning job but enforce cancellation and deadlines even then.
+            if (playing) {
+                if (job.reason != null) {
+                    if (job.future) |*task| _ = task.cancel(io) catch {};
+                    job.future = null;
+                }
+                continue;
+            }
+            var answer: ?t.Event = null;
+            if (job.future) |*task| {
+                if (job.reason != null) {
+                    _ = task.cancel(io) catch {};
+                } else {
+                    answer = task.await(io) catch |err| blk: {
+                        job.reason = switch (err) {
+                            error.Timeout => "timeout",
+                            error.AccessDenied => "artificial",
+                            error.StreamTooLong => "toolarge",
+                            else => "network",
+                        };
+                        break :blk null;
+                    };
+                }
+                job.future = null;
+            }
+            if (!job.reported_timeout and job.reason != null and mem.eql(u8, job.reason.?, "timeout")) {
+                const heavy = try event(a, "OnNetworkHeavy", &.{ try a.print("{d}", .{job.request.timeout}), try a.print("{d}", .{(now -| job.started) / 1000}) });
+                job.reported_timeout = true;
+                return .{ .job = job, .event = heavy, .terminal = false, .depth = job.depth, .sync = job.request.sync };
+            }
+            slot.* = null;
+            errdefer job.destroy();
+            var ev = answer orelse try job.failed(a, job.reason.?);
+            ev.notify = stale;
+            return .{ .job = job, .event = ev, .terminal = true, .depth = job.depth, .sync = job.request.sync and !stale };
+        }
+        return null;
+    }
+};
+
+test "web HTTP and RSS deliver safe complete failure progress and SSL references" {
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var job: Job = .{ .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnRead", "--nofile", "--progress-notify" }) };
+    defer job.memory.deinit();
+    job.response = .{ .status = 200, .headers = "X-Info: ok\x01Content-Type: text/plain", .version = "TLSv1.3", .cipher = "AES_256_GCM_SHA384" };
+    const body = "line\r\nID: OnClose\rnext\nlast";
+    const completed = try job.complete(a, body, "UTF-8");
+    try testing.expectEqualStrings("OnRead", completed.id);
+    try testing.expect(completed.external and completed.confidential);
+    try testing.expectEqualStrings("line\x01ID: OnClose\x01next\x01last", completed.refs[3].?);
+    try testing.expectEqualStrings("200", completed.refs[4].?);
+    try testing.expectEqualStrings("", completed.refs[5].?);
+    try testing.expectEqualStrings(job.response.headers, completed.refs[6].?);
+    try testing.expectEqualStrings("OnReadProgress", (try job.progress(a, body)).id);
+    job.response.status = 404;
+    const ssl = try job.ssl(a);
+    try testing.expectEqualStrings("OnExecuteHTTPSSLInfo", ssl.id);
+    try testing.expectEqualStrings("404", ssl.refs[2].?);
+    try testing.expectEqualStrings("TLSv1.3", ssl.refs[3].?);
+    try testing.expectEqualStrings("OnReadFailure", (try job.complete(a, "not found", "UTF-8")).id);
+    job.request = try request.parse(a, &.{ "rss-get", "https://news.example/feed" });
+    try testing.expectEqualStrings("OnExecuteRSS_SSLInfo", (try job.ssl(a)).id);
+    job.response.status = 200;
+    const feed_event = try job.complete(a, "<feed><entry><title>A</title><link href='/1'/><updated>2025-04-05T06:07:08Z</updated><author><name>Me</name></author><summary>Hi</summary></entry></feed>", "UTF-8");
+    try testing.expectEqualStrings("OnExecuteRSSComplete", feed_event.id);
+    try testing.expectEqualStrings("A\x01https://news.example/1\x012025,4,5,6,7,8\x01Me\x01Hi", feed_event.refs[0].?);
+    const failure = try job.complete(a, "<!DOCTYPE rss><rss/>", "UTF-8");
+    try testing.expectEqualStrings("OnExecuteRSSFailure", failure.id);
+    try testing.expectEqualStrings("parse", failure.refs[4].?);
+}
+
+test "web cancellation while an interpreter progress callback borrows a partial response frees it without a late completion" {
+    const Download = struct {
+        fn run(job: *Job) anyerror!t.Event {
+            try job.head(.{ .status = 200 });
+            try job.data("a\r\nb");
+            return job.complete(job.memory.allocator(), job.bytes.items, "UTF-8");
+        }
+    };
+    const io = testing.io;
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = undefined, .config = undefined };
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const job = try testing.allocator.create(Job);
+    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--progress-notify", "--nofile" }) };
+    manager.jobs[0] = job;
+    job.future = try io.concurrent(Download.run, .{job});
+    try job.pending.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const progress = (try manager.poll(a, relay.time(io), 0, false)).?;
+    try testing.expectEqualStrings("OnExecuteHTTPProgress", progress.event.id);
+    try testing.expectEqualStrings("a\x01b", progress.event.refs[3].?);
+    // A replacement generation invalidates the sync wait before the next tick.
+    progress.finish();
+    const result = (try manager.poll(a, relay.time(io), 1, false)).?;
+    defer result.finish();
+    try testing.expectEqualStrings("OnExecuteHTTPFailure", result.event.id);
+    try testing.expectEqualStrings("artificial", result.event.refs[4].?);
+    try testing.expect(result.event.notify);
+    try testing.expect(try manager.poll(a, relay.time(io), 1, false) == null);
+}
+
+test "web idle timeout cancels the stalled job and reports elapsed seconds before releasing its script" {
+    const Stall = struct {
+        fn run(io: Io, gate: *Io.Event) anyerror!t.Event {
+            try gate.wait(io);
+            return error.Unexpected;
+        }
+    };
+    const io = testing.io;
+    var gate: Io.Event = .unset;
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = undefined, .config = undefined };
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const job = try testing.allocator.create(Job);
+    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnSlow", "--timeout=2" }), .started = 10 };
+    manager.jobs[0] = job;
+    job.future = try io.concurrent(Stall.run, .{ io, &gate });
+    job.last.store(1010, .release);
+    try testing.expect(try manager.poll(a, 2010, 0, false) == null);
+    try testing.expect(manager.waiting(0));
+    const heavy = (try manager.poll(a, 3010, 0, false)).?;
+    try testing.expectEqualStrings("OnNetworkHeavy", heavy.event.id);
+    try testing.expectEqualStrings("2", heavy.event.refs[0].?);
+    try testing.expectEqualStrings("3", heavy.event.refs[1].?);
+    heavy.finish();
+    try testing.expect(try manager.poll(a, 3010, 0, true) == null);
+    const result = (try manager.poll(a, 3010, 0, false)).?;
+    defer result.finish();
+    try testing.expectEqualStrings("OnSlowFailure", result.event.id);
+    try testing.expectEqualStrings("timeout", result.event.refs[4].?);
+    try testing.expect(!manager.waiting(0));
+}
+
+test "web output remains in Ghost var and never overwrites a preexisting file or follows links" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const master = try std.fs.path.join(a, &.{ root, "ghost", "master" });
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try save(io, root, master, "news.txt", "safe");
+    try testing.expectError(error.PathAlreadyExists, save(io, root, master, "news.txt", "replace"));
+    try testing.expectEqualStrings("safe", try tmp.dir.readFileAlloc(io, "ghost/master/var/news.txt", a, .limited(16)));
+    if (builtin.os.tag == .linux) {
+        try tmp.dir.rename("ghost/master/var", tmp.dir, "moved", io);
+        try tmp.dir.symLink(io, "../../moved", "ghost/master/var", .{ .is_directory = true });
+        if (save(io, root, master, "link.txt", "not safe")) |_| return error.FollowedLink else |_| {}
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "moved/link.txt", .{}));
+    }
+}

@@ -858,6 +858,19 @@ const App = struct {
         const inst = self.instances[i];
         switch (msg.kind) {
             .install => self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
+            .web_permission => if (!inst.closing and !inst.disconnected and !self.quitting) {
+                const allowed = if (ui == void or self.opts.headless) false else consent: {
+                    if (self.settings_window) |*window| window.suspendDialog();
+                    defer if (self.settings_window) |*window| window.resumeDialog();
+                    break :consent ui.dialogs.confirmWeb(msg.target) catch false;
+                };
+                // The resident can exit while the modal is open. Never retry
+                // a one-shot grant, or take other residents down with it.
+                inst.send(a, .{ .kind = .web_decision, .scope = msg.scope, .web_allowed = allowed }) catch |err| switch (err) {
+                    error.ChildDisconnected, error.ChildRequestFailed => {},
+                    else => std.log.warn("HTTP consent delivery: {t}", .{err}),
+                };
+            },
             .personal => if (msg.personal) |edit| {
                 const revision = self.settings.display_revision;
                 const pinned = switch (edit) {
@@ -1034,6 +1047,7 @@ const App = struct {
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
+                if (msg.kind == .web_permission and relay.endedReport(report)) continue;
                 if (msg.kind == .quit or (msg.kind == .close and self.count == 1)) net.shutdown();
                 if (try self.message(net, a, i, msg)) break;
                 if (inst.disconnected) {
@@ -1522,6 +1536,29 @@ test "system dialogs never open for or deliver a path to a replacement in the sa
     try std.testing.expect(app.pickers.take() == null);
     try app.dialogResult(a, &active, .{ .path = if (windows) "C:\\private" else "/private" });
     try std.testing.expect(inst.dialog_dir == null);
+}
+
+test "web consent reply to a stopped resident does not interrupt a second resident's notices" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var stopped: Instance = undefined;
+    stopped.io = std.testing.io;
+    stopped.closing = false;
+    stopped.disconnected = false;
+    stopped.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true, .aborted = true };
+    var second: Instance = undefined;
+    var app: App = undefined;
+    app.instances[0] = &stopped;
+    app.instances[1] = &second;
+    app.count = 2;
+    app.quitting = false;
+    app.opts = .{ .headless = true };
+    app.manager.dirty = false;
+    var net: Network = undefined;
+    try std.testing.expect(!try app.message(&net, a, 0, .{ .kind = .web_permission, .scope = 12 }));
+    _ = try app.message(&net, a, 1, .{ .kind = .explorer_changed });
+    try std.testing.expect(app.manager.dirty and app.count == 2 and !app.quitting);
 }
 
 test "installation dialogs cannot consent to truncated or invalid terms" {

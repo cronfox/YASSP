@@ -641,6 +641,7 @@ pub const Player = struct {
     current: usize = 0,
     sync: u16 = 0,
     programs: [16]Program = undefined,
+    web_parent: ?struct { depth: usize, external: bool } = null,
     depth: usize = 0,
     due: u64 = 0,
     epoch: u64 = 0,
@@ -815,6 +816,11 @@ pub const Player = struct {
         top.arena.deinit();
         // Retain the original source for the timeout event, not the token arena.
         if (p.depth > 0) p.gpa.free(top.source);
+        if (p.web_parent) |parent| if (p.depth == parent.depth) {
+            for (p.scopes[0..p.count]) |*s| s.endLink();
+            p.external = parent.external;
+            p.web_parent = null;
+        };
     }
 
     pub fn stop(p: *Player) void {
@@ -875,6 +881,24 @@ pub const Player = struct {
         p.balloon_timeout = timeout(p.timing.balloon_seconds);
     }
 
+    /// A web callback is its own reply: its terminator must not discard the
+    /// script that waited for the request, or play anything after the end.
+    pub fn webReply(p: *Player, script: Bytes) !void {
+        if (!p.busy or script.len == 0) return;
+        std.debug.assert(p.web_parent == null);
+        const external = p.external;
+        try p.embed(script, true, false);
+        for (p.scopes[0..p.count]) |*s| s.endLink();
+        p.web_parent = .{ .depth = p.depth - 1, .external = external };
+        const reply = &p.programs[p.depth - 1];
+        for (reply.tokens, 0..) |token, i| {
+            if (token.kind == .command and (is(token.name, "e") or is(token.name, "z"))) {
+                reply.tokens = reply.tokens[0..i];
+                break;
+            }
+        }
+    }
+
     pub fn embed(p: *Player, script: Bytes, external: bool, restart: bool) !void {
         if (!p.busy or script.len == 0) return;
         if (!restart) {
@@ -884,13 +908,14 @@ pub const Player = struct {
             if (script.len > remaining) return error.ScriptLimit;
         }
         const program = try Program.init(p.gpa, script);
+        const restricted = p.external or external;
         if (restart) {
             p.sync_wait.cancel();
             while (p.depth > 0) p.pop();
             p.gpa.free(p.source);
             p.source = program.source;
         }
-        p.external = p.external or external;
+        p.external = restricted;
         p.programs[p.depth] = program;
         p.depth += 1;
     }
@@ -1144,7 +1169,11 @@ pub const Player = struct {
             const program = &p.programs[p.depth - 1];
             if (program.pc == program.tokens.len) {
                 if (p.depth > 1) {
+                    const callback = p.web_parent != null;
                     p.pop();
+                    // The session must re-check a synchronous barrier before
+                    // consuming even one token from the suspended program.
+                    if (callback and p.web_parent == null) return null;
                     continue;
                 }
                 p.stop();
@@ -1246,6 +1275,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.value = subject;
     } else if (is(verb, "execute") and is(subject, "headline") and args.len == 3 and value.len != 0) {
         c.kind = .sense_headline;
+    } else if (is(verb, "execute") and @import("web_request.zig").handles(subject)) {
+        c.kind = .web_request;
     } else if (is(verb, "execute") and (is(subject, "resetwindowpos") or is(subject, "resetballoonpos"))) {
         c.kind = .reset;
         c.value = if (is(subject, "resetwindowpos")) "shell" else "balloon";
@@ -1894,6 +1925,31 @@ test "player keeps UTF-8 spans and labels aligned through text edits" {
     try testing.expectEqual(4, a.spans[1].start);
     try testing.expectEqual(7, a.spans[1].end);
     try testing.expect(p.link(0, 1) == null);
+}
+
+test "web reply restores only the caller and retains external link and timer provenance" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\_q\\![execute,http-get,https://news.example/1]\\![execute,http-get,https://news.example/2]\\e", false, 0);
+    _ = try expectStep(&p, 0, .control);
+    try p.webReply("\\![execute,http-get,https://news.example/blocked]\\q[Choice,OnWebChoice]\\![timerraise,200,1,OnWebLater]\\e");
+    const timer = try expectStep(&p, 0, .directive);
+    var timers: directives.Timers = .{};
+    defer timers.deinit(testing.allocator);
+    try timers.set(testing.allocator, 0, timer);
+    try testing.expect(try p.step(0) == null);
+    const next = try expectStep(&p, 0, .control);
+    try testing.expectEqualStrings("https://news.example/2", next.value);
+    try testing.expect(!p.external);
+    try testing.expect((try present(p.link(0, 0))).external);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const later = (try timers.pop(testing.allocator, pool.allocator(), 200)).?;
+    try testing.expect(later.external and is(later.id, "OnWebLater"));
+    try p.start("\\_qA", true, 0);
+    try p.webReply("B");
+    try testing.expect(try p.step(0) == null);
+    try testing.expect(p.external);
 }
 
 test "player embedrestart preserves state and never upgrades an external result or its links" {

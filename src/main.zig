@@ -12,6 +12,10 @@ fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const io = init.io;
+    if (args.len == 2 and std.mem.eql(u8, args[1], "__web")) {
+        try yassp.web_transport.worker(io, arena);
+        return 0;
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "__http")) {
         try yassp.explorer_http.worker(io, arena);
         return 0;

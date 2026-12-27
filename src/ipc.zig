@@ -380,6 +380,11 @@ pub fn protectPipes() !void {
     }
 }
 
+/// Streaming HTTP has an idle deadline rather than a per-RPC timeout.
+pub fn spawnWeb(io: Io, allocator: Allocator, exe: Bytes) !std.process.Child {
+    return startChild(io, allocator, &.{ exe, "__web" }, false, null);
+}
+
 fn startChild(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool, env_override: ?EnvOverride) !std.process.Child {
     if (builtin.os.tag == .linux) {
         // Self and sibling executable paths are exact. A bare launcher such
