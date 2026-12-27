@@ -194,12 +194,24 @@ const RasterOp = enum {
     }
 };
 
-/// ROP markers operate on already-painted ink; ordinary markers precede it.
+/// Resolve script arguments to static storage before the token arena expires.
+pub fn blendName(name: m.Bytes) ?m.Bytes {
+    if (std.ascii.eqlIgnoreCase(name, "none")) return "none";
+    return @tagName(RasterOp.parse(name) orelse return null);
+}
+
 pub fn usesRasterOp(style: m.Decoration) bool {
-    return RasterOp.parse(style.blend) != null;
+    return style.square and RasterOp.parse(style.blend) != null;
 }
 
 pub fn decorate(dst: sm.Bitmap, rect: m.Rect, clip: m.Rect, style: m.Decoration, vertical: bool) void {
+    marker(dst, rect, clip, style, vertical, .whole);
+}
+
+/// Split a marker around a picture so its brush cannot erase the image and
+/// the frame remains visible. Apply a raster operation only once per pixel.
+pub fn marker(dst: sm.Bitmap, rect: m.Rect, clip: m.Rect, style: m.Decoration, vertical: bool, part: enum { whole, brush, frame }) void {
+    if (part == .brush and !style.square) return;
     if (!style.square and !style.underline) return;
     var area = intersect(intersect(bounds(dst), clip) orelse return, rect) orelse return;
     // A vertical Japanese underline runs down the right side. Keep it
@@ -209,14 +221,16 @@ pub fn decorate(dst: sm.Bitmap, rect: m.Rect, clip: m.Rect, style: m.Decoration,
         if (vertical) area.left = line else area.top = line;
         if (area.left >= area.right or area.top >= area.bottom) return;
     }
-    const op = RasterOp.parse(style.blend);
+    const op = if (style.square) RasterOp.parse(style.blend) else null;
     var y = area.top;
     while (y < area.bottom) : (y += 1) {
         var x = area.left;
         while (x < area.right) : (x += 1) {
             const edge = x == rect.left or x == rect.right - 1 or y == rect.top or y == rect.bottom - 1;
             const underline = style.underline and (if (vertical) x else y) == line;
-            const color = if (edge or underline) style.pen else style.brush;
+            const frame = edge or underline;
+            if (part != .whole and frame != (part == .frame)) continue;
+            const color = if (frame) style.pen else style.brush;
             const d = dst.at(@intCast(x), @intCast(y));
             if (op) |rop| {
                 d.r = rop.apply(d.r, color.r);

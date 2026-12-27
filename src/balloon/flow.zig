@@ -5,6 +5,18 @@ const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = m.Bytes;
 
+/// Paint and hit testing share the complete vertical cell, including the
+/// right-hand underline outside a narrow, centered glyph's ink bounds.
+pub fn labelCell(run: m.Run, vertical: bool) m.Rect {
+    var cell = run.bounds;
+    if (vertical and run.picture == null and cell.width() < cell.height()) {
+        const step = cell.height();
+        cell.left -= @divFloor(step - cell.width(), 2);
+        cell.right = cell.left + step;
+    }
+    return cell;
+}
+
 /// The caller owns all text and clips painting to the valid rectangle (or
 /// communicate box). Bounds retain the pen position, even for partial glyphs.
 /// `indent` reserves inline marker pixels on logical line zero only.

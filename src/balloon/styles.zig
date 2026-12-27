@@ -120,6 +120,48 @@ fn labels(f: *const m.Fields, s: *m.Styles) void {
     s.visited.brush = color(f, "anchor.visited.brush.color") orelse body.color;
 }
 
+pub const LinkStyle = struct {
+    decoration: m.Decoration,
+    explicit_ink: bool = false,
+    script_marker: bool = false,
+};
+
+/// A hover takes precedence over visited, but does not clear it. Resolve
+/// symbolic references against the original Balloon, not other overrides.
+pub fn linkStyle(theme: *const m.Styles, label: m.Label, selected: bool, palette: ?*const @import("../sakura/link_style.zig").Palette) LinkStyle {
+    var result: LinkStyle = .{ .decoration = switch (label.kind) {
+        .choice => if (selected) theme.selected else theme.choice,
+        .anchor => if (selected) theme.hovered else theme.anchor,
+        .visited => if (selected) theme.hovered else theme.visited,
+    } };
+    const p = palette orelse return result;
+    const marker_style = switch (label.kind) {
+        .choice => if (selected) &p.cursor else &p.cursornotselect,
+        .anchor => if (selected) &p.anchor else &p.anchornotselect,
+        .visited => if (selected) &p.anchor else &p.anchorvisited,
+    };
+    const d = &result.decoration;
+    const inherited_square = d.square;
+    if (marker_style.shape != .default) {
+        const both = marker_style.shape == .@"square+underline";
+        d.square = both or marker_style.shape == .square;
+        d.underline = both or marker_style.shape == .underline;
+        if (!d.square) d.font.color = d.unboxed_ink orelse d.font.color;
+    }
+    if (marker_style.brush != .default) d.brush = marker_style.brush.resolve(theme);
+    if (marker_style.pen != .default) d.pen = marker_style.pen.resolve(theme);
+    const ink = if (label.kind != .choice and marker_style.ink == .default) p.anchor_ink else marker_style.ink;
+    if (ink != .default) {
+        result.explicit_ink = true;
+        d.font.color = ink.resolve(theme);
+    }
+    if (marker_style.method) |method| d.blend = method;
+    // A frame-only change does not change how the inherited brush blends.
+    result.script_marker = result.explicit_ink or marker_style.method != null or marker_style.brush != .default or
+        (d.square and !inherited_square);
+    return result;
+}
+
 /// The caller samples the balloon image; font names and blend modes borrow
 /// the descriptor strings. No font lookup or rasterization takes place here.
 pub fn resolve(fields: *const m.Fields, center: m.Color) !m.Styles {

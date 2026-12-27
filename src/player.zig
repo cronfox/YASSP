@@ -251,6 +251,7 @@ const Scope = struct {
     metadata: std.heap.ArenaAllocator,
     style: t.Style = .{},
     alignment: t.TextAlignment = .{},
+    markers: @import("sakura/link_style.zig").State = .{},
     active: ?u32 = null,
 
     fn init(gpa: Allocator, id: u32, pose: i32) Scope {
@@ -281,6 +282,7 @@ const Scope = struct {
         s.active = null;
         s.style = .{};
         s.alignment = .{};
+        s.markers = .{};
         _ = s.metadata.reset(.free_all);
     }
 
@@ -288,6 +290,7 @@ const Scope = struct {
         // \c erases the current balloon; unlike a page break it isn't a font reset.
         var style = s.style;
         const alignment = s.alignment;
+        const palette = s.markers.current;
         var fresh = std.heap.ArenaAllocator.init(gpa);
         errdefer fresh.deinit();
         if (style.name) |name| style.name = try fresh.allocator().dupe(u8, name);
@@ -295,6 +298,7 @@ const Scope = struct {
         s.metadata = fresh;
         fresh = .init(gpa);
         s.style = style;
+        s.markers = .{ .current = palette, .changed = true };
         try s.alignText(gpa, alignment);
     }
 
@@ -424,6 +428,7 @@ const Scope = struct {
             }
             try s.alignText(gpa, next);
         } else if (is(key, "default") or is(key, "disable")) {
+            s.markers = .{};
             s.style = .{ .no_wrap = s.style.no_wrap };
             if (is(key, "disable")) {
                 inline for (comptime std.meta.fieldNames(@TypeOf(s.style.disabled))) |name| @field(s.style.disabled, name) = true;
@@ -431,6 +436,8 @@ const Scope = struct {
                 s.style.effects = .disabled;
             }
             try s.alignText(gpa, .{});
+        } else if (std.mem.startsWith(u8, key, "cursor") or std.mem.startsWith(u8, key, "anchor")) {
+            s.markers.set(key, args[1..]);
         } else if (is(key, "name")) {
             s.style.disabled.name = disabled;
             s.style.local_fonts = false;
@@ -574,10 +581,11 @@ const Scope = struct {
         const end = start + bytes.len;
         const tag = layoutTag(layout);
         const label = if (tag == .position or is(bytes, "\n") or is(bytes, "\r")) null else s.active;
+        const palette = if (label != null) try s.markers.snapshot(&s.metadata, max_input) else null;
         const rich = layout != null or label != null or !std.meta.eql(s.style, t.Style{});
         const last = s.spans.getLastOrNull();
         const merge = rich and layout == null and last != null and last.?.layout == null and
-            last.?.end == start and last.?.label == label and std.meta.eql(last.?.style, s.style);
+            last.?.end == start and last.?.label == label and last.?.link_palette == palette and std.meta.eql(last.?.style, s.style);
         if (rich and !merge) {
             if (s.spans.items.len >= 8192) return error.ScriptLimit;
             try s.spans.ensureUnusedCapacity(gpa, 1);
@@ -608,7 +616,7 @@ const Scope = struct {
         if (merge) {
             s.spans.items[s.spans.items.len - 1].end = end;
         } else if (rich) {
-            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = label, .style = s.style, .layout = owned });
+            s.spans.appendAssumeCapacity(.{ .start = start, .end = end, .label = label, .style = s.style, .link_palette = palette, .layout = owned });
         }
     }
 };
@@ -736,6 +744,17 @@ pub const Player = struct {
         return if (s.visible() and n < items.len) items[n] else null;
     }
 
+    /// Record the visit before delivering the callback: its response may
+    /// replace this page or keep it with \C. Only this occurrence is visited.
+    pub fn activateLink(p: *Player, scope: u32, n: u32) ?t.Link {
+        const clicked = p.link(scope, n) orelse return null;
+        if (clicked.anchor and !clicked.visited) {
+            p.scopes[p.index(scope).?].links.items[n].visited = true;
+            p.revision +%= 1;
+        }
+        return clicked;
+    }
+
     pub fn choices(p: *const Player) bool {
         for (p.scopes[0..p.count]) |*s| {
             if (!s.visible()) continue;
@@ -777,6 +796,7 @@ pub const Player = struct {
         for (p.scopes[0..p.count]) |*s| {
             s.endLink();
             s.style = .{};
+            s.markers = .{};
         }
         p.busy = false;
         p.waiting = false;

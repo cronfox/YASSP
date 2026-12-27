@@ -2408,6 +2408,75 @@ test "resident properties replace same-named peers and preserve private values a
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "script link palette freezes visited anchors after a valid release and isolates other scopes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(gpa);
+    try stage.start("\\f[height,24]\\f[bold,true]\\f[anchor.font.color,100%,0%,0%]" ++
+        "\\f[anchornotselectstyle,square]\\f[anchornotselectbrushcolor,#013]\\f[anchornotselectpencolor,green]\\f[anchornotselectmethod,copypen]" ++
+        "\\f[anchorstyle,square]\\f[anchorcolor,#123]\\f[anchorpencolor,aqua]\\f[anchormethod,copypen]\\f[anchorfontcolor,default.cursor]" ++
+        "\\f[anchorvisitedstyle,square]\\f[anchorvisitedcolor,#345]\\f[anchorvisitedpencolor,purple]\\f[anchorvisitedfontcolor,lime]\\f[anchorvisitedmethod,copypen]" ++
+        "\\_a[OnRead]HHH\\f[anchornotselectfontcolor,yellow]HHH\\_a\\1\\_a[OnRead]HHH\\_a", false, 0);
+    try session.advance(10000);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var initial = fixture.bridge.take() orelse return error.MissingFrame;
+    defer initial.memory.deinit();
+    const before = try renderer.draw(std.testing.io, gpa, a, initial.scene);
+    const Pixel = @import("surface/model.zig").Pixel;
+    const normal = before.frames[1].bitmap.?;
+    try std.testing.expectEqual(Pixel{ .r = 0, .g = 128, .b = 0, .a = 255 }, normal.at(14, 14).*);
+    try std.testing.expectEqual(Pixel{ .r = 0, .g = 17, .b = 51, .a = 255 }, normal.at(15, 15).*);
+    try std.testing.expectEqual(Pixel{ .r = 255, .g = 254, .b = 248, .a = 255 }, before.frames[3].bitmap.?.at(14, 14).*);
+    for (normal.pixels) |pixel| {
+        if (std.meta.eql(pixel, Pixel{ .r = 255, .g = 255, .b = 0, .a = 255 })) break;
+    } else return error.MissingInlineAnchorInk;
+    const hit = before.hit(.{ .part = .balloon }, .{ .x = 15, .y = 15 });
+    try std.testing.expectEqual(0, hit.label);
+    var click: relay.Gesture = .{ .input = .{ .kind = .up }, .hit = hit, .generation = initial.generation - 1 };
+    try session.gesture(a, click);
+    try std.testing.expect(!stage.dirty);
+    click.generation = initial.generation;
+    try session.gesture(a, click);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var visited = fixture.bridge.take() orelse return error.MissingVisitedFrame;
+    defer visited.memory.deinit();
+    stage.clear();
+    const after = try renderer.draw(std.testing.io, gpa, a, visited.scene);
+    try std.testing.expectEqual(0, after.hit(.{ .part = .balloon }, .{ .x = 15, .y = 15 }).label);
+    try std.testing.expectEqual(Pixel{ .r = 128, .g = 0, .b = 128, .a = 255 }, after.frames[1].bitmap.?.at(14, 14).*);
+    try std.testing.expectEqual(Pixel{ .r = 51, .g = 68, .b = 85, .a = 255 }, after.frames[1].bitmap.?.at(15, 15).*);
+    try std.testing.expectEqualSlices(Pixel, before.frames[3].bitmap.?.pixels, after.frames[3].bitmap.?.pixels);
+    var selected = visited.scene;
+    const actors = try a.dupe(t.Actor, selected.actors);
+    actors[0].selected = hit.label;
+    selected.actors = actors;
+    const hover = try renderer.draw(std.testing.io, gpa, a, selected);
+    try std.testing.expectEqual(Pixel{ .r = 0, .g = 255, .b = 255, .a = 255 }, hover.frames[1].bitmap.?.at(14, 14).*);
+    try std.testing.expectEqual(Pixel{ .r = 17, .g = 34, .b = 51, .a = 255 }, hover.frames[1].bitmap.?.at(15, 15).*);
+    for ([_]struct { []const Pixel, Pixel }{
+        .{ normal.pixels, .{ .r = 255, .g = 0, .b = 0, .a = 255 } },
+        .{ after.frames[1].bitmap.?.pixels, .{ .r = 0, .g = 255, .b = 0, .a = 255 } },
+        .{ hover.frames[1].bitmap.?.pixels, .{ .r = 255, .g = 254, .b = 248, .a = 255 } },
+    }) |case| {
+        for (16..38) |y| {
+            for (case[0][y * 320 + 16 .. y * 320 + 52]) |pixel| {
+                if (std.meta.eql(pixel, case[1])) break;
+            } else continue;
+            break;
+        } else return error.MissingAnchorInk;
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4052,7 +4121,8 @@ const Session = struct {
                         if (!player.no_break) try self.interrupt(a);
                     } else if (input.button == 0) {
                         if (hit.label) |index| {
-                            if (player.link(hit.scope, index)) |link| {
+                            if (player.activateLink(hit.scope, index)) |link| {
+                                if (link.anchor and !link.visited) self.stage.dirty = true;
                                 const target = try interaction.select(a, try self.callbackLink(link));
                                 if (!try self.choose(a, target, link.external) and !link.anchor) try self.interrupt(a);
                             }

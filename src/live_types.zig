@@ -201,6 +201,7 @@ pub const Span = struct {
     end: usize,
     label: ?u32 = null,
     style: Style = .{},
+    link_palette: ?*const @import("sakura/link_style.zig").Palette = null,
     layout: ?Inline = null,
 };
 pub const Link = struct {
@@ -208,6 +209,7 @@ pub const Link = struct {
     id: Bytes,
     refs: []const Bytes = &.{},
     anchor: bool = false,
+    visited: bool = false,
     legacy: bool = false,
     external: bool = false,
 };

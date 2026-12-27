@@ -234,7 +234,19 @@ pub const Snapshot = struct {
             // An active editor has already composed scope 0 in this arena.
             if (!self.input or actor.scope != 0) actor.text = try a.dupe(u8, actor.text);
             const spans = try a.dupe(t.Span, actor.spans);
+            const Palette = @import("sakura/link_style.zig").Palette;
+            var previous: ?*const Palette = null;
+            var frozen: ?*const Palette = null;
             for (spans) |*span| {
+                if (span.link_palette) |palette| {
+                    if (previous != palette) {
+                        const copy = try a.create(Palette);
+                        copy.* = palette.*;
+                        previous = palette;
+                        frozen = copy;
+                    }
+                    span.link_palette = frozen;
+                }
                 if (span.style.name) |name| span.style.name = try a.dupe(u8, name);
                 if (span.layout) |*layout| {
                     if (layout.* != .picture) continue;
@@ -246,7 +258,7 @@ pub const Snapshot = struct {
             const links = try a.alloc(t.Link, actor.links.len);
             // The renderer only needs labels. The actual callback targets live
             // exclusively on the interpreter thread and are generation-checked.
-            for (links, actor.links) |*dst, src| dst.* = .{ .label = try a.dupe(u8, src.label), .anchor = src.anchor, .id = "" };
+            for (links, actor.links) |*dst, src| dst.* = .{ .label = try a.dupe(u8, src.label), .anchor = src.anchor, .visited = src.visited, .id = "" };
             actor.links = links;
         }
     }

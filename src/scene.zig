@@ -30,11 +30,12 @@ const Target = struct {
         var targets: std.ArrayList(Target) = .empty;
         for (result.page.runs) |run| {
             const label = run.label orelse continue;
+            const cell = balloon.flow.labelCell(run, result.geometry.vertical);
             const bounds: balloon.model.Rect = .{
-                .left = @max(clip.left, run.bounds.left),
-                .top = @max(clip.top, run.bounds.top),
-                .right = @min(clip.right, run.bounds.right),
-                .bottom = @min(clip.bottom, run.bounds.bottom),
+                .left = @max(clip.left, cell.left),
+                .top = @max(clip.top, cell.top),
+                .right = @min(clip.right, cell.right),
+                .bottom = @min(clip.bottom, cell.bottom),
             };
             if (bounds.left < bounds.right and bounds.top < bounds.bottom)
                 try targets.append(a, .{ .bounds = bounds, .label = label });
@@ -367,7 +368,7 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     const path = scene.balloon;
     const labels = try a.alloc(balloon.model.Label, actor.links.len);
     for (labels, actor.links) |*label, link| {
-        label.* = .{ .text = link.label, .kind = if (link.anchor) .anchor else .choice };
+        label.* = .{ .text = link.label, .kind = if (link.visited) .visited else if (link.anchor) .anchor else .choice };
     }
     var files: @import("balloon/font_files.zig") = .{};
     defer files.deinit();
@@ -789,6 +790,254 @@ test "scene signed shell hits survive arena reset; a same-size surface swap upda
     try testing.expect(hidden.frames[0].bitmap == null and hidden.frames[1].bitmap == null);
     try testing.expectEqual(.empty, hidden.hit(.{}, .{ .x = 2, .y = 1 }).part);
     try testing.expectEqual(null, hidden.local(.{}, .{}));
+}
+
+test "script link palette applies choice ROPs to the background, keeps ink and restores balloon defaults" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data =
+        \\use_self_alpha,1
+        \\origin.x,4
+        \\origin.y,4
+        \\font.height,24
+        \\font.bold,1
+        \\cursor.blendmethod,none
+        \\cursor.notselect.style,underline
+        \\cursor.notselect.pen.color.g,77
+        \\cursor.pen.color.r,19
+        \\cursor.brush.color.g,58
+        \\anchor.font.color.r,255
+    });
+    try swatch(a, tmp.dir, "balloons0.png", 175, 140, blue);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[cursornotselectstyle,square+underline]\\f[cursornotselectcolor,red]\\f[cursornotselectmethod,xorpen]" ++
+        "\\f[cursornotselectpencolor,0,255,0]\\f[cursornotselectfontcolor,white]\\f[cursornotselectstyle,bogus]" ++
+        "\\f[cursorstyle,square]\\f[cursorbrushcolor,#010203]\\f[cursorpencolor,lime]\\f[cursorfontcolor,default.anchor]\\f[cursormethod,copypen]" ++
+        "\\f[cursorpencolor,default.plain]\\f[cursorbrushcolor,default.cursor]" ++
+        "\\c\\q[HHH,a]\\n\\f[cursorstyle,underline]\\f[cursormethod,white]\\f[cursornotselectstyle,none]\\q[HHH,b]\\n" ++
+        "\\f[cursorstyle,default]\\f[cursorcolor,default]\\f[cursorpencolor,default]\\f[cursormethod,default]\\q[HHH,c]\\n" ++
+        "\\f[default]\\q[HHH,d]", false, 0);
+    _ = try p.step(10000);
+    const actors = try p.actors(a);
+    const scene: t.Scene = .{ .shell = path, .balloon = path, .actors = actors };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    const first = normal.frames[1].bitmap.?;
+    const cyan = sm.Pixel{ .r = 0, .g = 255, .b = 255, .a = 255 };
+    const magenta = sm.Pixel{ .r = 255, .g = 0, .b = 255, .a = 255 };
+    try testing.expectEqual(cyan, first.at(4, 4).*);
+    try testing.expectEqual(magenta, first.at(5, 5).*);
+    try testing.expectEqual(cyan, first.at(5, 28).*);
+    for (first.pixels[5 * 175 .. 28 * 175]) |pixel| {
+        if (std.meta.eql(pixel, sm.Pixel{ .r = 255, .g = 255, .b = 255, .a = 255 })) break;
+    } else return error.MissingUnselectedInk;
+    try testing.expectEqual(blue, first.at(4, 30).*);
+    try testing.expectEqual(@as(u8, 77), first.at(5, 107).g);
+    const point: t.Point = .{ .x = 5, .y = 5 };
+    const id: t.WindowId = .{ .part = .balloon };
+    try testing.expectEqual(0, normal.hit(id, point).label);
+    actors[0].selected = normal.hit(id, point).label;
+    const selected = try renderer.draw(io, testing.allocator, a, scene);
+    const second = selected.frames[1].bitmap.?;
+    try testing.expectEqual(0, selected.hit(id, point).label);
+    try testing.expectEqual(@as(u8, 255), second.at(4, 4).g);
+    try testing.expectEqual(sm.Pixel{ .r = 1, .g = 2, .b = 3, .a = 255 }, second.at(5, 5).*);
+    for (second.pixels[5 * 175 .. 28 * 175]) |pixel| {
+        if (std.meta.eql(pixel, red)) break;
+    } else return error.MissingChoiceInk;
+    actors[0].selected = 1;
+    const underline = (try renderer.draw(io, testing.allocator, a, scene)).frames[1].bitmap.?;
+    try testing.expectEqual(sm.Pixel{ .r = 0, .g = 255, .b = 0, .a = 255 }, underline.at(5, 55).*);
+    actors[0].selected = 2;
+    const restored = (try renderer.draw(io, testing.allocator, a, scene)).frames[1].bitmap.?;
+    try testing.expectEqual(@as(u8, 19), restored.at(4, 56).r);
+    try testing.expectEqual(@as(u8, 58), restored.at(5, 57).g);
+}
+
+test "script link palette keeps inherited brush inversion over text when only the frame changes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,4\norigin.y,4\nfont.height,24\nfont.bold,1\ncursor.blendmethod,not\n" });
+    const white: sm.Pixel = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const black: sm.Pixel = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    try swatch(a, tmp.dir, "balloons0.png", 160, 96, white);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[cursorpencolor,red]\\q[HHH,OnRead]\\n\\f[cursorstyle,square+underline]\\q[HHH,OnMore]", false, 0);
+    _ = try p.step(10000);
+    const actors = try p.actors(a);
+    const scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = path };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    for ([_]u32{ 4, 30 }, 0..) |y, index| {
+        actors[0].selected = normal.hit(.{ .part = .balloon }, .{ .x = 5, .y = @intCast(y + 1) }).label;
+        try testing.expectEqual(@as(u32, @intCast(index)), actors[0].selected);
+        const hover = try renderer.draw(io, testing.allocator, a, scene);
+        const dst = hover.frames[1].bitmap.?;
+        try testing.expectEqual(black, dst.at(5, y + 1).*);
+        // Check a real glyph pixel, not the white paper outside the label.
+        for (y + 2..y + 22) |row| {
+            for (6..48) |x| {
+                if (!std.meta.eql(normal.frames[1].bitmap.?.at(@intCast(x), @intCast(row)).*, black)) continue;
+                try testing.expectEqual(white, dst.at(@intCast(x), @intCast(row)).*);
+                break;
+            } else continue;
+            break;
+        } else return error.MissingChoiceInk;
+    }
+}
+
+test "script link palette keeps text and artwork visible when a square inherits notmaskpen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,4\norigin.y,4\nfont.height,24\nfont.bold,1\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 160, 96, blue);
+    try swatch(a, tmp.dir, "button.png", 12, 12, red);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[cursornotselectstyle,square]\\q[HHH,OnRead]\\n\\__q[OnImage]\\_b[button.png,inline,--option=use_self_alpha]\\__q", false, 0);
+    _ = try p.step(10000);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const view = try renderer.draw(io, testing.allocator, a, .{ .actors = try p.actors(a), .shell = path, .master = path, .balloon = path });
+    const dst = view.frames[1].bitmap.?;
+    const white: sm.Pixel = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    try testing.expectEqual(white, dst.at(4, 4).*);
+    try testing.expectEqual(white, dst.at(5, 5).*);
+    for (dst.pixels[5 * 160 .. 29 * 160]) |pixel| {
+        if (std.meta.eql(pixel, sm.Pixel{ .r = 0, .g = 0, .b = 0, .a = 255 })) break;
+    } else return error.MissingChoiceInk;
+    try testing.expectEqual(white, dst.at(4, 30).*);
+    try testing.expectEqual(red, dst.at(8, 34).*);
+    try testing.expectEqual(1, view.hit(.{ .part = .balloon }, .{ .x = 8, .y = 34 }).label);
+}
+
+test "script link palette plain hover without a square keeps ink distinct from paper" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[height,24]\\f[bold,true]\\f[cursorstyle,underline]\\q[HHH,OnRead]\\n" ++
+        "\\f[anchorstyle,none]\\_a[OnLink]HHH\\_a\\n\\f[cursorfontcolor,red]\\q[HHH,OnNext]", false, 0);
+    _ = try p.step(10000);
+    const actors = try p.actors(a);
+    const scene: t.Scene = .{ .actors = actors, .shell = path, .balloon = "" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    const paper = normal.frames[1].bitmap.?.at(14, 14).*;
+    const id: t.WindowId = .{ .part = .balloon };
+    for (0..3) |index| {
+        const y: u32 = @intCast(14 + 26 * index);
+        const point: t.Point = .{ .x = 15, .y = @intCast(y + 1) };
+        actors[0].selected = normal.hit(id, point).label;
+        try testing.expectEqual(@as(u32, @intCast(index)), actors[0].selected);
+        const hover = try renderer.draw(io, testing.allocator, a, scene);
+        const dst = hover.frames[1].bitmap.?;
+        try testing.expectEqual(paper, dst.at(14, y).*);
+        try testing.expectEqual(index == 1, std.meta.eql(paper, dst.at(15, y + 25).*));
+        // Exclude the underline: it must not be the only visible part.
+        for (y + 2..y + 22) |row| {
+            for (dst.pixels[row * dst.width + 16 .. row * dst.width + 50]) |pixel| {
+                if (if (index == 2) std.meta.eql(pixel, red) else !std.meta.eql(pixel, paper)) break;
+            } else continue;
+            break;
+        } else return error.MissingHoverInk;
+    }
+}
+
+test "script link palette vertical hit targets cover wide glyphs and narrow marker cells" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var page = try balloon.plain(a, 0, .{});
+    page.geometry.vertical = true;
+    // The same 10px column contains advances wider and narrower than one cell.
+    var runs = [_]balloon.model.Run{
+        .{ .label = 0, .text = "W", .bounds = .{ .left = 18, .right = 32, .top = 20, .bottom = 30 } },
+        .{ .label = 1, .text = "i", .bounds = .{ .left = 23, .right = 27, .top = 30, .bottom = 40 } },
+    };
+    page.page.runs = &runs;
+    const dst = page.canvas.bitmap;
+    const frame: t.Frame = .{ .id = .{ .part = .balloon }, .bitmap = dst };
+    const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page) };
+    for ([_]i32{ 18, 31 }) |x| try testing.expectEqual(0, map.hit(&frame, .{ .x = x, .y = 25 }).label);
+    for ([_]i32{ 20, 29 }) |x| try testing.expectEqual(1, map.hit(&frame, .{ .x = x, .y = 35 }).label);
+    try testing.expectEqual(null, map.hit(&frame, .{ .x = 32, .y = 25 }).label);
+    try testing.expectEqual(null, map.hit(&frame, .{ .x = 30, .y = 35 }).label);
+}
+
+test "script link palette vertical underline belongs to the clickable cell, not just narrow ink" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,70\norigin.y,8\nvertical,1\nfont.height,16\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 100, 80, blue);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[cursornotselectstyle,underline]\\f[cursornotselectpencolor,red]\\q[i,OnVertical]", false, 0);
+    _ = try p.step(10000);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const view = try renderer.draw(io, testing.allocator, a, .{ .actors = try p.actors(a), .shell = path, .balloon = path });
+    try testing.expectEqual(red, view.frames[1].bitmap.?.at(69, 12).*);
+    try testing.expectEqual(0, view.hit(.{ .part = .balloon }, .{ .x = 69, .y = 12 }).label);
+    try testing.expectEqual(null, view.hit(.{ .part = .balloon }, .{ .x = 70, .y = 12 }).label);
+}
+
+test "script link palette draws the marker around an image without erasing the button" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,4\norigin.y,4\n" });
+    try swatch(a, tmp.dir, "balloons0.png", 100, 80, blue);
+    try swatch(a, tmp.dir, "button.png", 12, 12, red);
+    var p = @import("player.zig").Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\f[cursornotselectstyle,square]\\f[cursornotselectpencolor,lime]\\f[cursornotselectmethod,copypen]" ++
+        "\\f[cursorstyle,none]\\__q[OnImage]\\_b[button.png,inline,--option=use_self_alpha]\\__q", false, 0);
+    _ = try p.step(10000);
+    const actors = try p.actors(a);
+    const scene: t.Scene = .{ .actors = actors, .shell = path, .master = path, .balloon = path };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const normal = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(sm.Pixel{ .r = 0, .g = 255, .b = 0, .a = 255 }, normal.frames[1].bitmap.?.at(4, 4).*);
+    try testing.expectEqual(red, normal.frames[1].bitmap.?.at(8, 8).*);
+    actors[0].selected = normal.hit(.{ .part = .balloon }, .{ .x = 8, .y = 8 }).label;
+    const hover = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(red, hover.frames[1].bitmap.?.at(4, 4).*);
 }
 
 test "scene paints image-only choices from the Ghost master and hits the top layer at display scale" {

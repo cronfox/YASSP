@@ -64,6 +64,8 @@ pub const Font = struct {
 
 pub const Decoration = struct {
     font: Font = .{},
+    /// Optional contrasting ink for a selection whose square is suppressed.
+    unboxed_ink: ?Color = null,
     pen: Color = .{},
     brush: Color = .{},
     square: bool = false,

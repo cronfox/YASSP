@@ -104,15 +104,6 @@ const Parts = struct {
     }
 };
 
-fn decoration(theme: *const model.Styles, opt: Options, index: u32) model.Decoration {
-    const selected = opt.selected == index;
-    return switch (opt.labels[index].kind) {
-        .choice => if (selected) theme.selected else theme.choice,
-        .anchor => if (selected) theme.hovered else theme.anchor,
-        .visited => if (selected) theme.hovered else theme.visited,
-    };
-}
-
 // Native maps and device contexts are expensive. Share faces across color
 // and link changes, bounding the active resources even for long scripts.
 const BodyFonts = struct {
@@ -222,17 +213,15 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     for (page.runs) |run| {
+        const link = if (run.label) |i| styles.linkStyle(theme, opt.labels[i], opt.selected == i, if (run.span) |j| opt.spans[j].link_palette else null) else null;
+        // A script-supplied fill belongs behind the label. An inherited
+        // fill may rely on transforming both background and ink together.
+        const over_ink = if (link) |s| !s.script_marker and paint.usesRasterOp(s.decoration) else false;
         if (run.picture) |index| {
             const picture = &opt.spans[index].layout.?.picture;
+            if (!over_ink) if (link) |s| paint.marker(dst, run.bounds, clip, s.decoration, vertical, .brush);
             @import("balloon/inline.zig").paint(dst, opt.pictures[index].?, run.bounds, clip, picture.foreground);
-            if (run.label) |label| if (opt.selected == label) {
-                var style = decoration(theme, opt, label);
-                if (!paint.usesRasterOp(style)) {
-                    style.square = false;
-                    style.underline = true;
-                }
-                paint.decorate(dst, run.bounds, clip, style, vertical);
-            };
+            if (link) |s| paint.marker(dst, run.bounds, clip, s.decoration, vertical, if (over_ink) .whole else .frame);
             continue;
         }
         defer _ = scratch.reset(.retain_capacity);
@@ -241,26 +230,17 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         const dy = @divTrunc(@as(i32, font.height) - @as(i32, @intCast(face.line_height)), 2);
         const pos = model.Point{ .x = run.bounds.left, .y = run.bounds.top + dy };
         const mask = try face.paint(scratch.allocator(), run.text);
-        const style = if (run.label) |i| decoration(theme, opt, i) else null;
-        const raster = if (style) |s| paint.usesRasterOp(s) else false;
-        if (!raster) if (style) |s| {
-            if (run.span == null or opt.spans[run.span.?].style.color == null) font.color = s.font.color;
-            font.shadow = s.font.shadow;
-            font.shadow_style = s.font.shadow_style;
+        const cell = flow.labelCell(run, vertical);
+        if (!over_ink) if (link) |s| {
+            if (s.explicit_ink or run.span == null or opt.spans[run.span.?].style.color == null) font.color = s.decoration.font.color;
+            font.shadow = s.decoration.font.shadow;
+            font.shadow_style = s.decoration.font.shadow_style;
+            paint.decorate(dst, cell, clip, s.decoration, vertical);
         };
-        var cell = run.bounds;
-        if (vertical) {
-            // A narrow glyph is centered in a square cell. Underline the
-            // column, not the individual glyph's horizontal baseline.
-            const step = cell.height();
-            cell.left -= @divFloor(step - cell.width(), 2);
-            cell.right = cell.left + step;
-        }
-        if (style) |s| if (!raster) paint.decorate(dst, cell, clip, s, vertical);
         if (run.span) |index| opt.spans[index].style.effects.apply(&font, theme, run.label != null);
         paint.text(dst, mask, pos, clip, font);
         if (vertical and font.underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
-        if (style) |s| if (raster) paint.decorate(dst, cell, clip, s, vertical);
+        if (over_ink) paint.decorate(dst, cell, clip, link.?.decoration, vertical);
     }
     return page;
 }
@@ -461,7 +441,7 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
         .height = 16,
         .color = ink,
     };
-    const selected = model.Decoration{ .square = true, .pen = blue, .brush = blue, .font = .{ .color = paper } };
+    const selected = model.Decoration{ .square = true, .pen = blue, .brush = blue, .font = .{ .color = paper }, .unboxed_ink = blue };
     const theme = model.Styles{
         .body = body,
         .disabled = .{ .name = body.name, .height = body.height, .color = .{ .r = 181, .g = 181, .b = 180 } },
