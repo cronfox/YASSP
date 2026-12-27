@@ -4,6 +4,7 @@ const t = @import("live_types.zig");
 const shell = @import("surface.zig");
 const sm = @import("surface/model.zig");
 const desktopAlignment = @import("surface/defaults.zig").desktopAlignment;
+const SurfaceBase = @import("surface/defaults.zig").SurfaceBase;
 const image = @import("surface/image.zig");
 const Engine = @import("gpu.zig").Engine;
 const Axes = @import("scaling.zig").Axes;
@@ -198,6 +199,13 @@ fn scaled(value: i32, percent: u32) !i32 {
     return std.math.cast(i32, @divTrunc(@as(i64, value) * percent, 100)) orelse error.InvalidImageSize;
 }
 
+fn baseAxis(value: ?i32, scale: i32, origin: i32, extent: u32, fallback: u32) i32 {
+    const logical = value orelse return @intCast(fallback);
+    const offset = @divTrunc(@as(i64, logical) * @abs(scale), 10000) - origin;
+    const displayed = if (scale < 0) @as(i64, extent) - offset else offset;
+    return std.math.cast(i32, displayed) orelse @intCast(fallback);
+}
+
 // The Shell parser, collision masks and rendered canvas share one lifetime.
 // The display transform has a shorter lifetime, independent of disk loading.
 const Picture = struct {
@@ -205,6 +213,7 @@ const Picture = struct {
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
     shell_alignment: ?t.DesktopAlignment,
+    base: SurfaceBase,
     variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
 
     fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
@@ -230,6 +239,7 @@ const Picture = struct {
             .metadata = metadata,
             .canvas = canvas,
             .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
+            .base = SurfaceBase.resolve(scene.ghost_descriptor, metadata.descriptor, selection.scope),
         };
     }
 
@@ -682,6 +692,15 @@ pub const Renderer = struct {
             if (visible) {
                 body.bitmap = character.bitmap;
                 body.bitmap_id = slot.picture.?.variant.?.id;
+                const base = slot.picture.?.base;
+                if (base.x != null or base.y != null) {
+                    const axes = slot.picture.?.variant.?.scale;
+                    // Negative canvas origins add padding before surface (0,0).
+                    body.surface_base = .{
+                        .x = baseAxis(base.x, axes.x, character.x, character.bitmap.width, character.bitmap.width / 2),
+                        .y = baseAxis(base.y, axes.y, character.y, character.bitmap.height, character.bitmap.height),
+                    };
+                }
             }
             var size: Size = .{
                 .scope = actor.scope,
@@ -824,6 +843,46 @@ test "resident Balloon captions survive a talk and a frozen frame without becomi
     const builtin = try renderSpeech(io, a, &data.scene, &actors[1], null, std.math.maxInt(u32));
     const builtin_plain = try renderSpeech(io, a, &data.scene, &cleared[1], null, std.math.maxInt(u32));
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(builtin.canvas.bitmap.pixels), std.mem.sliceAsBytes(builtin_plain.canvas.bitmap.pixels)));
+}
+
+test "screen properties use the rendered Shell and Ghost base per axis after scaling" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "surface0.png", 100, 200, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "sakura.defaultx,10\nchar12.defaulty,7\n" });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var scene: t.Scene = .{
+        .actors = &.{ .{ .surface = 0 }, .{ .scope = 12, .surface = 0 } },
+        .shell = try tmp.dir.realPathFileAlloc(io, ".", a),
+        .balloon = "",
+        .alpha = "full",
+        .ghost_descriptor = "sakura.defaultx,99\nsakura.defaulty,20\n",
+    };
+    const rt = @import("runtime_properties.zig");
+    var props: rt.Properties = .{};
+    defer props.deinit(testing.allocator);
+    const identity = t.Identity{ .name = "Test", .sakura = "A", .id = "A", .shell = .{ .name = "Shell", .path = scene.shell }, .balloon = .{ .name = "", .path = "" } };
+    for ([_]u32{ 100, 200 }, [_]t.Bytes{ "40,60/80,47/30,40,130,240", "50,80/130,54/30,40,230,440" }) |scale, expected| {
+        scene.shell_scale = scale;
+        const view = try renderer.draw(io, testing.allocator, a, scene);
+        var sample: @import("screen.zig").Storage = .{};
+        for ([_]usize{ 0, 2 }) |idx| {
+            const frame = view.frames[idx];
+            const bitmap = frame.bitmap.?;
+            sample.addWindow(.{ .scope = frame.id.scope, .surface_base = frame.surface_base, .rect = .{ .x = 30, .y = 40, .w = @intCast(bitmap.width), .h = @intCast(bitmap.height) } }, 1);
+        }
+        props.windows = sample.view().windows;
+        var player = @import("player.zig").Player.init(testing.allocator, 0, 0);
+        defer player.deinit();
+        const vars = try props.variables(io, a, identity, .{}, "", .{ .player = &player });
+        const script = "%property[currentghost.scope(0).x],%property[currentghost.scope(0).y]/%property[currentghost.scope(12).x],%property[currentghost.scope(12).y]/%property[currentghost.scope(0).rect]";
+        try testing.expectEqualStrings(expected, try @import("translate.zig").expand(a, script, vars));
+    }
 }
 
 test "scene resolves desktop alignment by scope, with Shell globals above Ghost overrides" {

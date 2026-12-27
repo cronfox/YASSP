@@ -208,33 +208,6 @@ test "editor button release crossing a same-page replacement is not a click" {
         }
     }
 }
-fn overlappingShells(frames: []const t.Frame) bool {
-    for (frames, 0..) |frame, i| {
-        if (frame.id.part != .shell) continue;
-        const image = frame.bitmap orelse continue;
-        for (frames[0..i]) |other| {
-            if (other.id.part != .shell) continue;
-            const peer = other.bitmap orelse continue;
-            const dx = @as(i64, other.position.x) - frame.position.x;
-            const dy = @as(i64, other.position.y) - frame.position.y;
-            if (dx < image.width and -dx < peer.width and dy < image.height and -dy < peer.height) return true;
-        }
-    }
-    return false;
-}
-
-test "clock overlap excludes balloons, touching edges and hidden Shells" {
-    var frames = [_]t.Frame{
-        .{ .id = .{}, .bitmap = .{ .width = 20, .height = 10, .pixels = &.{} }, .position = .{ .x = -10 } },
-        .{ .id = .{ .part = .balloon }, .bitmap = .{ .width = 20, .height = 20, .pixels = &.{} } },
-        .{ .id = .{ .scope = 42 }, .bitmap = .{ .width = 20, .height = 10, .pixels = &.{} }, .position = .{ .x = 10 } },
-    };
-    try std.testing.expect(!overlappingShells(&frames));
-    frames[2].position.x = 9;
-    try std.testing.expect(overlappingShells(&frames));
-    frames[2].bitmap = null;
-    try std.testing.expect(!overlappingShells(&frames));
-}
 
 test "failed first Shell render leaves no geometry before the recovery snapshot" {
     const io = std.testing.io;
@@ -280,7 +253,7 @@ test "failed first Shell render leaves no geometry before the recovery snapshot"
     snapshot.scene.shell_revision = 1;
     bridge.publish(snapshot);
     try ui.sync(input, &result);
-    try std.testing.expect(!ui.overlapping);
+    try std.testing.expectEqual(0, ui.geometry.view().windows.len);
     try std.testing.expectEqual(42, result.frames.?[0].id.scope);
 }
 
@@ -353,6 +326,47 @@ test "held choice survives partner erasure but not replacement in its own balloo
     }
 }
 
+test "screen samples reach the interpreter before movement completion without waking on cursor-only ticks" {
+    var bridge = relay.Bridge{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&.{}),
+    };
+    defer bridge.deinit();
+    var desktop: Desktop = .{
+        .bridge = &bridge,
+        .layout = .{ .bridge = &bridge },
+        .pack = .{ .name = "", .path = "" },
+        .canvas = .init(testing.allocator),
+    };
+    defer desktop.canvas.deinit();
+    var frames = [_]t.Frame{
+        .{ .id = .{}, .bitmap = try @import("surface/model.zig").Bitmap.init(testing.allocator, 30, 50) },
+        .{ .id = .{ .part = .balloon } },
+    };
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var result: t.Update = .{};
+    var input: t.Input = .{ .kind = .tick, .area = .{ .x = -800, .w = 800, .h = 600 } };
+    try desktop.sync(input, &result);
+    desktop.layout.sync(&frames, &.{.{ .scope = 0, .serial = 1, .x = 100, .y = 50 }}, false, false, 0);
+    Desktop.didPresent(&desktop);
+    try testing.expect(bridge.next() == null);
+    try testing.expectEqual(t.Point{ .x = -700, .y = 50 }, frames[0].position);
+    var observed: @import("screen.zig").Storage = .{};
+    observed.addWindow(.{ .scope = 0, .rect = .{ .x = -700, .y = 50, .w = 30, .h = 50 } }, 7);
+    input.geometry = observed.view();
+    try desktop.sync(input, &result);
+    var tick = bridge.next().?.input;
+    defer tick.memory.deinit();
+    try testing.expectEqual(-700, tick.value.input.geometry.?.windows[0].rect.x);
+    try testing.expectEqual(-700, bridge.next().?.movement.position.?.x);
+    input.cursor = .{ .x = -500, .y = 5 };
+    try desktop.sync(input, &result);
+    try testing.expectEqual(input.cursor, bridge.cursorPosition());
+    try testing.expect(bridge.next() == null);
+}
+
 const empty_view: scene.View = .{ .frames = &.{}, .sizes = &.{}, .hits = &.{} };
 
 pub const Desktop = struct {
@@ -366,10 +380,12 @@ pub const Desktop = struct {
     view: scene.View = empty_view,
     layout: Layout,
     screen: t.Point = .{},
+    geometry: @import("screen.zig").Storage = .{},
+    movement_presented: bool = false,
+    cursor: ?t.Point = null,
     handles: [t.max_scopes]t.WindowHandles = undefined,
     handle_count: usize = 0,
     offscreen: bool = false,
-    overlapping: bool = false,
     press: ?struct { window: t.WindowId, hit: t.Hit, point: t.Point, button: u8, generation: u64, stroke: bool, moved: bool = false } = null,
     press_name: std.ArrayList(u8) = .empty,
     sound_windows: @import("sound/windows_ui.zig") = .{},
@@ -392,7 +408,9 @@ pub const Desktop = struct {
 
     fn didPresent(context: *anyopaque) void {
         const self: *Desktop = @ptrCast(@alignCast(context));
-        self.layout.didPresent();
+        // A native tick samples the *previously applied* windows. Release a
+        // movement callback only after that tick reports its final rectangle.
+        self.movement_presented = self.layout.completed_count != 0;
     }
 
     fn command(context: *anyopaque, cmd: t.Control) !void {
@@ -485,11 +503,13 @@ pub const Desktop = struct {
     fn sync(self: *Desktop, input: t.Input, result: *t.Update) !void {
         const changed = self.layout.configure(input);
         const new_handles = self.changedHandles(input.handles);
-        const overlapping = self.current != null and input.can_position and overlappingShells(self.view.frames);
-        if (new_handles or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen or overlapping != self.overlapping or input.idle_ms != null) {
+        if (!std.meta.eql(input.cursor, self.cursor)) {
+            self.cursor = input.cursor;
+            self.bridge.setCursor(input.cursor);
+        }
+        const geometry_changed = if (input.geometry) |data| !data.eql(self.geometry.view()) else false;
+        if (new_handles or geometry_changed or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or input.offscreen != self.offscreen or input.idle_ms != null) {
             var status = input;
-            status.overlapping = overlapping;
-            self.overlapping = overlapping;
             status.monitors = null; // never send a native callback to the VM
             if (new_handles) {
                 self.handle_count = input.handles.len;
@@ -498,6 +518,11 @@ pub const Desktop = struct {
             if (input.screen.x > 0) self.screen = input.screen;
             self.offscreen = input.offscreen;
             try self.bridge.post(.{ .input = status });
+            if (input.geometry) |data| self.geometry.store(data);
+        }
+        if (self.movement_presented) {
+            self.movement_presented = false;
+            self.layout.didPresent();
         }
         const data = self.bridge.take() orelse {
             const current = if (self.current) |*s| s else return;

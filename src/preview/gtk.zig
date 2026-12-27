@@ -2,6 +2,7 @@ const std = @import("std");
 const lang = @import("../i18n.zig");
 const model = @import("../surface/model.zig");
 const t = @import("../live_types.zig");
+const geometry = @import("../screen.zig");
 const Bitmap = model.Bitmap;
 
 const gtk = @import("../platform/gtk.zig");
@@ -92,6 +93,11 @@ const Api = struct {
     gtk_widget_input_shape_combine_region: *const fn (*W, Handle) callconv(.c) void,
     gtk_widget_set_visual: *const fn (*W, Handle) callconv(.c) void,
     gdk_display_get_default_screen: *const fn (Handle) callconv(.c) Handle,
+    gdk_screen_get_system_visual: *const fn (Handle) callconv(.c) Handle,
+    gdk_visual_get_depth: *const fn (Handle) callconv(.c) c_int,
+    gdk_display_get_default_seat: *const fn (Handle) callconv(.c) ?Handle,
+    gdk_seat_get_pointer: *const fn (Handle) callconv(.c) ?Handle,
+    gdk_device_get_position: *const fn (Handle, ?*Handle, *c_int, *c_int) callconv(.c) void,
     gdk_window_get_origin: *const fn (Handle, *c_int, *c_int) callconv(.c) c_int,
     gtk_widget_add_events: *const fn (*W, c_int) callconv(.c) void,
     gtk_widget_queue_draw: *const fn (*W) callconv(.c) void,
@@ -302,6 +308,10 @@ fn layerMargins(work: Rect, rect: t.Area, top: bool) t.Point {
 
 fn monitorPoint(bounds: t.Area) Point {
     return .{ .x = bounds.x +| @divFloor(bounds.w, 2), .y = bounds.y +| @divFloor(bounds.h, 2) };
+}
+
+fn primaryRelative(rect: t.Area, origin: t.Point) t.Area {
+    return .{ .x = rect.x -| origin.x, .y = rect.y -| origin.y, .w = rect.w, .h = rect.h };
 }
 
 fn clipsShell(area: t.Area, shell: t.Area) bool {
@@ -740,6 +750,16 @@ const Pump = struct {
         try owner.send(.{ .kind = .drop, .text = paths });
     }
 
+    fn cursorPosition(self: *const Pump, origin: t.Point) ?t.Point {
+        // Wayland does not expose the global pointer, even with layer-shell.
+        if (!self.x11) return null;
+        const seat = self.api.gdk_display_get_default_seat(self.display) orelse return null;
+        const pointer = self.api.gdk_seat_get_pointer(seat) orelse return null;
+        var p: t.Point = undefined;
+        self.api.gdk_device_get_position(pointer, null, &p.x, &p.y);
+        return relativePosition(p, origin);
+    }
+
     fn tick(self: *Pump) !void {
         if (self.raised and self.focused == null) self.raiseLayers(false);
         if (self.x11) {
@@ -765,7 +785,8 @@ const Pump = struct {
         const current = try self.monitor(if (front_window) |w| monitorPoint(w.rectangle(w.at)) else null);
         const primary = try self.primaryMonitor();
         var area: Rect = undefined;
-        self.api.gdk_monitor_get_geometry(current, &area);
+        self.api.gdk_monitor_get_geometry(primary, &area);
+        const origin = t.Point{ .x = area.x, .y = area.y };
         const bounds_now = self.bounds(current);
         var input: t.Input = .{
             .kind = .tick,
@@ -774,19 +795,51 @@ const Pump = struct {
             .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
             .can_position = self.x11 or self.layer != null,
             .idle_ms = if (self.x11 and self.mode == .desktop) gtk.x11IdleMs(self.display) else null,
+            .cursor = self.cursorPosition(origin),
         };
+        var observed: geometry.Storage = .{};
+        const depth = self.api.gdk_visual_get_depth(self.api.gdk_screen_get_system_visual(self.screen));
+        const count: usize = @intCast(self.api.gdk_display_get_n_monitors(self.display));
+        for (0..@min(count, geometry.max_displays)) |i| {
+            const m = self.api.gdk_display_get_monitor(self.display, @intCast(i)) orelse continue;
+            var output_rect: Rect = undefined;
+            self.api.gdk_monitor_get_geometry(m, &output_rect);
+            const work = if (m == primary) input.primary else if (m == current) input.area else workArea(self.bounds(m));
+            observed.displays[observed.display_count] = .{
+                .id = @intFromPtr(m),
+                .bounds = primaryRelative(workArea(output_rect), origin),
+                .work = primaryRelative(work, origin),
+                .work_origin_known = self.layer == null or self.outputs.items[i].origin_known,
+                .depth = depth,
+                .primary = m == primary,
+            };
+            observed.display_count += 1;
+        }
         if (input.can_position) {
             input.monitors = .{ .context = self, .at = monitorArea };
             for (self.order[0..self.count]) |w| {
-                if (!w.visible or w.id.part != .shell) continue;
+                if (self.minimized or !w.visible or w.iconified or w.id.part != .shell) continue;
                 const shell = w.rectangle(w.at);
-                const work = monitorArea(self, shell) orelse continue;
-                if (clipsShell(work, shell)) {
-                    input.offscreen = true;
-                    break;
-                }
+                const m = if (w.placement) |placement| placement.monitor else try self.monitor(monitorPoint(shell));
+                const display = for (observed.view().displays) |output| {
+                    if (output.id == @intFromPtr(m)) break output;
+                } else continue;
+                const rect = primaryRelative(shell, origin);
+                const relative = w.placement != null and w.placement.?.reference != .output;
+                // Work-relative windows and the measured work extent share
+                // a local origin. Absolute moves can only use known edges.
+                const clipped = clipsShell(if (relative or display.work_origin_known) display.work else display.bounds, rect);
+                observed.addWindow(.{
+                    .scope = w.id.scope,
+                    .rect = rect,
+                    .surface_base = w.surface_base,
+                    .relative_to = if (relative and !display.work_origin_known) display.bounds else null,
+                    .clipped = clipped,
+                }, @intFromPtr(m));
+                input.offscreen = input.offscreen or clipped;
             }
         }
+        input.geometry = observed.view();
         try self.send(input);
         // A new output origin can change native margins without changing
         // logical positions, including when only a secondary output moved.
@@ -884,6 +937,7 @@ const Window = struct {
     wheel: f32 = 0,
     at: t.Point = .{},
     placement: ?Layer.Placement = null,
+    surface_base: ?t.Point = null,
     relative: t.Point = .{},
     buttons: Buttons = .{},
     touch: bool = false,
@@ -894,6 +948,7 @@ const Window = struct {
     visible: bool = false,
     mapped: bool = false,
     configured: bool = false,
+    iconified: bool = false,
     is_task: bool = false,
 
     fn subsurface(self: *const Window) bool {
@@ -1115,6 +1170,7 @@ const Window = struct {
     fn apply(self: *Window, frame: t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
         const moved = !self.visible or !std.meta.eql(self.at, frame.position);
         self.at = frame.position;
+        self.surface_base = frame.surface_base;
         const image = frame.bitmap orelse return self.hide(keep_mapped);
         const size = Size.from(image);
         const resized = !std.meta.eql(self.size, size);
@@ -1416,6 +1472,7 @@ const Window = struct {
                 return false;
             },
             .window_state => { // GDK_WINDOW_STATE_ICONIFIED
+                self.iconified = e.state.current & 2 != 0;
                 if (self.iconOwner() and e.state.changed & 2 != 0 and !pump.updating)
                     try pump.setMinimized(e.state.current & 2 != 0);
                 return false;
@@ -1545,6 +1602,28 @@ test "Wayland task activation restores the minimized group without an iconified-
     pump.task.?.focus(true);
     try std.testing.expect(!pump.minimized and !states.minimized);
     try std.testing.expectEqual(2, states.count);
+}
+
+test "layer shell measured extents allow relative overlaps but not an inferred panel edge or absolute window" {
+    const output = t.Area{ .x = -1920, .w = 1920, .h = 1080 };
+    const work = Rect{ .x = -1920, .y = 0, .w = 1920, .h = 1080 };
+    var probe: Layer.WorkArea = .{ .monitor = undefined, .horizontal = undefined, .vertical = undefined };
+    _ = probe.measure(work, 1, 1);
+    try std.testing.expect(!probe.origin_known);
+    _ = probe.measure(work, 1920, 1040);
+    try std.testing.expect(!probe.origin_known);
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const shell = geometry.Window{ .scope = 0, .rect = .{ .x = -300, .y = 500, .w = 150, .h = 400 }, .relative_to = output };
+    var other = shell;
+    other.scope = 1;
+    const same = try geometry.collect(pool.allocator(), &.{.{ .windows = &.{ shell, other } }});
+    try std.testing.expectEqualStrings("0-1", same.overlap);
+    other.relative_to = null;
+    const different = try geometry.collect(pool.allocator(), &.{.{ .windows = &.{ shell, other } }});
+    try std.testing.expectEqualStrings("", different.overlap);
+    _ = probe.measure(work, 1920, 1080);
+    try std.testing.expect(probe.origin_known);
 }
 
 test "panel-relative layer margins keep a pair together on a secondary output" {

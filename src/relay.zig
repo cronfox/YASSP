@@ -4,6 +4,7 @@ const std = @import("std");
 const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
 const dialogs = @import("system_dialog.zig");
+const screen = @import("screen.zig");
 const Menu = @import("menu.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
@@ -31,12 +32,14 @@ pub const Config = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry },
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
     calendar_cancelled: ?bool = null,
     web_allowed: ?bool = null,
+    windows: ?[]const screen.Window = null,
+    relations: ?screen.Relations = null,
     overrides: ?personal.DisplayEdit = null,
     explorer: ?@import("explorer/live.zig").Command = null,
     personal: ?personal.Change = null,
@@ -135,6 +138,7 @@ pub const Gesture = struct {
     generation: u64 = 0,
     editor_serial: u64 = 0,
     control: ?t.Control = null,
+    relations: ?screen.Relations = null,
 };
 
 pub const Input = struct {
@@ -148,6 +152,8 @@ pub const Input = struct {
         result.value.input.text = try a.dupe(u8, gesture.input.text);
         result.value.input.key = try a.dupe(u8, gesture.input.key);
         result.value.input.handles = try a.dupe(t.WindowHandles, gesture.input.handles);
+        if (gesture.input.geometry) |data| result.value.input.geometry = try data.copy(a);
+        if (gesture.relations) |relations| result.value.relations = try relations.copy(a);
         result.value.hit.region.name = try a.dupe(u8, gesture.hit.region.name);
         if (result.value.control) |*cmd| {
             cmd.value = try a.dupe(u8, cmd.value);
@@ -320,6 +326,10 @@ pub const Bridge = struct {
     // order, without allocating a queue or competing with pointer events.
     window_minimized: bool = false,
     window_changes: u64 = 0,
+    pending_relations: ?Input = null,
+    cursor: ?t.Point = null,
+    window_report: [t.max_scopes]screen.Window = undefined,
+    report_count: ?usize = null,
     movements: [t.max_scopes]MoveResult = undefined,
     movement_count: usize = 0,
     wake: Io.Event = .unset,
@@ -355,6 +365,7 @@ pub const Bridge = struct {
         if (self.pending_menu) |*s| s.memory.deinit();
         if (self.pending_feedback) |*f| f.memory.deinit();
         if (self.pending_display) |*entry| entry.memory.deinit();
+        if (self.pending_relations) |*entry| entry.memory.deinit();
         self.outbox.deinit(self.gpa);
     }
 
@@ -362,7 +373,7 @@ pub const Bridge = struct {
         const data = try encode(a, message);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (data.len + self.outbox.items.len + 1 > ipc.max_payload - 128) return error.OutboxFull;
+        if (data.len + self.outbox.items.len + 1 > ipc.max_payload - 160) return error.OutboxFull;
         try self.outbox.ensureUnusedCapacity(self.gpa, data.len + 1);
         self.outbox.appendSliceAssumeCapacity(data);
         self.outbox.appendAssumeCapacity('\n');
@@ -370,6 +381,40 @@ pub const Bridge = struct {
 
     pub fn queueCalendar(self: *Bridge, event: t.Event, expires: ?i64, generation: u64) !void {
         try self.calendar.offer(self.gpa, event, expires, generation);
+        self.wake.set(self.io);
+    }
+
+    // Cursor polling should not schedule a VM pass for every pixel moved.
+    pub fn setCursor(self: *Bridge, point: ?t.Point) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.cursor = point;
+    }
+
+    pub fn cursorPosition(self: *Bridge) ?t.Point {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.cursor;
+    }
+
+    pub fn reportWindows(self: *Bridge, windows: []const screen.Window) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        @memcpy(self.window_report[0..windows.len], windows);
+        self.report_count = windows.len;
+    }
+
+    pub fn queueRelations(self: *Bridge, relations: screen.Relations) !void {
+        const next_input = try Input.copy(.init(self.gpa), .{ .input = .{ .kind = .tick }, .relations = relations });
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closed) {
+            var owner = next_input.memory;
+            owner.deinit();
+            return;
+        }
+        if (self.pending_relations) |*old| old.memory.deinit();
+        self.pending_relations = next_input;
         self.wake.set(self.io);
     }
 
@@ -384,6 +429,15 @@ pub const Bridge = struct {
             .taken => "{\"kind\":\"calendar\"}\n",
             .cancelled => "{\"kind\":\"calendar\",\"calendar_cancelled\":true}\n",
         };
+        if (self.report_count) |count| {
+            const report = try encode(a, Notice{ .kind = .geometry, .windows = self.window_report[0..count] });
+            if (report.len + self.outbox.items.len + 1 + prefix.len + changed.len + consumed.len + suffix.len <= ipc.max_payload) {
+                const data = try std.mem.concat(a, u8, &.{ prefix, changed, consumed, self.outbox.items, report, "\n", suffix });
+                self.report_count = null;
+                self.outbox.clearRetainingCapacity();
+                return data;
+            }
+        }
         if (prefix.len == 0 and self.outbox.items.len == 0 and consumed.len == 0 and suffix.len == 0) return changed;
         if (prefix.len == 0 and self.outbox.items.len == 0 and consumed.len == 0 and changed.len == 0) return suffix;
         const data = try std.mem.concat(a, u8, &.{ prefix, changed, consumed, self.outbox.items, suffix });
@@ -449,20 +503,16 @@ pub const Bridge = struct {
             self.window_minimized = minimized;
             self.window_changes += 1;
         } else if (gesture.input.kind == .tick and gesture.control == null and
-            (gesture.input.screen.x > 0 or gesture.input.handles.len != 0))
+            (gesture.input.screen.x > 0 or gesture.input.handles.len != 0 or gesture.input.geometry != null))
         {
             // Geometry changes and handle discovery share one ordered slot.
             // A newer geometry-only tick must not erase unpublished HWNDs.
             if (self.pending_display) |*old| {
-                if (gesture.input.handles.len == 0) {
-                    const handles = old.value.input.handles;
-                    old.value.input = gesture.input;
-                    old.value.input.handles = handles;
-                } else {
-                    const next_input = try Input.copy(.init(self.gpa), gesture);
-                    old.memory.deinit();
-                    old.* = next_input;
-                }
+                var merged = gesture;
+                if (merged.input.handles.len == 0) merged.input.handles = old.value.input.handles;
+                const next_input = try Input.copy(.init(self.gpa), merged);
+                old.memory.deinit();
+                old.* = next_input;
             } else self.pending_display = try Input.copy(.init(self.gpa), gesture);
         } else {
             const full = self.jobs.len == self.jobs.buffer.len;
@@ -625,6 +675,10 @@ pub const Bridge = struct {
         }
         if (self.pending_display) |entry| {
             self.pending_display = null;
+            return .{ .input = entry };
+        }
+        if (self.pending_relations) |entry| {
+            self.pending_relations = null;
             return .{ .input = entry };
         }
         if (self.movement_count != 0) {

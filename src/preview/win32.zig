@@ -1,6 +1,7 @@
 //! Native per-pixel-alpha Surface preview and resident Shell/Balloon windows.
 const std = @import("std");
 const t = @import("../live_types.zig");
+const geometry = @import("../screen.zig");
 const lang = @import("../i18n.zig");
 const interaction = @import("../interaction.zig");
 const model = @import("../surface/model.zig");
@@ -401,7 +402,7 @@ const Signals = struct {
     primary: bool = false,
     visible: bool = false,
     minimized: bool = false,
-    offscreen: ?bool = null,
+    observed: ?struct { rect: t.Area, clipped: bool, monitor: usize } = null,
     size_changes: usize = 0,
     focus_lost: ?usize = null,
     applying: bool = false,
@@ -423,7 +424,7 @@ const Signals = struct {
     fn resize(self: *Signals, minimized: bool) void {
         // Ignore WM_SIZE from our own repaints or switcher-style changes.
         // The remaining states alternate, so a count retains every transition.
-        self.offscreen = null;
+        self.observed = null;
         if (self.applying or minimized == self.minimized) return;
         self.minimized = minimized;
         if (!minimized) self.display_changed = true;
@@ -473,7 +474,7 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
             // DefWindowProc turns WM_WINDOWPOSCHANGED into WM_MOVE and WM_SIZE.
             // Read the full desktop coordinates, not the truncated WM_MOVE words.
             0x0003 => {
-                signals.offscreen = null;
+                signals.observed = null;
                 var rect: Rect = undefined;
                 if (signals.visible and !signals.applying and IsIconic(hwnd) == 0 and GetWindowRect(hwnd, &rect) != 0)
                     signals.moved(.{ .x = rect.left, .y = rect.top });
@@ -482,14 +483,14 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
             0x0008 => signals.focus_lost = wp, // WM_KILLFOCUS
             0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
             0x0018, 0x001a => { // WM_SHOWWINDOW / WM_SETTINGCHANGE (including work area)
-                signals.offscreen = null;
+                signals.observed = null;
                 if (msg == 0x001a) signals.work_changed = true;
                 // An owner opening/restoring must not undo an explicit script hide.
                 if (msg == 0x0018 and wp != 0 and lp != 0 and !signals.visible) return 0;
                 return user.DefWindowProcW(hwnd, msg, wp, lp);
             },
             0x007e, 0x02e0 => { // WM_DISPLAYCHANGE / WM_DPICHANGED
-                signals.offscreen = null;
+                signals.observed = null;
                 signals.work_changed = true;
                 // Per-monitor aware, with physical-pixel DIBs. Crossing a DPI
                 // boundary alone changes neither the bitmap nor its region.
@@ -700,7 +701,7 @@ const Part = struct {
         }
         const size = Size.from(image);
         if (showing or !std.meta.eql(target, self.signals.position) or !std.meta.eql(self.layer.size, size))
-            self.signals.offscreen = null;
+            self.signals.observed = null;
         self.signals.applying = true;
         defer self.signals.applying = false;
         self.signals.display_changed = false;
@@ -720,15 +721,19 @@ const Part = struct {
             !std.meta.eql(self.frame.position, self.signals.position);
     }
 
-    fn offscreen(self: *Part) !bool {
+    fn observe(self: *Part, snapshot: *geometry.Storage) !bool {
         if (self.frame.id.part != .shell or !self.signals.visible or self.signals.minimized) return false;
-        if (self.signals.offscreen) |cached| return cached;
-        var bounds: Rect = undefined;
-        if (GetWindowRect(self.hwnd, &bounds) == 0) return error.WindowPositionFailed;
-        const work = try self.app.workForRect(bounds);
-        const clipped = work.clips(bounds) and IsWindowVisible(self.hwnd) != 0;
-        self.signals.offscreen = clipped;
-        return clipped;
+        if (self.signals.observed == null) {
+            if (IsWindowVisible(self.hwnd) == 0) return false;
+            var bounds: Rect = undefined;
+            if (GetWindowRect(self.hwnd, &bounds) == 0) return error.WindowPositionFailed;
+            const target = MonitorFromRect(&bounds, 2) orelse return error.WindowPositionFailed;
+            const info = try MonitorInfo.query(target);
+            self.signals.observed = .{ .rect = bounds.desktop(), .clipped = info.work.clips(bounds), .monitor = @intFromPtr(target) };
+        }
+        const observed = self.signals.observed.?;
+        snapshot.addWindow(.{ .scope = self.frame.id.scope, .rect = observed.rect, .clipped = observed.clipped, .surface_base = self.frame.surface_base }, observed.monitor);
+        return observed.clipped;
     }
 
     fn send(self: *Part, event: t.Input) !bool {
@@ -817,6 +822,7 @@ const Part = struct {
         if (self.signals.work_changed) {
             self.signals.work_changed = false;
             self.app.monitor = null;
+            self.app.observations.display_count = 0;
         }
         if (self.signals.focus_lost) |next| {
             self.signals.focus_lost = null;
@@ -946,7 +952,7 @@ fn moveWindows(parts: []const *Part) !void {
     }
     for (parts) |part| {
         part.signals.position = part.frame.position;
-        part.signals.offscreen = null;
+        part.signals.observed = null;
     }
 }
 
@@ -960,6 +966,7 @@ const Live = struct {
     frame_parts: [2 * t.max_scopes]*Part = undefined,
     pending_drag: ?*Part = null,
     monitor: ?MonitorInfo = null,
+    observations: geometry.Storage = .{},
     handles: Handles = .{},
     primary: ?*Part = null,
     started: bool = false,
@@ -1146,6 +1153,22 @@ const Live = struct {
         return update.draggable;
     }
 
+    fn enumerate(handle: win.HANDLE, dc: win.HDC, _: *const Rect, data: *geometry.Storage) callconv(.winapi) i32 {
+        if (data.display_count == geometry.max_displays) return 0;
+        const info = MonitorInfo.query(handle) catch return 1;
+        const depth = GetDeviceCaps(dc, 12) * GetDeviceCaps(dc, 14); // BITSPIXEL * PLANES
+        if (depth <= 0) return 1;
+        data.displays[data.display_count] = .{
+            .id = @intFromPtr(handle),
+            .bounds = info.monitor.desktop(),
+            .work = info.work.desktop(),
+            .depth = depth,
+            .primary = info.flags & 1 != 0,
+        };
+        data.display_count += 1;
+        return 1;
+    }
+
     fn tick(self: *Live) !void {
         // The first layout precedes HWND creation. The primary work area is
         // also needed later when recovering windows from a removed monitor.
@@ -1154,15 +1177,20 @@ const Live = struct {
         const info = try MonitorInfo.query(current);
         self.monitor = info;
         const primary = if (current == home) info.work else (try MonitorInfo.query(home)).work;
+        if (self.observations.display_count == 0) {
+            if (GetDC(0)) |dc| {
+                defer _ = ReleaseDC(0, dc);
+                _ = EnumDisplayMonitors(dc, null, enumerate, &self.observations);
+            }
+        }
+        self.observations.window_count = 0;
         var offscreen = false;
         if (!self.minimized()) {
             for (self.windows()) |*part| {
-                if (try part.offscreen()) {
-                    offscreen = true;
-                    break;
-                }
+                if (try part.observe(&self.observations)) offscreen = true;
             }
         }
+        var cursor: Point = undefined;
         _ = try self.send(.{
             .kind = .tick,
             .screen = .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) },
@@ -1171,6 +1199,8 @@ const Live = struct {
             .monitors = .{ .context = self, .at = monitorAt },
             .handles = self.handles.slice(),
             .offscreen = offscreen,
+            .geometry = self.observations.view(),
+            .cursor = if (GetCursorPos(&cursor) != 0) .{ .x = cursor.x, .y = cursor.y } else null,
         }, null);
     }
 
@@ -1339,6 +1369,11 @@ extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(
 extern "user32" fn BeginDeferWindowPos(i32) callconv(.winapi) ?*anyopaque;
 extern "user32" fn DeferWindowPos(*anyopaque, usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) ?*anyopaque;
 extern "user32" fn EndDeferWindowPos(*anyopaque) callconv(.winapi) i32;
+extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
+extern "user32" fn GetDC(usize) callconv(.winapi) ?win.HDC;
+extern "user32" fn ReleaseDC(usize, win.HDC) callconv(.winapi) i32;
+extern "user32" fn EnumDisplayMonitors(win.HDC, ?*const Rect, *const fn (win.HANDLE, win.HDC, *const Rect, *geometry.Storage) callconv(.winapi) i32, *geometry.Storage) callconv(.winapi) i32;
+extern "gdi32" fn GetDeviceCaps(win.HDC, i32) callconv(.winapi) i32;
 extern "user32" fn MonitorFromPoint(Point, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn MonitorFromRect(*const Rect, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn WindowFromPoint(Point) callconv(.winapi) usize;
@@ -1346,7 +1381,6 @@ extern "user32" fn SetCursor(win.HCURSOR) callconv(.winapi) ?win.HCURSOR;
 extern "user32" fn DestroyCursor(win.HCURSOR) callconv(.winapi) i32;
 extern "user32" fn CreateIconFromResourceEx([*]const u8, u32, i32, u32, i32, i32, u32) callconv(.winapi) ?win.HCURSOR;
 extern "user32" fn SendMessageW(usize, u32, usize, isize) callconv(.winapi) isize;
-extern "user32" fn GetCursorPos(*Point) callconv(.winapi) i32;
 extern "user32" fn TrackMouseEvent(*TrackMouse) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(usize, *Point) callconv(.winapi) i32;
 extern "user32" fn SetCapture(usize) callconv(.winapi) usize;

@@ -336,6 +336,8 @@ pub const Frame = struct {
     editor_position: EditorPosition = .{},
     desktop_alignment: DesktopAlignment = .auto,
     default_position: DefaultPosition = .{},
+    // Display pixels from the bitmap's top left. Null uses center-bottom.
+    surface_base: ?Point = null,
     // Where a compositor with exclusive panel zones should anchor the pair.
     reference: enum { top, bottom, output } = .top,
     locked: bool = false,
@@ -365,8 +367,9 @@ pub const Input = struct {
     can_position: bool = true,
     handles: []const WindowHandles = &.{},
     offscreen: bool = false,
-    overlapping: bool = false,
     idle_ms: ?u64 = null,
+    geometry: ?@import("screen.zig").Snapshot = null,
+    cursor: ?Point = null,
 };
 pub const Update = struct {
     // Full list, sorted Shell/Balloon pairs per scope. null means no change.

@@ -77,6 +77,7 @@ pub const WorkArea = struct {
     horizontal: *W,
     vertical: *W,
     bounds: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    origin_known: bool = false,
 
     fn keepUntilRemoval(_: *W, _: *anyopaque, _: ?*anyopaque) callconv(.c) c_int {
         // The display may close a layer while announcing monitor removal.
@@ -120,7 +121,14 @@ pub const WorkArea = struct {
         api.gdk_monitor_get_workarea(self.monitor, &area);
         const width = api.gtk_widget_get_allocated_width(self.horizontal);
         const height = api.gtk_widget_get_allocated_height(self.vertical);
+        return self.measure(area, width, height);
+    }
+
+    pub fn measure(self: *WorkArea, reported: Rect, width: c_int, height: c_int) bool {
+        var area = reported;
         // Before the first configure, GTK reports the 1px size request.
+        // A reduced extent doesn't say which edge owns an exclusive panel.
+        self.origin_known = width == area.w and height == area.h and width > 1 and height > 1;
         if (width > 1) area.w = @min(area.w, width);
         if (height > 1) area.h = @min(area.h, height);
         if (std.meta.eql(self.bounds, area)) return false;

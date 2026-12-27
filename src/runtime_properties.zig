@@ -5,6 +5,7 @@ const Monitor = @import("system_monitor.zig").Monitor;
 const Player = @import("player.zig").Player;
 const metadata = @import("property_metadata.zig");
 const samePath = @import("library.zig").samePath;
+const geometry = @import("screen.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
@@ -179,6 +180,7 @@ fn atPath(packs: []const t.Pack, path: Bytes) ?t.Pack {
 /// demand instead of formatting keys for every installed package every tick.
 const Snapshot = struct {
     owner: *const Properties,
+    arena: Allocator,
     info: t.Identity,
     live: View,
     username: Bytes,
@@ -271,6 +273,20 @@ const Snapshot = struct {
         const raw, const tag = std.mem.cut(u8, rest, ").") orelse return null;
         const id = unsigned(u32, raw) orelse return null;
         if (is(tag, "surface.num")) return decimal(buf, p.surface(id) orelse return null);
+        if (is(tag, "x") or is(tag, "y") or is(tag, "rect")) {
+            for (s.owner.windows) |win| {
+                if (win.scope != id) continue;
+                if (win.relative_to != null) return null;
+                const rect = win.rect;
+                const base = win.surface_base orelse t.Point{ .x = @divFloor(rect.w, 2), .y = rect.h };
+                if (is(tag, "x")) return decimal(buf, @as(i64, rect.x) + base.x);
+                if (is(tag, "y")) return decimal(buf, @as(i64, rect.y) + base.y);
+                const coords = .{ rect.x, rect.y, geometry.right(rect), geometry.bottom(rect) };
+                return std.fmt.bufPrint(buf, "{d},{d},{d},{d}", coords) catch
+                    s.arena.print("{d},{d},{d},{d}", coords) catch null;
+            }
+            return null;
+        }
         const character = s.live.characters.get(id);
         if (is(tag, "name")) return character.name orelse switch (id) {
             0 => s.info.sakura,
@@ -297,6 +313,10 @@ const Snapshot = struct {
         const info = s.info;
         if (is(key, "baseware.name")) return "YASSP";
         if (is(key, "baseware.version")) return @import("release").version;
+        if (is(key, "system.cursor.pos")) {
+            const cursor = s.owner.cursor orelse return null;
+            return std.fmt.bufPrint(buf, "{d},{d}", .{ cursor.x, cursor.y }) catch unreachable;
+        }
         if (is(key, "system.os.unixtime")) return decimal(buf, s.unix);
         if (is(key, "system.millisecond")) return decimal(buf, s.millisecond);
         if (is(key, "system.dayofweek")) return decimal(buf, s.weekday);
@@ -409,6 +429,8 @@ pub const Properties = struct {
     system: ?Monitor = null,
     balloon_stage: ?*@import("stage.zig").Stage = null,
     pointer: ?*@import("surface/pointer.zig").State = null,
+    cursor: ?t.Point = null,
+    windows: []const geometry.Window = &.{},
     menus: std.ArrayList(Menu) = .empty,
 
     pub fn deinit(self: *Properties, gpa: Allocator) void {
@@ -465,6 +487,7 @@ pub const Properties = struct {
         const snap = try a.create(Snapshot);
         snap.* = .{
             .owner = self,
+            .arena = a,
             .info = info,
             .live = live,
             .username = username,

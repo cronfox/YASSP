@@ -4,6 +4,7 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
+const screen = @import("screen.zig");
 const explorer = @import("explorer/live.zig");
 const calendar = @import("explorer/calendar/delivery.zig");
 const biff = @import("biff.zig");
@@ -771,6 +772,165 @@ test "move waits for its own result; async motion survives new speech and signal
     try std.testing.expect(!stage.player.busy);
     try std.testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
     try std.testing.expect(std.mem.find(u8, capture.last, "Reference2: canceled\r\nReference3: \r\nReference4: \r\nReference5: \r\nReference6: \r\nReference7: 0\r\n") != null);
+}
+
+test "screen handover errors do not consume HWND discovery or fabricate panel origins" {
+    const Capture = struct {
+        received: bool = false,
+        panel_unknown: bool = false,
+        coordinates_absent: bool = false,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnDisplayChangeEx")) self.panel_unknown = is(msg.get("Reference1") orelse "", "0,0,1920,1080,24,1,unknown,");
+            if (is(id, "OnDisplayHandover")) return "GET SHIORI/3.0\r\nID: not-a-response\r\n\r\n";
+            if (is(id, "hwnd")) self.received = is(msg.get("Reference0") orelse "", "123") and is(msg.get("Reference1") orelse "", "456");
+            if (is(id, "OnRead")) self.coordinates_absent = msg.get("Reference0") == null and msg.get("Reference1") == null and msg.get("Reference2") == null;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    var capture: Capture = .{};
+    session.client.context = &capture;
+    session.client.call = Capture.call;
+    var sample: screen.Storage = .{};
+    sample.displays[0] = .{ .id = 1, .bounds = .{ .w = 1920, .h = 1080 }, .work = .{ .w = 1920, .h = 1040 }, .work_origin_known = false, .depth = 24, .primary = true };
+    sample.display_count = 1;
+    sample.addWindow(.{ .scope = 0, .rect = .{ .x = 30, .y = 980, .w = 50, .h = 60 }, .relative_to = sample.displays[0].bounds }, 1);
+    try std.testing.expectError(error.InvalidShioriResponse, session.gesture(a, .{ .input = .{
+        .kind = .tick,
+        .geometry = sample.view(),
+        .handles = &.{.{ .scope = 0, .shell = 123, .balloon = 456 }},
+    } }));
+    try std.testing.expect(capture.received and capture.panel_unknown);
+    try std.testing.expectEqual(123, session.stage.info.handles[0].shell);
+    try session.property(a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnRead", "currentghost.scope(0).x", "currentghost.scope(0).y", "currentghost.scope(0).rect" } }, 0);
+    try std.testing.expect(capture.coordinates_absent);
+}
+
+test "screen observations drive SHIORI changes, property callbacks and controller overlap including removal" {
+    const Capture = struct {
+        frames: std.ArrayList(Bytes) = .empty,
+        fn call(ctx: *anyopaque, a: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.frames.append(a, try a.dupe(u8, frame));
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+
+        fn event(self: *@This(), method: Bytes, id: Bytes, fields: Bytes) !void {
+            for (self.frames.items, 0..) |frame, i| {
+                var scratch = Arena.init(std.testing.allocator);
+                defer scratch.deinit();
+                const msg = try @import("protocol.zig").parse(scratch.allocator(), frame);
+                if (!is(msg.get("ID") orelse "", id)) continue;
+                try std.testing.expectEqualStrings(method, msg.method.?);
+                try std.testing.expect(std.mem.find(u8, frame, fields) != null);
+                _ = self.frames.orderedRemove(i);
+                return;
+            }
+            return error.MissingScreenEvent;
+        }
+    };
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var test_case: ExplorerTest = undefined;
+    try test_case.init(a, tmp.dir);
+    defer test_case.deinit();
+    const session = &test_case.session;
+    const bridge = &test_case.bridge;
+    var jobs: [2]relay.Job = undefined;
+    bridge.jobs = .initBuffer(&jobs);
+    var capture: Capture = .{};
+    session.client.context = &capture;
+    session.client.call = Capture.call;
+
+    var displays = [_]screen.Display{
+        .{ .id = 4, .bounds = .{ .w = 800, .h = 600 }, .work = .{ .w = 800, .h = 570 }, .depth = 24, .primary = true },
+        .{ .id = 5, .bounds = .{ .x = -600, .w = 600, .h = 600 }, .work = .{ .x = -580, .w = 580, .h = 600 }, .depth = 32, .primary = false },
+    };
+    var windows = [_]screen.Window{
+        .{ .scope = 0, .rect = .{ .x = -590, .y = 10, .w = 80, .h = 90 }, .display = 1, .clipped = true },
+        .{ .scope = 23, .rect = .{ .x = -530, .y = 20, .w = 41, .h = 80 }, .display = 1 },
+    };
+    const tick: t.Input = .{ .kind = .tick, .screen = .{ .x = 800, .y = 600 }, .geometry = .{ .displays = &displays, .windows = &windows } };
+    bridge.setCursor(.{ .x = -555, .y = 8 });
+    try bridge.post(.{ .input = tick });
+    windows[0].rect.x = -580;
+    try drainGestures(a, session);
+    try capture.event("NOTIFY", "OnDisplayChange", "Reference0: 24\r\nReference1: 800\r\nReference2: 600\r\n");
+    try capture.event("NOTIFY", "OnDisplayChangeEx", "Reference0: init\r\nReference1: 0,0,800,600,24,1,bottom,570\r\nReference2: -600,0,0,600,32,0,left,-580\r\n");
+    try capture.event("NOTIFY", "OnDisplayHandover", "Reference0: init\r\nReference1: 0\r\nReference2: \r\nReference3: -600,0,0,600,32,0\r\n");
+    try capture.event("NOTIFY", "OnDisplayHandover", "Reference1: 23\r\n");
+    try capture.event("GET", "OnOverlap", "Reference0: 0-23\r\nReference1: \r\n");
+    try capture.event("GET", "OnOffscreen", "Reference0: 0\r\nReference1: \r\n");
+    try session.property(a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnCoordinates", "system.cursor.pos", "currentghost.scope(0).x", "currentghost.scope(23).y", "currentghost.scope(0).rect", "currentghost.scope(1).rect" } }, 0);
+    try capture.event("GET", "OnCoordinates", "Reference0: -555,8\r\nReference1: -550\r\nReference2: 100\r\nReference3: -590,10,-510,100\r\n");
+    const notice = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    const peer = screen.Window{ .scope = 1, .rect = .{ .x = -500, .y = 20, .w = 20, .h = 50 }, .clipped = true };
+    const global = try screen.collect(a, &.{ .{ .name = "A", .windows = notice.windows.? }, .{ .name = "B", .windows = &.{peer} } });
+    try bridge.queueRelations(global);
+    try drainGestures(a, session);
+    try capture.event("GET", "OnOtherOverlap", "Reference0: A/0-A/23\x01A/23-B/1\r\nReference1: \r\n");
+    try capture.event("GET", "OnOtherOffscreen", "Reference0: A/0\x01B/1\r\n");
+    windows[0].rect.x = -590;
+    try bridge.post(.{ .input = tick });
+    try bridge.queueRelations(global);
+    try drainGestures(a, session);
+    try std.testing.expectEqual(0, capture.frames.items.len);
+
+    windows[0].rect.x = 45;
+    windows[0].display = 0;
+    windows[0].clipped = false;
+    displays[0].depth = 32;
+    try bridge.post(.{ .input = tick });
+    try bridge.queueRelations(.{});
+    try drainGestures(a, session);
+    try capture.event("GET", "OnDisplayChange", "Reference0: 32\r\n");
+    try capture.event("GET", "OnDisplayChangeEx", "Reference0: update\r\n");
+    try capture.event("GET", "OnDisplayHandover", "Reference0: update\r\nReference1: 0\r\nReference2: -600,0,0,600,32,0\r\nReference3: 0,0,800,600,32,1\r\n");
+    try capture.event("GET", "OnOverlap", "Reference0: \r\nReference1: 0-23\r\n");
+    try capture.event("GET", "OnOffscreen", "Reference0: \r\nReference1: 0\r\n");
+    try capture.event("GET", "OnOtherOverlap", "Reference0: \r\nReference1: A/0-A/23\x01A/23-B/1\r\n");
+    try capture.event("GET", "OnOtherOffscreen", "Reference0: \r\nReference1: A/0\x01B/1\r\n");
+    try std.testing.expectEqual(0, capture.frames.items.len);
+    try std.testing.expect(!session.offscreen);
+    try std.testing.expectEqual(0, session.geometry.local.overlap.len);
+
+    // An adjacent rectangle shares no pixels. A work-area change is not a
+    // primary resolution change or a handover, even when one Shell hides.
+    windows[0].rect.x = -489;
+    windows[0].display = 1;
+    try bridge.post(.{ .input = tick });
+    try drainGestures(a, session);
+    try capture.event("GET", "OnDisplayHandover", "Reference0: update\r\nReference1: 0\r\n");
+    displays[0].work.h = 550;
+    var hidden = tick;
+    hidden.geometry.?.windows = &.{};
+    bridge.setCursor(null);
+    try bridge.post(.{ .input = hidden });
+    try drainGestures(a, session);
+    try capture.event("GET", "OnDisplayChangeEx", "Reference1: 0,0,800,600,32,1,bottom,550\r\n");
+    try session.property(a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnHidden", "currentghost.scope(23).rect", "system.cursor.pos", "currentghost.scope(0).name" } }, 0);
+    try std.testing.expectEqual(1, capture.frames.items.len);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "Reference0:") == null);
+    try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "Reference1:") == null);
+    try capture.event("GET", "OnHidden", "Reference2: A\r\n");
+    try bridge.post(.{ .input = tick });
+    try drainGestures(a, session);
+    try std.testing.expectEqual(0, capture.frames.items.len);
 }
 
 const ExplorerTest = struct {
@@ -1734,11 +1894,27 @@ test "SHIORI placement uses image bases, window corners and sparse scopes only i
     const first = try renderer.draw(std.testing.io, std.testing.allocator, a, boot.scene);
     const Layout = @import("preview/placement.zig").Layout;
     var initial = Layout{ .bridge = &fixture.bridge };
-    const screen = t.Input{ .kind = .tick, .area = .{ .w = 600, .h = 400 } };
-    _ = initial.configure(screen);
+    const workspace = t.Input{ .kind = .tick, .area = .{ .w = 600, .h = 400 } };
+    _ = initial.configure(workspace);
     initial.sync(first.frames, &.{}, false, false, 0);
     try std.testing.expectEqual(t.Point{ .x = 310, .y = 180 }, first.frames[0].position);
     try std.testing.expect(stage.player.busy);
+
+    // A position resource anchors the transformed base, not the center of
+    // the scaled bitmap. Mirroring changes only the horizontal coordinate.
+    var scaled = boot.scene;
+    scaled.ghost_descriptor = "sakura.defaultx,4\nsakura.defaulty,8\n";
+    var actor = boot.scene.actors[0];
+    actor.scaling = .{ .x = -7500, .y = 12500 };
+    scaled.actors = &.{actor};
+    scaled.shell_scale = 200;
+    var alternate: @import("scene.zig").Renderer = .{};
+    defer alternate.deinit(std.testing.allocator);
+    const resized = try alternate.draw(std.testing.io, std.testing.allocator, a, scaled);
+    var anchored = Layout{ .bridge = &fixture.bridge };
+    _ = anchored.configure(workspace);
+    anchored.sync(resized.frames, &.{}, false, false, 0);
+    try std.testing.expectEqual(t.Point{ .x = 296, .y = 190 }, resized.frames[0].position);
 
     try stage.start("\\1\\s[0]\\![set,alignmenttodesktop,bottom]\\p[42]\\s[0]\\![set,alignmenttodesktop,free]", false, 0);
     try session.advance(0);
@@ -1750,7 +1926,7 @@ test "SHIORI placement uses image bases, window corners and sparse scopes only i
     try std.testing.expectEqual(t.Point{ .x = 310, .y = 180 }, view.frames[0].position);
     fixture.bridge.config.personal.positions = &.{.{ .scope = 0, .anchor = .{ .x = 25, .y = 41 } }};
     var layout = Layout{ .bridge = &fixture.bridge };
-    _ = layout.configure(screen);
+    _ = layout.configure(workspace);
     layout.sync(view.frames, &.{}, false, false, 0);
     try std.testing.expectEqual(t.Point{ .x = 25, .y = 41 }, view.frames[0].position);
     try std.testing.expectEqual(t.Point{ .x = 92, .y = 370 }, view.frames[2].position);
@@ -3557,7 +3733,15 @@ test "dialogue hover and selection use current link arguments and defer the hour
     try stage.start("\\q[old,OnWrong]\\w1\\c\\_a[hint,1]A\\_a\\q[B,pick,2]\\*", false, 0);
     const stale = stage.generation;
     try s.advance(0);
-    try s.gesture(a, .{ .input = .{ .kind = .tick, .overlapping = true } });
+    var windows = [_]screen.Window{
+        .{ .scope = 0, .rect = .{ .x = -10, .w = 20, .h = 10 } },
+        .{ .scope = 42, .rect = .{ .x = 10, .w = 20, .h = 10 } },
+    };
+    const sample: relay.Gesture = .{ .input = .{ .kind = .tick, .geometry = .{ .windows = &windows } } };
+    try s.gesture(a, sample);
+    try std.testing.expectEqual(0, peer.trace.items.len);
+    windows[1].rect.x = 9;
+    try s.gesture(a, sample);
     s.hour_pending = true;
     try s.timeEvent(a, 0, "OnMinuteChange");
     try s.timeEvent(a, 0, "OnHourTimeSignal");
@@ -3576,7 +3760,7 @@ test "dialogue hover and selection use current link arguments and defer the hour
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = choice, .generation = gen });
     try s.timeEvent(a, 1, "OnHourTimeSignal");
     try std.testing.expect(!s.hour_pending);
-    try std.testing.expectEqualStrings("NOTIFY:OnMinuteChange:1:0;OnAnchorEnter:A:hint:1;OnAnchorHover:A:hint:1;OnAnchorSelectEx:A:hint:1;OnAnchorSelect:hint::;OnAnchorEnter:::;OnChoiceEnter:B:pick:2;OnChoiceHover:B:pick:2;OnChoiceSelectEx:B:pick:2;OnChoiceSelect:pick::;GET:OnHourTimeSignal:1:1;", peer.trace.items);
+    try std.testing.expectEqualStrings("OnOverlap:0-42::;NOTIFY:OnMinuteChange:1:0;OnAnchorEnter:A:hint:1;OnAnchorHover:A:hint:1;OnAnchorSelectEx:A:hint:1;OnAnchorSelect:hint::;OnAnchorEnter:::;OnChoiceEnter:B:pick:2;OnChoiceHover:B:pick:2;OnChoiceSelectEx:B:pick:2;OnChoiceSelect:pick::;GET:OnHourTimeSignal:1:1;", peer.trace.items);
 }
 
 test "dialogue erasing a hidden or unrelated choice preserves the visible page and stationary hover" {
@@ -5545,9 +5729,9 @@ const Session = struct {
     hour_pending: bool = false,
     idle_from: u64 = 0,
     screen: t.Point = .{},
+    geometry: screen.State = .{},
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
-    overlapping: bool = false,
     passive: bool = false,
     minimized: bool = false,
     script_minimize: bool = false,
@@ -5595,6 +5779,7 @@ const Session = struct {
         self.plugins.deinit(self.io, self.gpa);
         self.properties.deinit(self.gpa);
         if (self.update_memory) |*mem| mem.deinit();
+        self.geometry.deinit(self.gpa);
         self.stage.deinit();
         self.peers.deinit();
         self.observer.deinit();
@@ -5697,6 +5882,7 @@ const Session = struct {
 
     fn variables(self: *Session, a: Allocator, external: bool, confidential: ?*bool) !t.Variables {
         self.properties.pointer = self.stage.pointerState();
+        self.properties.cursor = self.bridge.cursorPosition();
         self.properties.balloon_stage = &self.stage;
         return self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
             .player = &self.stage.player,
@@ -6619,6 +6805,7 @@ const Session = struct {
         if (g.feedback_only) return self.feedback(a, g);
         if (input.kind != .tick) self.idle_from = now;
         if (g.control) |cmd| return self.userControl(a, cmd);
+        if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
         if (input.kind == .key or input.kind == .text) {
             // A prompt can outlive several scripts. Accept only input for
             // that instance, never an older editor or an ordinary key.
@@ -6634,8 +6821,21 @@ const Session = struct {
             .tick => {
                 if (input.screen.x > 0) self.screen = input.screen;
                 self.offscreen = input.offscreen;
-                self.overlapping = input.overlapping;
                 if (input.idle_ms) |ms| self.idle_from = now -| ms;
+                var observation_error: ?anyerror = null;
+                if (input.geometry) |data| {
+                    self.offscreen = for (data.windows) |win| {
+                        if (win.clipped) break true;
+                    } else false;
+                    if (!data.eql(self.geometry.previous.view())) self.bridge.reportWindows(data.windows);
+                    self.properties.windows = data.windows;
+                    defer self.properties.windows = self.geometry.previous.view().windows;
+                    // The next geometry-only tick omits handles. A rejected
+                    // display event must not consume a one-shot HWND update.
+                    self.geometry.observe(self.gpa, a, self.dispatcher(), data) catch |err| {
+                        observation_error = err;
+                    };
+                }
                 if (input.handles.len != 0) {
                     // A geometry-only tick omits HWNDs. Retain the most recent
                     // complete list beyond the lifetime of this input job.
@@ -6644,6 +6844,7 @@ const Session = struct {
                     self.stage.info.handles = handles;
                     if (!self.stage.info.legacy) try lifecycle.notifyWindows(a, self.dispatcher(), handles);
                 }
+                if (observation_error) |err| return err;
             },
             .minimize, .restore => {
                 if (self.minimized == (input.kind == .minimize)) return;
@@ -7199,9 +7400,9 @@ const Session = struct {
                 @import("platform/win32.zig").idleSeconds() orelse (now -| self.idle_from) / 1000
             else
                 (now -| self.idle_from) / 1000,
-            .overlapping = self.overlapping,
             .uptime_hours = @intCast(@divFloor(uptime, 3600)),
             .offscreen = self.offscreen,
+            .overlapping = self.geometry.local.overlap.len != 0,
         });
         _ = try self.send(a, ev);
     }

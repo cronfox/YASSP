@@ -24,6 +24,29 @@ fn matchesScope(name: Bytes, scope: u32) bool {
     };
 }
 
+/// Surface reference coordinates are per-axis image offsets. These do not
+/// specify where the user parked the character on the desktop.
+pub const SurfaceBase = struct {
+    x: ?i32 = null,
+    y: ?i32 = null,
+
+    pub fn resolve(ghost: Bytes, shell: Bytes, scope: u32) SurfaceBase {
+        var base: SurfaceBase = .{};
+        for ([_]Bytes{ ghost, shell }) |descriptor| {
+            const text = std.mem.cutPrefix(u8, descriptor, "\xef\xbb\xbf") orelse descriptor;
+            var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+            while (lines.next()) |line| {
+                const raw, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
+                const prefix, const key = std.mem.cutScalar(u8, trim(raw), '.') orelse continue;
+                if (!matchesScope(prefix, scope)) continue;
+                const axis = if (eq(key, "defaultx")) &base.x else if (eq(key, "defaulty")) &base.y else continue;
+                axis.* = std.fmt.parseInt(i32, trim(value), 10) catch continue;
+            }
+        }
+        return base;
+    }
+};
+
 /// A missing key inherits the lower-priority descriptor. An explicit
 /// unsupported mode (including osuwari with options) instead selects auto.
 pub fn desktopAlignment(descriptor: Bytes, scope: u32, source: enum { ghost, shell }) ?t.DesktopAlignment {
@@ -94,15 +117,16 @@ pub const DefaultPosition = struct {
         };
     }
 
-    pub fn corner(self: DefaultPosition, bitmap: model.Bitmap, mode: t.DesktopAlignment, fallback: t.Point) t.Point {
+    pub fn corner(self: DefaultPosition, bitmap: model.Bitmap, surface_base: ?t.Point, mode: t.DesktopAlignment, fallback: t.Point) t.Point {
+        const base = surface_base orelse t.Point{ .x = @intCast(bitmap.width / 2), .y = @intCast(bitmap.height) };
         var pos = fallback;
         if (self.x) |x| {
             if (mode != .left and mode != .right)
-                pos.x = x.coordinate -| (if (x.base) @as(i32, @intCast(bitmap.width / 2)) else 0);
+                pos.x = x.coordinate -| (if (x.base) base.x else 0);
         }
         if (self.y) |y| {
             if (mode == .free or (y.base and (mode == .left or mode == .right)))
-                pos.y = y.coordinate -| (if (y.base) @as(i32, @intCast(bitmap.height)) else 0);
+                pos.y = y.coordinate -| (if (y.base) base.y else 0);
         }
         return pos;
     }

@@ -28,6 +28,10 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
                 } else bridge.calendar.invalidate(generation);
                 return .{};
             }
+            if (msg.kind == .geometry) {
+                try bridge.queueRelations(msg.relations orelse return error.InvalidWorkerCommand);
+                return .{};
+            }
             if (msg.kind == .settings) return .{ .settings = .{
                 .settings = msg.settings orelse return error.InvalidSettings,
                 .reload_language = msg.reload_language,

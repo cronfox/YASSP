@@ -198,7 +198,7 @@ const Pair = struct {
         };
         const corner = sub(center, .{ .x = @intCast(bitmap.width / 2), .y = @intCast(bitmap.height / 2) });
         const alignment = if (layout.can_position) shell.desktop_alignment else .free;
-        const position = if (layout.can_position) shell.default_position.corner(bitmap, alignment, corner) else corner;
+        const position = if (layout.can_position) shell.default_position.corner(bitmap, shell.surface_base, alignment, corner) else corner;
         if (!std.meta.eql(position, corner)) {
             if (layout.monitors) |lookup| {
                 if (lookup.at(lookup.context, rectangle(position, .from(bitmap)))) |work| self.area = work;

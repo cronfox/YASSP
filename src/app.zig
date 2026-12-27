@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
+const screen = @import("screen.zig");
 const library = @import("library.zig");
 const Guard = @import("instance.zig").Guard;
 const ghost = @import("ghost.zig");
@@ -223,6 +224,9 @@ const Instance = struct {
     replacement: ?t.Pack = null,
     playback: media.History,
     dialog_dir: ?Bytes,
+    windows_seen: [t.max_scopes]screen.Window = undefined,
+    windows_count: usize = 0,
+    relations_sent: bool = false,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
     display_epoch: Settings.DisplayRevision,
@@ -311,6 +315,8 @@ const App = struct {
     reserved_packages: []const Bytes = &.{},
     monitor: media.Monitor = .{},
     pickers: dialogs.Queue = .{},
+    geometry_dirty: bool = false,
+    relations: screen.Relations = .{},
     instances: [max_ghosts]*Instance = undefined,
     count: usize = 0,
     failed: bool = false,
@@ -355,6 +361,8 @@ const App = struct {
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
         inst.dialog_dir = null;
+        inst.windows_count = 0;
+        inst.relations_sent = false;
         inst.replacement = null;
         inst.closing = false;
         inst.disconnected = false;
@@ -419,6 +427,7 @@ const App = struct {
         inst.username = if (public_name.len == 0) null else try std.json.parseFromSliceLeaky(Bytes, inst.arena.allocator(), public_name, .{ .allocate = .alloc_always });
         self.instances[self.count] = inst;
         self.count += 1;
+        self.geometry_dirty = true;
         self.manager.dirty = true;
         library.remember(self.io, a, self.base, g.root) catch |err| std.log.warn("launch history: {t}", .{err});
     }
@@ -430,11 +439,45 @@ const App = struct {
     }
 
     fn remove(self: *App, i: usize) void {
+        self.geometry_dirty = true;
         self.manager.dirty = true;
         self.pickers.forget(self.instances[i].id);
         self.instances[i].destroy(self.gpa);
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
+    }
+
+    // At most one comparison per controller round. New residents need the
+    // current state even if no previously visible pair changed.
+    fn publishGeometry(self: *App, a: Allocator) !void {
+        if (!self.geometry_dirty or self.quitting) return;
+        self.geometry_dirty = false;
+        var groups: [max_ghosts]screen.Group = undefined;
+        var count: usize = 0;
+        for (self.instances[0..self.count]) |peer| {
+            if (peer.disconnected or peer.windows_count == 0) continue;
+            groups[count] = .{ .name = peer.g.sakura, .windows = peer.windows_seen[0..peer.windows_count] };
+            count += 1;
+        }
+        const next = try screen.collect(a, groups[0..count]);
+        const changed = !self.relations.eql(next);
+        if (changed) {
+            const owned = try next.copy(self.gpa);
+            self.relations.deinit(self.gpa);
+            self.relations = owned;
+        }
+        var encoded: ?Bytes = null;
+        for (self.instances[0..self.count]) |peer| {
+            if (peer.closing or peer.disconnected or (!changed and peer.relations_sent)) continue;
+            if (peer.relations_sent or !next.eql(.{})) {
+                if (encoded == null) encoded = try relay.encode(a, relay.Notice{ .kind = .geometry, .relations = next });
+                _ = peer.call(a, .signal, encoded.?) catch |err| {
+                    std.log.warn("{s}: screen notifications: {t}", .{ peer.g.name, err });
+                    continue;
+                };
+            }
+            peer.relations_sent = true;
+        }
     }
 
     fn sendPeers(self: *App, a: Allocator) !void {
@@ -938,6 +981,13 @@ const App = struct {
                 };
             },
             .event, .talk_before, .talk_after => self.deliver(a, inst, msg) catch |err| std.log.warn("peer event: {t}", .{err}),
+            .geometry => {
+                const report = msg.windows orelse return error.InvalidWorkerCommand;
+                if (report.len > t.max_scopes) return error.InvalidWorkerCommand;
+                @memcpy(inst.windows_seen[0..report.len], report);
+                inst.windows_count = report.len;
+                self.geometry_dirty = true;
+            },
             .surface => {
                 inst.ids = msg.ids;
                 if (self.count > 1) {
@@ -982,6 +1032,7 @@ const App = struct {
                     // A bounded diagnostic exchange must still address the dead
                     // endpoint (503), not silently send the next packet to a peer.
                     inst.disconnected = true;
+                    self.geometry_dirty = true;
                     return false;
                 }
                 // Once the requested service budget was served, a delayed
@@ -1056,6 +1107,7 @@ const App = struct {
                 }
             } else i += 1;
         }
+        self.publishGeometry(a) catch |err| std.log.warn("screen notifications: {t}", .{err});
         return active;
     }
 
@@ -1471,6 +1523,7 @@ const App = struct {
         try self.sendPeers(pool.allocator());
         self.configureMedia();
         defer self.monitor.close(self.io);
+        defer self.relations.deinit(self.gpa);
         defer self.closeSettings();
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
