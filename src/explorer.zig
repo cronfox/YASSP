@@ -13,6 +13,7 @@ const views = @import("explorer/window.zig");
 const catalog = @import("explorer/catalog.zig");
 const files = @import("explorer/files.zig");
 const jobs = @import("explorer/jobs.zig");
+const http = @import("explorer/http.zig");
 const publishing = @import("explorer/publish.zig");
 const calendar = @import("explorer/calendar.zig");
 const headline = @import("explorer/headline.zig");
@@ -48,8 +49,10 @@ pub const Request = struct { effect: Effect, close_after: bool = false };
 /// snapshot alone cannot authorize moving a pack that is now in use.
 pub const Guard = struct {
     context: *anyopaque,
+    owner_name: Bytes,
     check: *const fn (*anyopaque, Allocator, Selection) anyerror!void,
     reserve: *const fn (*anyopaque, Allocator, []const Bytes) anyerror!void,
+    update_query: *const fn (*anyopaque, Allocator, model.Id, t.Event) anyerror!Bytes,
 };
 
 fn paths(a: Allocator, selected: Selection) ![]const Bytes {
@@ -58,13 +61,46 @@ fn paths(a: Allocator, selected: Selection) ![]const Bytes {
     return list;
 }
 
-fn describe(a: Allocator, selected: Selection, network: bool) !Bytes {
+fn describe(a: Allocator, selected: Selection, network: ?*const jobs.Job) !Bytes {
     var content: std.ArrayList(u8) = .empty;
-    for (selected) |row| {
+    for (selected, 0..) |row, i| {
         const entry = row.entry;
-        try content.print(a, "{s}\n{s}\n\n", .{ entry.pack.name, if (network) entry.homeurl else entry.pack.path });
+        try content.print(a, "{s}\n{s}\n\n", .{ entry.pack.name, if (network) |job| job.packages[i].address else entry.pack.path });
     }
     return content.items;
+}
+
+fn confirmNetwork(a: Allocator, job: *jobs.Job, action: Action, selected: Selection, guard: Guard, view: anytype) !bool {
+    for (selected, job.packages) |row, *pkg| {
+        const entry = row.entry;
+        if (std.mem.findAny(u8, pkg.name, "\x00\x01\r\n") != null) return error.InvalidDescriptor;
+        if (entry.homeurl.len != 0) {
+            _ = try http.parse(entry.homeurl);
+            if (std.mem.findAny(u8, entry.homeurl, "?#") != null) return error.InvalidUrl;
+        }
+        const override = if (job.owner) |owner| blk: {
+            if (job.kind == .ghost) {
+                if (entry.homeurl.len != 0 or !row.current) break :blk "";
+                break :blk try guard.update_query(guard.context, a, owner, .{ .id = "homeurl" });
+            }
+            const author = if (entry.craftmanname.len == 0) entry.author else entry.craftmanname;
+            break :blk try guard.update_query(guard.context, a, owner, .{
+                .id = "other_homeurl_override",
+                .refs = &.{ job.kind.name(), pkg.name, author, entry.pack.folder, entry.homeurl },
+            });
+        } else "";
+        if (override.len != 0) {
+            const uri = try http.parse(override);
+            if (std.mem.findAny(u8, override, "?#") != null) return error.InvalidUrl;
+            if (std.ascii.startsWithIgnoreCase(entry.homeurl, "https:") and !std.mem.eql(u8, uri.scheme, "https")) return error.InsecureRedirect;
+            pkg.address = try job.memory.allocator().dupe(u8, override);
+        } else if (entry.homeurl.len == 0) return error.InvalidUrl;
+    }
+    // The destination in the modal is the exact validated, job-owned one.
+    if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, job))) return false;
+    const owner = job.owner orelse return true;
+    const handled = try guard.update_query(guard.context, a, owner, .{ .id = "OnUpdateProcessExec", .refs = &.{"manual"} });
+    return handled.len == 0;
 }
 
 fn selection(a: Allocator, event: c.YasspExplorerEvent, generation: u64, rows: []const Row, startup: bool) !Selection {
@@ -99,6 +135,66 @@ test "an old Explorer selection cannot activate its replacement or a disabled op
     try testing.expectEqualStrings("a", run[1].entry.pack.path);
     event.action = c.YEX_TRASH;
     try testing.expectError(error.StaleSelection, selection(a, event, 81, &rows, false));
+}
+
+test "Explorer lifecycle confirms the validated override, honors cancellation and never replaces another Ghost's URL" {
+    const Fixture = struct {
+        override: Bytes = "https://new.example.org/",
+        accepted: bool = false,
+        intercepted: bool = false,
+        processed: bool = false,
+        details: Bytes = "",
+
+        fn confirm(self: *@This(), _: Allocator, _: lang.Key, details: Bytes) !bool {
+            self.details = details;
+            return self.accepted;
+        }
+        fn query(ctx: *anyopaque, _: Allocator, _: model.Id, event: t.Event) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, event.id, "OnUpdateProcessExec")) {
+                self.processed = true;
+                return if (self.intercepted) "handled" else "";
+            }
+            try testing.expectEqualStrings("other_homeurl_override", event.id);
+            for ([_]Bytes{ "shell", "Rain", "Author", "rain", "https://example.org/" }, event.refs) |want, got|
+                try testing.expectEqualStrings(want, got.?);
+            return self.override;
+        }
+    };
+    var fixture = Fixture{};
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const row: Row = .{ .key = "rain", .entry = .{
+        .pack = .{ .name = "Rain", .path = "rain", .folder = "rain" },
+        .author = "Author",
+        .homeurl = "https://example.org/",
+    } };
+    const guard = Guard{ .context = &fixture, .owner_name = "Demo", .update_query = Fixture.query, .check = undefined, .reserve = undefined };
+    const job = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .shell, &.{&row});
+    defer job.destroy();
+    try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
+    try testing.expect(!fixture.processed);
+    try testing.expectEqualStrings("Rain\nhttps://new.example.org/\n\n", fixture.details);
+    fixture.accepted = true;
+    fixture.intercepted = true;
+    try testing.expect(!try confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
+    try testing.expect(fixture.processed);
+    fixture.intercepted = false;
+    fixture.override = "file:///tmp/unsafe";
+    try testing.expectError(error.InvalidUrl, confirmNetwork(a, job, c.YEX_CHECK, &.{&row}, guard, &fixture));
+    fixture.override = "http://example.org/";
+    try testing.expectError(error.InsecureRedirect, confirmNetwork(a, job, c.YEX_UPDATE, &.{&row}, guard, &fixture));
+    fixture.override = "";
+    const fallback = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .shell, &.{&row});
+    defer fallback.destroy();
+    try testing.expect(try confirmNetwork(a, fallback, c.YEX_CHECK, &.{&row}, guard, &fixture));
+    try testing.expectEqualStrings("Rain\nhttps://example.org/\n\n", fixture.details);
+    try testing.expectEqualStrings("https://example.org/", fallback.packages[0].address);
+    const ghost_job = try jobs.Job.prepare(testing.io, testing.allocator, "", "", @splat(1), guard.owner_name, .ghost, &.{&row});
+    defer ghost_job.destroy();
+    try testing.expect(try confirmNetwork(a, ghost_job, c.YEX_CHECK, &.{&row}, guard, &fixture));
+    try testing.expectEqualStrings("https://example.org/", ghost_job.packages[0].address);
 }
 
 pub const Manager = struct {
@@ -306,7 +402,7 @@ pub const Manager = struct {
                 target.* = if (library.samePath(target.*, p.path)) "" else p.path;
             },
             c.YEX_FOLDER, c.YEX_SITE, c.YEX_WEBSITE => {
-                if (selected.len >= 6 and !try view.confirm(a, .ex_confirm_many, try describe(a, selected, false))) return null;
+                if (selected.len >= 6 and !try view.confirm(a, .ex_confirm_many, try describe(a, selected, null))) return null;
                 for (selected) |row| {
                     const item = row.entry;
                     if (action == c.YEX_FOLDER) try view.open(a, item.pack.path, .folder) else try view.open(a, if (action == c.YEX_SITE) item.url else item.website, .web);
@@ -321,7 +417,7 @@ pub const Manager = struct {
             c.YEX_TRASH, c.YEX_MOVE => return self.relocate(a, action, selected, guard),
             c.YEX_SHORTCUT, c.YEX_STARTUP => {
                 const startup = action == c.YEX_STARTUP;
-                if (!try view.confirm(a, if (startup) .ex_confirm_startup else .ex_confirm_launch, try describe(a, selected, false))) return null;
+                if (!try view.confirm(a, if (startup) .ex_confirm_startup else .ex_confirm_launch, try describe(a, selected, null))) return null;
                 try view.shortcut(a, self.exe, self.base, p.name, try paths(a, selected), startup);
                 return null;
             },
@@ -389,7 +485,7 @@ pub const Manager = struct {
             group = try view.prompt(a, .ex_move, question, selected[0].entry.group, "") orelse return null;
             if (group.len != 0 and !n.component(group)) return error.InvalidGroup;
         } else {
-            const details = try describe(a, selected, false);
+            const details = try describe(a, selected, null);
             const warning = if (kind == .balloon and try self.recommended(a, selected)) try std.mem.concat(a, u8, &.{ lang.text(.ex_confirm_associated), "\n\n", details }) else details;
             if (!try view.confirm(a, .ex_confirm_trash, warning)) return null;
         }
@@ -440,13 +536,13 @@ pub const Manager = struct {
 
     fn schedule(self: *Manager, a: Allocator, action: Action, selected: Selection, guard: Guard) !?Effect {
         const view = self.view.?;
-        const job = try jobs.Job.prepare(self.io, self.gpa, self.base, self.exe, self.owner, self.kind.package(), selected);
+        const job = try jobs.Job.prepare(self.io, self.gpa, self.base, self.exe, self.owner, guard.owner_name, self.kind.package(), selected);
         defer if (self.job == null) job.destroy();
         const memory = job.memory.allocator();
         var effect: Effect = .none;
         const work: jobs.Action = switch (action) {
             c.YEX_UPDATE, c.YEX_CHECK => blk: {
-                if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, true))) return null;
+                if (!try confirmNetwork(a, job, action, selected, guard, view)) return null;
                 if (action == c.YEX_UPDATE) try guard.check(guard.context, a, selected);
                 break :blk if (action == c.YEX_UPDATE) .update else .check;
             },

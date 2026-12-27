@@ -3,6 +3,11 @@ const testing = std.testing;
 const io = testing.io;
 const Bytes = []const u8;
 const run = @import("../update.zig").run;
+const Progress = @import("events.zig").Progress;
+const jobs = @import("../jobs.zig");
+const model = @import("../model.zig");
+const relay = @import("../../relay.zig");
+const Event = @import("../../live_types.zig").Event;
 const location = "groups/demos/ghost/demo";
 const descriptor = "charset,UTF-8\r\nname,Demo\r\nsakura.name,Demo\r\n";
 const old = "\x01149603e6c03516362a8da23f624db945\x01size=3\x01\r\n";
@@ -68,9 +73,202 @@ const Fixture = struct {
         const inode = (try f.tmp.dir.statFile(io, location, .{})).inode;
         var task = try io.concurrent(serve, .{ &listener, pages });
         defer _ = task.cancel(io) catch {};
-        return run(io, a, base, root, inode, .ghost, url, check);
+        var progress: Progress = .{ .kind = .ghost, .check = check };
+        return run(io, a, base, root, inode, url, &progress);
+    }
+
+    fn events(f: *Fixture, action: jobs.Action, pages: []const Page, kind: @import("../../nar/types.zig").Kind) ![]const Event {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = try addr.listen(io, .{});
+        defer listener.deinit(io);
+        var task = try io.concurrent(serve, .{ &listener, pages });
+        defer _ = task.cancel(io) catch {};
+        const a = f.arena.allocator();
+        const path = if (kind == .ghost) location else "balloon/demo";
+        try f.tmp.dir.createDirPath(io, path);
+        const root = try f.tmp.dir.realPathFileAlloc(io, path, a);
+        const row: model.Row = .{
+            .entry = .{
+                .pack = .{ .path = root, .name = "Demo" },
+                .inode = @bitCast((try f.tmp.dir.statFile(io, path, .{})).inode),
+                .homeurl = try a.print("http://127.0.0.1:{d}/demo", .{listener.socket.address.getPort()}),
+            },
+            .key = root,
+        };
+        var owner = "Owner".*;
+        const job = try jobs.Job.prepare(io, testing.allocator, try f.tmp.dir.realPathFileAlloc(io, ".", a), "", @splat(1), &owner, kind, &.{&row});
+        defer job.destroy();
+        @memset(&owner, 'x');
+        try job.start(action);
+        defer job.join();
+        var result: std.ArrayList(Event) = .empty;
+        const start = relay.time(io);
+        while (!job.done.load(.acquire)) {
+            if (relay.time(io) - start > 5000) return error.Timeout;
+            const event = job.progress.peek() orelse {
+                try io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            };
+            defer job.progress.release(io);
+            const msg = try relay.decode(relay.Notice, a, try relay.encode(a, relay.Notice{ .kind = .event, .event = event }));
+            try result.append(a, msg.event.?);
+        }
+        return result.items;
     }
 };
+
+test "Explorer lifecycle reports real downloads, both MD5 operands, applied files and a subsequent no-op" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const pages = [_]Page{ .{ "updates2.dau", "read%20me.txt" ++ new ++ "sub/%E6%98%A5" ++ old }, .{ "read%20me.txt", "new" }, .{ "sub/%E6%98%A5", "old" } };
+    const ev = try f.events(.update, &pages, .ghost);
+    const ids = [_]Bytes{
+        "OnUpdateBegin",                 "OnUpdateReady",
+        "OnUpdate.OnDownloadBegin",      "OnUpdate.OnMD5CompareBegin",
+        "OnUpdate.OnMD5CompareComplete", "OnUpdate.OnDownloadBegin",
+        "OnUpdate.OnMD5CompareBegin",    "OnUpdate.OnMD5CompareComplete",
+        "OnUpdateComplete",              "OnUpdateResult",
+        "OnUpdateResultEx",              "OnUpdateResultExplorer",
+    };
+    try testing.expectEqual(ids.len, ev.len);
+    for (ids, ev) |id, event| try testing.expectEqualStrings(id, event.id);
+    try testing.expectEqualStrings("Demo", ev[0].refs[0].?);
+    try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, location, f.arena.allocator()), ev[0].refs[1].?);
+    try testing.expectEqualStrings("1", ev[1].refs[0].?);
+    try testing.expectEqualStrings("read me.txt,sub/春", ev[1].refs[1].?);
+    try testing.expectEqualStrings("0", ev[2].refs[1].?);
+    try testing.expectEqualStrings("1", ev[2].refs[2].?);
+    try testing.expectEqualStrings("22AF645D1859CB5CA6DA0C484F1F37EA", ev[3].refs[1].?);
+    try testing.expectEqualStrings("22af645d1859cb5ca6da0c484f1f37ea", ev[4].refs[2].?);
+    try testing.expectEqualStrings("sub/春", ev[5].refs[0].?);
+    try testing.expectEqualStrings("1", ev[5].refs[1].?);
+    try testing.expectEqualStrings("1", ev[5].refs[2].?);
+    try testing.expectEqualStrings("ghost", ev[5].refs[3].?);
+    try testing.expectEqualStrings("manual", ev[5].refs[4].?);
+    try testing.expect(ev[5].external);
+    try testing.expectEqualStrings("changed", ev[8].refs[0].?);
+    try testing.expectEqualStrings("read me.txt,sub/春", ev[8].refs[1].?);
+    try testing.expectEqualStrings("ghost\x01OK\x012", ev[9].refs[0].?);
+    try testing.expectEqualStrings("Demo\x01ghost\x01OK\x012", ev[10].refs[0].?);
+    try f.expect("read me.txt", "new");
+    const none = try f.events(.update, pages[0..1], .ghost);
+    try testing.expectEqual(5, none.len);
+    try testing.expectEqualStrings("OnUpdateComplete", none[1].id);
+    try testing.expectEqualStrings("none", none[1].refs[0].?);
+    try testing.expectEqualStrings("ghost\x01OK\x010", none[4].refs[0].?);
+}
+
+test "Explorer lifecycle preserves the failing filename, including MD5 failures without publication" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const pages = [_]Page{ .{ "updates2.dau", "read%20me.txt" ++ new }, .{ "read%20me.txt", "bad" } };
+    const ev = try f.events(.update, &pages, .ghost);
+    try testing.expectEqual(9, ev.len);
+    try testing.expectEqualStrings("OnUpdate.OnMD5CompareFailure", ev[4].id);
+    try testing.expectEqualStrings("bae60998ffe4923b131e3d6e4c19993e", ev[4].refs[2].?);
+    try testing.expectEqualStrings("OnUpdateFailure", ev[5].id);
+    try testing.expectEqualStrings("md5 miss", ev[5].refs[0].?);
+    try testing.expectEqualStrings("read me.txt", ev[5].refs[1].?);
+    try testing.expectEqualStrings("ghost\x01NG\x01md5 miss\x01read me.txt", ev[8].refs[0].?);
+    try f.expect("read me.txt", "old");
+    const other = try f.events(.update, pages[0..1], .balloon);
+    try testing.expectEqual(7, other.len);
+    try testing.expectEqualStrings("OnUpdateOtherBegin", other[0].id);
+    try testing.expectEqualStrings("Owner", other[0].refs[0].?);
+    try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, "balloon/demo", f.arena.allocator()), other[0].refs[1].?);
+    try testing.expectEqualStrings("OnUpdateOtherReady", other[1].id);
+    try testing.expectEqualStrings("0", other[1].refs[0].?);
+    try testing.expectEqualStrings("OnUpdateOther.OnDownloadBegin", other[2].id);
+    try testing.expectEqualStrings("OnUpdateOtherFailure", other[3].id);
+    try testing.expectEqualStrings("Demo\x01balloon\x01NG\x01404\x01read me.txt", other[5].refs[0].?);
+}
+
+test "Explorer lifecycle Ready counts verified removals without pretending to download them" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("old.txt", "old");
+    try f.put("updates2.dau", "old.txt" ++ old);
+    try f.put("delete.txt", "old.txt");
+    const manifest = "delete.txt\x0105bef20a8f26b8f57160876836f53388\r\nnew.txt" ++ new;
+    const ev = try f.events(.update, &.{ .{ "updates2.dau", manifest }, .{ "new.txt", "new" } }, .ghost);
+    try testing.expectEqual(9, ev.len);
+    try testing.expectEqualStrings("OnUpdateReady", ev[1].id);
+    try testing.expectEqualStrings("1", ev[1].refs[0].?);
+    try testing.expectEqualStrings("new.txt,old.txt", ev[1].refs[1].?);
+    try testing.expectEqualStrings("OnUpdate.OnDownloadBegin", ev[2].id);
+    try testing.expectEqualStrings("new.txt", ev[2].refs[0].?);
+    try testing.expectEqualStrings("0", ev[2].refs[2].?);
+    try testing.expectEqualStrings("OnUpdateComplete", ev[5].id);
+    try testing.expectEqualStrings("new.txt,old.txt", ev[5].refs[1].?);
+    try testing.expectEqualStrings("ghost\x01OK\x012", ev[8].refs[0].?);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, location ++ "/old.txt", .{}));
+    try f.expect("new.txt", "new");
+}
+
+test "Explorer lifecycle control and payload downloads share a stable total when the control authorizes a removal" {
+    const manifest = "new.txt" ++ new ++ "delete.txt\x0105bef20a8f26b8f57160876836f53388\r\n";
+    const pages = [_]Page{ .{ "updates2.dau", manifest }, .{ "delete.txt", "old.txt" }, .{ "new.txt", "new" } };
+    inline for (.{ .ghost, .balloon }) |kind| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const root = if (kind == .ghost) location else "balloon/demo";
+        if (kind == .balloon) {
+            try f.tmp.dir.createDirPath(io, root);
+            try f.tmp.dir.writeFile(io, .{ .sub_path = root ++ "/descript.txt", .data = "name,Rain\n" });
+        }
+        try f.tmp.dir.writeFile(io, .{ .sub_path = root ++ "/old.txt", .data = "old" });
+        try f.tmp.dir.writeFile(io, .{ .sub_path = root ++ "/updates2.dau", .data = "old.txt" ++ old });
+        const ev = try f.events(.update, &pages, kind);
+        const prefix = if (kind == .ghost) "OnUpdate" else "OnUpdateOther";
+        try testing.expectEqual(12, ev.len);
+        for ([_]usize{ 1, 5 }, [_]Bytes{ "delete.txt", "new.txt" }, [_]Bytes{ "0", "1" }) |index, name, number| {
+            try testing.expectEqualStrings(prefix ++ ".OnDownloadBegin", ev[index].id);
+            try testing.expectEqualStrings(name, ev[index].refs[0].?);
+            try testing.expectEqualStrings(number, ev[index].refs[1].?);
+            try testing.expectEqualStrings("1", ev[index].refs[2].?);
+        }
+        try testing.expectEqualStrings(prefix ++ "Ready", ev[4].id);
+        try testing.expectEqualStrings("2", ev[4].refs[0].?);
+        try testing.expectEqualStrings("delete.txt,new.txt,old.txt", ev[4].refs[1].?);
+        try testing.expectEqualStrings(prefix ++ "Complete", ev[8].id);
+        try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, root ++ "/old.txt", .{}));
+    }
+}
+
+test "Explorer lifecycle failed merged descriptor is named in failure and both result formats" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const path = "ghost/master/descript.txt";
+    const ev = try f.events(.update, &.{
+        .{ "updates2.dau", path ++ "\x01be7732c77ea38039f840c2cad41cf76d" },
+        .{ path, "not valid" },
+    }, .ghost);
+    try testing.expectEqual(9, ev.len);
+    try testing.expectEqualStrings("OnUpdateFailure", ev[5].id);
+    try testing.expectEqualStrings(path, ev[5].refs[1].?);
+    try testing.expectEqualStrings("ghost\x01NG\x01parse\x01" ++ path, ev[6].refs[0].?);
+    try testing.expectEqualStrings("Demo\x01ghost\x01NG\x01parse\x01" ++ path, ev[7].refs[0].?);
+    try f.expect(path, descriptor);
+}
+
+test "Explorer lifecycle check-only never announces payload transfers and reports missing fallback manifest" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ev = try f.events(.check, &.{.{ "updates2.dau", "read%20me.txt" ++ new }}, .ghost);
+    try testing.expectEqual(3, ev.len);
+    try testing.expectEqualStrings("OnUpdateCheckComplete", ev[0].id);
+    try testing.expectEqualStrings("changed", ev[0].refs[0].?);
+    try testing.expectEqualStrings("read me.txt", ev[0].refs[1].?);
+    try testing.expectEqualStrings("OnUpdateCheckResult", ev[1].id);
+    try testing.expectEqualStrings("ghost\x01OK\x011", ev[1].refs[0].?);
+    try testing.expectEqualStrings("OnUpdateCheckResultEx", ev[2].id);
+    try f.expect("read me.txt", "old");
+    const fail = try f.events(.check, &.{}, .ghost);
+    try testing.expectEqual(3, fail.len);
+    try testing.expectEqualStrings("OnUpdateCheckFailure", fail[0].id);
+    try testing.expectEqualStrings("404", fail[0].refs[0].?);
+    try testing.expectEqualStrings("Demo\x01ghost\x01NG\x01404\x01updates.txt", fail[2].refs[0].?);
+}
 
 test "manual update checks without payload downloads or writes; fallback and encoded paths round trip" {
     var f = try Fixture.init();
@@ -133,8 +331,10 @@ test "manual update rejects stale or wrong kind targets, traversal, aliases, pri
     const base = try f.tmp.dir.realPathFileAlloc(io, ".", a);
     const root = try f.tmp.dir.realPathFileAlloc(io, location, a);
     const inode = (try f.tmp.dir.statFile(io, location, .{})).inode;
-    try testing.expectError(error.InstallConflict, run(io, a, base, root, inode ^ 1, .ghost, "http://127.0.0.1/", false));
-    try testing.expectError(error.UnsafePath, run(io, a, base, root, inode, .balloon, "http://127.0.0.1/", false));
+    var progress: Progress = .{ .kind = .ghost };
+    try testing.expectError(error.InstallConflict, run(io, a, base, root, inode ^ 1, "http://127.0.0.1/", &progress));
+    progress.kind = .balloon;
+    try testing.expectError(error.UnsafePath, run(io, a, base, root, inode, "http://127.0.0.1/", &progress));
     for ([_]Bytes{ "../escape", "ghost/master/PrOfIlE/save", "ghost/master/yaya_variable.cfg", "shell/.git/config", "AUX.txt", "Read%20Me.txt", "a" ++ old ++ "A/b", "dup" ++ old ++ "dup" }) |path| {
         const manifest = try std.mem.concat(a, u8, &.{ path, new });
         try testing.expectError(error.UnsafePath, f.update(false, &.{.{ "updates2.dau", manifest }}));

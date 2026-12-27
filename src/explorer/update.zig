@@ -9,6 +9,7 @@ const library = @import("../library.zig");
 const policy = @import("policy.zig");
 const http = @import("http.zig");
 const tree = @import("update/tree.zig");
+const Progress = @import("update/events.zig").Progress;
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -44,12 +45,14 @@ const Manifest = struct {
     format: Format,
     data: Bytes,
 
-    fn get(io: Io, a: Allocator, prefix: Bytes) !Manifest {
-        const dau = try std.mem.concat(a, u8, &.{ prefix, "updates2.dau" });
-        const data = http.get(io, a, dau, max_manifest) catch |err| switch (err) {
+    fn get(io: Io, a: Allocator, prefix: Bytes, progress: *Progress) !Manifest {
+        progress.file = "updates2.dau";
+        const dau = try std.mem.concat(a, u8, &.{ prefix, progress.file });
+        const data = http.getWithStatus(io, a, dau, max_manifest, &progress.status) catch |err| switch (err) {
             error.NotFound => {
-                const txt = try std.mem.concat(a, u8, &.{ prefix, "updates.txt" });
-                return .{ .format = .txt, .data = try http.get(io, a, txt, max_manifest) };
+                progress.file = "updates.txt";
+                const txt = try std.mem.concat(a, u8, &.{ prefix, progress.file });
+                return .{ .format = .txt, .data = try http.getWithStatus(io, a, txt, max_manifest, &progress.status) };
             },
             else => return err,
         };
@@ -103,17 +106,23 @@ const Download = struct { record: *const Record, data: ?Bytes = null };
 
 const Changes = struct {
     allocator: Allocator,
-    kind: nar.Kind,
+    progress: *Progress,
     superseded: ?Format = null,
     downloads: std.ArrayList(Download) = .empty,
     removals: std.ArrayList(*const Record) = .empty,
     remaining: usize = max_download,
 
-    fn fetch(changes: *Changes, io: Io, a: Allocator, prefix: Bytes, record: *const Record, limit: usize) !Bytes {
+    fn fetch(changes: *Changes, io: Io, a: Allocator, prefix: Bytes, index: usize, limit: usize) !Bytes {
+        const record = changes.downloads.items[index].record;
         const url = try a.print("{s}{f}", .{ prefix, std.fmt.alt(record.url_path, .formatPath) });
-        const body = try http.get(io, a, url, @min(limit, changes.remaining));
+        const progress = changes.progress;
+        // Controls can authorize removals after transfers have started.
+        // Only the fixed download list participates in transfer numbering.
+        progress.download(io, index, changes.downloads.items.len);
+        const body = try http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status);
         if (record.size) |size| if (body.len != size) return error.SizeMismatch;
-        if (!hashMatches(record, Md5.hashResult(body))) return error.HashMismatch;
+        const actual = std.fmt.bytesToHex(Md5.hashResult(body), .lower);
+        if (!progress.compare(io, record.md5, &actual)) return error.HashMismatch;
         changes.remaining -= body.len;
         return body;
     }
@@ -126,36 +135,56 @@ const Changes = struct {
             if (node.directory) return error.UnsafePath;
             if (format != manifest.format) changes.superseded = format;
         }
+        const progress = changes.progress;
         var list_budget: usize = policy.max_delete_bytes;
+        var controls: usize = 0;
         var declared: u64 = 0;
         for (records) |*record| {
-            if ((record.size orelse 0) > max_payload) return error.FileTooBig;
+            progress.file = manifest.format.name();
             const present = try files.incoming(record.path);
-            const changed = !present or !try matches(io, root, record);
-            var list: ?Bytes = null;
-            if (policy.isDeletionList(record.path)) {
-                if ((record.size orelse 0) > list_budget) return error.FileTooBig;
-                // Only hashed, manifest-listed control files are authoritative.
-                // A check may need their contents, but never fetches payloads.
-                const data = if (changed)
-                    try changes.fetch(io, a, prefix, record, list_budget)
-                else
-                    try readLocal(io, a, root, record.path, list_budget);
-                if (!changed and !hashMatches(record, Md5.hashResult(data))) return error.InstallConflict;
-                list_budget -= data.len;
-                try markDeleted(a, files, data);
-                list = data;
+            progress.file = record.path;
+            if ((record.size orelse 0) > max_payload) return error.FileTooBig;
+            const control = policy.isDeletionList(record.path);
+            if (control and (record.size orelse 0) > list_budget) return error.FileTooBig;
+            if (present and try matches(io, root, record)) {
+                if (control) {
+                    const data = try readLocal(io, a, root, record.path, list_budget);
+                    if (!hashMatches(record, Md5.hashResult(data))) return error.InstallConflict;
+                    list_budget -= data.len;
+                    try markDeleted(a, files, data);
+                }
+                continue;
             }
-            if (!changed) continue;
             declared += record.size orelse 0;
             if (declared > max_download) return error.FileTooBig;
-            try changes.downloads.append(a, .{ .record = record, .data = list });
+            try changes.downloads.append(a, .{ .record = record });
+            // Control files are needed to finish the plan. Number them in
+            // actual transfer order and reuse the verified bytes at staging.
+            if (control) {
+                const jobs = changes.downloads.items;
+                std.mem.swap(Download, &jobs[controls], &jobs[jobs.len - 1]);
+                controls += 1;
+            }
         }
+        progress.file = "";
+        const jobs = changes.downloads.items;
+        // Checks only fetch manifest-listed, hashed control files. Never
+        // report payload or local inventory comparisons as downloads.
+        for (jobs[0..controls], 0..) |*job, index| {
+            progress.file = job.record.path;
+            if ((job.record.size orelse 0) > list_budget) return error.FileTooBig;
+            const data = try changes.fetch(io, a, prefix, index, list_budget);
+            list_budget -= data.len;
+            try markDeleted(a, files, data);
+            job.data = data;
+        }
+        progress.file = "";
         if (list_budget == policy.max_delete_bytes) return;
         // A delete directive is not evidence of ownership. Only a prior local
         // inventory AND an unchanged digest authorize removing an old file.
         for ([_]Format{ .dau, .txt }) |format| {
             const old = try files.find(format.name()) orelse continue;
+            progress.file = old.path;
             const bytes = try readLocal(io, a, root, old.path, max_manifest);
             for (try format.parse(a, bytes)) |*record| {
                 if (try files.obsolete(record.path) and try matches(io, root, record))
@@ -163,19 +192,29 @@ const Changes = struct {
             }
             break;
         }
+        progress.file = "";
     }
 
     /// Called by the NAR transaction after copying retained files. Reconfirm
     /// ownership on that private copy, not a potentially stale live pathname.
     pub fn finish(changes: *const Changes, io: Io, merged: Dir) !void {
         for (changes.removals.items) |record| {
+            changes.progress.file = record.path;
             if (!try matches(io, merged, record)) return error.InstallConflict;
             try merged.deleteFile(io, record.path);
         }
+        changes.progress.file = "";
         // Keep exactly one ownership inventory across format switches. Neither
         // descriptor validation failure nor a failed swap changes the live one.
         if (changes.superseded) |format| try merged.deleteFile(io, format.name());
-        try library.validatePackage(io, changes.allocator, merged, changes.kind);
+        const kind = changes.progress.kind;
+        library.validatePackage(io, changes.allocator, merged, kind) catch |err| {
+            const descriptor = if (kind == .ghost) "ghost/master/descript.txt" else "descript.txt";
+            changes.progress.file = for (changes.downloads.items) |job| {
+                if (std.ascii.eqlIgnoreCase(job.record.path, descriptor)) break job.record.path;
+            } else descriptor;
+            return err;
+        };
     }
 };
 
@@ -203,12 +242,15 @@ fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode,
         defer dir.close(io);
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        for (changes.downloads.items) |job| {
+        for (changes.downloads.items, 0..) |job, index| {
             defer _ = scratch.reset(.free_all);
-            const bytes = job.data orelse try changes.fetch(io, scratch.allocator(), prefix, job.record, max_payload);
+            changes.progress.file = job.record.path;
+            const bytes = job.data orelse try changes.fetch(io, scratch.allocator(), prefix, index, max_payload);
             try stage(io, dir, job.record.path, bytes);
         }
+        changes.progress.file = manifest.format.name();
         try stage(io, dir, manifest.format.name(), manifest.data);
+        changes.progress.file = "";
     }
     // Network operations may have yielded for a long time. Revalidate all
     // spelling and identity constraints before handing off to the swap.
@@ -228,22 +270,33 @@ fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode,
     };
 }
 
-pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode, kind: @import("../nar/types.zig").Kind, url: Bytes, check_only: bool) !usize {
+pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode, url: Bytes, progress: *Progress) !usize {
+    const kind = progress.kind;
     const dest = try tree.destination(a, base, root, kind);
     if (std.mem.findAny(u8, url, "?#") != null) return error.InvalidUrl;
     const prefix = if (std.mem.endsWith(u8, url, "/")) url else try std.mem.concat(a, u8, &.{ url, "/" });
-    var changes: Changes = .{ .allocator = a, .kind = kind };
+    var changes: Changes = .{ .allocator = a, .progress = progress };
     const manifest = blk: {
         const dir = try tree.openRoot(io, a, base, dest, inode);
         defer dir.close(io);
         var files: tree.Inventory = .{ .a = a };
         try files.scan(io, dir, "", 0);
-        const remote = try Manifest.get(io, a, prefix);
+        const remote = try Manifest.get(io, a, prefix, progress);
         try changes.plan(io, a, dir, prefix, remote, &files);
         break :blk remote;
     };
     const count = changes.downloads.items.len + changes.removals.items.len;
-    if (check_only or count == 0) {
+    // Ready and Complete describe the same plan, including only removals
+    // verified against the previous inventory and unchanged local digest.
+    if (progress.channel != null and count != 0) {
+        const names = try a.alloc(Bytes, count);
+        const split = changes.downloads.items.len;
+        for (names[0..split], changes.downloads.items) |*name, job| name.* = job.record.path;
+        for (names[split..], changes.removals.items) |*name, record| name.* = record.path;
+        progress.files = try std.mem.join(a, ",", names);
+        progress.ready(io, count);
+    }
+    if (progress.check or count == 0) {
         const current = try tree.openRoot(io, a, base, dest, inode);
         current.close(io);
     } else try publish(io, a, base, dest, inode, kind, prefix, manifest, &changes);

@@ -943,6 +943,12 @@ const App = struct {
         return result;
     }
 
+    fn updateQuery(ctx: *anyopaque, a: Allocator, owner: model.Id, event: t.Event) !Bytes {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        const index = self.residentIndex(owner) orelse return error.GhostStopped;
+        return self.instances[index].manage(a, .{ .kind = .update_query, .events = &.{event} });
+    }
+
     fn checkSelection(ctx: *anyopaque, a: Allocator, selected: []const *const model.Row) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         const active = try self.currentResidents(a);
@@ -1114,7 +1120,6 @@ const App = struct {
         self.manager.finish(a, job) catch |err| self.explorerError(a, err);
         const inst = self.instances[self.residentIndex(job.owner) orelse return];
         switch (job.action) {
-            .update => try inst.send(a, .{ .kind = .event, .event = try jobs.summary(a, job.kind, job.results) }),
             .headline => |sensor| {
                 if (job.failure) |err| {
                     _ = try inst.manage(a, .{ .kind = .headline, .events = try headline.failure(a, sensor, err) });
@@ -1136,9 +1141,19 @@ const App = struct {
         defer if (manager.view) |*view| {
             view.pulse = .{ .context = null, .stop = null };
         };
-        if (manager.job) |job| if (job.done.load(.acquire)) {
-            self.completed(a, job) catch |err| self.explorerError(a, err);
-        };
+        if (manager.job) |job| {
+            if (job.done.load(.acquire)) {
+                self.completed(a, job) catch |err| self.explorerError(a, err);
+            } else if (job.progress.peek()) |event| {
+                // No widget or resident crosses into the download worker.
+                // Keep forwarding after the originating window closes, but
+                // never hand the original selection to a replacement owner.
+                if (self.residentIndex(job.owner)) |index| {
+                    defer job.progress.release(self.io);
+                    self.instances[index].send(a, .{ .kind = .event, .event = event }) catch |err| std.log.warn("update event {s}: {t}", .{ event.id, err });
+                } else job.progress.close(self.io);
+            }
+        }
         if (manager.rescan) {
             manager.rescan = false;
             try self.refresh(a, .{ .items = &.{} });
@@ -1154,7 +1169,13 @@ const App = struct {
             };
         }
         modal.owner = manager.owner;
-        const pending = manager.poll(a, .{ .context = self, .check = checkSelection, .reserve = reserve }) catch |err| {
+        const pending = manager.poll(a, .{
+            .context = self,
+            .owner_name = if (self.residentIndex(manager.owner)) |index| self.instances[index].g.name else "",
+            .check = checkSelection,
+            .reserve = reserve,
+            .update_query = updateQuery,
+        }) catch |err| {
             manager.dirty = true;
             if (err == error.DialogUnavailable) manager.close();
             self.explorerError(a, err);

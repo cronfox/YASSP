@@ -54,6 +54,7 @@ pub const Entry = struct {
     group: Bytes = "",
     id: Bytes = "",
     author: Bytes = "",
+    craftmanname: Bytes = "",
     url: Bytes = "",
     homeurl: Bytes = "",
     website: Bytes = "",
@@ -80,6 +81,7 @@ pub const Entry = struct {
             if (eql(field, "id")) entry.id = value;
             if (eql(field, "craftman")) author = value;
             if (eql(field, "craftmanw")) author_w = value;
+            if (eql(field, "craftmanname")) entry.craftmanname = value;
             if (eql(field, "craftmanurl")) entry.url = value;
             if (eql(field, "homeurl")) entry.homeurl = value;
             if (eql(field, "readme")) entry.readme = value;
@@ -92,7 +94,7 @@ pub const Entry = struct {
         entry.author = if (author_w.len != 0) author_w else author;
         if (entry.website.len == 0) entry.website = source;
         entry.readme = try findReadme(io, a, scratch, dir, pack.path, entry.readme);
-        inline for (.{ "id", "author", "url", "homeurl", "website", "readme_charset" }) |key| {
+        inline for (.{ "id", "author", "craftmanname", "url", "homeurl", "website", "readme_charset" }) |key| {
             const value = &@field(entry, key);
             if (value.len != 0) value.* = try a.dupe(u8, value.*);
         }

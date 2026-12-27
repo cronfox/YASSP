@@ -192,7 +192,10 @@ pub const Context = struct {
             if (kind == .ghost or kind == .balloon or kind == .headline or kind == .plugin) row.allow(c.YEX_MOVE);
             if (webAddress(item.homeurl)) row.allow(c.YEX_UPDATE);
         }
-        if (webAddress(item.homeurl)) row.allow(c.YEX_CHECK);
+        // Explorer prefers descript.txt. Only its resident owner can supply
+        // a missing homeurl without loading another Ghost's code.
+        if (webAddress(item.homeurl) or (kind == .ghost and item.homeurl.len == 0 and row.current and state != null))
+            row.allow(c.YEX_CHECK);
         if (self.developer) {
             row.allow(c.YEX_MANIFESTS);
             row.allow(c.YEX_NAR);

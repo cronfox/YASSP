@@ -55,18 +55,24 @@ pub fn get(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Bytes {
     return (try download(io, a, url, max_bytes)).body;
 }
 
+/// Retain the final failing HTTP status for the update event, not the URL.
+pub fn getWithStatus(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: *u16) !Bytes {
+    status.* = 0;
+    return (try downloadWithin(io, a, url, max_bytes, .fromSeconds(30), status)).body;
+}
+
 pub const Response = struct { url: Bytes, body: Bytes };
 
 /// A single deadline includes connection, TLS, every redirect and the body.
 /// The caller's arena is used exclusively by this operation until it joins.
 pub fn download(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
-    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30));
+    return downloadWithin(io, a, url, max_bytes, .fromSeconds(30), null);
 }
 
-fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.Duration) !Response {
+fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.Duration, status: ?*u16) !Response {
     var done: Io.Event = .unset;
     _ = try parse(url);
-    var task = try io.concurrent(exchange, .{ io, a, url, @min(max_bytes, max_body), &done });
+    var task = try io.concurrent(exchange, .{ io, a, url, @min(max_bytes, max_body), &done, status });
     done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = limit } }) catch |err| {
         _ = task.cancel(io) catch {};
         return err;
@@ -76,14 +82,14 @@ fn downloadWithin(io: Io, a: Allocator, url: Bytes, max_bytes: usize, limit: Io.
 
 // A synchronous OS resolver can outlive cancellation. Only the disposable
 // child does network I/O; canceling the parent IPC call kills and reaps it.
-fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event) !Response {
+fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event, status: ?*u16) !Response {
     defer done.set(io);
     const gpa = std.heap.smp_allocator;
     // The Zig test runner does not implement the private command line. Run
     // the real loopback transfer directly unless a compiled host is supplied.
     const exe = if (builtin.is_test)
         testing.environ.getAlloc(gpa, "YASSP_TEST_HTTP") catch |err| switch (err) {
-            error.EnvironmentVariableMissing => return request(io, a, url, max_bytes),
+            error.EnvironmentVariableMissing => return request(io, a, url, max_bytes, status),
             else => return err,
         }
     else
@@ -98,6 +104,7 @@ fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event)
     var meta = std.heap.FixedBufferAllocator.init(&buffer);
     const reply = try client.call(io, meta.allocator(), .request, try metadata(a, max_bytes, url));
     if (reply.kind == .failure) {
+        if (status) |out| out.* = std.fmt.parseUnsigned(u16, reply.payload, 10) catch 0;
         inline for (.{ error.NotFound, error.InvalidUrl, error.InsecureRedirect, error.InvalidRedirect, error.TooManyRedirects, error.StreamTooLong, error.TlsInitializationFailed, error.CertificateBundleLoadFailure, error.ReadFailed, error.OutOfMemory }) |err|
             if (std.mem.eql(u8, reply.payload, @errorName(err))) return err;
         return error.HttpFailure;
@@ -138,11 +145,13 @@ pub fn worker(io: Io, a: Allocator) !void {
     if (query.kind != .request or query.payload.len < 8) return error.InvalidFrame;
     const size = std.mem.readInt(u64, query.payload[0..8], .little);
     if (size > max_body) return error.StreamTooLong;
-    var rest: Bytes = if (request(io, a, query.payload[8..], @intCast(size))) |result| blk: {
+    var status: u16 = 0;
+    var rest: Bytes = if (request(io, a, query.payload[8..], @intCast(size), &status)) |result| blk: {
         try ipc.send(io, out, .response, try metadata(a, result.body.len, result.url));
         break :blk result.body;
     } else |err| blk: {
-        try ipc.send(io, out, .failure, @errorName(err));
+        var code: [5]u8 = undefined;
+        try ipc.send(io, out, .failure, if (status == 0) @errorName(err) else try std.fmt.bufPrint(&code, "{d}", .{status}));
         break :blk "";
     };
     while (try ipc.receive(io, meta.allocator(), in)) |frame| {
@@ -154,7 +163,7 @@ pub fn worker(io: Io, a: Allocator) !void {
     }
 }
 
-fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
+fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize, status: ?*u16) !Response {
     // Keep certificates and socket buffers out of the caller's long-lived
     // arena, especially for updates fetching multiple files in succession.
     var client: std.http.Client = .{ .io = io, .allocator = std.heap.smp_allocator };
@@ -179,7 +188,10 @@ fn request(io: Io, a: Allocator, url: Bytes, max_bytes: usize) !Response {
                 current = try redirect(a, uri, head.location orelse return error.InvalidRedirect);
                 continue;
             },
-            else => return error.HttpFailure,
+            else => {
+                if (status) |out| out.* = @backingInt(head.status);
+                return error.HttpFailure;
+            },
         }
         if (head.content_length) |size| if (size > max_bytes) return error.StreamTooLong;
         var transfer: [64]u8 = undefined;
@@ -257,7 +269,7 @@ test "Explorer HTTP deadline cancels a peer that never sends headers" {
     defer arena.deinit();
     const a = arena.allocator();
     const url = try a.print("http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
-    try testing.expectError(error.Timeout, downloadWithin(io, a, url, 10, .fromMilliseconds(100)));
+    try testing.expectError(error.Timeout, downloadWithin(io, a, url, 10, .fromMilliseconds(100), null));
 }
 
 test "Explorer HTTP follows relative redirects, distinguishes missing files and bounds chunked bytes" {
@@ -295,7 +307,9 @@ test "Explorer HTTP follows relative redirects, distinguishes missing files and 
     errdefer _ = task.cancel(io) catch {};
     try testing.expectEqualStrings("日", try get(io, a, url, 3));
     try testing.expectError(error.NotFound, get(io, a, url, 3));
-    try testing.expectError(error.HttpFailure, get(io, a, url, 3));
+    var status: u16 = 0;
+    try testing.expectError(error.HttpFailure, getWithStatus(io, a, url, 3, &status));
+    try testing.expectEqual(500, status);
     try testing.expectError(error.StreamTooLong, get(io, a, url, 3));
     try task.await(io);
 }

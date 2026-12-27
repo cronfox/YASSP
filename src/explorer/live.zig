@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
 pub const Command = struct {
-    kind: enum { query, reserve, shell, balloon, dress, plugin, unload_plugin, headline },
+    kind: enum { query, reserve, shell, balloon, dress, plugin, unload_plugin, headline, update_query },
     paths: []const Bytes = &.{},
     path: Bytes = "",
     shell: Bytes = "",

@@ -1052,6 +1052,58 @@ test "resident Explorer uses exact live catalogs and replies outlive the selecte
     try std.testing.expectError(error.StaleSelection, fixture.run(a, .{ .kind = .balloon, .path = cloud }));
 }
 
+test "Explorer lifecycle legacy owner retains the descriptor URL for unrepresentable optional override metadata" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.session.client.charset = "Shift_JIS";
+    fixture.session.client.legacy = "2.3";
+    fixture.session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.startsWith(u8, frame, "GET String SHIORI/2.3\r\n"));
+            try std.testing.expect(std.mem.find(u8, frame, "Reference2: Artist\r\n") != null);
+            return "SHIORI/2.3 200 OK\r\nString: https://new.example.org/\r\n\r\n";
+        }
+    }.exchange;
+    var refs_override = [_]?Bytes{ "balloon", "Rain", "\u{10000}", "rain", "https://example.org/" };
+    const query: explorer.Command = .{ .kind = .update_query, .events = &.{.{ .id = "other_homeurl_override", .refs = &refs_override }} };
+    try std.testing.expectEqualStrings("", try fixture.run(a, query));
+    refs_override[2] = "Artist";
+    try std.testing.expectEqualStrings("https://new.example.org/", try fixture.run(a, query));
+    try std.testing.expect(!fixture.session.stage.player.busy);
+}
+
+test "Explorer lifecycle uses text resources without speaking and only a script takes over manual updates" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const process: explorer.Command = .{ .kind = .update_query, .events = &.{.{ .id = "OnUpdateProcessExec", .refs = &.{"manual"} }} };
+    try std.testing.expectEqualStrings("", try fixture.run(a, process));
+    fixture.session.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: homeurl\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: https://example.org/data/\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnUpdateProcessExec\r\nReference0: manual\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: custom\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try std.testing.expectEqualStrings("https://example.org/data/", try fixture.run(a, .{ .kind = .update_query, .events = &.{.{ .id = "homeurl" }} }));
+    try std.testing.expect(!fixture.session.stage.player.busy);
+    try std.testing.expect((try fixture.run(a, process)).len != 0);
+    try std.testing.expectEqualStrings("custom", fixture.session.stage.player.source);
+}
+
 test "resident Explorer RSS alternatives, paged replies and escaped fallback never gain local authority" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2136,6 +2188,22 @@ const Session = struct {
         const stage = &self.stage;
         switch (cmd.kind) {
             .query => return self.explorerState(a),
+            .update_query => {
+                if (cmd.events.len != 1) return error.InvalidWorkerCommand;
+                const event = cmd.events[0];
+                if (is(event.id, "OnUpdateProcessExec")) {
+                    const answer = try self.send(a, .{ .id = event.id, .refs = event.refs });
+                    return if (speaks(answer)) "handled" else "";
+                }
+                if (!is(event.id, "homeurl") and !is(event.id, "other_homeurl_override")) return error.InvalidWorkerCommand;
+                const answer = self.send(a, .{ .id = event.id, .refs = event.refs, .confidential = true, .external = event.refs.len != 0 }) catch |err| {
+                    // A legacy Ghost may not encode another package's author.
+                    // Only the optional override may fall back to descript.txt.
+                    if (err == error.UnrepresentableCharacter and is(event.id, "other_homeurl_override")) return "";
+                    return err;
+                };
+                return answer.value orelse "";
+            },
             .shell, .balloon => {
                 if (!std.fs.path.isAbsolute(cmd.path)) return error.StaleSelection;
                 if (self.reserved(cmd.path)) return error.PackageInUse;
