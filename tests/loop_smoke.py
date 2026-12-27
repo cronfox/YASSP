@@ -94,15 +94,17 @@ def properties(exe, root):
     numbers = info["Reference2"].split(",")
     if "0" not in numbers or numbers != sorted(set(numbers), key=int):
         raise AssertionError(f"invalid Shell inventory: {numbers!r}")
-    result = check(events, "OnCheckRead", Reference0="雪鳥", Reference1="0", Reference3="hidden",
-                   Reference4=username, Reference5=info["Reference2"], Reference6="YASSP")
+    result = check(events, "OnCheckRead", SenderType="internal,property", SecurityLevel="local",
+                   Reference0="雪鳥", Reference1="0", Reference3="hidden", Reference4=username,
+                   Reference5=info["Reference2"], Reference6="YASSP")
     if "Reference2" in result:
         raise AssertionError(f"unknown scope inherited another actor's surface: {result!r}")
-    translated = check(events, "OnTranslate", source="OnCheckRead")
+    translated = check(events, "OnTranslate", source="OnCheckRead",
+                       SenderType="internal,property", SecurityLevel="local")
     if not translated["Reference0"].startswith(r"\_q雪鳥:hidden\!"):
         raise AssertionError(f"property expansion disagreed with get,property: {translated!r}")
     # Reset is a known empty property, not a missing one.
-    check(events, "OnCheckReset", Reference0="", Reference1="Loop")
+    check(events, "OnCheckReset", SenderType="internal,property", Reference0="", Reference1="Loop")
 
 
 def guarded(exe, root):

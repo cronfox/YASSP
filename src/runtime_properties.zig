@@ -406,7 +406,7 @@ fn readValue(vars: t.Variables, key: Bytes, buf: *[32]u8) ?Bytes {
 }
 
 fn extensionValue(d: t.Dispatcher, a: Allocator, name: Bytes, limit: usize) !?Bytes {
-    const response = try d.send(a, .{ .id = "property.get", .refs = &.{name} });
+    const response = try d.send(a, .{ .id = "property.get", .sender_type = "internal,property", .refs = &.{name} });
     if (response.status != 200) return null;
     const value = response.value orelse return null;
     return if (value.len <= limit and safe(value)) value else null;
@@ -541,6 +541,7 @@ pub const Properties = struct {
             if (after(field, "ext.")) |name| {
                 if (name.len != 0) _ = try d.send(a, .{
                     .id = "property.set",
+                    .sender_type = "internal,property",
                     .refs = &.{ try a.dupe(u8, name), try a.dupe(u8, args[3]) },
                 });
             } else if (s.menu(field)) |k| {
@@ -558,14 +559,21 @@ pub const Properties = struct {
         var pending: [256]u8 = undefined;
         var count: usize = 0;
         var remaining: usize = 1024 * 1024;
-        var confidential = false;
+        var own_name = false;
+        var peer_name = false;
         for (args[3..], refs, 0..) |key, *out, i| {
             if (key.len == 0) continue;
             var buf: [32]u8 = undefined;
             if (readValue(vars, key, &buf)) |value| {
                 if (value.len > remaining or !safe(value)) continue;
                 if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("charset.zig").check(value, encoding) catch continue;
-                if (std.mem.endsWith(u8, key, ".username")) confidential = true;
+                if (std.mem.endsWith(u8, key, ".username")) {
+                    // Returning the engine's own name must not downgrade its
+                    // next local property command. Never relay the response.
+                    if (snap != null and is(snap.?.localField(key) orelse "", "username")) {
+                        own_name = true;
+                    } else peer_name = true;
+                }
                 remaining -= value.len;
                 out.* = try a.dupe(u8, value);
                 continue;
@@ -591,7 +599,13 @@ pub const Properties = struct {
             remaining -= value.len;
             out.* = try a.dupe(u8, value);
         }
-        return .{ .id = callback, .refs = refs, .confidential = confidential or count != 0 };
+        return .{
+            .id = callback,
+            .sender_type = "internal,property",
+            .refs = refs,
+            .confine_reply = own_name,
+            .confidential = peer_name or count != 0,
+        };
     }
 };
 
@@ -625,6 +639,7 @@ const Peer = struct {
         const self: *Peer = @ptrCast(@alignCast(ptr));
         self.calls += 1;
         try testing.expect(!event.notify);
+        try testing.expectEqualStrings("internal,property", event.sender_type);
         if (std.mem.eql(u8, event.id, "property.set")) {
             try testing.expectEqual(2, event.refs.len);
             try testing.expectEqualStrings("profile.key", event.refs[0].?);
@@ -780,6 +795,7 @@ test "runtime properties isolate mutable shell and dress menus and ignore read-o
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnRead", "currentghost.shelllist.index(1).menu", "currentghost.username" } }, v2, peer.dispatcher())).?;
     try testing.expectEqualStrings("hidden", result.refs[0].?);
     try testing.expectEqualStrings("U", result.refs[1].?);
+    try testing.expect(result.confine_reply and !result.confidential);
     _ = try p.command(testing.allocator, a, .{ .kind = .set_property, .args = &.{ "set", "property", "currentghost.shelllist(夜).menu", "" } }, v2, peer.dispatcher());
     try testing.expect(p.shellVisible(sample.shells[1]));
     try testing.expectEqual(.none, p.dressMode(sample.shells[1], 0, &.{}));
@@ -858,6 +874,7 @@ test "runtime properties round trip actual package descriptors and keep identica
         "activeghostlist.index(1).craftmanw", "ghostlist.index(0).username", "ghostlist.index(0).icon", "currentghost.icon",      "ghostlist.index(1).thumbnail", "currentghost.shelllist.current.craftmanw", "currentghost.balloon.craftmanw", "balloonlist(Blue).index",
         "currentghost.update_result",         "currentghost.update_time",
     } }, v, peer.dispatcher())).?;
+    try testing.expect(result.confidential);
     for ([_]?Bytes{ "Second", "Second", "Second", "https://author/", "https://update/", "First", "Peer", null, try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "face.ico" }), try std.fs.path.join(a, &.{ ghosts[1].path, "ghost", "master", "Thumbnail.PNG" }), "Moon", "Cloud", "0", "updated", "1700000001" }, result.refs) |expected, actual| {
         if (expected) |want| {
             const value = actual orelse return error.MissingValue;

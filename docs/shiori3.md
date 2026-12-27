@@ -48,7 +48,7 @@
 | `sakuraapi` | Sakura API | 未实现。仅能解析此属性，不生成 | 否（SSP 扩展） |
 | `embed` | `\![embed]` 引发 | 支持。嵌入和重新嵌入均为 `internal,embed` | 否（SSP 扩展） |
 | `raise` | `\![raise]` 引发 | 支持。本 Ghost 为 `internal,raise`，其他 Ghost 收到 `external,raise`；脚本 `notify` 也走此来源分类 | 否（SSP 扩展） |
-| `property` | 属性查询引发 | 未实现此标记。属性查询及回调存在，但沿用默认 `internal` | 否（SSP 扩展） |
+| `property` | 属性查询引发 | 支持。`get,property` 指定的回调和当前 Ghost 的 `property.get`、`property.set` 扩展请求使用 `internal,property`。此来源不授予本地权限 | 否（SSP 扩展） |
 | `plugin` | 插件引发 | 支持。插件返回给当前 Ghost 的事件及插件脚本的翻译请求使用 `external,plugin` | 否（SSP 扩展） |
 | `sstp` | SSTP 引发 | 支持。SSTP 事件为 `external,sstp`，可再加 `communicate` | 否（SSP 扩展） |
 | `communicate` | 通信协议引发 | 部分。跨 Ghost 通信以及 SSTP `COMMUNICATE`、`GIVE` 文档带此标记；用户通信框提交的 `OnCommunicate` 为 `internal` | 否（SSP 扩展） |
