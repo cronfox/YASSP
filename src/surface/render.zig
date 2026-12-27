@@ -244,6 +244,7 @@ fn drawMethod(name: Bytes, static: bool) !blend.Method {
 const Track = struct {
     animation: *const Animation,
     patterns: []const Pattern,
+    offset: model.Offset = .{},
     state: State = .normal,
 
     const State = enum { normal, reserved, drawn };
@@ -289,7 +290,10 @@ const Track = struct {
 const Step = struct {
     pattern: *const Pattern,
     dress: bool,
+    offset: model.Offset,
 };
+
+const BindOffsets = std.AutoHashMapUnmanaged(u32, model.Offset);
 
 const Plan = struct {
     background: std.ArrayList(Step) = .empty,
@@ -298,17 +302,24 @@ const Plan = struct {
     move_x: i32 = 0,
     move_y: i32 = 0,
 
-    fn build(budget: *Budget, s: model.Surface, selection: model.Selection, nested: bool) !Plan {
+    fn build(budget: *Budget, s: model.Surface, selection: model.Selection, nested: bool, bind_offsets: *BindOffsets) !Plan {
         const arena = budget.allocator();
         // Frames select one pattern per animation. Only static dress groups
         // propagate to referenced parts, even when IDs overlap with the root.
-        var frames: std.AutoHashMapUnmanaged(u32, []const Pattern) = .empty;
+        const Selected = struct { patterns: []const Pattern, offset: model.Offset };
+        var frames: std.AutoHashMapUnmanaged(u32, Selected) = .empty;
         if (!nested) {
             for (selection.frames) |frame| {
+                const id = frame.pattern orelse {
+                    // A wardrobe group can exist only on a referenced part.
+                    // Index its offset once for the entire composition.
+                    try bind_offsets.put(arena, frame.animation, frame.offset);
+                    continue;
+                };
                 const index = byId(Animation, s.animations, frame.animation) orelse return error.AnimationNotFound;
                 const patterns = s.animations[index].patterns;
-                const j = byId(Pattern, patterns, frame.pattern) orelse return error.PatternNotFound;
-                try frames.put(arena, frame.animation, patterns[j..][0..1]);
+                const j = byId(Pattern, patterns, id) orelse return error.PatternNotFound;
+                try frames.put(arena, frame.animation, .{ .patterns = patterns[j..][0..1], .offset = frame.offset });
             }
         }
         if (frames.count() == 0 and selection.binds.len == 0) return .{};
@@ -319,14 +330,22 @@ const Plan = struct {
                 try budget.spend(selection.binds.len);
                 if (std.mem.findScalar(u32, selection.binds, a.id) == null) continue;
             }
-            const patterns = if (is(a.interval, "bind")) a.patterns else frames.get(a.id) orelse continue;
+            const selected: Selected = if (is(a.interval, "bind")) .{
+                .patterns = a.patterns,
+                .offset = bind_offsets.get(a.id) orelse .{},
+            } else frames.get(a.id) orelse continue;
+            const patterns = selected.patterns;
             try budget.spend(patterns.len);
             var stopped = false;
             for (patterns) |p| {
                 if (std.mem.eql(u8, p.target, "-1")) stopped = true;
                 if (std.mem.eql(u8, p.target, "-2")) stop_others = true;
             }
-            if (!stopped) try tracks.append(arena, .{ .animation = a, .patterns = patterns });
+            if (!stopped) try tracks.append(arena, .{
+                .animation = a,
+                .patterns = patterns,
+                .offset = selected.offset,
+            });
         }
 
         // Reserve inserted groups before drawing, even if the target has
@@ -352,37 +371,40 @@ const Plan = struct {
             Track.paintOrder(tracks.items, state, true, s.ascend);
             for (tracks.items) |*t| {
                 if (t.state != state) continue;
-                try plan.expand(arena, tracks.items, t, t.animation.background, 0, if (nested) null else budget.left.layout);
+                try plan.expand(arena, tracks.items, t, t.animation.background, 0, .{}, if (nested) null else budget.left.layout);
             }
         }
         return plan;
     }
 
-    fn expand(self: *Plan, arena: Allocator, tracks: []Track, t: *Track, background: bool, depth: usize, layout: ?*Layout) !void {
+    fn expand(self: *Plan, arena: Allocator, tracks: []Track, t: *Track, background: bool, depth: usize, parent: model.Offset, layout: ?*Layout) !void {
         if (t.state == .drawn) return;
         if (depth >= max_depth) return error.SurfaceNestingTooDeep;
         t.state = .drawn;
         const dress = is(t.animation.interval, "bind");
+        const offset = try parent.plus(t.offset.x, t.offset.y);
         var pending = layout;
         for (t.patterns) |*p| {
             if (std.mem.eql(u8, p.target, "-2")) continue;
+            const move = !dress and is(p.method, "move");
             if (pending) |out| {
                 // A bind can begin with control patterns. Record its regions
                 // once, at the first participating pattern in paint order.
-                try out.add(arena, t.animation.collisions, background);
+                try out.add(arena, t.animation.collisions, background, if (move) .{} else offset);
                 pending = null;
             }
             if (dress and is(p.method, "insert")) {
                 if (Track.inserted(tracks, p.target)) |other|
-                    try self.expand(arena, tracks, other, background, depth + 1, layout);
+                    try self.expand(arena, tracks, other, background, depth + 1, offset, layout);
                 continue;
             }
-            const step: Step = .{ .pattern = p, .dress = dress };
+            const step: Step = .{ .pattern = p, .dress = dress, .offset = offset };
             if (isBase(p, dress)) {
                 self.base = step;
-            } else if (!dress and is(p.method, "move")) {
-                self.move_x = p.x;
-                self.move_y = p.y;
+            } else if (move) {
+                const delta = try offset.plus(p.x, p.y);
+                self.move_x = delta.x;
+                self.move_y = delta.y;
             } else {
                 const list = if (background) &self.background else &self.foreground;
                 try list.append(arena, step);
@@ -403,6 +425,7 @@ const Composer = struct {
     path: [max_depth]u32 = undefined,
     cycles: usize = 0,
     parts: std.AutoHashMapUnmanaged(u64, Layer) = .empty,
+    bind_offsets: BindOffsets = .empty,
 
     fn render(self: *Composer, id: u32) !Layer {
         // SSP reserves negative coordinates even in inactive animations.
@@ -441,7 +464,7 @@ const Composer = struct {
         if (self.budget.left.visits == 0) return error.RenderLimitExceeded;
         self.budget.left.visits -= 1;
         try self.budget.spend(s.animations.len + s.elements.len);
-        const plan = try Plan.build(self.budget, s, self.selection, depth != 0);
+        const plan = try Plan.build(self.budget, s, self.selection, depth != 0, &self.bind_offsets);
         const layout = if (depth == 0) self.budget.left.layout else null;
         if (layout) |out| {
             out.x = plan.move_x;
@@ -473,6 +496,19 @@ const Composer = struct {
             };
             break :blk fitted;
         } else try self.baseImage(s, raw, asis, if (base_only) origin else .{});
+        if (layout) |out| {
+            if (out.base_clip) |clip| {
+                out.base_width = @intCast(@max(0, clip.right));
+                out.base_height = @intCast(@max(0, clip.bottom));
+            } else if (base) |layer| {
+                // Padding to the left/top of logical zero is not part of
+                // the base's right/bottom balloon anchor.
+                const c = layer.canvas;
+                const offset: model.Offset = if (plan.base) |step| step.offset else .{};
+                out.base_width = @intCast(@max(0, @as(i64, c.x) - offset.x + c.bitmap.width));
+                out.base_height = @intCast(@max(0, @as(i64, c.y) - offset.y + c.bitmap.height));
+            }
+        }
         if (base_only) {
             const layer = base orelse return error.SurfaceNotFound;
             // Keep an uncomposed part straight: a raw overlay fuses both
@@ -554,6 +590,7 @@ const Composer = struct {
             if (self.budget.left.layout) |out| {
                 const replacement = self.shell.surfaces.getPtr(id) orelse return error.SurfaceNotFound;
                 out.base = replacement.collisions;
+                out.base_offset = step.offset;
             }
         }
         if (step.dress and std.mem.findScalar(u32, self.path[0 .. depth + 1], id) != null) {
@@ -571,10 +608,11 @@ const Composer = struct {
             if (before == self.cycles) try self.parts.put(self.arena, key, part_image);
             break :blk part_image;
         };
-        if (!base) {
-            layer.canvas.x = std.math.add(i32, layer.canvas.x, p.x) catch return error.InvalidImageSize;
-            layer.canvas.y = std.math.add(i32, layer.canvas.y, p.y) catch return error.InvalidImageSize;
-        }
+        // Translate the instance, never the cached part or the shared pattern.
+        const delta = if (base) step.offset else try step.offset.plus(p.x, p.y);
+        const position = try delta.plus(layer.canvas.x, layer.canvas.y);
+        layer.canvas.x = position.x;
+        layer.canvas.y = position.y;
         layer.method = method;
         layer.alpha = p.alpha;
         return layer;
@@ -633,6 +671,25 @@ fn snapshot(arena: Allocator, definitions: []const model.Surface, selection: mod
         if (s.name) |name| try shell.names.put(arena, name, s.id);
     }
     return compose(arena, &shell, .{ .context = &shell, .load = pixels }, definitions[0].id, selection, .{});
+}
+
+test "shared bind offsets translate both the root and nested instance without selecting nested playback" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const out = try snapshot(pool.allocator(), &.{
+        .{ .id = 0, .animations = &.{
+            .{ .id = 2, .interval = "never", .patterns = &.{.{ .id = 0, .method = "overlay", .target = "3", .x = 3 }} },
+            .{ .id = 7, .interval = "bind", .patterns = &.{.{ .id = 0, .method = "overlay", .target = "1" }} },
+        } },
+        .{ .id = 3, .animations = &.{
+            .{ .id = 2, .interval = "never", .patterns = &.{.{ .id = 0, .method = "overlay", .target = "1" }} },
+            .{ .id = 7, .interval = "bind", .patterns = &.{.{ .id = 0, .method = "overlay", .target = "1" }} },
+        } },
+    }, .{ .binds = &.{7}, .frames = &.{
+        .{ .animation = 2, .pattern = 0 },
+        .{ .animation = 7, .pattern = null, .offset = .{ .x = 1 } },
+    } });
+    try std.testing.expectEqualSlices(Pixel, &.{ red, green, clear, blue, green }, out.bitmap.pixels);
 }
 
 test "element zero replaces even a broken PNG; transforms and offsets expand in surface coordinates" {

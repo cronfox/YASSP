@@ -120,6 +120,8 @@ pub const View = struct {
     }
 };
 
+const max_display_scale = 400;
+
 // surface/image limits either resampled dimension to 4096 pixels. Keep a
 // larger native image at 100% rather than shrinking it on a zoom-in.
 fn displayScale(bitmap: sm.Bitmap, requested: u32) u32 {
@@ -198,6 +200,12 @@ const Picture = struct {
             .no_move = scene.no_move,
             .metadata = metadata,
         });
+        // A move changes the origin without growing the bitmap. The cached
+        // picture must still leave room for a balloon at any later zoom.
+        const farthest: u64 = @max(@abs(canvas.x), @abs(canvas.y));
+        const max_origin = positioning.coordinate_limit - sm.Bitmap.max_dimension;
+        if (farthest * displayScale(canvas.bitmap, max_display_scale) / 100 > max_origin)
+            return error.InvalidMoveOrigin;
         return .{
             .pool = pool,
             .metadata = metadata,
@@ -285,8 +293,30 @@ const Request = struct {
     fn resolve(self: *const Request, io: Io, gpa: Allocator, scene: t.Scene, retain: bool) !?Picture {
         var selection = self.selection;
         var id = self.id;
+        var unshifted: ?[]sm.Frame = null;
+        defer if (unshifted) |frames| gpa.free(frames);
         while (true) {
             return Picture.load(io, gpa, scene, id, selection) catch |err| switch (err) {
+                error.InvalidImageSize, error.RenderLimitExceeded, error.InvalidMoveOrigin => {
+                    // Only the compositor knows the total extent of nested
+                    // parts. Preserve the last good picture; on first paint
+                    // try the same selection once without script offsets.
+                    for (selection.frames) |frame| {
+                        if (frame.offset.x != 0 or frame.offset.y != 0) break;
+                    } else {
+                        // Even an unadjusted move pattern can be out of range.
+                        if (err != error.InvalidMoveOrigin or selection.frames.len == 0) return err;
+                        if (retain) return null;
+                        selection.frames = &.{};
+                        continue;
+                    }
+                    if (retain) return null;
+                    const frames = try gpa.dupe(sm.Frame, selection.frames);
+                    unshifted = frames;
+                    for (frames) |*frame| frame.offset = .{};
+                    selection.frames = frames;
+                    continue;
+                },
                 error.AnimationNotFound, error.PatternNotFound => {
                     if (selection.frames.len == 0) return err;
                     selection.frames = &.{};
@@ -511,8 +541,8 @@ pub const Renderer = struct {
         const frames = try arena.alloc(t.Frame, 2 * actors.len);
         const hits = try arena.alloc(HitMap, actors.len);
         var sizes: std.ArrayList(Size) = .initBuffer(try arena.alloc(Size, actors.len));
-        const shell_scale = std.math.clamp(scene.shell_scale, 25, 400);
-        const balloon_scale = std.math.clamp(scene.balloon_scale, 25, 400);
+        const shell_scale = std.math.clamp(scene.shell_scale, 25, max_display_scale);
+        const balloon_scale = std.math.clamp(scene.balloon_scale, 25, max_display_scale);
         for (self.slots.values()) |*slot| slot.seen = false;
         for (actors, hits, 0..) |actor, *map, index| {
             const entry = try self.slots.getOrPut(gpa, actor.scope);
@@ -583,10 +613,27 @@ pub const Renderer = struct {
                 const bitmap = try transform(&self.engine, gpa, arena, b.canvas.bitmap, Axes.uniform(percent), 255);
                 var geo = b.geometry;
                 geo.offset = try scaledOffset(geo.offset, percent);
-                const placement = try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, character, bitmap, geo);
+                var anchor = character;
+                const placement = positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, bitmap, geo) catch |err| blk: {
+                    // Negative layers shift the origin; positive ones extend
+                    // the far edges. Use the logical base for placement only,
+                    // keeping the rendered pixels and hit geometry intact.
+                    if (slot.picture == null) return err;
+                    const applied = slot.picture.?.variant.?.scale;
+                    const width = meta.layout.base_width;
+                    const height = meta.layout.base_height;
+                    anchor = .{ .bitmap = .{
+                        .width = if (width == 0) 0 else @intCast(@max(1, @as(u64, width) * @abs(applied.x) / 10000)),
+                        .height = if (height == 0) 0 else @intCast(@max(1, @as(u64, height) * @abs(applied.y) / 10000)),
+                        .pixels = &.{},
+                    } };
+                    if (character.x == 0 and character.y == 0 and character.bitmap.width == anchor.bitmap.width and
+                        character.bitmap.height == anchor.bitmap.height) return err;
+                    break :blk try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, bitmap, geo);
+                };
                 speech.bitmap = bitmap;
-                speech.origin = try balloonOrigin(character, placement.point);
-                try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, character, balloon_scale);
+                speech.origin = try balloonOrigin(anchor, placement.point);
+                try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, anchor, balloon_scale);
                 speech.locked = placement.locked;
                 speech.right = placement.right;
                 map.balloon_width = b.canvas.bitmap.width;
@@ -1454,6 +1501,114 @@ test "scene takes live animation and wardrobe selections only, including in-plac
     actors[0].unbinds = &.{9};
     const unbound = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, unbound.frames[0].bitmap.?.pixels);
+}
+
+test "scene anchors dialogue to the base when signed animation expansion exhausts the balloon coordinate range" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\nsakura.balloon.offsety,1040000\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation2.interval,never
+        \\animation2.pattern0,overlay,1,0,0,0
+        \\animation2.collision0,0,0,1,1,Dot
+        \\}
+    });
+    try swatch(a, tmp.dir, "surface0.png", 8, 12, red);
+    try swatch(a, tmp.dir, "surface1.png", 1, 1, blue);
+    try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
+    var frames = [_]sm.Frame{.{ .animation = 2, .pattern = 0, .offset = .{ .y = -10000 } }};
+    var actors = [_]t.Actor{.{ .frames = &frames, .text = "Hi" }};
+    const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+
+    const above = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(-10000, above.frames[0].origin.y);
+    try testing.expectEqualStrings("Dot", above.hit(.{}, .{}).region.name);
+    try testing.expectEqual(t.Point{ .x = -64, .y = 1040000 }, above.frames[1].origin);
+    try testing.expectEqual(64, above.frames[1].bitmap.?.width);
+
+    // Positive expansion does not change the canvas origin. Bottom
+    // placement must use the original base height, not the distant layer.
+    actors[0].balloon_position.alignment = .bottom;
+    frames[0].offset.y = 10000;
+    const below = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(10001, below.frames[0].bitmap.?.height);
+    try testing.expectEqualStrings("Dot", below.hit(.{}, .{ .y = 10000 }).region.name);
+    try testing.expectEqual(t.Point{ .x = -28, .y = 1040012 }, below.frames[1].origin);
+    try testing.expectEqual(64, below.frames[1].bitmap.?.width);
+}
+
+test "scene rejects extreme SERIKO move origins before caching even when dialogue and zoom change later" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\collision0,0,0,8,8,Body
+        \\animation2.interval,never
+        \\animation2.pattern0,move,0,0,0,0
+        \\animation2.pattern1,move,0,0,140000,-140000
+        \\}
+    });
+    try swatch(a, tmp.dir, "surface0.png", 8, 8, red);
+    try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
+    var frames = [_]sm.Frame{.{ .animation = 2, .pattern = 0, .offset = .{ .y = 2000000 } }};
+    var actors = [_]t.Actor{.{ .frames = &frames, .text = "Hi" }};
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = path, .alpha = "full" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    const cold = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{}, cold.frames[0].origin);
+    try testing.expectEqual(t.Point{ .x = -64 }, cold.frames[1].origin);
+    try testing.expectEqual(64, cold.frames[1].bitmap.?.width);
+
+    // The pattern and script delta separately fit. Together they exceed
+    // the placement range only after zooming a cached picture to 400%.
+    actors[0].text = "";
+    scene.shell_scale = 25;
+    frames[0] = .{ .animation = 2, .pattern = 1, .offset = .{ .x = 130000, .y = -130000 } };
+    const quiet = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{}, quiet.frames[0].origin);
+    actors[0].text = "Hi";
+    scene.shell_scale = 400;
+    scene.balloon_scale = 400;
+    const zoom = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(t.Point{}, zoom.frames[0].origin);
+    try testing.expectEqualStrings("Body", zoom.hit(.{}, .{}).region.name);
+    try testing.expectEqual(t.Point{ .x = -256 }, zoom.frames[1].origin);
+    try testing.expectEqual(256, zoom.frames[1].bitmap.?.width);
+
+    // A valid movement can also collide with a separately valid Ghost
+    // balloon offset. Keep the logical anchor instead of losing speech.
+    scene.ghost_descriptor = "sakura.balloon.offsetx,-65000\n";
+    frames[0] = .{ .animation = 2, .pattern = 0, .offset = .{ .x = 250000 } };
+    const distant = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(1000000, distant.frames[0].origin.x);
+    try testing.expectEqualStrings("Body", distant.hit(.{}, .{}).region.name);
+    try testing.expectEqual(-65256, distant.frames[1].origin.x);
+    try testing.expectEqual(256, distant.frames[1].bitmap.?.width);
 }
 
 test "scene bounds oversized display zoom independently for shell and balloon without moving hit targets" {

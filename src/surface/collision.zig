@@ -158,17 +158,23 @@ fn contains(shape: Collision.Shape, x: i32, y: i32) bool {
 /// within a group nearest the viewer. Coordinates are relative to the
 /// owning Surface, not the PNG of an individual animation pattern.
 pub const Layout = struct {
-    foreground: std.ArrayList([]const Collision) = .empty,
-    background: std.ArrayList([]const Collision) = .empty,
+    const Group = struct { regions: []const Collision, offset: model.Offset };
+
+    foreground: std.ArrayList(Group) = .empty,
+    background: std.ArrayList(Group) = .empty,
     base: []const Collision = &.{},
+    base_offset: model.Offset = .{},
     base_clip: ?model.Clip = null,
+    // Logical far edges before animation layers enlarge or move the canvas.
+    base_width: u32 = 0,
+    base_height: u32 = 0,
     x: i32 = 0,
     y: i32 = 0,
 
-    pub fn add(self: *Layout, arena: Allocator, regions: []const Collision, background: bool) !void {
+    pub fn add(self: *Layout, arena: Allocator, regions: []const Collision, background: bool, offset: model.Offset) !void {
         if (regions.len == 0) return;
         const groups = if (background) &self.background else &self.foreground;
-        try groups.append(arena, regions);
+        try groups.append(arena, .{ .regions = regions, .offset = offset });
     }
 
     pub fn hit(self: *const Layout, x: i32, y: i32) Bytes {
@@ -176,19 +182,21 @@ pub const Layout = struct {
         const local_y = std.math.cast(i32, @as(i64, y) - self.y) orelse return "";
         if (groupHit(self.foreground.items, local_x, local_y)) |name| return name;
         if (self.base_clip == null or inside(self.base_clip.?, local_x, local_y)) {
-            if (first(self.base, local_x, local_y)) |name| return name;
+            if (first(.{ .regions = self.base, .offset = self.base_offset }, local_x, local_y)) |name| return name;
         }
         return groupHit(self.background.items, local_x, local_y) orelse "";
     }
 
-    fn groupHit(groups: []const []const Collision, x: i32, y: i32) ?Bytes {
+    fn groupHit(groups: []const Group, x: i32, y: i32) ?Bytes {
         var it = std.mem.reverseIterator(groups);
         while (it.next()) |group| if (first(group, x, y)) |name| return name;
         return null;
     }
 
-    fn first(group: []const Collision, x: i32, y: i32) ?Bytes {
-        for (group) |c| if (contains(c.shape, x, y)) return c.name;
+    fn first(group: Group, x: i32, y: i32) ?Bytes {
+        const local_x = std.math.sub(i32, x, group.offset.x) catch return null;
+        const local_y = std.math.sub(i32, y, group.offset.y) catch return null;
+        for (group.regions) |c| if (contains(c.shape, local_x, local_y)) return c.name;
         return null;
     }
 };

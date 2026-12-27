@@ -77,20 +77,65 @@ pub const Motion = struct {
         }
     }
 
+    pub fn pause(self: *Motion, scope: u32, id: Bytes, now: u64) void {
+        const scene = self.scenes.getPtr(scope) orelse return;
+        const track = scene.find(id) orelse return;
+        if (track.paused_at != null) return;
+        track.paused_at = now;
+        _ = scene.updateNext();
+    }
+
+    pub fn unpause(self: *Motion, scope: u32, id: Bytes, now: u64) void {
+        const scene = self.scenes.getPtr(scope) orelse return;
+        const track = scene.find(id) orelse return;
+        track.unpause(now);
+        _ = scene.advance(now);
+    }
+
+    pub fn resolveId(self: *const Motion, scope: u32, raw: Bytes) ?u32 {
+        const scene = self.scenes.getPtr(scope) orelse return null;
+        return scene.resolveId(raw);
+    }
+
+    pub fn setOffset(self: *Motion, scope: u32, id: u32, offset: model.Offset, wardrobe: bool) !void {
+        const scene = self.scenes.getPtr(scope) orelse return;
+        // Only descriptor-backed IDs can outlive the absence of a root
+        // track. A disabled group can become active later in this pose.
+        if (wardrobe) {
+            if (offset.x == 0 and offset.y == 0) {
+                _ = scene.bind_offsets.swapRemove(id);
+            } else try scene.bind_offsets.put(scene.allocator, id, offset);
+        }
+        if (scene.byId(id)) |track| track.offset = offset;
+    }
+
+    // Selecting the same surface clears script overrides without replaying
+    // runonce tracks or manufacturing a surface-change notification.
+    pub fn resetAdjustments(self: *Motion, scope: u32, now: u64) void {
+        const scene = self.scenes.getPtr(scope) orelse return;
+        scene.bind_offsets.clearRetainingCapacity();
+        for (scene.tracks) |*track| {
+            track.offset = .{};
+            track.unpause(now);
+        }
+        _ = scene.advance(now);
+    }
+
     pub fn running(self: *const Motion, scope: u32, id: Bytes) bool {
         const scene = self.scenes.getPtr(scope) orelse return false;
         const track = scene.find(id) orelse return false;
         return track.playing;
     }
 
+    // Zero means text was spoken with lip sync disabled. starttalk and
+    // endtalk are distinct intervals, independent of the talk counter.
     pub fn talk(self: *Motion, scope: u32, chars_delta: usize, now: u64) void {
-        if (chars_delta == 0) return;
         const scene = self.scenes.getPtr(scope) orelse return;
         for (scene.tracks) |*track| {
             if (!track.enabled) continue;
             var fire = !scene.talking and track.interval.starttalk;
             const n = track.interval.talk;
-            if (n != 0) {
+            if (n != 0 and chars_delta != 0) {
                 if (chars_delta >= n - track.chars) fire = true;
                 track.chars = @intCast((@as(u64, track.chars) + chars_delta % n) % n);
             }
@@ -98,6 +143,14 @@ pub const Motion = struct {
         }
         scene.talking = true;
         _ = scene.advance(now);
+    }
+
+    pub fn interruptTalk(self: *Motion) void {
+        for (self.scenes.values()) |*scene| {
+            if (!scene.talking) continue;
+            scene.talking = false;
+            for (scene.tracks) |*track| track.chars = 0;
+        }
     }
 
     pub fn endTalk(self: *Motion, scope: u32, now: u64) void {
@@ -133,14 +186,18 @@ pub const Motion = struct {
 
     pub fn frames(self: *const Motion, arena: Allocator, scope: u32) ![]const model.Frame {
         const scene = self.scenes.getPtr(scope) orelse return &.{};
-        var count: usize = 0;
-        for (scene.tracks) |track| count += @intFromBool(track.visible != null);
+        var count: usize = scene.bind_offsets.count();
+        for (scene.tracks) |*track| count += @intFromBool(track.visible != null);
         if (count == 0) return &.{};
         const out = try arena.alloc(model.Frame, count);
         var i: usize = 0;
-        for (scene.tracks) |track| {
+        for (scene.tracks) |*track| {
             const pattern = track.visible orelse continue;
-            out[i] = .{ .animation = track.anim.id, .pattern = pattern };
+            out[i] = .{ .animation = track.anim.id, .pattern = pattern, .offset = track.offset };
+            i += 1;
+        }
+        for (scene.bind_offsets.keys(), scene.bind_offsets.values()) |id, offset| {
+            out[i] = .{ .animation = id, .pattern = null, .offset = offset };
             i += 1;
         }
         return out;
@@ -192,6 +249,8 @@ const Interval = struct {
 const Track = struct {
     anim: *const model.Animation,
     interval: Interval,
+    offset: model.Offset = .{},
+    paused_at: ?u64 = null,
     enabled: bool = false,
     selected: bool = false,
     playing: bool = false,
@@ -207,6 +266,18 @@ const Track = struct {
     nominal: u64 = 0,
     zero_loop: bool = false,
     ranged: bool = false,
+
+    fn unpause(t: *Track, now: u64) void {
+        const paused = t.paused_at orelse return;
+        t.paused_at = null;
+        // Shift both the next deadline and its reference clocks. Otherwise
+        // a long pause skips the next pass or changes the repeat period.
+        const elapsed = now -| paused;
+        if (t.due) |*due| due.* +|= elapsed;
+        if (t.clock) |*clock| clock.* +|= elapsed;
+        t.nominal +|= elapsed;
+        t.pass +|= elapsed;
+    }
 
     fn stop(t: *Track) void {
         t.playing = false;
@@ -231,12 +302,14 @@ const Scene = struct {
     tracks: []Track,
     prng: std.Random.DefaultPrng,
     names: std.StringHashMapUnmanaged(usize) = .empty,
+    bind_offsets: std.array_hash_map.Auto(u32, model.Offset) = .empty,
     events: std.PriorityQueue(Event, void, Event.order) = .empty,
     next_due: ?u64 = null,
     talking: bool = false,
 
     fn deinit(scene: *Scene, gpa: Allocator) void {
         scene.names.deinit(gpa);
+        scene.bind_offsets.deinit(gpa);
         scene.events.deinit(gpa);
         gpa.free(scene.tracks);
     }
@@ -250,17 +323,22 @@ const Scene = struct {
         return &scene.tracks[i];
     }
 
-    fn find(scene: *const Scene, raw: Bytes) ?*Track {
+    fn resolveId(scene: *const Scene, raw: Bytes) ?u32 {
         const name = std.mem.trim(u8, raw, " \t");
-        if (std.mem.findScalar(u8, name, '_') == null) {
-            if (std.fmt.parseInt(u32, name, 10)) |id| return scene.byId(id) else |_| {}
-        }
-        return &scene.tracks[scene.names.get(name) orelse return null];
+        if (std.mem.findNone(u8, name, "0123456789") == null)
+            return std.fmt.parseUnsigned(u32, name, 10) catch null;
+        const index = scene.names.get(name) orelse return null;
+        return scene.tracks[index].anim.id;
+    }
+
+    fn find(scene: *const Scene, raw: Bytes) ?*Track {
+        return scene.byId(scene.resolveId(raw) orelse return null);
     }
 
     fn enable(scene: *Scene, t: *Track, now: u64) void {
         if (is(t.anim.interval, "bind") or t.anim.patterns.len == 0) return;
         t.enabled = true;
+        if (t.paused_at != null) t.paused_at = now;
         const iv = t.interval;
         if (iv.always) {
             t.zero_loop = true;
@@ -278,11 +356,12 @@ const Scene = struct {
 
     fn start(scene: *Scene, t: *Track, at: u64) void {
         if (!t.enabled or t.playing) return;
+        const start_at = t.paused_at orelse at;
         t.playing = true;
         t.cursor = 0;
-        t.pass = at;
-        t.nominal = at;
-        scene.schedule(t, at, false);
+        t.pass = start_at;
+        t.nominal = start_at;
+        scene.schedule(t, start_at, false);
     }
 
     // Waits precede their patterns. A zero wait after a drawing gets a
@@ -301,6 +380,7 @@ const Scene = struct {
     // Missed timer firings coalesce at the latest boundary, never at "now"
     // (which would slip phase) and never as a backlog of outstanding starts.
     fn enqueue(scene: *Scene, t: *Track, now: u64) void {
+        if (t.paused_at != null) return;
         var due = t.due orelse return;
         if (due > now) return;
         if (!t.playing) {
@@ -341,7 +421,9 @@ const Scene = struct {
         scene.next_due = null;
         var changed = false;
         for (scene.tracks) |t| {
-            if (t.due) |due| scene.next_due = @min(scene.next_due orelse due, due);
+            if (t.paused_at == null) {
+                if (t.due) |due| scene.next_due = @min(scene.next_due orelse due, due);
+            }
             // Coalescing can return to the same pose. A transition to a
             // held still still matters to an animation wait in the script.
             if (t.previous_visible != t.visible or t.previous_playing != t.playing) changed = true;
@@ -586,6 +668,38 @@ test "motion start after stop in a late tick replays an earlier target at the is
     try testing.expectEqual(@as(?u64, 16), m.next());
     _ = try m.tick(g, 16);
     try expectFrames(&m, 0, &.{.{ .animation = 0, .pattern = 0 }});
+}
+
+test "motion pause shifts the remaining wait and interval phase without pausing other tracks" {
+    var pool = std.heap.ArenaAllocator.init(g);
+    defer pool.deinit();
+    var m: Motion = .{};
+    defer m.deinit(g);
+    const surface = try fixture(pool.allocator(),
+        \\animation1.interval,periodic,1
+        \\animation1.pattern0,overlay,3,0
+        \\animation1.pattern1,overlay,4,100
+        \\animation2.interval,runonce
+        \\animation2.pattern0,overlay,7,60
+    );
+    try m.setSurface(g, 0, surface, 0);
+    m.pause(0, "1", 40);
+    m.pause(0, "1", 50);
+    try testing.expectEqual(@as(?u64, 60), m.next());
+    _ = try m.tick(g, 2000);
+    try expectFrames(&m, 0, &.{ .{ .animation = 1, .pattern = 0 }, .{ .animation = 2, .pattern = 0 } });
+    try testing.expectEqual(null, m.next());
+    m.unpause(0, "1", 2000);
+    try testing.expectEqual(@as(?u64, 2060), m.next());
+    _ = try m.tick(g, 2060);
+    try testing.expect(!m.running(0, "1"));
+    try testing.expectEqual(@as(?u64, 2960), m.next());
+    m.pause(0, "1", 2100);
+    try testing.expectEqual(null, m.next());
+    try m.setSurface(g, 0, surface, 2200);
+    try testing.expectEqual(@as(?u64, 2260), m.next());
+    _ = try m.tick(g, 2300);
+    try expectFrames(&m, 0, &.{ .{ .animation = 1, .pattern = 1 }, .{ .animation = 2, .pattern = 0 } });
 }
 
 test "motion binding activation, text and script-end triggers are scoped and do not retrigger unchanged binds" {

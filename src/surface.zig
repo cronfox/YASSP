@@ -95,8 +95,8 @@ pub fn renderWithOptions(io: Io, arena: Allocator, dir: Bytes, id: u32, selectio
     errdefer if (settings.output) |output| output.free(canvas.bitmap.pixels);
     if (settings.metadata) |out| {
         try loader.loadMasks(layout.base);
-        for (layout.foreground.items) |group| try loader.loadMasks(group);
-        for (layout.background.items) |group| try loader.loadMasks(group);
+        for (layout.foreground.items) |group| try loader.loadMasks(group.regions);
+        for (layout.background.items) |group| try loader.loadMasks(group.regions);
         out.* = .{
             .descriptor = descriptor,
             .surface = definitions.surfaces.get(id),

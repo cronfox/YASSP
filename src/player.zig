@@ -248,6 +248,8 @@ const Scope = struct {
     captions: std.ArrayList(Caption) = .empty,
     joined: std.ArrayList(u8) = .empty,
     position_bytes: usize = 0,
+    // Null means no dialogue this step; zero is dialogue with muted lip sync.
+    spoken: ?usize = null,
     metadata: std.heap.ArenaAllocator,
     style: t.Style = .{},
     alignment: t.TextAlignment = .{},
@@ -265,6 +267,12 @@ const Scope = struct {
         s.links.deinit(gpa);
         s.captions.deinit(gpa);
         s.joined.deinit(gpa);
+    }
+
+    fn noteSpeech(s: *Scope, bytes: Bytes, lip_sync: bool) void {
+        if (s.balloon < 0) return;
+        const count = if (lip_sync) std.unicode.utf8CountCodepoints(bytes) catch 1 else 0;
+        s.spoken = (s.spoken orelse 0) + count;
     }
 
     fn visible(s: *const Scope) bool {
@@ -637,6 +645,7 @@ pub const Player = struct {
     timing: Timing = initial_timing,
     glyph_ms: u64 = initial_timing.glyph_ms,
     quick: bool = false,
+    seriko_talk: bool = true,
     noclear: bool = false,
     external: bool = false,
 
@@ -803,6 +812,7 @@ pub const Player = struct {
         p.critical = false;
         p.no_break = false;
         p.quick = false;
+        p.seriko_talk = true;
         p.sync = 0;
         p.current = 0;
     }
@@ -831,6 +841,7 @@ pub const Player = struct {
             p.resetPage();
             for (p.scopes[0..p.count]) |*s| s.balloon = 0;
         }
+        for (p.scopes[0..p.count]) |*s| s.spoken = null;
         p.programs[0] = program;
         p.depth = 1;
         p.source = program.source;
@@ -878,6 +889,7 @@ pub const Player = struct {
         for (p.scopes[0..p.count], 0..) |*s, i| {
             if (!p.target(i)) continue;
             try s.append(p.gpa, bytes, layout);
+            if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
         }
     }
@@ -922,6 +934,7 @@ pub const Player = struct {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
                     try s.append(p.gpa, label, null);
+                    s.noteSpeech(label, p.seriko_talk);
                     if (s.visible()) p.revision +%= 1;
                 }
                 s.endLink();
@@ -948,7 +961,7 @@ pub const Player = struct {
                 if (p.external) return null;
                 return .{ .control = .{ .kind = .surface, .scope = s.id, .value = first, .args = args } };
             };
-            if (id < -1 or s.pose == id) return null;
+            if (id < -1 or (s.pose == id and (id == -1 or p.external))) return null;
             try p.setSurface(s.id, id);
             return .{ .control = .{ .kind = .surface, .scope = s.id, .number = @bitCast(id), .args = args } };
         } else if (is(name, "b")) {
@@ -1063,7 +1076,11 @@ pub const Player = struct {
             if (is(verb, "wait") and is(subject, "syncobject"))
                 return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
             if (@import("script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };
-            if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear")))
+            if (is(verb, "set") and is(subject, "serikotalk")) {
+                p.seriko_talk = boolean(value) orelse p.seriko_talk;
+                return null;
+            }
+            if (is(verb, "anim") and (is(subject, "stop") or is(subject, "pause") or is(subject, "resume") or is(subject, "clear") or is(subject, "offset")))
                 return animation(s.id, args, value);
             if ((is(verb, "set") and (is(subject, "balloonoffset") or is(subject, "balloonalign"))) or
                 (is(subject, "balloonmove") and (is(verb, "lock") or is(verb, "unlock"))))
@@ -1137,8 +1154,10 @@ pub const Player = struct {
 };
 
 fn animation(scope: u32, args: []const Bytes, value: Bytes) ?t.Effect {
-    const id = std.fmt.parseInt(u32, value, 10) catch return null;
-    return .{ .control = .{ .kind = .animation, .scope = scope, .number = id, .value = value, .args = args } };
+    // Animation names (even "1_0") belong to the current surface. Do not
+    // coerce them to a number before Motion has a chance to resolve them.
+    if (value.len == 0) return null;
+    return .{ .control = .{ .kind = .animation, .scope = scope, .value = value, .args = args } };
 }
 
 // `open,explorer` is the external file manager, not a resident Explorer list.
@@ -1606,7 +1625,7 @@ test "player yields surface transitions and scoped controls in execution order" 
     try testing.expectEqual(14, p.surface(1));
     const play = try expectStep(&p, 10, .control);
     try testing.expectEqual(.animation, play.kind);
-    try testing.expectEqual(5, play.number);
+    try testing.expectEqualStrings("5", play.value);
     const bind = try expectStep(&p, 10, .control);
     try testing.expectEqual(.bind, bind.kind);
     try testing.expectEqualStrings("blue", arg(bind.args, 2));
@@ -1649,15 +1668,14 @@ test "player preserves password input type so prompts can mask the answer" {
     try testing.expectEqualStrings("OnPassword", input.value);
 }
 
-test "player preserves animation play, wait and stop, but skips invalid IDs" {
+test "player preserves animation names across play, wait and stop, but skips empty IDs" {
     var p = Player.init(testing.allocator, 0, 10);
     defer p.deinit();
-    try p.start("\\1\\i[3,wait]\\__w[animation,3]\\![anim,stop,3]\\![anim,stop,bad]\\e", false, 0);
-    for ([_]Bytes{ "3", "animation", "anim" }) |first| {
+    try p.start("\\1\\i[1_0,wait]\\__w[animation,1_0]\\![anim,stop,1_0]\\![anim,stop,]\\e", false, 0);
+    for ([_]Bytes{ "1_0", "animation", "anim" }) |first| {
         const c = try expectStep(&p, 0, .control);
         try testing.expectEqual(.animation, c.kind);
-        try testing.expectEqual(3, c.number);
-        try testing.expectEqualStrings("3", c.value);
+        try testing.expectEqualStrings("1_0", c.value);
         try testing.expectEqualStrings(first, arg(c.args, 0));
         try testing.expectEqual(1, c.scope);
     }

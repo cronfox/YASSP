@@ -313,6 +313,11 @@ pub const Wardrobe = struct {
         return self.changes != 0;
     }
 
+    pub fn hasGroup(self: *const Wardrobe, scope: u32, id: u32) bool {
+        const groups = self.scopes.getPtr(scope) orelse return false;
+        return groups.parts.contains(id);
+    }
+
     pub fn apply(self: *const Wardrobe, a: Allocator, actor: *t.Actor) !void {
         const scope = self.scopes.getPtr(actor.scope) orelse {
             actor.binds = &.{};

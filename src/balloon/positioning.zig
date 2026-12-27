@@ -7,6 +7,8 @@ const Bytes = m.Bytes;
 const Offset = sm.BalloonOffset;
 const Direction = Offset.Direction;
 
+pub const coordinate_limit = 1 << 20;
+
 const Source = enum { partner, descriptor, surface, scoped_surface };
 const Axis = struct {
     const Entry = struct { value: ?Offset.Value = null, source: Source = .partner };
@@ -35,10 +37,10 @@ const Axis = struct {
             const scripted = origin + sign * offset;
             // A valid script number may still overflow the placement bounds
             // after adding the image origin. Restore just this axis.
-            if (@abs(scripted) <= 1 << 20) return @intCast(scripted);
+            if (@abs(scripted) <= coordinate_limit) return @intCast(scripted);
         }
         const described = origin + sign * (try self.get(direction));
-        if (@abs(described) > 1 << 20) return error.InvalidBalloonOffset;
+        if (@abs(described) > coordinate_limit) return error.InvalidBalloonOffset;
         return @intCast(described);
     }
 };

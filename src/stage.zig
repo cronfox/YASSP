@@ -225,7 +225,6 @@ pub const Stage = struct {
     generation: u64 = 1,
     revision: u64 = 0,
     shell_revision: u64 = 0,
-    lengths: [t.max_scopes]usize = @splat(0),
     waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: u64 } = null,
 
     /// An implicit master Shell without a named descriptor can be used by
@@ -453,13 +452,30 @@ pub const Stage = struct {
     pub fn animation(self: *Stage, c: t.Control, now: u64) !void {
         if (c.args.len == 0) return;
         const motion = &self.outfit.motion;
-        if (std.mem.eql(u8, c.args[0], "anim")) {
-            if (std.mem.eql(u8, c.args[1], "resume")) try motion.trigger(self.bridge.gpa, c.scope, c.value, now) else motion.stop(c.scope, c.value);
+        if (c.args.len >= 3 and std.mem.eql(u8, c.args[0], "anim")) {
+            const action = c.args[1];
+            if (std.mem.eql(u8, action, "pause")) {
+                motion.pause(c.scope, c.value, now);
+            } else if (std.mem.eql(u8, action, "resume")) {
+                motion.unpause(c.scope, c.value, now);
+            } else if (std.mem.eql(u8, action, "offset")) {
+                if (c.args.len < 5) return;
+                const id = motion.resolveId(c.scope, c.value) orelse return;
+                for (c.args[3..5]) |axis| if (std.mem.findScalar(u8, axis, '_') != null) return;
+                try motion.setOffset(c.scope, id, .{
+                    .x = std.fmt.parseInt(i32, c.args[3], 10) catch return,
+                    .y = std.fmt.parseInt(i32, c.args[4], 10) catch return,
+                }, self.outfit.wardrobe.hasGroup(c.scope, id));
+            } else if (std.mem.eql(u8, action, "clear") or std.mem.eql(u8, action, "stop")) {
+                motion.stop(c.scope, c.value);
+            }
         } else {
-            const only_wait = std.mem.eql(u8, c.args[0], "animation");
+            const only_wait = c.args.len >= 2 and std.mem.eql(u8, c.args[0], "animation") and std.mem.eql(u8, c.args[1], c.value);
             if (!only_wait) try motion.trigger(self.bridge.gpa, c.scope, c.value, now);
-            if (only_wait or (c.args.len >= 2 and std.mem.eql(u8, c.args[1], "wait")))
-                self.waiting = .{ .animation = .{ .scope = c.scope, .id = c.number } };
+            if (only_wait or (c.args.len >= 2 and std.mem.eql(u8, c.args[1], "wait"))) {
+                const id = motion.resolveId(c.scope, c.value) orelse return;
+                self.waiting = .{ .animation = .{ .scope = c.scope, .id = id } };
+            }
         }
         self.dirty = true;
     }
@@ -488,7 +504,7 @@ pub const Stage = struct {
         try self.player.start(script, external, now);
         self.generation +%= 1;
         self.waiting = null;
-        self.lengths = @splat(0);
+        self.outfit.motion.interruptTalk();
     }
 
     pub fn clear(self: *Stage) void {
@@ -496,21 +512,19 @@ pub const Stage = struct {
         self.dirty = true;
         self.generation +%= 1;
         self.waiting = null;
-        self.lengths = @splat(0);
+        self.outfit.motion.interruptTalk();
     }
 
-    pub fn updateSpeech(self: *Stage, a: Allocator, now: u64, finished: bool) !void {
+    pub fn updateSpeech(self: *Stage, now: u64, finished: bool) void {
         if (self.player.revision == self.revision and !finished) return;
         self.revision = self.player.revision;
         self.dirty = true;
-        for (try self.player.actors(a), 0..) |actor, i| {
-            const prior_len = self.lengths[i];
-            self.lengths[i] = actor.text.len;
-            if (actor.text.len > prior_len) {
-                const count = std.unicode.utf8CountCodepoints(actor.text[prior_len..]) catch 1;
-                self.outfit.motion.talk(actor.scope, count, now);
+        for (self.player.scopes[0..self.player.count]) |*scope| {
+            if (scope.spoken) |count| {
+                self.outfit.motion.talk(scope.id, count, now);
+                scope.spoken = null;
             }
-            if (finished) self.outfit.motion.endTalk(actor.scope, now);
+            if (finished) self.outfit.motion.endTalk(scope.id, now);
         }
         if (finished) self.outfit.motion.yenE(now);
     }

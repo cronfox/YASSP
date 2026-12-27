@@ -2477,6 +2477,274 @@ test "script link palette freezes visited anchors after a valid release and isol
     }
 }
 
+test "SERIKO script offsets reach live pixels and hit regions for held frames and whole binds until surface selection" {
+    const testing = std.testing;
+    const sm = @import("surface/model.zig");
+    const image = @import("surface/image.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const red: sm.Pixel = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const blue: sm.Pixel = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const base = try sm.Bitmap.init(a, 6, 2);
+    @memset(base.pixels, red);
+    const dot = try sm.Bitmap.init(a, 1, 1);
+    dot.pixels[0] = blue;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surface0.png", .data = try image.encode(a, base) });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surface1.png", .data = try image.encode(a, dot) });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation2.interval,never
+        \\animation2.pattern7,overlay,1,0,1,1
+        \\animation2.collision0,1,1,2,2,Hand
+        \\animation4.interval,bind
+        \\animation4.pattern3,overlay,1,0,4,0
+        \\animation4.pattern5,overlay,1,0,5,0
+        \\animation4.collision0,4,0,6,1,Hat
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.alpha = "full";
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.activate(a, 0);
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+
+    try stage.start("\\i[2]\\![anim,offset,4,-2,1]\\![bind,Hat,Red,1]\\![anim,offset,2,3,-1]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var shifted = fixture.bridge.take() orelse return error.MissingFrame;
+    defer shifted.memory.deinit();
+    const view = try renderer.draw(testing.io, testing.allocator, a, shifted.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red, red, red, blue, red, red, red, blue, blue, red, red }, view.frames[0].bitmap.?.pixels);
+    try testing.expectEqualStrings("Hand", view.hit(.{}, .{ .x = 4, .y = 0 }).region.name);
+    try testing.expectEqualStrings("Hat", view.hit(.{}, .{ .x = 3, .y = 1 }).region.name);
+
+    // Change only the offset, keeping the exact same frame and bind IDs.
+    try stage.start("\\![anim,offset,2,-1,-1]\\![anim,offset,4,broken,0]", false, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var moved = fixture.bridge.take() orelse return error.MissingFrame;
+    defer moved.memory.deinit();
+    const updated = try renderer.draw(testing.io, testing.allocator, a, moved.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ blue, red, red, red, red, red, red, red, blue, blue, red, red }, updated.frames[0].bitmap.?.pixels);
+
+    try stage.start("\\s[0]\\i[2]", false, 2);
+    try session.advance(2);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var restored = fixture.bridge.take() orelse return error.MissingFrame;
+    defer restored.memory.deinit();
+    const reset = try renderer.draw(testing.io, testing.allocator, a, restored.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red, red, red, blue, blue, red, blue, red, red, red, red }, reset.frames[0].bitmap.?.pixels);
+}
+
+test "SERIKO nested wardrobe offsets survive missing root tracks and invalid extents preserve a usable picture" {
+    const testing = std.testing;
+    const sm = @import("surface/model.zig");
+    const image = @import("surface/image.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const red: sm.Pixel = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const blue: sm.Pixel = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const green: sm.Pixel = .{ .r = 0, .g = 255, .b = 0, .a = 255 };
+    for ([_]sm.Pixel{ red, blue, green }, 0..) |color, id| {
+        const bitmap = try sm.Bitmap.init(a, if (id == 0) 6 else 1, 1);
+        @memset(bitmap.pixels, color);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = try a.print("surface{d}.png", .{id}), .data = try image.encode(a, bitmap) });
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation2.interval,never
+        \\animation2.name,hand
+        \\animation2.pattern0,overlay,1,0,1,0
+        \\}
+        \\surface1
+        \\{
+        \\animation2.interval,never
+        \\animation2.pattern0,overlay,2,0,0,0
+        \\animation4.interval,bind
+        \\animation4.pattern0,overlay,2,0,1,0
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.ghost.alpha = "full";
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.activate(a, 0);
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+
+    // A cold renderer has no last good picture. Discard offsets, not the
+    // selected frame and wardrobe, if composition exceeds the bitmap limit.
+    try stage.start("\\![anim,offset,4,2,0]\\![bind,Hat,Red,1]\\i[hand]\\![anim,offset,hand,32768,0]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var cold = fixture.bridge.take() orelse return error.MissingFrame;
+    defer cold.memory.deinit();
+    const initial = try renderer.draw(testing.io, testing.allocator, a, cold.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, blue, green, red, red, red }, initial.frames[0].bitmap.?.pixels);
+
+    try stage.start("\\![anim,offset,hand,1,0]", false, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var shifted = fixture.bridge.take() orelse return error.MissingFrame;
+    defer shifted.memory.deinit();
+    const good = try renderer.draw(testing.io, testing.allocator, a, shifted.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red, blue, red, red, green }, good.frames[0].bitmap.?.pixels);
+
+    // Each delta is legal alone; the composed width is not.
+    try stage.start("\\![anim,offset,4,20000,0]\\![anim,offset,hand,13000,0]", false, 2);
+    try session.advance(2);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var huge = fixture.bridge.take() orelse return error.MissingFrame;
+    defer huge.memory.deinit();
+    const retained = try renderer.draw(testing.io, testing.allocator, a, huge.scene);
+    try testing.expectEqual(good.frames[0].bitmap_id, retained.frames[0].bitmap_id);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, red, blue, red, red, green }, retained.frames[0].bitmap.?.pixels);
+
+    try stage.start("\\s[0]\\![anim,offset,hand,1_0,0]", false, 3);
+    try session.advance(3);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var reset = fixture.bridge.take() orelse return error.MissingFrame;
+    defer reset.memory.deinit();
+    const restored = try renderer.draw(testing.io, testing.allocator, a, reset.scene);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, blue, green, red, red, red }, restored.frames[0].bitmap.?.pixels);
+}
+
+test "SERIKO playback waits hold the script, pause retains the pose, clear cannot be resumed" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation6.interval,never
+        \\animation6.name,1_0
+        \\animation6.pattern0,overlay,1,0
+        \\animation6.pattern1,overlay,2,60000
+        \\animation10.interval,never
+        \\animation10.pattern0,overlay,3,0
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    const motion = &stage.outfit.motion;
+    try stage.activate(a, 0);
+    try stage.start("\\i[1_0]\\![anim,pause,1_0]\\__w[animation,1_0]later", false, 0);
+    try session.advance(0);
+    try testing.expect(stage.player.busy and motion.running(0, "6"));
+    try testing.expectEqual(null, motion.next());
+    try testing.expectEqualStrings("", (try stage.player.actors(a))[0].text);
+    try testing.expectEqual(0, (try motion.frames(a, 0))[0].pattern);
+    try stage.start("\\![anim,resume,1_0]\\__w[animation,1_0]later", false, 1);
+    try session.advance(1);
+    const due = motion.next() orelse return error.MissingDeadline;
+    try session.advance(due - 1);
+    try testing.expectEqualStrings("", (try stage.player.actors(a))[0].text);
+    try session.advance(due);
+    try testing.expectEqualStrings("later", (try stage.player.actors(a))[0].text);
+    try testing.expectEqual(1, (try motion.frames(a, 0))[0].pattern);
+
+    try stage.start("\\i[1_0,wait]after", false, 2);
+    try session.advance(2);
+    try testing.expectEqualStrings("", (try stage.player.actors(a))[0].text);
+    try session.advance(motion.next() orelse return error.MissingDeadline);
+    try testing.expectEqualStrings("after", (try stage.player.actors(a))[0].text);
+    try stage.start("\\i[6]\\![anim,pause,6]\\![anim,clear,1_0]\\![anim,resume,6]\\__w[animation,6]done", false, 3);
+    try session.advance(3);
+    try testing.expectEqualStrings("done", (try stage.player.actors(a))[0].text);
+    try testing.expectEqual(0, (try motion.frames(a, 0)).len);
+    try testing.expectEqual(null, motion.next());
+    try stage.start("\\i[+10]\\i[4294967296]\\i[unknown,wait]\\i[006,wait]numeric", false, 4);
+    try session.advance(4);
+    try testing.expect(stage.player.busy and motion.running(0, "6"));
+    try testing.expectEqual(1, (try motion.frames(a, 0)).len);
+    try session.advance(motion.next() orelse return error.MissingDeadline);
+    try testing.expectEqualStrings("numeric", (try stage.player.actors(a))[0].text);
+}
+
+test "SERIKO talk gates only lip-sync glyphs across quick text, page waits, interruption and script end" {
+    const testing = std.testing;
+    const Frame = @import("surface/model.zig").Frame;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation1.interval,talk,2
+        \\animation1.pattern0,overlay,1,0
+        \\animation2.interval,starttalk
+        \\animation2.pattern0,overlay,2,0
+        \\animation3.interval,endtalk
+        \\animation3.pattern0,overlay,3,0
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    const motion = &stage.outfit.motion;
+    try stage.activate(a, 0);
+    try stage.start("\\![set,serikotalk,false]あい\\xうえ\\![set,serikotalk,true]お\\e", false, 0);
+    try session.advance(0);
+    try testing.expectEqualSlices(Frame, &.{.{ .animation = 2, .pattern = 0 }}, try motion.frames(a, 0));
+    stage.player.advance(1);
+    try session.advance(1);
+    try testing.expectEqualSlices(Frame, &.{ .{ .animation = 2, .pattern = 0 }, .{ .animation = 3, .pattern = 0 } }, try motion.frames(a, 0));
+    try stage.start("あ\\![set,serikotalk,false]いう\\![set,serikotalk,true]え", false, 2);
+    try session.advance(2);
+    try testing.expectEqual(1, (try motion.frames(a, 0))[0].animation);
+    try stage.start("\\![anim,clear,1]\\![set,serikotalk,false]あい", false, 3);
+    try session.advance(3);
+    try testing.expectEqual(2, (try motion.frames(a, 0))[0].animation);
+    try stage.start("\\Cうえ", false, 4);
+    try session.advance(4);
+    try testing.expectEqual(1, (try motion.frames(a, 0))[0].animation);
+    try stage.start("\\![anim,clear,1]\\![set,serikotalk,false]\\x", false, 5);
+    try session.advance(5);
+    try stage.start("\\![set,serikotalk,false]あい", true, 6);
+    try session.advance(6);
+    try testing.expectEqual(1, (try motion.frames(a, 0))[0].animation);
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3916,10 +4184,11 @@ const Session = struct {
                 if (c.value.len > 0) {
                     const id = try surface.resolveAlias(self.io, a, stage.info.shell.path, c.scope, c.value) orelse return false;
                     const signed = std.math.cast(i32, id) orelse return false;
-                    if (stage.player.surface(c.scope) == signed) return false;
                     try stage.player.setSurface(c.scope, signed);
                 }
-                try self.pose(a, c.scope);
+                if (stage.outfit.poses.get(c.scope) == stage.player.surface(c.scope)) {
+                    stage.outfit.motion.resetAdjustments(c.scope, now);
+                } else try self.pose(a, c.scope);
             },
             .animation => try stage.animation(c, now),
             .move => {
@@ -4612,7 +4881,7 @@ const Session = struct {
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const effect = try stage.player.step(now);
-            try stage.updateSpeech(a, now, if (effect) |e| e == .finished else false);
+            stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             switch (effect orelse break) {
                 .finished => {
                     try self.finishTalk(a, false);

@@ -3,6 +3,8 @@ const Bytes = []const u8;
 
 pub const Pixel = extern struct { r: u8, g: u8, b: u8, a: u8 };
 pub const Bitmap = struct {
+    pub const max_dimension = 32768;
+
     width: u32,
     height: u32,
     pixels: []Pixel,
@@ -10,7 +12,7 @@ pub const Bitmap = struct {
         return &self.pixels[@as(usize, y) * self.width + x];
     }
     pub fn init(allocator: std.mem.Allocator, w: u32, h: u32) !Bitmap {
-        if (w == 0 or h == 0 or w > 32768 or h > 32768 or @as(u64, w) * h > 64 * 1024 * 1024) return error.InvalidImageSize;
+        if (w == 0 or h == 0 or w > max_dimension or h > max_dimension or @as(u64, w) * h > 64 * 1024 * 1024) return error.InvalidImageSize;
         return .{ .width = w, .height = h, .pixels = try allocator.alloc(Pixel, @as(usize, w) * h) };
     }
 };
@@ -104,7 +106,24 @@ pub const Shell = struct {
 
     pub const Alias = struct { scope: u32, name: Bytes, candidates: Bytes };
 };
-pub const Frame = struct { animation: u32, pattern: u32 };
+pub const Offset = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+
+    pub fn plus(self: Offset, x: i32, y: i32) !Offset {
+        return .{
+            .x = std.math.add(i32, self.x, x) catch return error.InvalidImageSize,
+            .y = std.math.add(i32, self.y, y) catch return error.InvalidImageSize,
+        };
+    }
+};
+
+pub const Frame = struct {
+    animation: u32,
+    // A static bind has an offset but no playback cursor; it draws all patterns.
+    pattern: ?u32,
+    offset: Offset = .{},
+};
 pub const Selection = struct {
     frames: []const Frame = &.{},
     binds: []const u32 = &.{},
