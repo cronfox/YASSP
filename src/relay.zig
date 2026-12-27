@@ -55,6 +55,7 @@ pub const Notice = struct {
     temporary: bool = false,
     idle_allowed: ?bool = null,
     idle_limit_ms: ?u64 = null,
+    idle_last: ?bool = null,
     address: ?AddressBar = null,
     recent: ?t.RecentKey = null,
     package_uuid: ?[24]u8 = null,
@@ -485,6 +486,7 @@ pub const Bridge = struct {
     pending_message: ?messenger.Queued = null,
     message_active: bool = false,
     deferred: messenger.Backlog = .{},
+    retry_temporary: bool = false,
     pending_exit: ?Exit = null,
     pending_display: ?Input = null,
     // Native minimize/restore transitions alternate. Keep all of them in
@@ -564,6 +566,20 @@ pub const Bridge = struct {
         if (message.kind == .switch_cancelled or message.kind == .cache_suspended) self.deferred.closing = false;
     }
 
+    fn messengerBusy(self: *const Bridge) bool {
+        return self.pending_message != null or self.message_active or self.deferred.busy();
+    }
+
+    // Only the interpreter emits expiry requests. A busy acknowledgement
+    // releases exactly one retry after the draft and its backlog have drained.
+    pub fn temporaryReady(self: *Bridge, pending: bool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if ((pending and !self.retry_temporary) or self.messengerBusy() or self.deferred.closing) return false;
+        self.retry_temporary = false;
+        return true;
+    }
+
     // Keep the pipe reader free to acknowledge polls and settings while the
     // interpreter is busy. The one credit includes work already in SHIORI.
     pub fn queueMessenger(self: *Bridge, draft: messenger.Request) !void {
@@ -572,7 +588,7 @@ pub const Bridge = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.closed or self.stop.isSet() or self.deferred.closing) return error.GhostStopped;
-        if (self.pending_message != null or self.message_active or self.deferred.busy()) return error.MessengerBusy;
+        if (self.messengerBusy()) return error.MessengerBusy;
         self.pending_message = .{
             .request = .{ .serial = draft.serial, .body = try self.gpa.dupe(u8, draft.body) },
             .expires = time(self.io) +| messenger.max_wait_ms,
@@ -599,7 +615,7 @@ pub const Bridge = struct {
         const releasing = if (notice) |msg| msg.kind == .explorer and msg.explorer != null and
             msg.explorer.?.kind == .reserve and msg.explorer.?.paths.len == 0 else false;
         if (self.deferred.closing and !releasing and (notice == null or (notice.?.kind != .quit and notice.?.kind != .baseware_updating))) return error.GhostStopped;
-        if (self.pending_message == null and !self.message_active and !self.deferred.busy()) return false;
+        if (!self.messengerBusy()) return false;
         if (self.closed or self.stop.isSet()) return error.GhostStopped;
         const msg = notice orelse return error.PackageBusy;
         // Acknowledging Begin lets the supervisor publish the staged .ics.
@@ -625,6 +641,9 @@ pub const Bridge = struct {
                 if (!releasing) return error.PackageBusy;
                 self.deferred.release_packages = true;
             },
+            // Do not replay stale prompt or last-resident permission. The
+            // empty response means no close; ask the supervisor again later.
+            .temporary_idle => self.retry_temporary = true,
             .reset_display => {
                 // A successful edit requires the live preflight and cannot be
                 // deferred. A failed preflight must release the reset barrier.

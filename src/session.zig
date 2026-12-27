@@ -1079,7 +1079,7 @@ const ExplorerTest = struct {
             try std.testing.expect(std.mem.find(u8, frame, "Reference2: Hall\r\n") != null);
             return "SHIORI/3.0 200 OK\r\nValue: \\![open,pluginexplorer]read\r\n\r\n";
         }
-        inline for (.{ "OnBoot", "OnClose", "OnGhostChanging", "OnCacheSuspend", "OnCacheRestore" }) |id| {
+        inline for (.{ "OnBoot", "OnClose", "OnCloseAll", "OnGhostChanging", "OnCacheSuspend", "OnCacheRestore" }) |id| {
             if (std.mem.find(u8, frame, "\r\nID: " ++ id ++ "\r\n") != null) try self.transitions.appendSlice(self.session.lifetime, id ++ " ");
         }
         if (std.mem.find(u8, frame, "ID: rateofusegraph\r\n") != null) self.graph = try self.session.lifetime.dupe(u8, frame);
@@ -13780,12 +13780,12 @@ test "temporary Ghost on geometry-free Wayland restarts after remapping and canc
     try s.checkTemporary(a, 70000);
     try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
     // The native dialog was dismissed five seconds before the initial expiry.
-    try std.testing.expect(!try s.finishTemporary(a, true, 5000, 70000));
+    try std.testing.expect(!try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true, .idle_limit_ms = 5000 }, 70000));
     try s.checkTemporary(a, 124999);
     try std.testing.expectEqualStrings("", try bridge.poll(a));
     try s.checkTemporary(a, 125000);
     try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
-    try std.testing.expect(try s.finishTemporary(a, true, 60000, 125000));
+    try std.testing.expect(try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true, .idle_limit_ms = 60000 }, 125000));
     try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
 }
 
@@ -13833,16 +13833,70 @@ test "temporary Ghost waits for a full visible idle minute and rechecks input be
     try s.stage.start("\\![open,inputbox,OnName,-1]", false, 360001);
     try s.advance(360001);
     try std.testing.expect(s.stage.prompt.active());
-    try std.testing.expect(!try s.finishTemporary(a, true, null, 360002));
+    try std.testing.expect(!try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true }, 360002));
     try s.checkTemporary(a, 500000);
     try std.testing.expect(!s.done and s.stage.prompt.active() and fixture.transitions.items.len == 0);
     s.stage.prompt.deinit(s.gpa);
     try s.checkTemporary(a, 510000);
     try s.checkTemporary(a, 570000);
     try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
-    try std.testing.expect(try s.finishTemporary(a, true, null, 570000));
+    try std.testing.expect(try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true }, 570000));
     try std.testing.expect(s.done);
     try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
+}
+
+test "temporary Ghost retries expiry once after Messenger admission and deferred traffic drain" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 60000);
+    try bridge.queueMessenger(.{ .serial = 1, .body = "private" });
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    const reply = relay.Notice{ .kind = .temporary_idle, .idle_allowed = true };
+    try std.testing.expect(try bridge.deferForMessenger(&reply, try relay.encode(a, reply)));
+    const peer = relay.Notice{ .kind = .activate };
+    try std.testing.expect(try bridge.deferForMessenger(&peer, try relay.encode(a, peer)));
+    try s.checkTemporary(a, 60001);
+    bridge.releaseMessenger(bridge.next().?.messenger);
+    try s.checkTemporary(a, 60002);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    bridge.releaseDeferred(bridge.next().?.deferred);
+    try s.checkTemporary(a, 60003);
+    try s.checkTemporary(a, 60004);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(!try bridge.deferForMessenger(&reply, try relay.encode(a, reply)));
+    try std.testing.expect(try s.finishTemporary(a, &reply, 60005));
+    try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
+}
+
+test "temporary Ghost expiry of the last resident sends OnCloseAll before the silent OnClose fallback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.stage.temporary = true;
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 60000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).kind);
+    const reply = relay.Notice{ .kind = .temporary_idle, .idle_allowed = true, .idle_last = true };
+    try std.testing.expect(try s.finishTemporary(a, &reply, 60000));
+    try std.testing.expectEqualStrings("OnCloseAll OnClose ", fixture.transitions.items);
 }
 
 test "temporary Ghost ignores a cancelled close and a stale popup after catalog refresh" {
@@ -13861,7 +13915,7 @@ test "temporary Ghost ignores a cancelled close and a stale popup after catalog 
     try s.checkTemporary(a, 0);
     try s.checkTemporary(a, 60000);
     try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
-    try std.testing.expect(!try s.finishTemporary(a, false, null, 60000));
+    try std.testing.expect(!try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = false }, 60000));
     try s.checkTemporary(a, 61000);
     bridge.pointer_held.store(true, .release);
     try s.checkTemporary(a, 121000);
@@ -13907,7 +13961,7 @@ test "temporary Ghost keep cancels a pending expiry and never reboots the runnin
     bridge.active_menu.store(0, .release);
     try s.consumeInput(a, bridge.next().?.input);
     try std.testing.expectEqual(.kept_temporary, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
-    try std.testing.expect(!try s.finishTemporary(a, true, null, 61000));
+    try std.testing.expect(!try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true }, 61000));
     try s.checkTemporary(a, 70000);
     try s.checkTemporary(a, 140000);
     try std.testing.expect(!s.stage.temporary and !s.done);
@@ -17337,7 +17391,7 @@ const Session = struct {
                     return if (self.desktopCurrent() and msg.desktop_generation == self.stage.generation) "current" else "";
                 }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
-                if (msg.kind == .temporary_idle) return if (try self.finishTemporary(a, msg.idle_allowed == true, msg.idle_limit_ms, relay.time(self.io))) "closing" else "";
+                if (msg.kind == .temporary_idle) return if (try self.finishTemporary(a, msg, relay.time(self.io))) "closing" else "";
                 if (msg.kind == .call_ghost) {
                     if (self.close_by != null or self.done) return error.GhostStopped;
                     if (msg.waitsForPeer()) self.awaiting_peer = false;
@@ -17401,25 +17455,26 @@ const Session = struct {
             self.temporary_since = now;
             return;
         };
-        if (self.temporary_pending or now -| since < std.time.ms_per_min) return;
+        if (now -| since < std.time.ms_per_min or !self.bridge.temporaryReady(self.temporary_pending)) return;
+        self.temporary_pending = false;
         try self.bridge.signal(a, .{ .kind = .temporary_idle });
         self.temporary_pending = true;
     }
 
-    fn finishTemporary(self: *Session, a: Allocator, allowed: bool, idle_limit_ms: ?u64, now: u64) !bool {
+    fn finishTemporary(self: *Session, a: Allocator, reply: *const relay.Notice, now: u64) !bool {
         if (!self.temporary_pending) return false;
         self.temporary_pending = false;
         const since = self.temporary_since orelse return false;
         self.temporary_since = null;
-        if (!allowed or !self.temporaryIdle()) return false;
+        if (reply.idle_allowed != true or !self.temporaryIdle()) return false;
         // The supervisor knows how long its native prompt has been closed.
         // Compare durations, never absolute timestamps from another process.
-        const elapsed = @min(now -| since, idle_limit_ms orelse std.math.maxInt(u64));
+        const elapsed = @min(now -| since, reply.idle_limit_ms orelse std.math.maxInt(u64));
         if (elapsed < std.time.ms_per_min) {
             self.temporary_since = now - elapsed;
             return false;
         }
-        try self.close(a, .{ .kind = .close });
+        try self.close(a, .{ .kind = if (reply.idle_last == true) .quit else .close });
         return true;
     }
 

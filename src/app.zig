@@ -2236,6 +2236,7 @@ const App = struct {
         return .{
             .kind = .temporary_idle,
             .idle_allowed = allowed,
+            .idle_last = self.count == 1,
             .idle_limit_ms = if (inst.prompt == .dismissed) now -| inst.prompt.dismissed else null,
         };
     }
@@ -3044,7 +3045,15 @@ const App = struct {
                     std.log.warn("temporary Ghost close: {t}", .{err});
                     return false;
                 };
-                if (is(result, "closing")) inst.closing = true;
+                if (is(result, "closing")) {
+                    inst.closing = true;
+                    if (reply.idle_last == true) {
+                        // The only resident already accepted its farewell.
+                        // Stop admission without broadcasting another quit.
+                        net.shutdown();
+                        self.quitting = true;
+                    }
+                }
             },
             .close, .quit, .force_quit => {
                 if (msg.kind != .close or self.count == 1) {
@@ -4263,6 +4272,58 @@ fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
 
 fn alert(text: Bytes) void {
     if (ui != void) ui.dialogs.alert(text);
+}
+
+test "temporary Ghost expiry stops the listener only after the last resident accepts close" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var net = Network.init(io, gpa, null, false, .off, null);
+    defer net.shutdown();
+    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (input) |fd| Io.Threaded.closeFd(fd);
+    const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer for (output) |fd| Io.Threaded.closeFd(fd);
+    const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+    const receiver: Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
+    var app: App = undefined;
+    app.io = io;
+    app.pickers = .{};
+    app.quitting = false;
+    var pair: [2]Instance = undefined;
+    for (&pair, 0..) |*inst, i| {
+        app.instances[i] = inst;
+        inst.io = io;
+        inst.id = @splat(@intCast('a' + i));
+        inst.temporary = true;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.prompt = .none;
+        inst.address_bar = null;
+        inst.client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true };
+        inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+        inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+    }
+    app.count = 2;
+    try ipc.send(io, sender, .response, "closing");
+    _ = try app.message(&net, a, 1, .{ .kind = .temporary_idle });
+    const first = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+    try std.testing.expect(first.idle_last != true and pair[1].closing and !pair[0].closing);
+    try std.testing.expect(!app.quitting and !net.stop.load(.acquire));
+
+    app.count = 1;
+    try ipc.send(io, sender, .response, "");
+    _ = try app.message(&net, a, 0, .{ .kind = .temporary_idle });
+    try std.testing.expect(!pair[0].closing and !app.quitting and !net.stop.load(.acquire));
+    _ = try ipc.receive(io, a, receiver);
+    try ipc.send(io, sender, .response, "closing");
+    _ = try app.message(&net, a, 0, .{ .kind = .temporary_idle });
+    const last = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+    try std.testing.expect(last.idle_last == true and pair[0].closing);
+    try std.testing.expect(app.quitting and net.stop.load(.acquire));
 }
 
 test "temporary Ghost prompt activity follows only the original resident through cancellation and slot reuse" {
