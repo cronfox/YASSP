@@ -1,5 +1,6 @@
 const std = @import("std");
 const model = @import("model.zig");
+const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 
@@ -25,7 +26,7 @@ fn matchesScope(name: Bytes, scope: u32) bool {
 
 /// A missing key inherits the lower-priority descriptor. An explicit
 /// unsupported mode (including osuwari with options) instead selects auto.
-pub fn desktopAlignment(descriptor: Bytes, scope: u32, source: enum { ghost, shell }) ?@import("../live_types.zig").DesktopAlignment {
+pub fn desktopAlignment(descriptor: Bytes, scope: u32, source: enum { ghost, shell }) ?t.DesktopAlignment {
     const field = "seriko.alignmenttodesktop";
     const text = std.mem.cutPrefix(u8, descriptor, "\xef\xbb\xbf") orelse descriptor;
     var global: ?Bytes = null;
@@ -45,11 +46,67 @@ pub fn desktopAlignment(descriptor: Bytes, scope: u32, source: enum { ghost, she
         }
     }
     const mode = trim(scoped orelse global orelse return null);
+    return alignment(mode) orelse .auto;
+}
+
+pub fn alignment(mode: Bytes) ?t.DesktopAlignment {
     if (eq(mode, "top")) return .top;
     if (eq(mode, "bottom")) return .bottom;
+    if (eq(mode, "left")) return .left;
+    if (eq(mode, "right")) return .right;
     if (eq(mode, "free")) return .free;
-    return .auto;
+    return null;
 }
+
+/// Resource coordinates are desktop pixels. Resolve the image base only
+/// when the scaled bitmap exists, never from a temporary Balloon rectangle.
+pub const DefaultPosition = struct {
+    x: ?Axis = null,
+    y: ?Axis = null,
+
+    const Axis = struct {
+        coordinate: i32,
+        base: bool,
+    };
+
+    fn readAxis(a: Allocator, dispatcher: t.Dispatcher, prefix: Bytes, external: bool, base: Bytes, edge: Bytes) !?Axis {
+        var buf: [32]u8 = undefined;
+        for ([_]Bytes{ base, edge }, 0..) |key, i| {
+            const id = std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, key }) catch unreachable;
+            const answer = try dispatcher.send(a, .{ .id = id, .external = external });
+            const value = trim(answer.value orelse continue);
+            const coordinate = std.fmt.parseInt(i32, value, 10) catch continue;
+            return .{ .coordinate = coordinate, .base = i == 0 };
+        }
+        return null;
+    }
+
+    pub fn load(a: Allocator, dispatcher: t.Dispatcher, scope: u32, external: bool) !DefaultPosition {
+        var buf: [14]u8 = undefined;
+        const prefix = switch (scope) {
+            0 => "sakura",
+            1 => "kero",
+            else => std.fmt.bufPrint(&buf, "char{d}", .{scope}) catch unreachable,
+        };
+        return .{
+            .x = try readAxis(a, dispatcher, prefix, external, "defaultx", "defaultleft"),
+            .y = try readAxis(a, dispatcher, prefix, external, "defaulty", "defaulttop"),
+        };
+    }
+
+    pub fn corner(self: DefaultPosition, bitmap: model.Bitmap, mode: t.DesktopAlignment, fallback: t.Point) t.Point {
+        var pos = fallback;
+        if (self.x) |x| {
+            if (mode != .left and mode != .right)
+                pos.x = x.coordinate -| (if (x.base) @as(i32, @intCast(bitmap.width / 2)) else 0);
+        }
+        if (self.y) |y| {
+            if (mode == .free or (y.base and (mode == .left or mode == .right)))
+                pos.y = y.coordinate -| (if (y.base) @as(i32, @intCast(bitmap.height)) else 0);
+        }
+        return pos;
+    }
+};
 
 const Group = struct {
     category: ?Bytes = null,

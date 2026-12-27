@@ -137,6 +137,8 @@ pub const Actor = struct {
     frames: []const sm.Frame = &.{},
     balloon_position: BalloonPosition = .{},
     scaling: @import("scaling.zig").Axes = .{},
+    desktop_alignment: ?DesktopAlignment = null,
+    default_position: DefaultPosition = .{},
     // UI-only automatic side preference, separate from script alignment.
     balloon_right: ?bool = null,
     alpha: u8 = 255,
@@ -184,7 +186,8 @@ pub fn windowTitle(a: Allocator, title: Bytes, id: WindowId) ![:0]u8 {
     }, 0);
 }
 
-pub const DesktopAlignment = enum { auto, bottom, top, free };
+pub const DesktopAlignment = enum { auto, bottom, top, left, right, free };
+pub const DefaultPosition = @import("surface/defaults.zig").DefaultPosition;
 
 /// A frame describes one native window. A hidden part retains its identity.
 /// origin and alternate are bitmap top-left offsets from the scope's logical
@@ -202,6 +205,7 @@ pub const Frame = struct {
     right: bool = false,
     position: Point = .{},
     desktop_alignment: DesktopAlignment = .auto,
+    default_position: DefaultPosition = .{},
     // Where a compositor with exclusive panel zones should anchor the pair.
     reference: enum { top, bottom, output } = .top,
     locked: bool = false,
@@ -237,6 +241,7 @@ pub const Update = struct {
     repaint: bool = false,
     done: bool = false,
     activate: bool = false,
+    minimize: bool = false,
     draggable: bool = false,
     pointer: bool = false,
     text_input: bool = false,
@@ -272,7 +277,7 @@ pub const Driver = struct {
     }
 };
 pub const Control = struct {
-    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog },
+    kind: enum { none, close, quit, hide_balloon, reset, topmost, shell_scale, balloon_scale, switch_ghost, call_ghost, shell, balloon, dress, reload, communicate, input, close_input, teach, script, explorer, bind, animation, move, property, get_property, set_property, surface, passive, other_talk, other_surface, install, settings, ghost_options, system_dialog, window_state },
     scope: u32 = 0,
     number: u32 = 0,
     value: Bytes = "",

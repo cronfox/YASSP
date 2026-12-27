@@ -53,6 +53,14 @@ fn edgeY(area: t.Area, height: i32, alignment: t.DesktopAlignment) i32 {
     return if (alignment == .top) area.y else area.y +| (area.h - height);
 }
 
+fn edgeX(area: t.Area, width: i32, alignment: t.DesktopAlignment) i32 {
+    return if (alignment == .left) area.x else area.x +| (area.w - width);
+}
+
+fn sideDock(alignment: t.DesktopAlignment) bool {
+    return alignment == .left or alignment == .right;
+}
+
 const Pair = struct {
     scope: u32,
     area: t.Area,
@@ -88,11 +96,11 @@ const Pair = struct {
         // Only fit X for user placement or a changed work area. A temporary
         // pose may grow past a side without changing the logical X anchor.
         var pos = if (cause == .resize and self.last_bounds != null) point else fit(self.area, size, point);
-        if (cause != .resize) self.absolute = false;
+        if (cause != .resize or self.alignment != alignment) self.absolute = false;
         const edge = edgeY(self.area, @intCast(size.h), alignment);
         self.docked = switch (alignment) {
             .free => false,
-            .top, .bottom => true,
+            .top, .bottom, .left, .right => true,
             .auto => switch (cause) {
                 .initial => true,
                 // A saved gap, however small, is not a new drag gesture.
@@ -101,7 +109,9 @@ const Pair = struct {
                 .resize => self.docked,
             },
         };
-        if (self.docked) pos.y = edge;
+        if (sideDock(alignment)) {
+            pos.x = edgeX(self.area, @intCast(size.w), alignment);
+        } else if (self.docked) pos.y = edge;
         self.alignment = alignment;
         self.anchor = sub(pos, shell.origin);
         self.last_bounds = rectangle(pos, size);
@@ -125,7 +135,7 @@ const Pair = struct {
                 }
             }
         }
-        shell.reference = if (self.absolute) .output else if (self.docked and self.alignment != .top) .bottom else .top;
+        shell.reference = if (self.absolute) .output else if (self.docked and (self.alignment == .auto or self.alignment == .bottom)) .bottom else .top;
         balloon.reference = shell.reference;
         const anchor = self.anchor.?;
         const size = common.Size.from(balloon.bitmap orelse return);
@@ -166,7 +176,7 @@ const Pair = struct {
         self.park(shell, shell.desktop_alignment, pos, .restore);
     }
 
-    fn initial(self: *Pair, shell: *const t.Frame, can_position: bool, index: usize, count: usize) void {
+    fn initial(self: *Pair, shell: *const t.Frame, layout: *const Layout, index: usize, count: usize) void {
         // Start the primary on the right, with room for its partner. A new
         // scope or an opened Balloon must never move an existing character.
         const area = self.area;
@@ -180,7 +190,14 @@ const Pair = struct {
             return;
         };
         const corner = sub(center, .{ .x = @intCast(bitmap.width / 2), .y = @intCast(bitmap.height / 2) });
-        self.park(shell, if (can_position) shell.desktop_alignment else .free, corner, .initial);
+        const alignment = if (layout.can_position) shell.desktop_alignment else .free;
+        const position = if (layout.can_position) shell.default_position.corner(bitmap, alignment, corner) else corner;
+        if (!std.meta.eql(position, corner)) {
+            if (layout.monitors) |lookup| {
+                if (lookup.at(lookup.context, rectangle(position, .from(bitmap)))) |work| self.area = work;
+            }
+        }
+        self.park(shell, alignment, position, .initial);
     }
 };
 
@@ -324,7 +341,7 @@ pub const Layout = struct {
             } else pair.restore(self, shell);
             if (reset_balloons) pair.drag = .{};
             if ((pair.alignment == null and shell.bitmap != null) or (pair.anchor == null and balloon.bitmap != null))
-                pair.initial(shell, self.can_position, i, self.count);
+                pair.initial(shell, self, i, self.count);
             pair.place(self, shell, balloon, true);
             if (pair.motion) |motion| {
                 for (requests) |*req| {
@@ -393,13 +410,19 @@ pub const Layout = struct {
             };
             if (absolute != pair.absolute or !std.meta.eql(pos, shell.position)) {
                 pair.absolute = absolute;
-                // Never fit a script target. An X-only walk along the same
-                // edge can keep its dock; a move away releases it.
+                // Script motion along an edge keeps its dock. A move away
+                // releases it until the next drag or alignment change.
                 const rect = rectangle(pos, .from(shell.bitmap.?));
                 if (self.monitors) |lookup| {
                     if (lookup.at(lookup.context, rect)) |area| pair.area = area;
                 }
-                if (pair.docked and (absolute or pos.y != edgeY(pair.area, rect.h, shell.desktop_alignment))) pair.docked = false;
+                if (pair.docked) {
+                    const alignment = shell.desktop_alignment;
+                    pair.docked = !absolute and if (sideDock(alignment))
+                        pos.x == edgeX(pair.area, rect.w, alignment)
+                    else
+                        pos.y == edgeY(pair.area, rect.h, alignment);
+                }
                 pair.last_bounds = rect;
                 pair.anchor = sub(pos, shell.origin);
                 pair.place(self, shell, &frames[2 * i + 1], true);
@@ -639,6 +662,37 @@ test "explicit edges constrain drags but not script motion or independent free p
     try testing.expectEqual(near, frames[2].position);
     try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -270, .y = 80 }, test_area, 106));
     try testing.expectEqual(Point{ .x = -270, .y = 468 }, frames[0].position);
+}
+
+test "side docks constrain native drags and follow each work area without moving the other pair" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .bridge = &bridge, .area = test_area, .primary = test_area };
+    frames[0].desktop_alignment = .right;
+    frames[2].desktop_alignment = .left;
+    layout.sync(&frames, &.{}, false, false, 0);
+    try testing.expectEqual(Point{ .x = -20, .y = 184 }, frames[0].position);
+    try testing.expectEqual(Point{ .x = -800, .y = 184 }, frames[2].position);
+    layout.startDrag(&frames, frames[0].id, 1);
+    try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -400, .y = 77 }, test_area, 2));
+    try layout.endDrag(frames[0].id);
+    try testing.expectEqual(Point{ .x = -20, .y = 77 }, frames[0].position);
+    try testing.expectEqual(Point{ .x = -37, .y = 82 }, frames[1].position);
+    const second = t.Area{ .x = 10, .y = -20, .w = 400, .h = 200 };
+    try testing.expect(layout.reposition(&frames, frames[2].id, .{ .x = 270, .y = 42 }, second, 3));
+    try testing.expectEqual(Point{ .x = 10, .y = 42 }, frames[2].position);
+    try testing.expectEqual(Point{ .x = 30, .y = 42 }, frames[3].position);
+    const resized = t.Area{ .x = -800, .y = -100, .w = 750, .h = 600 };
+    _ = layout.configure(.{ .kind = .tick, .area = resized });
+    layout.sync(&frames, &.{}, false, false, 4);
+    try testing.expectEqual(Point{ .x = -70, .y = 77 }, frames[0].position);
+    frames[0].desktop_alignment = .free;
+    layout.sync(&frames, &.{}, false, false, 5);
+    const free = Point{ .x = -333, .y = 467 };
+    try testing.expect(layout.reposition(&frames, frames[0].id, free, resized, 6));
+    try testing.expectEqual(free, frames[0].position);
 }
 
 test "a docked companion tracks its own panel even when the active and primary areas are unchanged" {

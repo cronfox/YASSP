@@ -77,6 +77,7 @@ const Api = struct {
     gtk_header_bar_new: *const fn () callconv(.c) *W,
     gtk_window_set_resizable: *const fn (*W, c_int) callconv(.c) void,
     gtk_window_set_keep_above: *const fn (*W, c_int) callconv(.c) void,
+    gtk_window_iconify: *const fn (*W) callconv(.c) void,
     gtk_window_deiconify: *const fn (*W) callconv(.c) void,
     gtk_window_resize: *const fn (*W, c_int, c_int) callconv(.c) void,
     gtk_window_move: *const fn (*W, c_int, c_int) callconv(.c) void,
@@ -356,6 +357,7 @@ const Pump = struct {
     topmost: bool = false,
     show_taskbar: bool = false,
     task: ?Window = null,
+    minimized: bool = false,
     raised: bool = false,
     popup: menu.Popup = .{},
     popup_owner: ?*Window = null,
@@ -600,6 +602,28 @@ const Pump = struct {
         }
     }
 
+    fn setMinimized(self: *Pump, minimized: bool) !void {
+        if (self.minimized == minimized or self.mode != .desktop) return;
+        self.minimized = minimized;
+        // Only the primary toplevel (or Wayland task anchor) has a taskbar
+        // entry. Unmap its independent companions and layer surfaces too,
+        // retaining the current backing stores for the eventual restore.
+        for (self.order[0..self.count]) |w| {
+            if (w.iconOwner() or !w.mapped) continue;
+            if (minimized) {
+                w.clearButtons();
+                self.api.gtk_widget_hide(w.widget);
+            } else {
+                w.mapped = false;
+                w.show();
+            }
+        }
+        // Layer surfaces have no native iconified state. Report the actual
+        // group transition once, even when a WM also confirms it later.
+        const result = try self.mode.desktop.send(.{ .kind = if (minimized) .minimize else .restore });
+        self.done = result.done;
+    }
+
     fn send(self: *Pump, input: t.Input) !void {
         if (self.done or self.updating or self.mode != .desktop) return;
         // Mapping/hiding a widget can synchronously emit GTK signals. Never
@@ -623,7 +647,16 @@ const Pump = struct {
             const hover = input.kind == .move or input.kind == .leave or input.kind == .focus_lost;
             if (hover or update.pointer) w.setPointer(update.pointer);
         }
+        if (update.minimize) {
+            if (self.task) |*task| {
+                self.api.gtk_window_iconify(task.widget);
+            } else if (self.find(.{})) |w| {
+                if (w.iconOwner() and w.mapped) self.api.gtk_window_iconify(w.widget);
+            }
+            try self.setMinimized(true);
+        }
         if (update.activate) {
+            try self.setMinimized(false);
             for (self.order[0..self.count]) |w| {
                 if (w.visible and !w.subsurface()) self.api.gtk_window_deiconify(w.widget);
             }
@@ -697,7 +730,7 @@ const Pump = struct {
         if (self.x11) {
             self.work = null;
             for (self.order[0..self.count], 0..) |w, i| {
-                if (!w.configured or !w.visible) continue;
+                if (self.minimized or !w.configured or !w.visible) continue;
                 // Do not feed an asynchronous WM acknowledgement back into
                 // the active grab as another (older) pointer position.
                 if (w.buttons.dragging or (w.id.part == .balloon and self.order[i - 1].buttons.dragging)) continue;
@@ -918,6 +951,10 @@ const Window = struct {
         const pump = self.pump;
         if (gained) {
             pump.focused = self;
+            // Wayland can reactivate an xdg toplevel (including our task
+            // anchor) by focus alone, without clearing an iconified bit.
+            if (!pump.x11 and self.iconOwner() and pump.minimized)
+                pump.setMinimized(false) catch |err| return pump.fail(err);
             if (self.is_task) pump.raiseLayers(true);
             if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, gtk.api.gtk_widget_get_window(self.widget));
             if (pump.text_input) pump.imFocus(true);
@@ -939,10 +976,20 @@ const Window = struct {
         self.api.gtk_window_move(self.widget, pos.x, pos.y);
     }
 
+    fn iconOwner(self: *const Window) bool {
+        return self.is_task or (self.pump.layer == null and self.id.scope == 0 and self.id.part == .shell);
+    }
+
     fn show(self: *Window) void {
         if (self.mapped) return;
-        gtk.api.gtk_widget_show(self.widget);
+        // Track requested visibility even while the group is minimized:
+        // hidden parents may still be needed for a Balloon subsurface.
         self.mapped = true;
+        if (self.pump.minimized) {
+            if (!self.iconOwner()) return;
+            self.api.gtk_window_iconify(self.widget);
+        }
+        gtk.api.gtk_widget_show(self.widget);
         // GDK can hold the first motion queued with a press until another
         // event arrives. PendingDrag already coalesces moves per commit.
         if (!self.pump.x11 and self.pump.mode == .desktop) {
@@ -1294,8 +1341,8 @@ const Window = struct {
                 return false;
             },
             .window_state => { // GDK_WINDOW_STATE_ICONIFIED
-                if (self.id.scope == 0 and self.id.part == .shell and e.state.changed & 2 != 0)
-                    try self.send(.{ .kind = if (e.state.current & 2 != 0) .minimize else .restore });
+                if (self.iconOwner() and e.state.changed & 2 != 0 and !pump.updating)
+                    try pump.setMinimized(e.state.current & 2 != 0);
                 return false;
             },
             .grab_broken => {
@@ -1371,6 +1418,44 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
 
 test {
     _ = common;
+}
+
+test "Wayland task activation restores the minimized group without an iconified-state event" {
+    const Transitions = struct {
+        minimized: bool = false,
+        count: usize = 0,
+        fn update(ctx: *anyopaque, input: t.Input) !t.Update {
+            const states: *@This() = @ptrCast(@alignCast(ctx));
+            states.minimized = input.kind == .minimize;
+            states.count += 1;
+            return .{};
+        }
+    };
+    var states: Transitions = .{};
+    var pump: Pump = .{
+        .gpa = std.testing.allocator,
+        .mode = .{ .desktop = .{
+            .context = &states,
+            .title = "",
+            .update = Transitions.update,
+            .command = undefined,
+            .acknowledge = undefined,
+            .ended = undefined,
+            .presented = undefined,
+        } },
+        .api = undefined,
+        .display = undefined,
+        .screen = undefined,
+        .x11 = false,
+        .layer = undefined,
+    };
+    pump.task = .{ .pump = &pump, .id = .{}, .api = undefined, .widget = undefined, .is_task = true };
+    try pump.setMinimized(true);
+    try std.testing.expect(states.minimized);
+    pump.task.?.focus(true);
+    pump.task.?.focus(true);
+    try std.testing.expect(!pump.minimized and !states.minimized);
+    try std.testing.expectEqual(2, states.count);
 }
 
 test "panel-relative layer margins keep a pair together on a secondary output" {

@@ -1528,6 +1528,138 @@ test "appearance shell change honors options, cancellation and installed-only se
     try std.testing.expectEqual(0, peer.turns.len);
 }
 
+test "script window states are absolute, session-only and minimize survives frame coalescing once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    try stage.start("\\v\\![set,windowstate,stayontop]\\![set,windowstate,minimize]\\![set,windowstate,minimize]", false, 0);
+    try session.advance(0);
+    try stage.publish(&session.properties, null, 0, &.{});
+    try stage.start("\\![set,windowstate,!stayontop]\\![set,windowstate,minimize]", true, 1);
+    try session.advance(1);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var first = fixture.bridge.take() orelse return error.MissingFrame;
+    defer first.memory.deinit();
+    try std.testing.expect(first.topmost and first.minimize);
+    const Observe = struct {
+        count: usize = 0,
+        fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = if (self.count == 0) "ID: OnWindowStateMinimize\r\n" else "ID: OnWindowStateRestore\r\n";
+            try std.testing.expect(std.mem.find(u8, frame, id) != null);
+            try std.testing.expect(std.mem.find(u8, frame, "Reference0: script\r\n") != null);
+            self.count += 1;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var events_seen: Observe = .{};
+    session.client.context = &events_seen;
+    session.client.call = Observe.exchange;
+    // A full queue of discrete gestures cannot swallow the window-state
+    // acknowledgement or its matching restore.
+    var slots: [1]relay.Job = undefined;
+    fixture.bridge.jobs = .initBuffer(&slots);
+    defer fixture.bridge.finish();
+    try fixture.bridge.post(.{ .input = .{ .kind = .tick } });
+    for (0..2) |_| try fixture.bridge.post(.{ .input = .{ .kind = .minimize } });
+    try fixture.bridge.post(.{ .input = .{ .kind = .restore } });
+    var minimized = (fixture.bridge.next() orelse return error.MissingMinimize).input;
+    defer minimized.memory.deinit();
+    try session.gesture(a, minimized.value);
+    try std.testing.expect(session.minimized);
+    try stage.start("\\![set,windowstate,!stayontop]\\![set,windowstate,!stayontop]\\![set,windowstate,minimize]", false, 2);
+    try session.advance(2);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var second = fixture.bridge.take() orelse return error.MissingFrame;
+    defer second.memory.deinit();
+    try std.testing.expect(!second.topmost and !second.minimize);
+    try drainGestures(a, session);
+    try std.testing.expectEqual(2, events_seen.count);
+    try std.testing.expect(!session.minimized);
+    try stage.start("\\v\\![set,windowstate,minimize]", false, 3);
+    try session.advance(3);
+    try stage.publish(&session.properties, null, 0, &.{});
+    var third = fixture.bridge.take() orelse return error.MissingFrame;
+    defer third.memory.deinit();
+    try std.testing.expect(third.topmost and third.minimize);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "SHIORI placement uses image bases, window corners and sparse scopes only in the absence of saved positions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const session = &fixture.session;
+    const stage = &session.stage;
+    const Resources = struct {
+        fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            const ok = "SHIORI/3.0 200 OK\r\nValue: ";
+            if (std.mem.find(u8, frame, "ID: OnBoot\r\n") != null) return ok ++ "\\![set,alignmenttodesktop,free]\\_w[500]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: sakura.defaultx\r\n") != null) return ok ++ "320\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: sakura.defaulty\r\n") != null) return ok ++ "210\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: kero.defaultx\r\n") != null) return ok ++ "bad\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: kero.defaultleft\r\n") != null) return ok ++ "92\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: kero.defaulttop\r\n") != null) return ok ++ "100\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: char42.defaulttop\r\n") != null) return ok ++ "39\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    session.client.call = Resources.exchange;
+    const bitmap = try @import("surface/model.zig").Bitmap.init(a, 20, 30);
+    @memset(bitmap.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surface0.png", .data = try @import("surface/image.zig").encode(a, bitmap) });
+    // The display may consume the very first publication before another
+    // interpreter tick. It must already reflect OnBoot's free alignment.
+    try session.startup();
+    var boot = fixture.bridge.take() orelse return error.MissingFrame;
+    defer boot.memory.deinit();
+    var renderer: @import("scene.zig").Renderer = .{};
+    defer renderer.deinit(std.testing.allocator);
+    const first = try renderer.draw(std.testing.io, std.testing.allocator, a, boot.scene);
+    const Layout = @import("preview/placement.zig").Layout;
+    var initial = Layout{ .bridge = &fixture.bridge };
+    const screen = t.Input{ .kind = .tick, .area = .{ .w = 600, .h = 400 } };
+    _ = initial.configure(screen);
+    initial.sync(first.frames, &.{}, false, false, 0);
+    try std.testing.expectEqual(t.Point{ .x = 310, .y = 180 }, first.frames[0].position);
+    try std.testing.expect(stage.player.busy);
+
+    try stage.start("\\1\\s[0]\\![set,alignmenttodesktop,bottom]\\p[42]\\s[0]\\![set,alignmenttodesktop,free]", false, 0);
+    try session.advance(0);
+    try session.publish(a, null, 0, &.{});
+    var snapshot = fixture.bridge.take() orelse return error.MissingFrame;
+    defer snapshot.memory.deinit();
+    const view = try renderer.draw(std.testing.io, std.testing.allocator, a, snapshot.scene);
+    initial.sync(view.frames, &.{}, false, false, 1);
+    try std.testing.expectEqual(t.Point{ .x = 310, .y = 180 }, view.frames[0].position);
+    fixture.bridge.config.personal.positions = &.{.{ .scope = 0, .anchor = .{ .x = 25, .y = 41 } }};
+    var layout = Layout{ .bridge = &fixture.bridge };
+    _ = layout.configure(screen);
+    layout.sync(view.frames, &.{}, false, false, 0);
+    try std.testing.expectEqual(t.Point{ .x = 25, .y = 41 }, view.frames[0].position);
+    try std.testing.expectEqual(t.Point{ .x = 92, .y = 370 }, view.frames[2].position);
+    try std.testing.expectEqual(t.Point{ .x = 90, .y = 39 }, view.frames[4].position);
+    layout.sync(view.frames, &.{}, true, false, 1);
+    try std.testing.expectEqual(t.Point{ .x = 310, .y = 180 }, view.frames[0].position);
+    var notices = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (notices.next()) |line| {
+        const notice = try relay.decode(relay.Notice, a, line);
+        try std.testing.expect(notice.personal == null);
+    }
+}
+
 test "resident Ghost options pin only selected fields and reset to current and future defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2023,6 +2155,8 @@ const Session = struct {
     offscreen: bool = false,
     passive: bool = false,
     minimized: bool = false,
+    script_minimize: bool = false,
+    placed_scopes: usize = 0,
     timeout_at: ?u64 = null,
     // A timeout repeats the original script, which may echo masked input.
     confidential_talk: bool = false,
@@ -2085,7 +2219,26 @@ const Session = struct {
         const name = try self.send(a, .{ .id = "username" });
         if (name.value) |value| self.username = try self.gpa.dupe(u8, value);
         try lifecycle.boot(a, self.dispatcher(), self.stage.info);
-        try self.stage.publish(&self.properties, null, 0, &.{});
+        // Layout consumes defaults once, at the first visible Shell. Run
+        // the ordinary bounded playback pass before exposing that frame,
+        // so leading OnBoot commands apply even on a fast display thread.
+        if (!self.bridge.config.headless and self.stage.player.busy) self.playback();
+        try self.publish(a, null, 0, &.{});
+    }
+
+    fn publish(self: *Session, a: Allocator, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
+        if (self.bridge.config.headless) return;
+        // Player slots are append-only. Ask once per scope, including late
+        // charN entries. A reset can reuse the numbers without re-entering SHIORI.
+        const player = &self.stage.player;
+        while (self.placed_scopes < player.count) : (self.placed_scopes += 1) {
+            const slot = &player.scopes[self.placed_scopes];
+            slot.default_position = t.DefaultPosition.load(a, self.dispatcher(), slot.id, player.external) catch |err| switch (err) {
+                error.EventChainLimit => .{},
+                else => return err,
+            };
+        }
+        try self.stage.publish(&self.properties, popup, scope, resources);
     }
 
     fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
@@ -2631,6 +2784,17 @@ const Session = struct {
                 }
             },
             .topmost => stage.display.topmost = !stage.display.topmost,
+            .window_state => {
+                if (is(c.value, "minimize")) {
+                    if (self.minimized or self.script_minimize or self.bridge.config.headless) return false;
+                    self.script_minimize = true;
+                    stage.minimize = true;
+                } else {
+                    const top = is(c.value, "stayontop");
+                    if (stage.display.topmost == top) return false;
+                    stage.display.topmost = top;
+                }
+            },
             .shell_scale, .balloon_scale => {
                 const old = stage.display;
                 const percent = if (c.kind == .shell_scale) &stage.display.shell_scale else &stage.display.balloon_scale;
@@ -2658,7 +2822,7 @@ const Session = struct {
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
-        if (!self.stage.ghost_menu) return self.stage.publish(&self.properties, point, scope, &.{});
+        if (!self.stage.ghost_menu) return self.publish(a, point, scope, &.{});
         var resources: std.ArrayList(t.Resource) = .empty;
         for (menu.resource_ids) |id| {
             const answer = try self.send(a, .{ .id = id });
@@ -2670,7 +2834,7 @@ const Session = struct {
             if (answer.value) |value| if (value.len <= 1024) try resources.append(a, .{ .id = id, .value = value });
         };
         _ = try self.variables(a);
-        try self.stage.publish(&self.properties, point, scope, resources.items);
+        try self.publish(a, point, scope, resources.items);
     }
 
     fn interrupt(self: *Session, a: Allocator) !void {
@@ -2745,8 +2909,15 @@ const Session = struct {
                 }
             },
             .minimize, .restore => {
+                if (self.minimized == (input.kind == .minimize)) return;
                 self.minimized = input.kind == .minimize;
-                _ = try self.send(a, .{ .id = if (self.minimized) "OnWindowStateMinimize" else "OnWindowStateRestore", .notify = self.minimized });
+                const reason: Bytes = if (self.script_minimize) "script" else "system";
+                if (!self.minimized) self.script_minimize = false;
+                _ = try self.send(a, .{
+                    .id = if (self.minimized) "OnWindowStateMinimize" else "OnWindowStateRestore",
+                    .notify = self.minimized,
+                    .refs = &.{reason},
+                });
             },
             .key => {
                 if (input.ctrl and input.shift and input.vk == 46) return self.interrupt(a);
@@ -2902,7 +3073,7 @@ const Session = struct {
                     library.samePath(stage.info.shell.path, stage.g.shell)) return error.InvalidShell;
                 const original = Stage.defaultShell(stage.g, stage.info.shells);
                 try stage.changeShell(a, original, relay.time(self.io));
-                try stage.publish(&self.properties, null, 0, &.{});
+                try self.publish(a, null, 0, &.{});
                 try lifecycle.changed(a, self.dispatcher(), stage.info);
             },
             .media => {
@@ -3286,6 +3457,15 @@ const Session = struct {
         if (ms != 0) self.bridge.wake.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } }) catch {};
     }
 
+    fn playback(self: *Session) void {
+        self.advance(relay.time(self.io)) catch |err| {
+            std.log.warn("playback: {t}", .{err});
+            self.cancelHeadlines();
+            self.stage.player.stop();
+            self.stage.waiting = null;
+        };
+    }
+
     fn loop(self: *Session) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
@@ -3320,14 +3500,9 @@ const Session = struct {
             if (self.close_by) |deadline| {
                 if (now >= deadline or !self.stage.player.busy) break;
             } else self.scheduled(a, now) catch |err| std.log.warn("scheduled: {t}", .{err});
-            self.advance(relay.time(self.io)) catch |err| {
-                std.log.warn("playback: {t}", .{err});
-                self.cancelHeadlines();
-                self.stage.player.stop();
-                self.stage.waiting = null;
-            };
+            self.playback();
             if (self.channel.disconnection) |err| return err;
-            try self.stage.publish(&self.properties, null, 0, &.{});
+            try self.publish(a, null, 0, &.{});
             if (!self.done and job == null) self.wait(relay.time(self.io));
         }
     }

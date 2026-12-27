@@ -212,6 +212,7 @@ pub const Stage = struct {
     dirty: bool = true,
     reset: bool = false,
     reset_balloons: bool = false,
+    minimize: bool = false,
     moves: Moves = .{},
     generation: u64 = 1,
     revision: u64 = 0,
@@ -483,6 +484,7 @@ pub const Stage = struct {
             .show_taskbar = self.show_taskbar,
             .reset = self.reset,
             .reset_balloons = self.reset_balloons,
+            .minimize = self.minimize,
         };
         errdefer data.memory.deinit();
         const a = data.memory.allocator();
@@ -534,5 +536,6 @@ pub const Stage = struct {
         self.dirty = false;
         self.reset = false;
         self.reset_balloons = false;
+        self.minimize = false;
     }
 };

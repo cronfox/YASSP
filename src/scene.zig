@@ -547,7 +547,8 @@ pub const Renderer = struct {
                 picture.shell_alignment
             else
                 desktopAlignment(descriptor orelse "", actor.scope, .shell);
-            body.desktop_alignment = shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
+            body.desktop_alignment = actor.desktop_alignment orelse shell_alignment orelse desktopAlignment(scene.ghost_descriptor, actor.scope, .ghost) orelse .auto;
+            body.default_position = actor.default_position;
             const scale = actor.scaling.effective(shell_scale);
             const collapsed = scale.x == 0 or scale.y == 0;
             const visible = actor.surface >= 0 and slot.picture != null and !collapsed;
@@ -662,6 +663,47 @@ test "scene resolves desktop alignment by scope, with Shell globals above Ghost 
     scene.ghost_descriptor = "";
     const cleared = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqual(.auto, cleared.frames[0].desktop_alignment);
+}
+
+test "scripted surface opacity changes hits and alignment independently across talks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try swatch(a, tmp.dir, "surface0.png", 2, 3, blue);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "descript.txt", .data = "sakura.seriko.alignmenttodesktop,right\n" });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var player = @import("player.zig").Player.init(testing.allocator, 0, 0);
+    defer player.deinit();
+    try player.start("\\![set,alignmentondesktop,left]\\![set,alpha,0]\\1\\![set,alignmenttodesktop,free]\\![set,alpha,50]", false, 0);
+    _ = try player.step(0);
+    var scene: t.Scene = .{
+        .actors = try player.actors(a),
+        .shell = try tmp.dir.realPathFileAlloc(testing.io, ".", a),
+        .balloon = "",
+        .alpha = "full",
+    };
+    const first = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(.left, first.frames[0].desktop_alignment);
+    try testing.expectEqual(.free, first.frames[2].desktop_alignment);
+    try testing.expectEqual(0, first.frames[0].bitmap.?.at(0, 0).a);
+    try testing.expectEqual(.empty, first.hit(.{}, .{}).part);
+    try testing.expectEqual(128, first.frames[2].bitmap.?.at(0, 0).a);
+    try testing.expectEqual(.shell, first.hit(.{ .scope = 1 }, .{}).part);
+
+    try player.start("\\![set,alpha,100]\\![set,alignmenttodesktop,default]\\1\\![set,alpha,101]\\![set,alignmentondesktop,bad]", false, 1);
+    _ = try player.step(1);
+    try player.start("\\![set,alpha,0]\\1\\![set,alignmenttodesktop,bottom]", true, 2);
+    _ = try player.step(2);
+    scene.actors = try player.actors(a);
+    const restored = try renderer.draw(testing.io, testing.allocator, a, scene);
+    try testing.expectEqual(.right, restored.frames[0].desktop_alignment);
+    try testing.expectEqual(255, restored.frames[0].bitmap.?.at(0, 0).a);
+    try testing.expectEqual(.shell, restored.hit(.{}, .{}).part);
+    try testing.expectEqual(.free, restored.frames[2].desktop_alignment);
+    try testing.expectEqual(128, restored.frames[2].bitmap.?.at(0, 0).a);
 }
 
 test "scene refreshes cached artwork and hits when an installation replaces the current shell" {

@@ -37,6 +37,61 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     });
 }
 
+test "first frame shell recovery delivers the script minimize exactly once" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = "broken" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    var slots: [1]relay.Job = undefined;
+    var bridge = relay.Bridge{
+        .io = io,
+        .gpa = testing.allocator,
+        .config = .{ .base = path, .identity = undefined, .headless = false, .trace = false, .personal = .{ .shell = path } },
+        .jobs = .initBuffer(&slots),
+    };
+    defer bridge.deinit();
+    const pack = t.Pack{ .name = "test", .path = path };
+    var ui = Desktop{ .bridge = &bridge, .layout = .{ .bridge = &bridge }, .pack = pack, .canvas = .init(testing.allocator) };
+    defer ui.canvas.deinit();
+    defer ui.renderer.deinit(testing.allocator);
+    defer if (ui.current) |*data| data.memory.deinit();
+    bridge.publish(.{
+        .memory = .init(testing.allocator),
+        .generation = 1,
+        .scene = .{ .actors = &.{.{}}, .shell = path, .balloon = "" },
+        .shell = pack,
+        .balloon = pack,
+        .minimize = true,
+    });
+    const Recovery = struct {
+        fn serve(b: *relay.Bridge) !void {
+            try b.wake.wait(b.io);
+            const request = (b.next() orelse return error.MissingRequest).request;
+            defer request.done.set(b.io);
+            try testing.expectEqual(.recover_shell, request.command.signal.kind);
+            const recovered = t.Pack{ .name = "original", .path = "" };
+            b.publish(.{
+                .memory = .init(b.gpa),
+                .generation = 2,
+                .scene = .{ .actors = &.{.{ .surface = -1 }}, .shell = "", .balloon = "" },
+                .shell = recovered,
+                .balloon = recovered,
+            });
+            request.result = "";
+        }
+    };
+    var recovery = try io.concurrent(Recovery.serve, .{&bridge});
+    defer recovery.cancel(io) catch {};
+    const tick = t.Input{ .kind = .tick, .area = .{ .w = 600, .h = 400 } };
+    const first = try Desktop.update(&ui, tick);
+    try recovery.await(io);
+    try testing.expect(first.minimize);
+    try testing.expect(!(try Desktop.update(&ui, tick)).minimize);
+}
+
 const Desktop = struct {
     bridge: *relay.Bridge,
     pack: t.Pack,
@@ -176,6 +231,9 @@ const Desktop = struct {
             if (data.show_taskbar) result.show_taskbar = true;
         }
         self.current = data;
+        // A recovery snapshot supplies fresh artwork, not a second copy of
+        // the one-shot command already consumed by this display tick.
+        result.minimize = result.minimize or data.minimize;
         self.redraw(result, data.reset, data.reset_balloons) catch |err| {
             // Definitions can be valid even after a partial reinstall left
             // a broken bitmap. Recover once, without booting SHIORI twice.

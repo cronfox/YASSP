@@ -188,8 +188,10 @@ pub const Snapshot = struct {
     show_taskbar: bool = false,
     reset: bool = false,
     reset_balloons: bool = false,
+    minimize: bool = false,
 
     fn inheritResets(self: *Snapshot, previous: *const Snapshot) void {
+        self.minimize = self.minimize or previous.minimize;
         self.reset = self.reset or previous.reset;
         self.reset_balloons = self.reset_balloons or previous.reset_balloons;
     }
@@ -252,6 +254,10 @@ pub const Bridge = struct {
     pending_request: ?*Request = null,
     pending_exit: ?Exit = null,
     pending_display: ?Input = null,
+    // Native minimize/restore transitions alternate. Keep all of them in
+    // order, without allocating a queue or competing with pointer events.
+    window_minimized: bool = false,
+    window_changes: u64 = 0,
     movements: [t.max_scopes]MoveResult = undefined,
     movement_count: usize = 0,
     wake: Io.Event = .unset,
@@ -338,6 +344,11 @@ pub const Bridge = struct {
             // Quit All wins; repeats must not erase the original scope.
             if (self.pending_exit) |prior| if (prior.kind == .quit or prior.kind == exit.kind) return;
             self.pending_exit = exit;
+        } else if (gesture.input.kind == .minimize or gesture.input.kind == .restore) {
+            const minimized = gesture.input.kind == .minimize;
+            if (self.window_minimized == minimized) return;
+            self.window_minimized = minimized;
+            self.window_changes += 1;
         } else if (gesture.input.kind == .tick and gesture.control == null and
             (gesture.input.screen.x > 0 or gesture.input.handles.len != 0))
         {
@@ -486,6 +497,14 @@ pub const Bridge = struct {
         if (self.pending_settings) |update| {
             self.pending_settings = null;
             return .{ .settings = update };
+        }
+        if (self.window_changes != 0) {
+            const minimized = if (self.window_changes % 2 == 1) self.window_minimized else !self.window_minimized;
+            self.window_changes -= 1;
+            return .{ .input = .{
+                .memory = .init(self.gpa),
+                .value = .{ .input = .{ .kind = if (minimized) .minimize else .restore } },
+            } };
         }
         if (self.pending_display) |entry| {
             self.pending_display = null;

@@ -997,6 +997,14 @@ const Live = struct {
         if (self.taskbar_pending and input.kind == .tick) try self.syncTaskbar();
         if (update.frames) |frames| try self.apply(frames, update.repaint);
         self.driver.didPresent();
+        if (update.minimize and !self.minimized()) {
+            // All other parts are owned by this Shell. WM_SIZE supplies
+            // exactly the same transition as minimizing via the taskbar.
+            if (self.primary) |owner| {
+                _ = ShowWindow(owner.hwnd, 7); // SW_SHOWMINNOACTIVE
+                owner.signals.visible = true;
+            }
+        }
         if (update.activate) {
             if (self.foreground()) |part| {
                 if (part.signals.minimized) _ = ShowWindow(part.hwnd, 9); // SW_RESTORE

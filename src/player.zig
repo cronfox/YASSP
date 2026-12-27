@@ -206,6 +206,9 @@ const Scope = struct {
     balloon: i32 = 0,
     balloon_position: t.BalloonPosition = .{},
     scaling: @import("scaling.zig").Transition = .{},
+    desktop_alignment: ?t.DesktopAlignment = null,
+    default_position: t.DefaultPosition = .{},
+    alpha: u8 = 255,
     marker: bool = false,
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
@@ -569,6 +572,9 @@ pub const Player = struct {
                 .balloon = s.balloon,
                 .balloon_position = s.balloon_position,
                 .scaling = s.scaling.current,
+                .desktop_alignment = s.desktop_alignment,
+                .default_position = s.default_position,
+                .alpha = s.alpha,
                 .marker = s.marker,
                 .wait = p.waiting and i == p.current,
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
@@ -833,6 +839,7 @@ pub const Player = struct {
                 return .close;
             }
             if (is(name, "i")) return animation(s.id, args, first);
+            if (is(name, "v")) return .{ .control = .{ .kind = .window_state, .value = "stayontop" } };
             if (is(name, "__c") or is(name, "__t")) return .{ .control = .{
                 .kind = if (is(name, "__c")) .communicate else .teach,
                 .scope = s.id,
@@ -886,6 +893,20 @@ pub const Player = struct {
                 (is(subject, "balloonmove") and (is(verb, "lock") or is(verb, "unlock"))))
             {
                 p.positionBalloon(args);
+            } else if (is(verb, "set") and (is(subject, "alignmenttodesktop") or is(subject, "alignmentondesktop"))) {
+                const next: ?t.DesktopAlignment = if (is(value, "default")) null else @import("surface/defaults.zig").alignment(value) orelse return null;
+                if (s.desktop_alignment != next) {
+                    s.desktop_alignment = next;
+                    p.revision +%= 1;
+                }
+            } else if (is(verb, "set") and is(subject, "alpha")) {
+                const percent = std.fmt.parseUnsigned(u8, value, 10) catch return null;
+                if (percent > 100) return null;
+                const alpha: u8 = @intCast((@as(u16, percent) * 255 + 50) / 100);
+                if (s.alpha != alpha) {
+                    s.alpha = alpha;
+                    p.revision +%= 1;
+                }
             } else if (is(subject, "nouserbreakmode") and (is(verb, "enter") or is(verb, "leave"))) {
                 p.no_break = is(verb, "enter");
             } else if (control(args, s.id)) |c| return .{ .control = c };
@@ -986,6 +1007,8 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         if (is(verb, "get")) c.kind = .get_property;
         if (is(verb, "set")) c.kind = .set_property;
     } else if (is(verb, "set")) {
+        if (is(subject, "windowstate") and (is(value, "stayontop") or is(value, "!stayontop") or is(value, "minimize")))
+            c.kind = .window_state;
         if (is(subject, "otherghosttalk")) c.kind = .other_talk;
         if (is(subject, "othersurfacechange")) c.kind = .other_surface;
         if (is(subject, "scaling") and args.len >= 3) c.kind = .shell_scale;
