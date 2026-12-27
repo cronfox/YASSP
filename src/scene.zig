@@ -397,6 +397,7 @@ const Request = struct {
     id: u32,
     selection: sm.Selection,
     shell_revision: u64,
+    rejected_move: bool = false,
 
     fn init(gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !Request {
         var pool = std.heap.ArenaAllocator.init(gpa);
@@ -426,6 +427,7 @@ const Request = struct {
 
     fn matches(self: *const Request, scene: t.Scene, actor: *const t.Actor) bool {
         const s = self.selection;
+        if (self.rejected_move and scene.render_policy.ignore_seriko_move) return false;
         if (self.shell_revision != scene.shell_revision or s.render_policy.defined_only != scene.render_policy.defined_only or
             self.id != actor.surface or self.alpha != shell.alphaMode(scene.alpha orelse "0") or
             self.paint_black != scene.paint_black or self.no_move != scene.no_move or
@@ -435,14 +437,14 @@ const Request = struct {
         return true;
     }
 
-    fn resolve(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool) !?Picture {
-        return resolvePose(io, gpa, scene, requested, layers, retain) catch |err| switch (err) {
+    fn resolve(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
+        return resolvePose(io, gpa, scene, requested, layers, retain, rejected_move) catch |err| switch (err) {
             error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => if (retain) null else return err,
             else => return err,
         };
     }
 
-    fn resolvePose(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool) !?Picture {
+    fn resolvePose(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
         var selection = layers;
         var id = requested;
         var unshifted: ?[]sm.Frame = null;
@@ -450,6 +452,9 @@ const Request = struct {
         while (true) {
             return Picture.load(io, gpa, scene, id, selection) catch |err| switch (err) {
                 error.InvalidImageSize, error.RenderLimitExceeded, error.InvalidMoveOrigin => {
+                    if (err == error.InvalidMoveOrigin) {
+                        if (rejected_move) |flag| flag.* = true;
+                    }
                     // Only the compositor knows the total extent of nested
                     // parts. Preserve the last good picture; on first paint
                     // try the same selection once without script offsets.
@@ -554,7 +559,7 @@ const Slot = struct {
         // Keep a same-Shell picture and hit map together until the replacement
         // has decoded. Remember a broken request too: retry on a new revision
         // or pose, not once per glyph. Launch and cross-Shell errors propagate.
-        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null)) |picture| {
+        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null, &next.rejected_move)) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
         }
@@ -647,7 +652,7 @@ pub const SelectionSource = struct {
         if (scene.shell_locked) return null;
         // Match Slot.update: retry without missing frames, retain the last
         // usable picture, or resolve the primary/partner startup fallback.
-        var picture = try Request.resolve(io, gpa, scene, id, layers, old != null) orelse
+        var picture = try Request.resolve(io, gpa, scene, id, layers, old != null, null) orelse
             return if (old) |prior| prior.area else null;
         defer picture.deinit(gpa);
         return query.area(picture.metadata);
@@ -2735,8 +2740,15 @@ test "scene rejects extreme SERIKO move origins before caching even when dialogu
         \\animation2.pattern0,move,0,0,0,0
         \\animation2.pattern1,move,0,0,140000,-140000
         \\}
+        \\surface1
+        \\{
+        \\collision0,0,0,12,8,Hat
+        \\animation2.interval,never
+        \\animation2.pattern0,move,0,0,0,0
+        \\}
     });
     try swatch(a, tmp.dir, "surface0.png", 8, 8, red);
+    try swatch(a, tmp.dir, "surface1.png", 12, 8, blue);
     try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
     var frames = [_]sm.Frame{.{ .animation = 2, .pattern = 0, .offset = .{ .y = 2000000 } }};
     var actors = [_]t.Actor{.{ .frames = &frames, .text = "Hi" }};
@@ -2786,6 +2798,17 @@ test "scene rejects extreme SERIKO move origins before caching even when dialogu
     try testing.expectEqual(ignored.frames[0].bitmap_id, retained.frames[0].bitmap_id);
     try testing.expectEqual(t.Point{}, retained.frames[0].origin);
     try testing.expectEqualStrings("Body", retained.hit(.{}, .{}).region.name);
+
+    // A movement error, unlike a missing file, becomes recoverable when the
+    // user disables SERIKO move. Retry the requested pixels and their hits.
+    actors[0].surface = 1;
+    frames[0] = .{ .animation = 2, .pattern = 0, .offset = .{ .x = 2000000 } };
+    const rejected = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqualStrings("Body", rejected.hit(.{}, .{}).region.name);
+    scene.render_policy.ignore_seriko_move = true;
+    const retried = try renderer.draw(io, testing.allocator, a, scene);
+    try testing.expectEqual(48, retried.frames[0].bitmap.?.width);
+    try testing.expectEqualStrings("Hat", retried.hit(.{}, .{}).region.name);
 }
 
 test "scene bounds oversized display zoom independently for shell and balloon without moving hit targets" {
