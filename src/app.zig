@@ -1047,7 +1047,7 @@ const Instance = struct {
     windows_count: usize = 0,
     geometry_pending: bool = false,
     address_bar: ?relay.AddressBar = null,
-    prompt: union(enum) { none, active, dismissed: u64 } = .none,
+    prompt: union(enum) { none, active: usize, dismissed: u64 } = .none,
     asset_queue: asset_request.Queue,
     desktop_after: u64,
     tray: ?Tray,
@@ -1960,9 +1960,8 @@ const App = struct {
         }
         var start = InstallStart{ .receiver = receiver, .depth = depth };
         // A modal terms prompt must not submit the modeless settings draft.
-        const dialog = SettingsWindow != void and from_drop and self.settings_window != null;
-        if (dialog) self.settings_window.?.suspendDialog();
-        defer if (dialog) self.settings_window.?.resumeDialog();
+        const dialog = if (SettingsWindow != void and from_drop) self.beginResidentPrompt(receiver) else null;
+        defer if (dialog) |guard| guard.end();
         const result = nar.install(self.io, self.gpa, a, self.base, req.path, .{
             .begin = .{ .context = &start, .notify = InstallStart.notify },
             .running = running[0..self.count],
@@ -2074,9 +2073,9 @@ const App = struct {
             return transferFailure(a, inst, msg.depth, msg.scope, req, error.PackageBusy);
         const approved = blk: {
             if (ui == void or self.opts.headless or !requests.displayable(inst.g.name)) break :blk false;
-            if (self.settings_window) |*window| window.suspendDialog();
-            defer if (self.settings_window) |*window| window.resumeDialog();
             const details = try a.print("{s}\n\n{s}: {s}", .{ inst.g.name, @tagName(req.kind), req.value });
+            const guard = self.beginResidentPrompt(inst);
+            defer guard.end();
             break :blk ui.dialogs.installQuestion(if (req.kind == .path) .install_inspect else .install_download, details) catch false;
         };
         if (!approved) return transferFailure(a, inst, msg.depth, msg.scope, req, error.Canceled);
@@ -2211,21 +2210,40 @@ const App = struct {
         }
     }
 
-    fn beginResidentPrompt(self: *App, inst: *Instance) void {
-        inst.prompt = .active;
-        self.beginPrompt();
-    }
+    // The modal pulse may remove, reorder or replace residents. Never retain
+    // an Instance pointer across it or charge activity to a reused index.
+    const ResidentPrompt = struct {
+        app: *App,
+        owner: ?model.Id,
 
-    fn endResidentPrompt(self: *App, owner: model.Id, now: u64) void {
-        self.endPrompt();
-        // The modal pulse may remove, reorder or replace residents. Never
-        // retain a pointer across it or charge activity to a reused index.
-        for (self.instances[0..self.count]) |inst| {
-            if (is(&inst.id, &owner)) {
-                if (inst.prompt == .active) inst.prompt = .{ .dismissed = now };
+        fn end(self: ResidentPrompt) void {
+            self.endAt(relay.time(self.app.io));
+        }
+
+        fn endAt(self: ResidentPrompt, now: u64) void {
+            self.app.endPrompt();
+            const owner = self.owner orelse return;
+            for (self.app.instances[0..self.app.count]) |inst| {
+                if (!is(&inst.id, &owner)) continue;
+                if (inst.prompt == .active) {
+                    inst.prompt.active -= 1;
+                    if (inst.prompt.active == 0) inst.prompt = .{ .dismissed = now };
+                }
                 break;
             }
         }
+    };
+
+    fn beginResidentPrompt(self: *App, resident: ?*Instance) ResidentPrompt {
+        if (resident) |inst| {
+            if (inst.prompt == .active) {
+                inst.prompt.active += 1;
+            } else {
+                inst.prompt = .{ .active = 1 };
+            }
+        }
+        self.beginPrompt();
+        return .{ .app = self, .owner = if (resident) |inst| inst.id else null };
     }
 
     fn idleReply(self: *const App, inst: *const Instance, now: u64) relay.Notice {
@@ -2375,18 +2393,20 @@ const App = struct {
         prompt_owner: ?model.Id = null,
         help_owner: ?model.Id = null,
         deadline: ?u64 = null,
-        pulsed: bool = false,
+        menu_prompt: ?ResidentPrompt = null,
 
-        fn trayStop(ctx: ?*anyopaque) callconv(.c) c_int {
+        fn menuStop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
-            // Ordinary input polls do not enter a menu or disturb Settings.
-            if (!self.pulsed) self.app.beginPrompt();
+            // Explorer and tray polls only count when a native modal opens.
+            if (self.menu_prompt == null) {
+                const app = self.app;
+                self.menu_prompt = app.beginResidentPrompt(if (app.residentIndex(self.owner)) |i| app.instances[i] else null);
+            }
             return stop(ctx);
         }
 
         fn stop(ctx: ?*anyopaque) callconv(.c) c_int {
             const self: *Modal = @ptrCast(@alignCast(ctx.?));
-            self.pulsed = true;
             if (self.failure != null or self.app.quitting or self.app.count == 0) return 1;
             if (self.deadline) |until| if (relay.time(self.app.io) >= until) return 1;
             var pool = Arena.init(self.app.gpa);
@@ -2574,6 +2594,8 @@ const App = struct {
         const candidate = vanish.replacement(packs, source.path, target, try self.currentResidents(a));
         const next = if (candidate) |p| try vanish.Bound.capture(self.io, packs, p.path) else null;
         if (next) |dest| if (self.manager.reserved(dest.path)) return error.PackageBusy;
+        const guard = self.beginResidentPrompt(inst);
+        defer guard.end();
         return vanish.Ticket.ask(self.gpa, a, id, source, next, inst.g.name, inst.g.sakura, ui.dialogs.confirmVanish);
     }
 
@@ -2632,8 +2654,8 @@ const App = struct {
         var result = self.bin.begin(self.io, start);
         if (windows and ui != void and !builtin.is_test and self.opts.bin_gate.take(self.opts.headless, result.before)) {
             const offered = result.before.?;
-            if (self.settings_window) |*window| window.suspendDialog();
-            defer if (self.settings_window) |*window| window.resumeDialog();
+            const guard = self.beginResidentPrompt(inst);
+            defer guard.end();
             const allowed = ui.dialogs.confirmRecycleBin(a, inst.g.sakura, offered) catch false;
             // Re-check the originating talk after the modal, not a name or
             // a replacement resident. A disconnected owner grants nothing.
@@ -2669,6 +2691,7 @@ const App = struct {
             .name = inst.g.name,
         };
         const Host = struct {
+            app: *App,
             owner: *Instance,
             check: Bytes,
             arena: Allocator,
@@ -2681,6 +2704,8 @@ const App = struct {
             }
 
             pub fn confirm(host: @This(), heading: lang.Key, details: Bytes) !bool {
+                const guard = host.app.beginResidentPrompt(host.owner);
+                defer guard.end();
                 if (!try ui.dialogs.confirmOnce("YASSP (×1)", heading, details)) return false;
                 return host.current();
             }
@@ -2690,6 +2715,7 @@ const App = struct {
             }
         };
         const host = Host{
+            .app = self,
             .owner = inst,
             .arena = a,
             .exe = self.exe,
@@ -2697,8 +2723,6 @@ const App = struct {
             .check = try relay.encode(a, relay.Notice{ .kind = .desktop_current, .desktop_generation = generation }),
         };
         if (!host.current()) return;
-        self.beginPrompt();
-        defer self.endPrompt();
         // A refusal also suppresses a burst of repeated prompts from this Ghost.
         if (!try context.run(a, request, host)) inst.desktop_after = relay.time(self.io) +| 10_000;
     }
@@ -2766,8 +2790,8 @@ const App = struct {
                 if (request.at < self.wallpaper_after or request.at > now or now - request.at > 10_000) return false;
                 var pool = Arena.init(self.gpa);
                 defer pool.deinit();
-                self.beginPrompt();
-                defer self.endPrompt();
+                const guard = self.beginResidentPrompt(inst);
+                defer guard.end();
                 // Discard requests accumulated during the modal loop as well.
                 defer self.wallpaper_after = relay.time(self.io) +| 5_000;
                 const changed = request.apply(self.io, pool.allocator(), .{
@@ -2786,8 +2810,8 @@ const App = struct {
             },
             .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
                 const allowed = if (ui == void or self.opts.headless) false else consent: {
-                    if (self.settings_window) |*window| window.suspendDialog();
-                    defer if (self.settings_window) |*window| window.resumeDialog();
+                    const guard = self.beginResidentPrompt(inst);
+                    defer guard.end();
                     if (msg.kind == .web_permission) break :consent ui.dialogs.confirmWeb(msg.target) catch false;
                     break :consent ui.dialogs.confirmSntp(msg.target, msg.kind == .sntp_correct) catch false;
                 };
@@ -3038,8 +3062,8 @@ const App = struct {
             },
             .temporary_idle => {
                 if (!inst.temporary or inst.closing or self.quitting) return false;
-                // Modal pulses also service IPC. A worker awaiting a picker
-                // result must not disappear under the native dialog.
+                // Modal pulses also service IPC. Keep the owner of an active
+                // dialog alive without suspending other temporary residents.
                 const reply = self.idleReply(inst, relay.time(self.io));
                 const result = inst.call(a, .signal, try relay.encode(a, reply)) catch |err| {
                     std.log.warn("temporary Ghost close: {t}", .{err});
@@ -3453,8 +3477,8 @@ const App = struct {
         const owner = self.manager.owner;
         if (language and self.settings_window != null) return error.SettingsOpen;
         var modal = Modal{ .app = self, .net = net };
-        self.beginPrompt();
-        defer self.endPrompt();
+        const dialog = self.beginResidentPrompt(if (self.residentIndex(owner)) |i| self.instances[i] else null);
+        defer dialog.end();
         const selected = if (drop.len > 0) drop else blk: {
             const picked = try @import("ui/files.zig").choose(a, if (language) .language else .archive, 0, if (self.count == 0)
                 .{ .context = null, .stop = null }
@@ -3596,9 +3620,11 @@ const App = struct {
         defer if (!borrowed) view.deinit();
         var modal = Modal{ .app = self, .net = net, .owner = owner.id };
         view.pulse = .{ .context = &modal, .stop = Modal.stop };
-        self.beginPrompt();
-        defer self.endPrompt();
-        try plan.confirm(a, view);
+        {
+            const dialog = self.beginResidentPrompt(inst);
+            defer dialog.end();
+            try plan.confirm(a, view);
+        }
         if (modal.failure) |err| return err;
         if (self.quitting or self.residentIndex(owner.id) == null) return error.GhostStopped;
         if (self.manager.job != null) return error.PackageBusy;
@@ -3636,7 +3662,11 @@ const App = struct {
         defer if (!borrowed) view.deinit();
         var modal = Modal{ .app = self, .net = net, .owner = pending.owner };
         view.pulse = .{ .context = &modal, .stop = Modal.stop };
-        const accepted = try sensing.authorize(sensor, a, view);
+        const accepted = blk: {
+            const dialog = self.beginResidentPrompt(self.instances[index]);
+            defer dialog.end();
+            break :blk try sensing.authorize(sensor, a, view);
+        };
         if (modal.failure) |err| return err;
         if (!accepted or self.quitting) return error.TermsDeclined;
         // The modal pump may have stopped or replaced the requesting resident.
@@ -3677,7 +3707,11 @@ const App = struct {
             defer if (!started) self.assetDone(a, id, item.slot, "");
             if (!self.settings.developer) return;
             var modal = Modal{ .app = self, .net = net, .owner = id };
-            const candidate = try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop });
+            const candidate = blk: {
+                const dialog = self.beginResidentPrompt(inst);
+                defer dialog.end();
+                break :blk try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop });
+            };
             defer if (!started) {
                 if (candidate) |job| job.destroy();
             };
@@ -3734,8 +3768,9 @@ const App = struct {
         const manager = &self.manager;
         var modal = Modal{ .app = self, .net = net, .owner = manager.owner };
         if (manager.view) |*view| {
-            if (self.count > 0) view.pulse = .{ .context = &modal, .stop = Modal.stop };
+            if (self.count > 0) view.pulse = .{ .context = &modal, .stop = Modal.menuStop };
         }
+        defer if (modal.menu_prompt) |dialog| dialog.end();
         defer if (manager.view) |*view| {
             view.pulse = .{ .context = null, .stop = null };
         };
@@ -3854,8 +3889,8 @@ const App = struct {
             const owner = inst.id;
             var modal = Modal{ .app = self, .net = net, .owner = owner };
             const selection = blk: {
-                self.beginResidentPrompt(inst);
-                defer self.endResidentPrompt(owner, relay.time(self.io));
+                const dialog = self.beginResidentPrompt(inst);
+                defer dialog.end();
                 break :blk try show(a, address, .{ .context = &modal, .stop = Modal.stop });
             };
             if (modal.failure) |err| return err;
@@ -3873,9 +3908,8 @@ const App = struct {
         const selection: dialogs.Selection = blk: {
             self.pickers.active = &item;
             defer self.pickers.active = null;
-            self.beginResidentPrompt(self.instances[index]);
-            // Sample the held activation key immediately on return, before IPC.
-            defer self.endResidentPrompt(item.owner, relay.time(self.io));
+            const dialog = self.beginResidentPrompt(self.instances[index]);
+            defer dialog.end();
             break :blk @import("ui/files.zig").system(a, item.command, previous, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
                 std.log.warn("system dialog: {t}", .{err});
                 break :blk .cancel;
@@ -3973,15 +4007,15 @@ const App = struct {
     // A pulse may remove the requester, replace it or shut down the profile.
     // Never keep an Instance pointer across the modal loop or re-enter it
     // from service(). At most one pending prompt per running Ghost.
-    fn pumpTerms(self: *App, net: *Network, a: Allocator) !void {
+    fn pumpTerms(self: *App, net: *Network, a: Allocator, comptime show: anytype) !void {
         if (SettingsWindow == void or self.opts.headless) return;
         for (self.instances[0..self.count]) |inst| {
             if (!inst.terms_pending or inst.closing or inst.disconnected) continue;
             inst.terms_pending = false;
             var modal = Modal{ .app = self, .net = net, .prompt_owner = inst.id };
-            self.beginPrompt();
-            defer self.endPrompt();
-            const response = documents.prompt(self.io, a, .{ .name = inst.g.name, .path = inst.g.root }, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
+            const dialog = self.beginResidentPrompt(inst);
+            defer dialog.end();
+            const response = show(self.io, a, .{ .name = inst.g.name, .path = inst.g.root }, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
                 std.log.warn("Ghost terms: {t}", .{err});
                 return;
             };
@@ -4015,8 +4049,10 @@ const App = struct {
                 .missing = lang.text(.ex_unavailable).ptr,
             };
             if (is(lang.text(.cancel), lang.text(.ok))) return false;
-            if (api.ghost_terms.?(&labels, details.ptr, details.len, .{ .context = self.modal, .stop = Modal.stop }) != 1 or !self.active()) return false;
             const app = self.modal.app;
+            const dialog = app.beginResidentPrompt(app.instances[app.residentIndex(self.modal.prompt_owner) orelse return false]);
+            defer dialog.end();
+            if (api.ghost_terms.?(&labels, details.ptr, details.len, .{ .context = self.modal, .stop = Modal.stop }) != 1 or !self.active()) return false;
             const owner = app.instances[app.residentIndex(self.modal.prompt_owner) orelse return false];
             return (try owner.manage(a, .{ .kind = .query_dialogue_mode })).len == 0;
         }
@@ -4030,9 +4066,7 @@ const App = struct {
             var modal = Modal{ .app = self, .net = net, .prompt_owner = request.owner };
             const consent = RecentConsent{ .modal = &modal };
             if (!consent.active()) return;
-            self.beginPrompt();
             const result = request.authorize(a, &self.manager, inst.g.name, inst.wine_prefix, consent);
-            self.endPrompt();
             if (modal.failure) |err| return err;
             const cmd = (result catch |err| {
                 self.explorerError(a, err);
@@ -4049,11 +4083,11 @@ const App = struct {
         if (ui == void or self.opts.headless) return;
         const owner = self.diagnostics_owner orelse return;
         self.diagnostics_owner = null;
-        if (self.residentIndex(owner) == null) return;
+        const index = self.residentIndex(owner) orelse return;
         const diagnostics = @import("ui/diagnostics.zig");
         var modal = Modal{ .app = self, .net = net, .prompt_owner = owner };
-        self.beginPrompt();
-        defer self.endPrompt();
+        const dialog = self.beginResidentPrompt(self.instances[index]);
+        defer dialog.end();
         const path = diagnostics.prompt(a, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
             if (modal.failure) |failure| return failure;
             std.log.warn("diagnostics dialog: {t}", .{err});
@@ -4079,8 +4113,8 @@ const App = struct {
         defer self.voice.end();
         const source = self.instances[self.residentIndex(prompt.owner) orelse return];
         var modal = Modal{ .app = self, .net = net, .prompt_owner = prompt.owner };
-        self.beginPrompt();
-        defer self.endPrompt();
+        const dialog = self.beginResidentPrompt(source);
+        defer dialog.end();
         const path = prompt.consent(a, source.g.name, .{ .context = &modal, .stop = Modal.stop }) catch |err| {
             if (modal.failure) |failure| return failure;
             std.log.warn("voice consent: {t}", .{err});
@@ -4103,7 +4137,8 @@ const App = struct {
         // Keep the slot occupied throughout the nested wx loop. No other
         // resident can replace the owner or queue a second prompt on decline.
         defer self.pending_upgrade = null;
-        if (ui == void or self.residentIndex(request.owner) == null or relay.time(self.io) >= request.expires) return;
+        if (ui == void or relay.time(self.io) >= request.expires) return;
+        const index = self.residentIndex(request.owner) orelse return;
         defer self.upgrade_retry_at = relay.time(self.io) +| 30_000;
         if (self.manager.job != null) return error.PackageBusy;
         const borrowed = self.manager.view != null;
@@ -4112,9 +4147,11 @@ const App = struct {
         const deadline = relay.time(self.io) +| 15 * 60 * 1000;
         var modal = Modal{ .app = self, .net = net, .owner = request.owner, .deadline = deadline };
         view.pulse = .{ .context = &modal, .stop = Modal.stop };
-        self.beginPrompt();
-        defer self.endPrompt();
-        const ready = try upgrade.offer(a, upgrade.current, view);
+        const ready = blk: {
+            const dialog = self.beginResidentPrompt(self.instances[index]);
+            defer dialog.end();
+            break :blk try upgrade.offer(a, upgrade.current, view);
+        };
         if (modal.failure) |err| return err;
         if (!ready or self.quitting or self.manager.job != null or self.residentIndex(request.owner) == null or relay.time(self.io) >= deadline) return;
         net.shutdown();
@@ -4138,8 +4175,8 @@ const App = struct {
             const tray = if (inst.tray) |*view| view else continue;
             var modal = Modal{ .app = self, .net = net, .owner = inst.id };
             const selected = blk: {
-                defer if (modal.pulsed) self.endPrompt();
-                break :blk tray.input(.{ .context = &modal, .stop = Modal.trayStop });
+                defer if (modal.menu_prompt) |dialog| dialog.end();
+                break :blk tray.input(.{ .context = &modal, .stop = Modal.menuStop });
             };
             // The menu may have outlived its Instance. Discard stale selections
             // and stop iterating a roster that the modal pulse could change.
@@ -4154,7 +4191,7 @@ const App = struct {
                 }
                 return;
             }
-            if (modal.pulsed) return;
+            if (modal.menu_prompt != null) return;
         }
     }
 
@@ -4173,7 +4210,7 @@ const App = struct {
         // readers, charts and inspectors share one bounded pump.
         if (ui != void and self.settings_window == null and self.ghost_window == null and self.chat == null and !self.manager.visible()) ui.wx.idle();
         self.readers.reap();
-        try self.pumpTerms(net, a);
+        try self.pumpTerms(net, a, documents.prompt);
         if (self.quitting or self.count == 0) return;
         if (!self.opts.headless) try self.pumpRecent(net, a);
         if (self.quitting or self.count == 0) return;
@@ -4329,6 +4366,18 @@ test "temporary Ghost expiry stops the listener only after the last resident acc
 test "temporary Ghost prompt activity follows only the original resident through cancellation and slot reuse" {
     if (ui == void) return error.SkipZigTest;
     const Dialog = struct {
+        fn decline(_: Io, _: Allocator, _: t.Pack, pulse: @import("ui/wx.zig").Pulse) !?t.Event {
+            const modal: *App.Modal = @ptrCast(@alignCast(pulse.context.?));
+            const app = modal.app;
+            const original = app.instances[0];
+            const peer = app.instances[1];
+            if (app.idleReply(original, 61000).idle_allowed != false or app.idleReply(peer, 61000).idle_allowed != true)
+                modal.failure = error.WrongPromptOwner;
+            app.instances[0] = peer;
+            app.instances[1] = original;
+            return null;
+        }
+
         fn cancel(_: Allocator, _: relay.AddressBar, pulse: @import("ui/wx.zig").Pulse) !?Bytes {
             const modal: *App.Modal = @ptrCast(@alignCast(pulse.context.?));
             const app = modal.app;
@@ -4336,9 +4385,14 @@ test "temporary Ghost prompt activity follows only the original resident through
             const peer = app.instances[1];
             try std.testing.expect(app.idleReply(original, 54000).idle_allowed == false);
             try std.testing.expect(app.idleReply(peer, 54000).idle_allowed == true);
-            // A modal pulse can change the index of a still-live owner.
+            // A nested consent can finish at a new index while the outer
+            // dialog is still active. Its dismissal must not release both.
+            const inner = app.beginResidentPrompt(original);
             app.instances[0] = peer;
             app.instances[1] = original;
+            inner.endAt(55000);
+            try std.testing.expect(app.idleReply(original, 120000).idle_allowed == false);
+            try std.testing.expect(app.idleReply(peer, 120000).idle_limit_ms == null);
             return null;
         }
     };
@@ -4364,6 +4418,15 @@ test "temporary Ghost prompt activity follows only the original resident through
         app.instances[i] = inst;
     }
     app.count = 2;
+    original.g.name = "Guest";
+    original.g.root = "guest";
+    original.terms_pending = true;
+    try app.pumpTerms(&net, a, Dialog.decline);
+    try std.testing.expectEqual(.dismissed, std.meta.activeTag(original.prompt));
+    try std.testing.expectEqual(1000, app.idleReply(&original, original.prompt.dismissed + 1000).idle_limit_ms.?);
+    try std.testing.expect(app.idleReply(&peer, 62000).idle_limit_ms == null);
+    app.instances[0] = &original;
+    app.instances[1] = &peer;
     original.address_bar = .{ .scope = 0 };
     try app.pumpAddressBar(&net, a, Dialog.cancel);
     try std.testing.expectEqual(.dismissed, std.meta.activeTag(original.prompt));
@@ -4372,13 +4435,12 @@ test "temporary Ghost prompt activity follows only the original resident through
 
     // A silent picker must also count through dismissal, but a replacement
     // at the same index must never inherit that activity.
-    app.beginResidentPrompt(&original);
-    app.endResidentPrompt(original.id, 76000);
+    app.beginResidentPrompt(&original).endAt(76000);
     try std.testing.expectEqual(1000, app.idleReply(&original, 77000).idle_limit_ms.?);
-    app.beginResidentPrompt(&original);
-    const owner = original.id;
+    const dialog = app.beginResidentPrompt(&original);
     app.count = 1;
-    app.endResidentPrompt(owner, 90000);
+    dialog.endAt(90000);
+    try std.testing.expectEqual(0, app.prompt_depth);
     try std.testing.expect(app.idleReply(&peer, 91000).idle_limit_ms == null);
 }
 
@@ -4451,6 +4513,7 @@ test "package menu balances Preferences opened during address confirmation, canc
                 inst.closing = false;
                 inst.disconnected = false;
                 inst.address_bar = .{ .scope = 2 };
+                inst.prompt = .none;
                 inst.io = std.testing.io;
                 inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true, .closing = true };
                 app.instances[0] = &inst;
@@ -5483,6 +5546,7 @@ test "tray menu pulses deliver completed modal clicks across replacement and sto
     inst.disconnected = false;
     inst.replacement = null;
     inst.replacement_key = null;
+    inst.prompt = .none;
     inst.tray = .{ .view = @ptrCast(&native), .api = &api, .serial = 1 };
     defer inst.tray.?.notes.clear();
     inst.tray.?.notes.replace(try .init(gpa, .{ .title = "old", .text = "first" }, 4, relay.time(io), 1));

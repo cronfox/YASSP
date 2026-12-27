@@ -13789,6 +13789,45 @@ test "temporary Ghost on geometry-free Wayland restarts after remapping and canc
     try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
 }
 
+test "temporary Ghost restarts idle time for silent private messages but not expired drafts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const bridge = &fixture.bridge;
+    s.stage.temporary = true;
+    try s.gesture(a, .{ .input = .{ .kind = .tick, .shell_visible = true } });
+    try s.checkTemporary(a, 0);
+    try s.checkTemporary(a, 60000);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+
+    try bridge.queueMessenger(.{ .serial = 1, .body = "hello" });
+    var item = (bridge.next() orelse return error.MissingMessage).messenger;
+    item.expires = 60002;
+    try s.deliverMessage(a, item, 60001);
+    const reply = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expectEqualStrings("", reply.chat_reply.?.text.?);
+    try s.checkTemporary(a, 60001);
+    try std.testing.expect(!try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true }, 60002));
+
+    try bridge.queueMessenger(.{ .serial = 2, .body = "late" });
+    item = (bridge.next() orelse return error.MissingMessage).messenger;
+    item.expires = 120000;
+    try s.deliverMessage(a, item, 120000);
+    try std.testing.expect((try relay.decode(relay.Notice, a, try bridge.poll(a))).chat_reply.?.text == null);
+    try s.checkTemporary(a, 120000);
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.checkTemporary(a, 120001);
+    try std.testing.expectEqual(.temporary_idle, (try relay.decode(relay.Notice, a, try bridge.poll(a))).kind);
+    try std.testing.expect(try s.finishTemporary(a, &.{ .kind = .temporary_idle, .idle_allowed = true }, 120001));
+    try std.testing.expectEqualStrings("OnClose ", fixture.transitions.items);
+}
+
 test "temporary Ghost waits for a full visible idle minute and rechecks input before normal close" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -17350,6 +17389,9 @@ const Session = struct {
     fn messageText(self: *Session, a: Allocator, queued: messenger.Queued, now: u64) !Bytes {
         if (self.close_by != null or self.done or self.bridge.stop.isSet()) return error.GhostStopped;
         if (now >= queued.expires) return error.Timeout;
+        // Private input bypasses both gesture and talk playback, including
+        // when the Ghost answers silently. Invalidate any pending idle check.
+        self.temporary_since = null;
         const script = try messenger.request(a, &self.client, queued.request.body, try self.status(a));
         const expanded = if (std.mem.findScalar(u8, script, '%') != null)
             try translate.expand(a, script, try self.variables(a, true, null))
