@@ -8,9 +8,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = n.Bytes;
 const path = std.fs.path;
 const testing = std.testing;
-const windows = std.os.windows;
-
-extern "kernel32" fn GetFileTime(windows.HANDLE, *windows.FILETIME, ?*windows.FILETIME, ?*windows.FILETIME) callconv(.winapi) i32;
+const package_time = @import("../package_time.zig");
 
 // Installation is the creation of the currently installed package directory.
 // A filesystem without birth times can only report its status-change time.
@@ -19,7 +17,7 @@ fn directoryInfo(io: Io, dir: Io.Dir, pack: Pack, group: Bytes) !Entry {
         const linux = std.os.linux;
         var st: linux.Statx = undefined;
         const mask = linux.STATX{ .INO = true, .BTIME = true, .CTIME = true, .MTIME = true };
-        if (linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, mask, &st) == 0 and
+        if (package_time.linuxStat(dir, mask, &st) and
             st.mask.INO and st.mask.MTIME and (st.mask.BTIME or st.mask.CTIME))
         {
             return .{
@@ -33,14 +31,7 @@ fn directoryInfo(io: Io, dir: Io.Dir, pack: Pack, group: Bytes) !Entry {
         }
     }
     const stat = try dir.stat(io);
-    var installed = stat.ctime;
-    if (@import("builtin").os.tag == .windows) {
-        var creation: windows.FILETIME = undefined;
-        if (GetFileTime(dir.handle, &creation, null, null) != 0) {
-            const ticks = @as(u64, creation.dwHighDateTime) << 32 | creation.dwLowDateTime;
-            installed = windows.fromSysTime(@bitCast(ticks));
-        }
-    }
+    const installed = if (@import("builtin").os.tag == .windows) package_time.windowsCreation(dir) orelse stat.ctime else stat.ctime;
     return .{
         .pack = pack,
         .group = group,
@@ -72,10 +63,20 @@ pub const Entry = struct {
     pub fn fromDescriptor(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: n.Kind, pack: Pack, group: Bytes, text: Bytes) !Entry {
         var entry = try directoryInfo(io, dir, pack, group);
         entry.parseFields(kind, text);
-        entry.readme = try findReadme(io, a, scratch, dir, pack.path, entry.readme, .explorer);
+        entry.readme = try findReadme(io, a, scratch, dir, pack.path, entry.readme, if (kind == .balloon) .balloon else .explorer);
         inline for (.{ "id", "author", "craftmanname", "url", "homeurl", "website", "readme_charset" }) |key| {
             const value = &@field(entry, key);
             if (value.len != 0) value.* = try a.dupe(u8, value.*);
+        }
+        // The Balloon metadata already belongs to the catalog arena. Do not
+        // reintroduce discarded IDs, authors or private URLs from raw fields.
+        if (kind == .balloon) {
+            if (pack.metadata) |metadata| {
+                entry.id = metadata.id orelse "";
+                entry.author = metadata.craftmanw orelse "";
+                entry.url = metadata.craftmanurl orelse "";
+                entry.homeurl = metadata.homeurl orelse "";
+            }
         }
         return entry;
     }
@@ -91,14 +92,15 @@ pub const Entry = struct {
             const value = std.mem.trim(u8, raw, " \t");
             if (value.len == 0) continue;
             const eql = std.ascii.eqlIgnoreCase;
+            if (eql(field, "readme")) entry.readme = value;
+            if (eql(field, "readme.charset")) entry.readme_charset = value;
+            if (kind == .balloon) continue;
             if (eql(field, "id")) entry.id = value;
             if (eql(field, "craftman")) author = value;
             if (eql(field, "craftmanw")) author_w = value;
             if (eql(field, "craftmanname")) entry.craftmanname = value;
             if (eql(field, "craftmanurl")) entry.url = value;
             if (eql(field, "homeurl")) entry.homeurl = value;
-            if (eql(field, "readme")) entry.readme = value;
-            if (eql(field, "readme.charset")) entry.readme_charset = value;
             if (kind == .headline) {
                 if (eql(field, "url")) source = value;
                 if (eql(field, "openurl")) entry.website = value;
@@ -109,12 +111,18 @@ pub const Entry = struct {
     }
 };
 
-pub fn scriptReadme(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind, pack: Pack, text: Bytes) !Bytes {
+pub fn hasBalloonReadme(io: Io, a: Allocator, dir: Io.Dir, pack: Pack, text: Bytes) !bool {
+    var entry = Entry{ .pack = pack };
+    entry.parseFields(.balloon, text);
+    return (try findReadme(io, a, a, dir, pack.path, entry.readme, .balloon)).len != 0;
+}
+
+pub fn scriptReadme(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind, pack: Pack, text: Bytes, fallback: @import("../charset.zig").Fallback) !Bytes {
     var entry = Entry{ .pack = pack };
     entry.parseFields(kind, text);
-    const filename = try findReadme(io, a, a, dir, pack.path, entry.readme, .script);
+    const filename = try findReadme(io, a, a, dir, pack.path, entry.readme, if (kind == .balloon) .balloon else .script);
     if (filename.len == 0) return error.FileNotFound;
-    return @import("files.zig").readme(io, a, pack.path, filename, entry.readme_charset);
+    return @import("files.zig").readmeWithFallback(io, a, pack.path, filename, entry.readme_charset, fallback);
 }
 
 fn readmePath(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, name: Bytes) !?Bytes {
@@ -142,14 +150,14 @@ fn readmePath(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes
     return null;
 }
 
-fn findReadme(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, declared: Bytes, viewer: enum { explorer, script }) !Bytes {
-    const names: [3]Bytes = switch (viewer) {
-        .explorer => .{ declared, "readme.md", "readme.txt" },
-        .script => .{ declared, "readme.txt", "readme.md" },
+fn findReadme(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, root: Bytes, declared: Bytes, order: enum { explorer, script, balloon }) !Bytes {
+    const names: []const Bytes = switch (order) {
+        .balloon => &.{ declared, "readme.md", "readme.rtf", "readme.txt" },
+        .explorer => &.{ declared, "readme.md", "readme.txt" },
+        .script => &.{ declared, "readme.txt", "readme.md" },
     };
     for (names) |name| {
-        // The built-in viewer renders plain text, not RTF control words.
-        if (std.ascii.endsWithIgnoreCase(name, ".rtf")) continue;
+        if (order != .balloon and std.ascii.endsWithIgnoreCase(name, ".rtf")) continue;
         const found = readmePath(io, a, scratch, dir, root, name) catch |err| switch (err) {
             error.FileNotFound,
             error.AmbiguousPath,
@@ -231,7 +239,7 @@ test "Explorer catalog decodes grouped metadata and validates bundled README fil
     }
 }
 
-test "Explorer catalog skips unsupported rich text in favor of a plain README" {
+test "Explorer Balloon README prefers the declaration, then Markdown, RTF and text" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -239,13 +247,48 @@ test "Explorer catalog skips unsupported rich text in favor of a plain README" {
     defer arena.deinit();
     const a = arena.allocator();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try fixture(tmp.dir, "balloon/B", "name,B\nreadme,README.RTF");
-    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/readme.rtf", .data = "{\\rtf1 notes}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/README.txt", .data = "Notes" });
-    const plain = try list(io, a, base, .balloon, "");
-    try testing.expectEqualStrings("README.txt", path.basename(plain[0].readme));
-    try tmp.dir.deleteFile(io, "balloon/B/README.txt");
+    try fixture(tmp.dir, "balloon/B", "name,B\nreadme,docs/NOTES.rtf\nreadme.charset,GBK");
+    try tmp.dir.createDirPath(io, "balloon/B/Docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/Docs/notes.RTF", .data = "{\\rtf1\\ansi \\'d6\\'d0}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/Readme.MD", .data = "Markdown" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/readme.rtf", .data = "{\\rtf1 Rich}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/README.txt", .data = "Plain" });
+    const cases = [_]struct { Bytes, Bytes }{
+        .{ try path.join(a, &.{ "Docs", "notes.RTF" }), "中" },
+        .{ "Readme.MD", "Markdown" },
+        .{ "readme.rtf", "Rich" },
+        .{ "README.txt", "Plain" },
+    };
+    for (cases) |case| {
+        const row = (try list(io, a, base, .balloon, ""))[0];
+        const file = try path.join(a, &.{ row.pack.path, case[0] });
+        try testing.expectEqualStrings(file, row.readme);
+        try testing.expectEqualStrings(case[1], try @import("files.zig").readme(io, a, row.pack.path, row.readme, row.readme_charset));
+        try tmp.dir.deleteFile(io, file);
+    }
     try testing.expectEqualStrings("", (try list(io, a, base, .balloon, ""))[0].readme);
+}
+
+test "Explorer Balloon rows keep validated identity and author URLs, not discarded descriptor data" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "balloon/B", "name,B\nid,not valid\ncraftman,not valid\ncraftmanurl,https://user:pass@example.org/\nhomeurl,file:///etc/");
+    const invalid = (try list(io, a, root, .balloon, ""))[0];
+    try testing.expectEqualStrings("", invalid.id);
+    try testing.expectEqualStrings("", invalid.author);
+    try testing.expectEqualStrings("", invalid.url);
+    try testing.expectEqualStrings("", invalid.homeurl);
+    try fixture(tmp.dir, "balloon/B", "name,B\nid,B2\ncraftman,Author\ncraftmanurl,https://example.org/\nhomeurl,https://example.org/B/");
+    const valid = (try list(io, a, root, .balloon, ""))[0];
+    try testing.expectEqualStrings("B2", valid.id);
+    try testing.expectEqualStrings("Author", valid.author);
+    try testing.expectEqualStrings("https://example.org/", valid.url);
+    try testing.expectEqualStrings("https://example.org/B/", valid.homeurl);
 }
 
 test "Explorer catalog keeps headline sites, plugin identities and separate calendar roots" {

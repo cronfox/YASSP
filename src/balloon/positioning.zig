@@ -278,6 +278,29 @@ test "balloon placement centers above and below the logical surface with indepen
     try testing.expectEqual(m.Point{ .x = 44, .y = 162 }, try place(text, null, 0, 1, character_image, balloon_image, geo));
 }
 
+test "windowposition.limit leaves the script-relative top and bottom contact points in image coordinates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const skin = "sakura.balloon.offsetxc,8\nsakura.balloon.offsetyc,-2\nsakura.balloon.offsetxb,-7";
+    const actor = t.Actor{ .balloon_position = .{
+        .x = .{ .value = -3, .relative = true },
+        .y = .{ .value = 5, .relative = true },
+    } };
+    inline for ([_]struct { keyword: Bytes, sidecar: Bytes, expected: m.Point }{
+        .{ .keyword = "center", .sidecar = "windowposition.limit,0", .expected = .{ .x = 54, .y = -18 } },
+        .{ .keyword = "top", .sidecar = "windowposition.limit,1", .expected = .{ .x = 54, .y = -18 } },
+        .{ .keyword = "bottom", .sidecar = "windowposition.limit,0", .expected = .{ .x = 39, .y = 172 } },
+    }) |case| {
+        const base = "windowposition.x," ++ case.keyword ++ "\nwindowposition.y,-6";
+        const local = "windowposition.x,9\n" ++ case.sidecar;
+        const fields = try @import("descriptor.zig").parse(arena.allocator(), base, local);
+        const geo = try @import("geometry.zig").resolve(&fields, balloon_image.width, balloon_image.height, null);
+        const placed = try live(skin, "", null, &actor, 1, character_image, balloon_image, geo);
+        try testing.expectEqual(case.expected, placed.point);
+        try testing.expect(placed.alternate == null);
+    }
+}
+
 test "live balloon automatic sides resolve distinct layered offsets before script and window adjustments" {
     const ghost =
         \\sakura.balloon.alignment,bottom

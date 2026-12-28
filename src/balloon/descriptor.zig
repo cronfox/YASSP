@@ -3,6 +3,65 @@ const m = @import("model.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = m.Bytes;
 const testing = std.testing;
+const charset = @import("../charset.zig");
+
+// The profile owner and each resident are separate processes. User defaults
+// are captured once at launch, before any catalog or render thread starts.
+var preferred_encoding: charset.Fallback = .automatic;
+
+pub fn configure(encoding: charset.Fallback) void {
+    preferred_encoding = encoding;
+}
+
+pub fn decode(arena: Allocator, bytes: Bytes) !Bytes {
+    return try preferred_encoding.selected(arena, bytes) orelse charset.text(arena, bytes);
+}
+
+test "Balloon descriptor strings cannot supply executable tags or hide inherited text" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const fields = try parse(memory.allocator(),
+        \\name,\%literal name
+        \\font.name,Default
+        \\cursor,art\pointer.cur
+        \\sstpmessage.font.name,\\a literal
+        \\readme,  %profile%/unsafe.txt
+        \\homeurl,\![raise,OnBad]
+    ,
+        \\font.name, \s[10]
+        \\number.x,10
+        \\number.xr,15
+    );
+    try testing.expectEqualStrings("%literal name", fields.get("name").?);
+    try testing.expectEqualStrings("Default", fields.get("font.name").?);
+    try testing.expectEqualStrings("art\\pointer.cur", fields.get("cursor").?);
+    try testing.expectEqualStrings("\\a literal", fields.get("sstpmessage.font.name").?);
+    try testing.expect(fields.get("readme") == null and fields.get("homeurl") == null);
+    try testing.expectEqualStrings("15", fields.get("number.x").?);
+}
+
+/// Balloon values are data, not scripts. Process the prefix once, before
+/// passing the same text to the catalog, cursor loader or field parser.
+/// Most packs contain no escaped values and keep their original allocation.
+pub fn cleanText(a: Allocator, text: Bytes) !Bytes {
+    var out: std.ArrayList(u8) = .empty;
+    var kept: usize = 0;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        const raw = (std.mem.cutScalar(u8, line, ',') orelse continue)[1];
+        const value = std.mem.trimStart(u8, raw, " \t");
+        if (value.len == 0 or (value[0] != '\\' and value[0] != '%')) continue;
+        const end = lines.index;
+        const escaped = value.len >= 2 and value[0] == '\\' and (value[1] == '%' or value[1] == '\\');
+        const start = end - (if (escaped) value.len else line.len);
+        if (out.capacity == 0) try out.ensureTotalCapacityPrecise(a, text.len);
+        out.appendSliceAssumeCapacity(text[kept..start]);
+        kept = if (escaped) start + 1 else end;
+    }
+    if (kept == 0) return text;
+    out.appendSliceAssumeCapacity(text[kept..]);
+    return out.items;
+}
 
 /// Both files have already been decoded independently. The maps borrow their
 /// input strings; only the indexes and case-folded keys live in the arena.
@@ -53,7 +112,8 @@ fn readFields(arena: Allocator, map: *std.StringHashMapUnmanaged(Bytes), text: B
     if (std.mem.findScalar(u8, text, 0) != null) return error.InvalidBalloonDescriptor;
 
     var folded: [256]u8 = undefined;
-    var lines = std.mem.tokenizeAny(u8, std.mem.cutPrefix(u8, text, "\u{feff}") orelse text, "\r\n");
+    const clean = try cleanText(arena, std.mem.cutPrefix(u8, text, "\u{feff}") orelse text);
+    var lines = std.mem.tokenizeAny(u8, clean, "\r\n");
     while (lines.next()) |line| {
         const left, const right = std.mem.cutScalar(u8, line, ',') orelse continue;
         const name = std.mem.trim(u8, left, " \t");
@@ -66,7 +126,8 @@ fn readFields(arena: Allocator, map: *std.StringHashMapUnmanaged(Bytes), text: B
             if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') break;
             uppercase = uppercase or std.ascii.isUpper(c);
         } else {
-            const key = if (uppercase) std.ascii.lowerString(&folded, name) else name;
+            const raw_key = if (uppercase) std.ascii.lowerString(&folded, name) else name;
+            const key = if (std.mem.eql(u8, raw_key, "number.xr")) "number.x" else if (std.mem.eql(u8, raw_key, "number.yb")) "number.y" else raw_key;
             if (local and globalOnly(key)) continue;
             if (std.mem.endsWith(u8, key, ".filename")) try checkStem(value);
 

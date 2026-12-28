@@ -40,7 +40,7 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !?Engine {
     try notify(a, d, "OnInitialize", if (info.reload) &.{"reload"} else &.{});
     if (!info.legacy) {
         try notify(a, d, "capability", &.{
-            "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify",
+            "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify", "response.marker", "response.markersend",
         });
         try notify(a, d, "basewareversion", &.{ release.version, "YASSP", release.number });
         try notifyWindows(a, d, info.handles);
@@ -309,7 +309,7 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "craftmanw" },
         .{ .id = "name" },
         .{ .id = "OnInitialize", .notify = true, .refs = &.{"reload"} },
-        .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify" } },
+        .{ .id = "capability", .notify = true, .refs = &.{ "request.sendertype", "request.securitylevel", "request.status", "request.baseid", "response.valuenotify", "response.marker", "response.markersend" } },
         .{ .id = "basewareversion", .notify = true, .refs = &.{ release.version, "YASSP", release.number } },
         .{ .id = "hwnd", .notify = true, .refs = &.{ "456\x01654\x01\x01701", "789\x01987\x01\x01702" } },
         .{ .id = "uniqueid", .notify = true, .refs = &.{"test-id"} },

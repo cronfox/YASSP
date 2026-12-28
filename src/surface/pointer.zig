@@ -47,6 +47,19 @@ fn global(key: Bytes) ?usize {
 
 pub const Defaults = [slots.len]?Bytes;
 
+// Balloon's actionable role uses the finger setting but falls back to the OS
+// arrow, unlike Shell's actionable role. An explicit system:finger still wins.
+pub fn stock(speech: bool, role: Shape) Shape {
+    return if (speech and role == .finger) .arrow else role;
+}
+
+pub const Sources = struct {
+    balloon: ?Bytes = null,
+    local: bool = false,
+    ghost: ?Bytes,
+    fallback: Shape,
+};
+
 pub fn descriptor(text: Bytes) Defaults {
     var result: Defaults = @splat(null);
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -60,6 +73,36 @@ pub fn descriptor(text: Bytes) Defaults {
         }
     }
     return result;
+}
+
+test "Balloon cursor aliases share one property without changing Shell defaults" {
+    const a = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(a);
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("system:finger", state.read("mousecursor", &buf).?);
+    try std.testing.expectEqualStrings("system:arrow", state.read("balloon.mousecursor", &buf).?);
+
+    state.balloon(descriptor(
+        \\mousecursor,old.cur
+        \\Cursor,local.cur
+        \\cursor.style,square
+        \\mousecursor,..\external.cur
+        \\mousecursor.text,input.ani
+        \\mousecursor.wait,system:help
+        \\mousecursor.arrow,C:\absolute.cur
+    ));
+    try std.testing.expectEqualStrings("local.cur", state.read("balloon.mousecursor", &buf).?);
+    try std.testing.expectEqualStrings("input.ani", state.read("balloon.mousecursor.text", &buf).?);
+    try std.testing.expectEqualStrings("system:help", state.read("balloon.mousecursor.wait", &buf).?);
+    try std.testing.expectEqualStrings("system:arrow", state.read("balloon.mousecursor.arrow", &buf).?);
+    try state.write(a, "balloon.mousecursor", "system:move");
+    state.balloon(descriptor("cursor,old.cur\nmousecursor,new.cur"));
+    try std.testing.expectEqualStrings("system:move", state.read("balloon.mousecursor", &buf).?);
+    try state.write(a, "balloon.mousecursor", "");
+    try std.testing.expectEqualStrings("new.cur", state.read("balloon.mousecursor", &buf).?);
+    try std.testing.expectEqualStrings("system:text", state.read("balloon.mousecursor.text", &buf).?);
+    try std.testing.expectEqualStrings("system:wait", state.read("balloon.mousecursor.wait", &buf).?);
 }
 
 pub const Metadata = struct {
@@ -173,29 +216,31 @@ pub const State = struct {
         return row.value;
     }
 
-    fn setting(self: *const State, slot: usize) Bytes {
-        if (self.overrides[slot] orelse self.defaults[slot]) |path| return path;
-        if (slot >= slots.len) return self.setting(slot - slots.len);
-        return switch (slot) {
-            inline 0...slots.len - 1 => |i| "system:" ++ @tagName(slots[i]),
-            else => unreachable,
+    fn sources(self: *const State, slot: usize) Sources {
+        const speech = slot >= slots.len;
+        const i = if (speech) slot - slots.len else slot;
+        return .{
+            .balloon = if (speech) self.overrides[slot] orelse self.defaults[slot] else null,
+            // SET paths always follow Shell → ghost/master. Only the Balloon
+            // descriptor can name resources relative to the Balloon folder.
+            .local = speech and self.overrides[slot] == null,
+            .ghost = self.overrides[i] orelse self.defaults[i],
+            .fallback = stock(speech, slots[i]),
         };
     }
 
-    pub fn fromBalloon(self: *const State, shape: Shape) bool {
-        for (slots[0..4], slots.len..) |item, i| {
-            if (item == shape) return self.overrides[i] == null and self.defaults[i] != null;
-        }
-        return false;
-    }
-
-    pub fn cursor(self: *const State, speech: bool, shape: Shape) Bytes {
-        for (slots, 0..) |item, i| if (item == shape) return self.setting(if (speech and i < 4) slots.len + i else i);
+    pub fn cursor(self: *const State, speech: bool, shape: Shape) Sources {
+        for (slots, 0..) |item, i| if (item == shape) return self.sources(if (speech and i < 4) slots.len + i else i);
         unreachable;
     }
 
     pub fn read(self: *const State, key: Bytes, buf: *[32]u8) ?Bytes {
-        if (global(key)) |slot| return self.setting(slot);
+        if (global(key)) |slot| {
+            const paths = self.sources(slot);
+            return paths.balloon orelse paths.ghost orelse switch (paths.fallback) {
+                inline else => |shape| "system:" ++ @tagName(shape),
+            };
+        }
         const sel = Selector.parse(key) orelse return null;
         const items = self.list(sel.group);
         if (sel.field == .count) {

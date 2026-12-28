@@ -30,6 +30,7 @@ const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
 const vanish = @import("vanish.zig");
+const advice = @import("balloon/recommend.zig");
 const jobs = @import("explorer/jobs.zig");
 const asset_request = @import("explorer/asset_request.zig");
 const package_update = @import("explorer/update/request.zig");
@@ -256,7 +257,10 @@ test "temporary Ghost reload and failed switch preserve restart history until Ke
             defer bridge.deinit();
             var stage = try @import("stage.zig").Stage.init(&bridge, &inst.g);
             defer stage.deinit();
-            if (stage.info.reload) try std.testing.expect(stage.info.origin == null);
+            if (stage.info.reload) {
+                try std.testing.expect(stage.info.origin == null);
+                try std.testing.expectEqualStrings("YASSP", stage.info.balloon.name);
+            }
             try std.testing.expectEqual(inst.temporary, stage.temporary);
             inst.username = null;
             // Only the process boundary is synthetic: acknowledge the bounded
@@ -301,6 +305,9 @@ test "temporary Ghost reload and failed switch preserve restart history until Ke
     try library.remember(io, a, base, original);
     const call: App.Launch = .{ .caller = @splat('a'), .temporary = true, .origin = .{ .kind = .call, .sakura = "A", .name = "Twin", .path = original } };
     try app.open(packs[1], call);
+    // The explicit launch path may have been trashed after switching to a
+    // different Balloon. A stale argument must not abort reload or rollback.
+    app.selected = .{ .name = "Removed", .path = try std.fs.path.join(a, &.{ base, "balloon", "removed" }) };
     for ([_]relay.Notice{
         .{ .kind = .reload },
         .{ .kind = .switch_ghost, .target = temporary },
@@ -1667,9 +1674,30 @@ const App = struct {
         const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
         const balloons = self.inventory.balloons;
         const preferred = if (declared) |name| library.match(balloons, name) else null;
-        const balloon = self.selected orelse remembered(balloons, choices.balloon) orelse preferred orelse
+        // --balloon was validated at startup. A later removal should fall
+        // through to the saved or recommended pack, not strand a switch.
+        const selected = if (self.selected) |explicit| library.resolve(self.io, a, null, balloons, explicit.path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => return err,
+        } else null;
+        var balloon = selected orelse remembered(balloons, choices.balloon) orelse preferred orelse
             remembered(balloons, self.manager.store.data.balloon) orelse
             if (balloons.len > 0) balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        const owner_pack = t.Pack{ .name = g.name, .path = g.root, .metadata = &.{ .package_uuid = g.package_uuid } };
+        if (!advice.matches(balloon, owner_pack)) {
+            const accepted = blk: {
+                const details = advice.description(a, balloon, owner_pack, self.inventory.ghosts) catch |err| switch (err) {
+                    error.InvalidDescriptor => break :blk false,
+                    else => return err,
+                };
+                if (self.opts.headless or ui == void) {
+                    std.log.warn("{s}\n{s}", .{ lang.text(.balloon_mismatch), details });
+                    break :blk false;
+                }
+                break :blk ui.dialogs.confirmOnce("YASSP - Balloon", .balloon_mismatch, details) catch false;
+            };
+            if (!accepted) balloon = advice.compatible(balloons, owner_pack, self.reserved_packages);
+        }
         if (self.manager.reserved(balloon.path)) return error.PackageBusy;
         inst.pins = choices.pinned;
         inst.display_epoch = .{};
@@ -2031,6 +2059,7 @@ const App = struct {
                 .confirm = if (from_drop) confirmTerms else null,
             }, feedback);
             try self.refresh(a, result);
+            if (from_drop and !self.opts.headless) self.readers.installedBalloons(self.io, a, result);
             return result;
         };
         var running: [max_ghosts]Bytes = undefined;
@@ -2075,6 +2104,7 @@ const App = struct {
         // Publication has succeeded. A broken notification recipient cannot
         // turn it into a failed transaction or cause a second installation.
         self.refresh(a, result) catch |err| std.log.warn("installed; refresh: {t}", .{err});
+        if (from_drop and !self.opts.headless) self.readers.installedBalloons(self.io, a, result);
         const recipient = self.installDestination(a, receiver, feedback.*, depth);
         recipient.send(a, .{ .kind = .install_success, .result = result, .depth = depth }) catch |err| std.log.warn("OnInstallComplete: {t}", .{err});
         return result;
@@ -2244,6 +2274,7 @@ const App = struct {
             return self.inbox.respond(self.io, a, .{ .ok = false, .text = @errorName(err) });
         };
         try self.inbox.respond(self.io, a, .{ .ok = true, .text = try nar.format(a, result) });
+        if (req.show_readme and !self.opts.headless) self.readers.installedBalloons(self.io, a, result);
     }
 
     fn configureMedia(self: *App) void {
@@ -2706,6 +2737,47 @@ const App = struct {
         return replacement.call(a, .signal, try relay.encode(a, relay.Notice{ .kind = .vanish_shell }));
     }
 
+    // Ghost removal is already committed. Companion removal is a separate
+    // choice; a missing, active or reinstalled package is never recycled.
+    fn offerBalloons(self: *App, a: Allocator, removed: []const t.Pack, from_explorer: bool) !void {
+        if (ui == void or self.opts.headless or self.quitting or self.manager.job != null or self.reserved_packages.len != 0) return;
+        const remaining = try library.list(self.io, a, self.base, .ghost);
+        const balloons = try library.list(self.io, a, self.base, .balloon);
+        const active = try self.currentResidents(a);
+        var offered: std.ArrayList(vanish.Bound) = .empty;
+        var paths: std.ArrayList(Bytes) = .empty;
+        for (balloons) |pack| {
+            if (!advice.associated(pack, removed, remaining) or !requests.displayable(pack.path)) continue;
+            if (self.selected) |selected| if (library.samePath(selected.path, pack.path)) continue;
+            if (model.protected(active, pack.path)) continue;
+            try offered.append(a, try vanish.Bound.capture(self.io, &.{pack}, pack.path));
+            try paths.append(a, pack.path);
+        }
+        if (offered.items.len == 0) return;
+        const guard = self.beginResidentPrompt(if (self.residentIndex(self.manager.owner)) |i| self.instances[i] else null);
+        defer guard.end();
+        if (!try ui.dialogs.confirmOnce("YASSP - Balloon", .balloon_remove_offer, try std.mem.join(a, "\n\n", paths.items))) return;
+        if (from_explorer) try checkDialogue(self, a);
+        if (self.quitting or self.manager.job != null or self.reserved_packages.len != 0) return error.PackageBusy;
+        try reserve(self, a, paths.items);
+        defer self.releasePackages(a);
+        const current = try library.list(self.io, a, self.base, .balloon);
+        const ghosts = try library.list(self.io, a, self.base, .ghost);
+        for (offered.items) |bound| {
+            try bound.verify(self.io, current);
+            const pack = remembered(current, bound.path) orelse return error.StaleSelection;
+            const original = remembered(balloons, bound.path) orelse return error.StaleSelection;
+            if (!sameMetadata(pack.metadata, original.metadata) or !advice.associated(pack, removed, ghosts)) return error.StaleSelection;
+        }
+        for (offered.items) |bound| {
+            try (@import("explorer/files.zig").Trash{}).put(self.io, a, self.base, .balloon, bound.path, bound.inode);
+            self.manager.rescan = true;
+            var draft = self.manager.store.data;
+            draft.forget(bound.path);
+            try self.manager.store.save(draft);
+        }
+    }
+
     /// The owner has already been unpublished and its IPC client reaped.
     fn finishVanish(self: *App, a: Allocator, ticket: *vanish.Ticket, attached: bool) !void {
         if (self.manager.reserved(ticket.source.path)) return error.PackageBusy;
@@ -2715,6 +2787,8 @@ const App = struct {
         var draft = self.manager.store.data;
         draft.forget(ticket.source.path);
         self.manager.store.save(draft) catch |err| self.explorerError(a, err);
+        if (remembered(self.inventory.ghosts, ticket.source.path)) |removed|
+            self.offerBalloons(a, &.{removed}, false) catch |err| self.explorerError(a, err);
         const observers = self.count;
         const shell: Bytes = if (self.refresh(a, .{ .items = &.{} })) |_|
             self.startAfterVanish(a, ticket, attached) catch |err| blk: {
@@ -2834,6 +2908,16 @@ const App = struct {
     fn message(self: *App, net: *Network, a: Allocator, i: usize, msg: relay.Notice) !bool {
         const inst = self.instances[i];
         switch (msg.kind) {
+            .balloon_question => if (!inst.closing and !inst.disconnected and !self.quitting) {
+                const ticket = msg.balloon_ticket orelse return false;
+                const accepted = if (self.opts.headless or ui == void) false else blk: {
+                    const guard = self.beginResidentPrompt(inst);
+                    defer guard.end();
+                    break :blk ui.dialogs.confirmOnce("YASSP - Balloon", .balloon_mismatch, msg.target) catch false;
+                };
+                inst.send(a, .{ .kind = if (accepted) .balloon_accept else .balloon_decline, .balloon_ticket = ticket }) catch |err|
+                    std.log.warn("Balloon: {t}", .{err});
+            },
             .vanish_query => {
                 if (inst.closing or self.quitting or self.opts.headless) return false;
                 const id = msg.vanish_id orelse return false;
@@ -3124,6 +3208,14 @@ const App = struct {
             },
             .open_help => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 self.readers.openHelp(a, msg.target) catch |err| std.log.warn("SSP help: {t}", .{err});
+            },
+            .open_balloon_readme => if (!inst.closing and !inst.disconnected and !self.quitting and !self.opts.headless) {
+                const pack = remembered(self.inventory.balloons, msg.target) orelse blk: {
+                    const loose = self.selected orelse return false;
+                    if (!library.samePath(loose.path, msg.target)) return false;
+                    break :blk loose;
+                };
+                self.readers.openBalloonReadme(self.io, a, pack) catch |err| std.log.warn("Balloon README: {t}", .{err});
             },
             .open_readme => if (!inst.closing and !self.opts.headless and !self.quitting) {
                 var pool = Arena.init(self.gpa);
@@ -3426,7 +3518,7 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 switch (msg.kind) {
-                    .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary => if (relay.endedReport(report)) continue,
+                    .balloon_question, .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -3571,6 +3663,7 @@ const App = struct {
         defer net.shutdown();
         try self.manager.request(pool.allocator(), null, "ghost", true);
         while (self.manager.view != null and self.count == 0) {
+            self.readers.reap();
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
             if (try self.guard.activated(self.io)) self.activated(a) catch |err| self.explorerError(a, err);
@@ -3629,6 +3722,7 @@ const App = struct {
         switch (effect) {
             .none => {},
             .refresh => self.manager.rescan = true,
+            .removed_ghosts => |removed| try self.offerBalloons(a, removed, true),
             .settings => try self.openSettings(self.manager.owner, ""),
             .ghost_options => |pack| try self.openGhostOptions(a, pack),
             .install => |drop| try self.selectFiles(net, a, false, drop),
@@ -3873,6 +3967,25 @@ const App = struct {
         }
     }
 
+    fn forwardUpdate(self: *App, a: Allocator, job: *jobs.Job) void {
+        const event = job.progress.peek() orelse return;
+        // The window can close, but a replacement resident must never
+        // receive the original owner's selection.
+        if (self.quitting) return job.progress.close(self.io);
+        const index = self.residentIndex(job.owner) orelse return job.progress.close(self.io);
+        self.instances[index].send(a, .{
+            .kind = .event,
+            .event = event,
+            .depth = @intFromBool(job.options.source != .explorer),
+        }) catch |err| {
+            // Only Messenger's refusal guarantees no dispatch. Leave the
+            // worker holding this one record until the next pump.
+            if (err == error.PackageBusy) return;
+            std.log.warn("update event {s}: {t}", .{ event.id, err });
+        };
+        job.progress.release(self.io);
+    }
+
     fn pumpExplorer(self: *App, net: *Network, a: Allocator) !void {
         const manager = &self.manager;
         var modal = Modal{ .app = self, .net = net, .owner = manager.owner };
@@ -3886,15 +3999,7 @@ const App = struct {
         if (manager.job) |job| {
             if (job.done.load(.acquire)) {
                 self.completed(a, job) catch |err| self.explorerError(a, err);
-            } else if (job.progress.peek()) |event| {
-                // No widget or resident crosses into the download worker.
-                // Keep forwarding after the originating window closes, but
-                // never hand the original selection to a replacement owner.
-                if (self.residentIndex(job.owner)) |index| {
-                    defer job.progress.release(self.io);
-                    self.instances[index].send(a, .{ .kind = .event, .event = event, .depth = @intFromBool(job.options.source != .explorer) }) catch |err| std.log.warn("update event {s}: {t}", .{ event.id, err });
-                } else job.progress.close(self.io);
-            }
+            } else self.forwardUpdate(a, job);
         }
         if (manager.rescan) {
             manager.rescan = false;
@@ -4376,7 +4481,6 @@ const App = struct {
         for (self.instances[0..self.count]) |inst| inst.status_cursor.startup = true;
         defer self.closeSettings();
         defer if (self.download) |job| job.destroy();
-        defer self.readers.deinit();
         defer self.closeMessenger();
         while (self.count > 0) {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
@@ -4409,6 +4513,71 @@ const App = struct {
         }
     }
 };
+
+test "package update retains a busy Messenger event only until admission or owner loss" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.closing = false;
+    inst.disconnected = false;
+    var app: App = undefined;
+    app.io = io;
+    app.count = 1;
+    app.instances[0] = &inst;
+
+    for ([_]enum { admitted, failed, replaced, shutdown }{ .admitted, .failed, .replaced, .shutdown }) |outcome| {
+        const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer for (input) |fd| Io.Threaded.closeFd(fd);
+        const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        defer for (output) |fd| Io.Threaded.closeFd(fd);
+        const receiver: Io.File = .{ .handle = input[0], .flags = .{ .nonblocking = false } };
+        const sender: Io.File = .{ .handle = output[1], .flags = .{ .nonblocking = false } };
+        inst.client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true };
+        inst.client.child.stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } };
+        inst.client.child.stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } };
+        inst.id = @splat('a');
+        app.quitting = false;
+        const job = try jobs.Job.prepare(io, gpa, "", "", inst.id, "Owner", .ghost, &.{});
+        defer job.destroy();
+        job.options.source = .script;
+        job.progress = .{
+            .state = .init(.ready),
+            .event = .{ .id = "OnUpdateComplete", .refs = &.{"changed"}, .external = true, .update_talk = true },
+        };
+        try ipc.send(io, sender, .failure, "PackageBusy");
+        app.forwardUpdate(a, job);
+        try std.testing.expect(job.progress.peek() != null and !job.progress.consumed.isSet());
+        if (outcome == .replaced) inst.id = @splat('b');
+        if (outcome == .shutdown) app.quitting = true;
+        if (outcome == .failed) try ipc.send(io, sender, .failure, "InvalidShioriResponse");
+        // Spare replies and a trailing marker turn a duplicate or missing
+        // dispatch into a failed assertion instead of a blocked pipe.
+        try ipc.send(io, sender, .response, "");
+        try ipc.send(io, sender, .response, "");
+        app.forwardUpdate(a, job);
+        try std.testing.expect(job.progress.peek() == null and job.progress.consumed.isSet());
+        app.forwardUpdate(a, job);
+        try ipc.send(io, inst.client.child.stdin.?, .poll, "");
+        const first = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+        try std.testing.expectEqual(.event, first.kind);
+        try std.testing.expectEqual(1, first.depth);
+        try std.testing.expectEqualStrings("OnUpdateComplete", first.event.?.id);
+        try std.testing.expect(first.event.?.update_talk);
+        if (outcome == .replaced or outcome == .shutdown) {
+            try std.testing.expect(job.progress.state.load(.acquire) == .closed);
+        } else {
+            const retry = try relay.decode(relay.Notice, a, (try ipc.receive(io, a, receiver)).?.payload);
+            try std.testing.expectEqualDeep(first, retry);
+            try std.testing.expect(job.progress.state.load(.acquire) == .empty);
+        }
+        try std.testing.expectEqual(.poll, (try ipc.receive(io, a, receiver)).?.kind);
+    }
+}
 
 fn announce(a: Allocator, enabled: bool, base: Bytes, err: anyerror) void {
     const heading = lang.text(if (err == error.NoGhostStarted) .no_ghost else .startup_failed);
@@ -4569,9 +4738,10 @@ test "package menu balances Preferences opened during address confirmation, canc
 
         fn create(self: *@This(), app: *App) void {
             app.settingsOpened(.{
-                .native = .{ .api = &api, .view = @ptrCast(self) },
+                .native = .{ .api = &api, .view = @ptrCast(self), .choice = null },
                 .state = .{},
                 .list = .init(lang.choices(), app.settings.language),
+                .draft = app.settings,
             });
         }
 
@@ -6096,7 +6266,7 @@ fn printTerms(text: Bytes, selector: ?Bytes) void {
     std.debug.print("{s}\n\nIf you agree, use: yassp --install --accept-terms {s} FILE.nar{s}\n", .{ text, digest, target });
 }
 
-fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const Bytes) !u8 {
+fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const Bytes, encoding: @import("charset.zig").Fallback) !u8 {
     const positional = nar.isArchive(args[0]);
     var start: usize = @intFromBool(!positional);
     var approved: ?nar.TermsId = null;
@@ -6114,6 +6284,8 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
     for (args[start..end]) |path| if (!nar.isArchive(path)) return error.UnsupportedArchive;
     var guard = try Guard.acquire(io, a, base);
     defer if (guard) |*owner| owner.close(io);
+    var readers = documents.Windows{ .readme_fallback = encoding };
+    defer readers.deinit();
     var scratch = Arena.init(gpa);
     defer scratch.deinit();
     for (args[start..end]) |path| {
@@ -6129,13 +6301,14 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
                 if (err == error.TermsRequired) printTerms(feedback.terms, selector);
                 return err;
             };
+            if (positional and ui != void) readers.installedBalloons(io, temp, installed);
             break :blk try nar.format(temp, installed);
         } else blk: {
             // Only the owner writes to this profile. Forward an absolute file
             // name, not an event, script or the sender's current directory.
             if ((try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.InvalidArchivePath;
             const absolute = try Io.Dir.cwd().realPathFileAlloc(io, path, temp);
-            var request = mail.Request{ .path = absolute, .preferred = selector, .accepted = approved };
+            var request = mail.Request{ .path = absolute, .preferred = selector, .accepted = approved, .show_readme = positional };
             var reply = try mail.submit(io, temp, base, request);
             if (reply.terms) {
                 const accepted = if (positional) confirmTerms(temp, reply.text) catch |err| switch (err) {
@@ -6162,6 +6335,17 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
             if (windows and guard != null) alert(result);
         };
     }
+    // A double-click without a running supervisor owns the reader pump,
+    // but never keeps the profile lock while the user reads a document.
+    if (ui != void and readers.count != 0) {
+        if (guard) |*owner| owner.close(io);
+        guard = null;
+        while (readers.count != 0) {
+            ui.wx.idle();
+            readers.reap();
+            if (readers.count != 0) try io.sleep(.fromMilliseconds(16), .awake);
+        }
+    }
     return 0;
 }
 
@@ -6171,6 +6355,7 @@ pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
         break :blk Settings{ .permission_mode = if (err == error.FileNotFound) .ssp else .restricted };
     };
     try lang.init(io, a, exe, base, saved.language, &.{});
+    @import("balloon/descriptor.zig").configure(saved.balloon_encoding);
     return saved;
 }
 
@@ -6189,7 +6374,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     const base = if (opts.profile) |root| try library.openProfile(io, a, root) else try library.dataRoot(io, a, exe, env);
     const saved = try loadLanguage(io, a, exe, base);
     if (installation) {
-        return installLocal(io, gpa, a, base, args) catch |err| {
+        return installLocal(io, gpa, a, base, args, saved.readme_encoding) catch |err| {
             if (nar.isArchive(args[0]) and err != error.TermsDeclined and err != error.TermsRequired and err != error.TermsFontUnavailable)
                 alert(try std.fmt.allocPrint(a, "{s} ({t})", .{ lang.text(.install_failed), err }));
             return err;
@@ -6226,6 +6411,9 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
     defer app.manager.deinit();
     defer app.status_source.close(io);
     defer if (app.pending_update) |*pending| pending.memory.deinit();
+    app.readers.readme_fallback = saved.readme_encoding;
+    defer app.readers.deinit();
+    app.manager.readme_fallback = saved.readme_encoding;
     app.manager.proxy = @import("explorer/http.zig").Proxy.fromEnvironment(env);
     defer app.pickers.deinit();
     defer app.bin.close();

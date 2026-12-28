@@ -10,12 +10,14 @@ const model = @import("model.zig");
 const help = @import("help.zig");
 const Allocator = std.mem.Allocator;
 const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .audio_cd, .topmost, .show_taskbar, .trace_shiori };
+const encodings = [_]lang.Key{ .balloon_encoding, .readme_encoding };
 const project = @import("../baseware_update.zig").project;
 
 pub const Window = struct {
     native: Adapter,
     state: model.State,
     list: model.Languages,
+    draft: Settings,
     done: bool = false,
     import_requested: bool = false,
     wine_requested: bool = false,
@@ -29,6 +31,7 @@ pub const Window = struct {
             .state = .{ .developer = initial.developer, .page = selected.page },
             .topic = selected.topic,
             .list = .init(lang.choices(), initial.language),
+            .draft = initial,
         };
         errdefer self.deinit();
         inline for (checks) |key| self.native.check(key, @field(initial, @tagName(key)));
@@ -63,6 +66,9 @@ pub const Window = struct {
     fn translate(self: *Window, labels: model.Labels) !void {
         try self.native.translate(labels);
         try self.native.languages(self.list, labels);
+        if (self.native.choice != null) {
+            inline for (encodings) |key| try self.native.encoding(key, @field(self.draft, @tagName(key)), labels);
+        }
         try self.navigation(labels);
     }
 
@@ -140,10 +146,16 @@ pub const Window = struct {
     fn apply(self: *Window, close: bool) !Settings.Change {
         const index = try self.native.selectedLanguage();
         if (index >= self.list.len()) return error.SettingsDialogFailed;
-        var draft = Settings{ .language = self.list.code(index), .developer = self.state.developer };
-        inline for (checks) |key| @field(draft, @tagName(key)) = self.native.checked(key);
+        const draft = &self.draft;
+        draft.language = self.list.code(index);
+        draft.developer = self.state.developer;
+        inline for (checks) |key| @field(draft.*, @tagName(key)) = self.native.checked(key);
         inline for (std.enums.values(Settings.Numeric)) |key| {
-            @field(draft, @tagName(key)) = self.native.number(@field(lang.Key, @tagName(key)));
+            @field(draft.*, @tagName(key)) = self.native.number(@field(lang.Key, @tagName(key)));
+        }
+        // A bridge without choice rows leaves the profile's selections intact.
+        if (self.native.choice != null) {
+            inline for (encodings) |key| @field(draft.*, @tagName(key)) = try self.native.selectedEncoding(key);
         }
         self.done = close;
         if (!close) {
@@ -153,7 +165,7 @@ pub const Window = struct {
             }
             try self.native.importStatus("");
         }
-        return .{ .apply = draft };
+        return .{ .apply = draft.* };
     }
 
     fn aboutAction(self: *Window, action: model.Action) !?Settings.Change {

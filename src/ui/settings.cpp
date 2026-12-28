@@ -4,6 +4,7 @@
 #include <wx/dnd.h>
 #include <wx/evtloop.h>
 #include <wx/filename.h>
+#include <wx/scrolwin.h>
 #include <wx/statline.h>
 #include <wx/wupdlock.h>
 #ifdef __WXGTK3__
@@ -95,6 +96,7 @@ struct YasspWxView {
     wxBoxSizer *body = nullptr;
     wxListBox *sidebar = nullptr;
     wxChoice *language = nullptr;
+    std::vector<wxChoice *> choices;
     wxWindow *suspendedFocus = nullptr;
     bool updating = false;
     bool failed = false;
@@ -157,7 +159,16 @@ struct YasspWxView {
     }
 
     int page(const char *id, const char *heading) {
-        auto *panel = new wxPanel(&dialog);
+        wxPanel *panel;
+        if (std::string_view(id) == "general") {
+            // Keep startup controls reachable with large fonts or a short work area.
+            auto *scroller = new wxScrolledWindow(&dialog, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                                   wxVSCROLL | wxTAB_TRAVERSAL);
+            scroller->SetScrollRate(0, dip(10));
+            panel = scroller;
+        } else {
+            panel = new wxPanel(&dialog);
+        }
         panel->Hide();
         auto *layout = new wxBoxSizer(wxVERTICAL);
         panel->SetSizer(layout);
@@ -187,14 +198,22 @@ struct YasspWxView {
         group->Add(line, 0, wxEXPAND | wxALL, dip(4));
         switch (item->kind) {
         case YWX_LANGUAGE:
-            language = new wxChoice(parent, wxID_ANY);
-            language->SetMinSize({1, -1});
-            language->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { languageChanged(); });
-            fields.at(id).input = language;
-            line->Add(language, 1, wxALIGN_CENTER_VERTICAL);
-            line->AddSpacer(dip(7));
-            line->Add(button(parent, item->other), 1, wxALIGN_CENTER_VERTICAL);
+        case YWX_CHOICE: {
+            if (item->kind == YWX_CHOICE)
+                line->Add(text(parent, id), 2, wxALIGN_CENTER_VERTICAL | wxRIGHT, dip(7));
+            auto *choice = new wxChoice(parent, wxID_ANY);
+            choice->SetMinSize({1, -1});
+            choice->Bind(wxEVT_CHOICE, [this, choice](wxCommandEvent&) { choiceChanged(choice); });
+            choices.push_back(choice);
+            fields.at(id).input = choice;
+            line->Add(choice, 1, wxALIGN_CENTER_VERTICAL);
+            if (item->kind == YWX_LANGUAGE) {
+                language = choice;
+                line->AddSpacer(dip(7));
+                line->Add(button(parent, item->other), 1, wxALIGN_CENTER_VERTICAL);
+            }
             break;
+        }
         case YWX_CHECK: {
             auto *box = new wxCheckBox(parent, wxID_ANY, wxEmptyString);
             box->SetMinSize({1, -1});
@@ -260,7 +279,7 @@ struct YasspWxView {
         // the request before centering; GTK may otherwise clip the sidebar.
         const auto work = dialog.WindowToClientSize(wxDisplay(&dialog).GetClientArea().GetSize());
         dialog.SetClientSize(std::min(work.x, std::max(dip(660), 37 * em)),
-                             std::min(work.y, std::max(dip(415), 23 * em)));
+                             std::min(work.y, std::max(dip(500), 28 * em)));
 #ifdef __WXGTK3__
         // GTK 3's combo menu grabs input outside the wx event hierarchy.
         G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -282,11 +301,26 @@ struct YasspWxView {
         dialog.Raise();
     }
 
+    wxWindow *focusedControl() const {
+#ifdef __WXGTK3__
+        // Tabbing into a GtkComboBox may focus its internal toggle button,
+        // which has no wxWindow. Resolve it to the enclosing wxChoice.
+        auto *widget = gtk_window_get_focus(GTK_WINDOW(dialog.GetHandle()));
+        if (widget) {
+            for (auto *choice : choices) {
+                auto *combo = choice->GetHandle();
+                if (widget == combo || gtk_widget_is_ancestor(widget, combo)) return choice;
+            }
+        }
+#endif
+        return wxWindow::FindFocus();
+    }
+
     void enable(int enabled, [[maybe_unused]] unsigned held_keycode) {
         if (!enabled) {
-            auto *focus = wxWindow::FindFocus();
+            auto *focus = focusedControl();
             suspendedFocus = focus && dialog.IsDescendant(focus) ? focus : nullptr;
-            popup(false);
+            if (auto *choice = openPopup()) popup(choice, false);
             dialog.Disable();
         } else {
 #ifdef __WXGTK3__
@@ -336,7 +370,8 @@ struct YasspWxView {
         auto *next = &pages.at(id);
         if (current != next) {
             if (current) {
-                auto *focus = wxWindow::FindFocus();
+                if (auto *choice = openPopup()) popup(choice, false);
+                auto *focus = focusedControl();
                 if (focus && current->panel->IsDescendant(focus)) sidebar->SetFocus();
                 current->panel->Hide();
             }
@@ -361,47 +396,66 @@ struct YasspWxView {
     int getValue(const char *id) {
         const auto& field = fields.at(id);
         if (field.readout) return static_cast<wxSlider *>(field.input)->GetValue();
+        if (auto *choice = wxDynamicCast(field.input, wxChoice)) return choice->GetSelection();
         return static_cast<wxCheckBox *>(field.input)->GetValue();
     }
 
-    int languages(const char *const *names, int count, int selected) {
-        wxWindowUpdateLocker lock(language);
+    int setChoices(const char *id, const char *const *names, int count, int selected) {
+        auto *choice = wxDynamicCast(fields.at(id).input, wxChoice);
+        if (!choice || selected < 0 || selected >= count) return 0;
+        wxWindowUpdateLocker lock(choice);
         updating = true;
-        language->Clear();
-        for (int i = 0; i < count; ++i) language->Append(wxString::FromUTF8(names[i]));
-        language->SetSelection(selected);
-        language->SetToolTip(language->GetStringSelection());
+        // Clearing the focused combo on GTK moves focus to the next control.
+        // Relabel in place on Apply when the number of choices is unchanged.
+        if (choice->GetCount() != static_cast<unsigned>(count)) {
+            choice->Clear();
+            for (int i = 0; i < count; ++i) choice->Append(wxString::FromUTF8(names[i]));
+        } else {
+            for (int i = 0; i < count; ++i) {
+                const auto name = wxString::FromUTF8(names[i]);
+                if (choice->GetString(i) != name) choice->SetString(i, name);
+            }
+        }
+        choice->SetSelection(selected);
+        choice->SetToolTip(choice->GetStringSelection());
         updating = false;
-        return language->GetSelection() == selected;
+        return choice->GetSelection() == selected;
+    }
+
+    int languages(const char *const *names, int count, int selected) {
+        return setChoices("language", names, count, selected);
     }
 
     int selectedLanguage() { return language->GetSelection(); }
 
-    void languageChanged() {
+    void choiceChanged(wxChoice *choice) {
         if (updating) return;
-        language->SetToolTip(language->GetStringSelection());
-        emit("language_changed");
+        choice->SetToolTip(choice->GetStringSelection());
+        if (choice == language) emit("language_changed");
     }
 
     void emit(const char *id) {
         if (dialog.IsEnabled() && !updating) actions.push_back(id);
     }
 
-    bool popupOpen() const {
+    wxChoice *openPopup() const {
+        for (auto *choice : choices) {
 #ifdef __WXMSW__
-        return SendMessageW(reinterpret_cast<HWND>(language->GetHandle()), CB_GETDROPPEDSTATE, 0, 0) != 0;
+            if (SendMessageW(reinterpret_cast<HWND>(choice->GetHandle()), CB_GETDROPPEDSTATE, 0, 0)) return choice;
 #else
-        gboolean shown = FALSE;
-        g_object_get(language->GetHandle(), "popup-shown", &shown, nullptr);
-        return shown;
+            gboolean shown = FALSE;
+            g_object_get(choice->GetHandle(), "popup-shown", &shown, nullptr);
+            if (shown) return choice;
 #endif
+        }
+        return nullptr;
     }
 
-    void popup(bool show) {
+    static void popup(wxChoice *choice, bool show) {
 #ifdef __WXMSW__
-        SendMessageW(reinterpret_cast<HWND>(language->GetHandle()), CB_SHOWDROPDOWN, show, 0);
+        SendMessageW(reinterpret_cast<HWND>(choice->GetHandle()), CB_SHOWDROPDOWN, show, 0);
 #else
-        auto *combo = GTK_COMBO_BOX(language->GetHandle());
+        auto *combo = GTK_COMBO_BOX(choice->GetHandle());
         if (show) gtk_combo_box_popup(combo);
         else gtk_combo_box_popdown(combo);
 #endif
@@ -410,13 +464,15 @@ struct YasspWxView {
     bool key(unsigned code, bool ctrl, bool shift, bool alt, bool repeat) {
         if (repeat && (code == enter || code == escape || code == space || (ctrl && code == 'O')))
             return true;
+        auto *opened = openPopup();
         if (ctrl && code == 'O') {
-            if (popupOpen()) popup(false);
+            if (opened) popup(opened, false);
             emit("import_language");
             return true;
         }
-        if (popupOpen()) return false;
-        auto *focus = wxWindow::FindFocus();
+        if (opened) return false;
+        auto *focus = focusedControl();
+        auto *choice = wxDynamicCast(focus, wxChoice);
         if (code == tab) {
             if (!shift && focus == sidebar) current->first->SetFocus();
             else if (shift && focus == current->first) sidebar->SetFocus();
@@ -430,13 +486,13 @@ struct YasspWxView {
                 click.SetEventObject(button);
                 button->HandleWindowEvent(click);
             } else emit("ok");
-        } else if (focus == language && (code == space || (alt && code == down))) {
-            popup(true);
-        } else if (focus == language && (code == left || code == right)) {
-            const int index = selectedLanguage() + (code == left ? -1 : 1);
-            if (index >= 0 && index < static_cast<int>(language->GetCount())) {
-                language->SetSelection(index);
-                languageChanged();
+        } else if (choice && (code == space || (alt && code == down))) {
+            popup(choice, true);
+        } else if (choice && (code == left || code == right)) {
+            const int index = choice->GetSelection() + (code == left ? -1 : 1);
+            if (index >= 0 && index < static_cast<int>(choice->GetCount())) {
+                choice->SetSelection(index);
+                choiceChanged(choice);
             }
         } else return false;
         return true;
@@ -461,7 +517,7 @@ struct YasspWxView {
         if (code == enter || code == escape || code == space || (ctrl && code == 'O'))
             view.held = event->hardware_keycode;
         if (!view.dialog.IsEnabled() || !view.dialog.IsShown()) return FALSE;
-        if (!view.popupOpen() && (!widget || gtk_widget_get_toplevel(widget) != view.dialog.GetHandle()))
+        if ((!widget || gtk_widget_get_toplevel(widget) != view.dialog.GetHandle()) && !view.openPopup())
             return FALSE;
         try {
             return view.key(code, ctrl, event->state & GDK_SHIFT_MASK, event->state & GDK_MOD1_MASK, repeat);
@@ -625,7 +681,7 @@ struct YasspWxView {
         if (observer) gtk_key_snooper_remove(observer);
         G_GNUC_END_IGNORE_DEPRECATIONS
 #endif
-        if (language && popupOpen()) popup(false);
+        if (auto *choice = openPopup()) popup(choice, false);
     }
 };
 
@@ -672,6 +728,11 @@ Result invoke(YasspWxView *view, Args... args) noexcept {
 
 wxWindow *yassp::settingsParent() noexcept {
     return settingsWindow;
+}
+
+extern "C" YWX_EXPORT int yassp_wx_choice_v1(YasspWxView *view, const char *id, const char *const *names,
+                                             int count, int selected) {
+    return invoke<&YasspWxView::setChoices, int>(view, id, names, count, selected);
 }
 
 extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {

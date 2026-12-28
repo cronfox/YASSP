@@ -5,7 +5,7 @@ const lang = @import("../i18n.zig");
 const Settings = @import("../settings.zig");
 const Page = @import("model.zig").Page;
 
-pub const Kind = enum { language, check, note, slider, button, pair, version, build, status };
+pub const Kind = enum { language, encoding, check, note, slider, button, pair, version, build, status };
 
 pub const Row = struct {
     kind: Kind,
@@ -40,6 +40,8 @@ pub fn sections(comptime page: Page) []const Section {
             .{ .title = .interface_group, .rows = &.{
                 .{ .kind = .language, .id = "language", .other = "import_language" },
                 .{ .kind = .note, .id = "language_help" },
+                .{ .kind = .encoding, .id = "balloon_encoding" },
+                .{ .kind = .encoding, .id = "readme_encoding" },
             } },
             .{ .title = .menu_group, .rows = &startup },
         },

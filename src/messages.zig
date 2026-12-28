@@ -26,6 +26,7 @@ pub const Payload = union(enum) {
     },
     sstp_give: struct {
         common: SstpCommon,
+        marker: ?Bytes,
         document: ?Bytes,
         song: ?Bytes,
     },
@@ -129,6 +130,7 @@ pub const SstpCommon = struct {
 
 pub const Send = struct {
     common: SstpCommon,
+    marker: ?Bytes,
     event: ?Bytes,
     entries: []const Bytes,
     scripts: []const Script,
@@ -207,6 +209,7 @@ pub fn interpret(arena: Allocator, msg: protocol.Message) !Payload {
             if (eql(method, "SEND") or eql(method, "NOTIFY")) {
                 const event: Send = .{
                     .common = common,
+                    .marker = msg.get("Marker"),
                     .event = msg.get("Event"),
                     .entries = try values(arena, msg, "Entry", .whole),
                     .scripts = try scripts(arena, msg),
@@ -229,6 +232,7 @@ pub fn interpret(arena: Allocator, msg: protocol.Message) !Payload {
             } };
             if (eql(method, "GIVE")) return .{ .sstp_give = .{
                 .common = common,
+                .marker = msg.get("Marker"),
                 .document = msg.get("Document"),
                 .song = msg.get("Song"),
             } };
@@ -508,9 +512,10 @@ test "NOTIFY retains fallback scripts, duplicate pass-throughs and sparse refere
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const p = (try parsePayload(arena.allocator(), "NOTIFY SSTP/1.1\r\n" ++
-        "Event: OnMusicPlay\r\nReference12: high\r\nReference0: \r\nReference12: again\r\n" ++
+        "Event: OnMusicPlay\r\nMarker: title,artist\r\nReference12: high\r\nReference0: \r\nReference12: again\r\n" ++
         "IfGhost: Sakura\r\nScript: only\r\nX-SSTP-PassThru-A: first\r\nX-SSTP-PassThru-A: next\r\n\r\n")).sstp_notify;
     try testing.expectEqualStrings("Sakura", p.scripts[0].if_ghost.?);
+    try testing.expectEqualStrings("title,artist", p.marker.?);
     try testing.expectEqual(12, p.references[0].index.?);
     try testing.expectEqual(0, p.references[1].index.?);
     try testing.expectEqualStrings("", p.references[1].value);
@@ -540,7 +545,8 @@ test "COMMUNICATE does not renumber wire references; GIVE distinguishes empty do
     try testing.expectEqualStrings("hello, there", p.sentence.?);
     try testing.expectEqualStrings("5,11", p.surface.?);
     try testing.expectEqual(0, p.references[0].index.?);
-    const give = (try parsePayload(arena.allocator(), "GIVE SSTP/1.1\r\nDocument: \r\nSong: Name\r\n\r\n")).sstp_give;
+    const give = (try parsePayload(arena.allocator(), "GIVE SSTP/1.1\r\nDocument: \r\nSong: Name\r\nMarker: \r\n\r\n")).sstp_give;
+    try testing.expectEqualStrings("", give.marker.?);
     try testing.expectEqualStrings("", give.document.?);
     try testing.expectEqualStrings("Name", give.song.?);
 }

@@ -150,6 +150,7 @@ pub fn shortcut(input: *const t.Input) ?t.Control {
     if (input.vk == 188 or std.mem.eql(u8, input.key, ",")) return .{ .kind = .settings };
     if (input.shift and !input.alt) return switch (input.vk) {
         'Q' => .{ .kind = .force_quit, .scope = input.window.scope },
+        'U' => .{ .kind = .address_bar, .scope = input.window.scope },
         46 => .{ .kind = .force_break, .scope = input.window.scope },
         else => null,
     };

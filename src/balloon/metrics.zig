@@ -10,6 +10,8 @@ const Stage = @import("../stage.zig").Stage;
 const Field = enum {
     count,
     num,
+    vertical,
+    scaling,
     validwidth,
     @"validwidth.initial",
     validheight,
@@ -26,11 +28,11 @@ const Field = enum {
 const Entry = struct {
     count: u32,
     id: u32,
-    width: u32,
-    height: u32,
+    extent: u32,
     valid: balloon.model.Rect,
     origin: balloon.model.Point,
     vertical: bool,
+    dpi: u32,
     step: u32,
     measured: bool,
     char_width: ?u32,
@@ -40,27 +42,47 @@ const Entry = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const body = try balloon.describeBody(stage.bridge.io, a, stage.info.balloon.path, scope, requested, fallbacks, facing);
+        // Both vertical backends use fixed, font-height cells (including
+        // sideways Latin). No file or native font lookup is needed for them.
+        const char_width: ?u32 = if (body.geometry.vertical)
+            body.font.height / 2
+        else if (measure)
+            charWidth(stage.bridge.io, a, stage.info.balloon.path, body.font) catch null
+        else
+            null;
         return .{
             .count = body.count,
             .id = body.id,
-            .width = body.width,
-            .height = body.height,
+            .extent = @max(body.width, body.height),
             .valid = body.geometry.valid,
             .origin = body.geometry.origin,
             .vertical = body.geometry.vertical,
+            .dpi = body.geometry.dpi,
             .step = flow.lineStep(body.font.height),
-            .measured = measure,
-            .char_width = if (measure) charWidth(a, body.font) catch null else null,
+            .measured = measure or body.geometry.vertical,
+            .char_width = char_width,
         };
     }
 
-    fn value(self: *const Entry, field: Field, requested_zoom: u32) ?u32 {
-        const viewport = flow.Viewport.init(self.valid, self.origin, self.vertical);
+    fn zoom(self: *const Entry, stage: *const Stage, displayed: u32) u32 {
+        // Cache layout, not the display scale: a monitor change need not
+        // invalidate the selected image, its sidecar or its measured font.
+        const user = std.math.clamp(stage.display.balloon_scale, 25, 400);
+        const requested = balloon.geometry.displayPercent(user, stage.bridge.display_dpi.load(.monotonic), self.dpi);
+        const extent = if (displayed == 0) self.extent else displayed;
+        return @import("../scene.zig").displayScale(.{ .width = extent, .height = extent, .pixels = &.{} }, requested);
+    }
+
+    fn value(self: *const Entry, field: Field, stage: *const Stage, displayed: u32) ?u32 {
         const logical: u32 = switch (field) {
             .count => return self.count,
             .num => return self.id,
-            .lines => return viewport.capacity(self.step, false),
-            .@"lines.initial" => return viewport.capacity(self.step, true),
+            .vertical => return @intFromBool(self.vertical),
+            .scaling => return self.zoom(stage, displayed),
+            .lines, .@"lines.initial" => {
+                const viewport = flow.Viewport.init(self.valid, self.origin, self.vertical);
+                return viewport.capacity(self.step, field == .@"lines.initial");
+            },
             .validwidth => @intCast(self.valid.width()),
             .validheight => @intCast(self.valid.height()),
             .@"validwidth.initial" => @intCast(if (self.vertical) self.origin.x - self.valid.left else self.valid.right - self.origin.x),
@@ -69,13 +91,19 @@ const Entry = struct {
             .@"basepos.y" => @intCast(self.origin.y),
             .char_width => self.char_width orelse return null,
         };
-        const zoom = @import("../scene.zig").displayScale(.{ .width = self.width, .height = self.height, .pixels = &.{} }, std.math.clamp(requested_zoom, 25, 400));
-        return logical * zoom / 100;
+        return logical * self.zoom(stage, displayed) / 100;
     }
 };
 
-fn charWidth(a: std.mem.Allocator, spec: balloon.model.Font) !u32 {
-    var face = try Face.init(a, spec);
+fn charWidth(io: std.Io, a: std.mem.Allocator, dir: t.Bytes, spec: balloon.model.Font) !u32 {
+    var files: @import("font_files.zig") = .{};
+    defer files.deinit();
+    try files.loadBalloon(io, a, dir, &.{spec.name});
+    var font = spec;
+    font.name = try files.families(a, spec.name);
+    if (font.name.len == 0) font.name = (balloon.model.Font{}).name;
+    if (files.len != 0) font.files = &files;
+    var face = try Face.init(a, font);
     defer face.deinit();
     // Measure separately: kerning in a shaped alphabet would skew the mean.
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -106,10 +134,15 @@ pub const Cache = struct {
         const player = &stage.player;
         for (player.scopes[0..player.count], 0..) |*actor, i| {
             if (actor.id != scope) continue;
-            const editor = if (scope == 0) stage.prompt.editorBalloon(actor.balloon) else null;
+            const editor = if (scope == stage.prompt.scope) stage.prompt.editorBalloon(actor.balloon) else null;
             if (field == .num and editor == null and !player.balloonVisible(i)) return std.math.maxInt(u32);
             const requested: u32 = @intCast(editor orelse @max(0, actor.balloon));
-            const right: ?bool = switch (stage.bridge.balloon_sides[i].load(.monotonic)) {
+            // Outside decorations and stacked editors can reach the 4096px
+            // cap before the background alone. Do not reuse an older frame.
+            const view = stage.bridge.balloon_views[i].load(.monotonic);
+            // ValueNotify can publish while playback (and its revision) is idle.
+            const displayed = if (view.frame == stage.balloon_frame and !stage.dirty) view.extent else 0;
+            const right: ?bool = switch (view.side) {
                 .auto => null,
                 .left => false,
                 .right => true,
@@ -120,7 +153,7 @@ pub const Cache = struct {
                     slot.alignment == policy.alignment and slot.right == right)
                 {
                     if (slot.entry) |*entry| {
-                        if (field != .char_width or entry.measured) return entry.value(field, stage.display.balloon_scale);
+                        if (field != .char_width or entry.measured) return entry.value(field, stage, displayed);
                     } else return if (field == .count) 0 else null;
                 }
             }
@@ -130,7 +163,7 @@ pub const Cache = struct {
                 else => return null,
             };
             self.slots[i] = .{ .requested = requested, .fallback_revision = actor.fallback_revision, .alignment = policy.alignment, .right = right, .entry = entry };
-            return if (entry) |*e| e.value(field, stage.display.balloon_scale) else if (field == .count) 0 else null;
+            return if (entry) |*e| e.value(field, stage, displayed) else if (field == .count) 0 else null;
         }
         return null;
     }

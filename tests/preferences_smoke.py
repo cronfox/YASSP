@@ -81,9 +81,34 @@ def exercise(exe, tmp):
         combo = until("language dropdown", lambda: xpopup(proc.pid, b"COMBO"))
         keys("Down", "Down", "Return")
         until("language chosen", lambda: combo not in xwindows("--pid", str(proc.pid)))
-        keys("Return")
+        # Tab past Import to the independent Balloon and README choices.
+        # Accepting a native popup must not accept the settings dialog.
+        keys("Tab", "Tab", "alt+Down")
+        combo = until("Balloon encoding dropdown", lambda: xpopup(proc.pid, b"COMBO"))
+        keys("Down", "Down", "Return")
+        until("Balloon encoding chosen", lambda: combo not in xwindows("--pid", str(proc.pid)))
+        keys("Tab", "Right", "Right", "Left")
+        settings = home / ".yassp-settings.json"
+        if settings.exists() and json.loads(settings.read_text(encoding="utf-8")).get("balloon_encoding"):
+            raise RuntimeError("choosing a Balloon encoding applied the draft")
+        keys("ctrl+Return")
         event("OnLanguageChange", Method="GET", Reference1="zh-CN")
+        focus(window("Preferences zh-CN"))
+        encodings = dict(balloon_encoding="UTF-8", readme_encoding="Shift_JIS")
+
+        def saved_encodings():
+            return settings.exists() and encodings.items() <= json.loads(settings.read_text(encoding="utf-8")).items()
+
+        until("language and both encodings applied", saved_encodings)
+        keys("Right", "space")
+        combo = until("README encoding dropdown", lambda: xpopup(proc.pid, b"COMBO"))
+        keys("Escape")
+        until("README encoding dropdown closed", lambda: combo not in xwindows("--pid", str(proc.pid)))
+        window("Preferences zh-CN")
+        keys("Escape")
         until("language dialog closed", lambda: not xwindows("--name", "^Preferences "))
+        if not saved_encodings():
+            raise RuntimeError("Cancel changed the applied encodings")
 
         # Display > Balloon scale: one point up. Leave the global Shell scale alone.
         focus(shell)
@@ -91,9 +116,8 @@ def exercise(exe, tmp):
         focus(window("Preferences zh-CN"))
         keys("Down", "Down", "Tab", "Tab", "Tab", "Right", "Return")
         until("display dialog closed", lambda: not xwindows("--name", "^Preferences "))
-        settings = home / ".yassp-settings.json"
         globals_before = json.loads(settings.read_text(encoding="utf-8"))
-        if not dict(language="zh-CN", shell_scale=100, balloon_scale=101).items() <= globals_before.items():
+        if not dict(language="zh-CN", shell_scale=100, balloon_scale=101, **encodings).items() <= globals_before.items():
             raise RuntimeError(f"unexpected display settings: {globals_before}")
 
         # Only the native context menu should change this Ghost's Shell scale.
@@ -135,6 +159,12 @@ def exercise(exe, tmp):
         restored = geometry(shell)
         if restored != dragged:
             raise RuntimeError(f"Shell after restart: {restored}, expected manual position and scale {dragged}")
+        # Apply the reopened controls without touching either encoding.
+        focus(shell)
+        keys("ctrl+comma")
+        focus(window("Preferences zh-CN"))
+        keys("Return")
+        until("reopened settings closed", lambda: not xwindows("--name", "^Preferences "))
         quit_desktop()
     if json.loads(settings.read_text(encoding="utf-8")) != globals_before:
         raise RuntimeError("Ghost-specific choices or scripted changes overwrote global settings")
@@ -185,7 +215,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="yassp-preferences-") as directory:
         os.environ["XDG_RUNTIME_DIR"] = directory
         exercise(args.exe.resolve(strict=True), Path(directory))
-    print("x11: language, Balloon scale, manual Shell scale and drag survived restart; script move did not")
+    print("x11: language, encodings, Balloon scale, manual Shell scale and drag survived restart; script move did not")
 
 
 if __name__ == "__main__":

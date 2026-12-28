@@ -60,11 +60,22 @@ fn over(dst: Pixel, ink: Pixel, shadow: Pixel, disjoint: bool) Pixel {
 }
 
 pub fn image(dst: sm.Bitmap, src: sm.Bitmap, pos: m.Point, outside: bool) void {
+    composite(dst, src, pos, outside, null);
+}
+
+/// A byte per destination pixel, captured before text or foreground artwork
+/// could expose parts of the Balloon that were originally transparent.
+pub fn imageMasked(dst: sm.Bitmap, src: sm.Bitmap, pos: m.Point, alpha: []const u8) void {
+    std.debug.assert(alpha.len == dst.pixels.len);
+    composite(dst, src, pos, false, alpha);
+}
+
+fn composite(dst: sm.Bitmap, src: sm.Bitmap, pos: m.Point, outside: bool, alpha: ?[]const u8) void {
     const area = intersect(bounds(dst), .{
         .left = pos.x,
         .top = pos.y,
-        .right = pos.x + @as(i32, @intCast(src.width)),
-        .bottom = pos.y + @as(i32, @intCast(src.height)),
+        .right = pos.x +| @as(i32, @intCast(src.width)),
+        .bottom = pos.y +| @as(i32, @intCast(src.height)),
     }) orelse return;
     var y = area.top;
     while (y < area.bottom) : (y += 1) {
@@ -72,7 +83,9 @@ pub fn image(dst: sm.Bitmap, src: sm.Bitmap, pos: m.Point, outside: bool) void {
         while (x < area.right) : (x += 1) {
             const s = src.at(@intCast(x - pos.x), @intCast(y - pos.y)).*;
             if (s.a == 0) continue;
-            const d = dst.at(@intCast(x), @intCast(y));
+            const i = @as(usize, @intCast(y)) * dst.width + @as(usize, @intCast(x));
+            if (alpha) |mask| if (mask[i] == 0) continue;
+            const d = &dst.pixels[i];
             if (outside) {
                 d.* = over(d.*, s, clear, false);
             } else if (d.a != 0) {
@@ -201,7 +214,7 @@ pub fn blendName(name: m.Bytes) ?m.Bytes {
 }
 
 pub fn usesRasterOp(style: m.Decoration) bool {
-    return style.square and RasterOp.parse(style.blend) != null;
+    return (style.square or style.underline) and RasterOp.parse(style.blend) != null;
 }
 
 pub fn decorate(dst: sm.Bitmap, rect: m.Rect, clip: m.Rect, style: m.Decoration, vertical: bool) void {
@@ -221,7 +234,8 @@ pub fn marker(dst: sm.Bitmap, rect: m.Rect, clip: m.Rect, style: m.Decoration, v
         if (vertical) area.left = line else area.top = line;
         if (area.left >= area.right or area.top >= area.bottom) return;
     }
-    const op = if (style.square) RasterOp.parse(style.blend) else null;
+    const op = RasterOp.parse(style.blend);
+    if (op == .nop) return;
     var y = area.top;
     while (y < area.bottom) : (y += 1) {
         var x = area.left;
@@ -257,6 +271,18 @@ test "balloon paint clips a marker to the silhouette unless outside is enabled" 
         hidden, .{ .r = 128, .g = 0, .b = 127, .a = 2 },
         red,    .{ .r = 253, .g = 0, .b = 2, .a = 129 },
     }, &data);
+}
+
+test "balloon paint excludes ink outside the original silhouette from later decorations" {
+    const ink = Pixel{ .r = 0, .g = 0, .b = 255, .a = 192 };
+    const red = Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    var data: [6]Pixel = @splat(ink);
+    const dst = sm.Bitmap{ .width = 3, .height = 2, .pixels = &data };
+    var part: [4]Pixel = @splat(red);
+    const src = sm.Bitmap{ .width = 4, .height = 1, .pixels = &part };
+    imageMasked(dst, src, .{ .x = -1, .y = 1 }, &.{ 255, 0, 255, 0, 1, 0 });
+    const painted = Pixel{ .r = 255, .g = 0, .b = 0, .a = 192 };
+    try std.testing.expectEqualSlices(Pixel, &.{ ink, ink, ink, ink, painted, ink }, &data);
 }
 
 test "balloon paint clips padded glyphs with negative bearings and retains fractional ink" {
@@ -331,6 +357,42 @@ test "balloon paint applies all ROP2 modes to existing ink without touching alph
         try std.testing.expectEqual(case[1], data[4].b);
         try std.testing.expectEqual(@as(u8, 85), data[4].a);
     }
+}
+
+test "balloon paint anchor underline honors nop and clipped vertical XOR" {
+    const a = std.testing.allocator;
+    var fields: m.Fields = .{};
+    defer fields.base.deinit(a);
+    try fields.base.put(a, "anchor.style", "underline");
+    try fields.base.put(a, "anchor.blendmethod", "nop");
+    try fields.base.put(a, "anchor.pen.color.r", "240");
+    const ink = Pixel{ .r = 0xcc, .g = 5, .b = 7, .a = 85 };
+    var data: [6]Pixel = @splat(ink);
+    const dst = sm.Bitmap{ .width = 3, .height = 2, .pixels = &data };
+    const rect = bounds(dst);
+    var style = (try @import("styles.zig").resolve(&fields, .{})).hovered;
+    decorate(dst, rect, rect, style, false);
+    try std.testing.expectEqualSlices(Pixel, &.{ ink, ink, ink, ink, ink, ink }, &data);
+
+    style.blend = "xorpen";
+    const clip = m.Rect{ .left = 1, .top = 1, .right = 3, .bottom = 2 };
+    if (usesRasterOp(style)) decorate(dst, rect, clip, style, true);
+    const line = Pixel{ .r = 0x3c, .g = 5, .b = 7, .a = 85 };
+    try std.testing.expectEqualSlices(Pixel, &.{ ink, ink, ink, ink, ink, line }, &data);
+}
+
+test "balloon paint split square and underline XOR each clipped pixel once" {
+    const ink = Pixel{ .r = 0xcc, .g = 0, .b = 0, .a = 123 };
+    var data: [6]Pixel = @splat(ink);
+    const dst = sm.Bitmap{ .width = 3, .height = 2, .pixels = &data };
+    const rect = m.Rect{ .left = 0, .top = -1, .right = 4, .bottom = 3 };
+    const clip = m.Rect{ .left = 0, .top = 0, .right = 2, .bottom = 2 };
+    const style = m.Decoration{ .square = true, .underline = true, .pen = .{ .r = 0xf0 }, .brush = .{ .b = 1 }, .blend = "xorpen" };
+    marker(dst, rect, clip, style, false, .brush);
+    marker(dst, rect, clip, style, false, .frame);
+    const pen = Pixel{ .r = 0x3c, .g = 0, .b = 0, .a = 123 };
+    const brush = Pixel{ .r = 0xcc, .g = 0, .b = 1, .a = 123 };
+    try std.testing.expectEqualSlices(Pixel, &.{ pen, brush, ink, pen, pen, ink }, &data);
 }
 
 test "balloon paint input fill clips signed and empty rectangles" {

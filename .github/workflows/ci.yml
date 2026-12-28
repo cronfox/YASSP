@@ -279,6 +279,8 @@ jobs:
             python3 tests/pointer_smoke.py zig-out/bin/yassp x11
             python3 tests/desktop_smoke.py zig-out/bin/yassp x11
             python3 tests/desktop_resources_smoke.py zig-out/bin/yassp
+            python3 tests/balloon_live_smoke.py zig-out/bin/yassp
+            python3 tests/balloon_recommend_smoke.py zig-out/bin/yassp
             python3 tests/preferences_smoke.py zig-out/bin/yassp
             python3 tests/explorer_smoke.py zig-out/bin/yassp
           '

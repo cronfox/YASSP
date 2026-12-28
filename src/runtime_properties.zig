@@ -41,7 +41,8 @@ const Calendar = extern struct {
     second: u16,
     millisecond: u16,
 };
-extern "kernel32" fn GetLocalTime(*Calendar) callconv(.winapi) void;
+extern "kernel32" fn FileTimeToSystemTime(*const i64, *Calendar) callconv(.winapi) i32;
+extern "kernel32" fn SystemTimeToTzSpecificLocalTime(?*const anyopaque, *const Calendar, *Calendar) callconv(.winapi) i32;
 
 pub fn localMinute(ms: i64) !u16 {
     return (try calendar(ms)).minute;
@@ -49,13 +50,16 @@ pub fn localMinute(ms: i64) !u16 {
 
 fn calendar(ms: i64) !Calendar {
     if (windows) {
-        var time: Calendar = undefined;
-        GetLocalTime(&time);
-        return time;
+        const ticks = std.math.cast(i64, (@as(i128, ms) - std.time.epoch.windows * std.time.ms_per_s) * 10_000) orelse return error.LocalTimeUnavailable;
+        var utc: Calendar = undefined;
+        var local: Calendar = undefined;
+        if (FileTimeToSystemTime(&ticks, &utc) == 0 or SystemTimeToTzSpecificLocalTime(null, &utc, &local) == 0)
+            return error.LocalTimeUnavailable;
+        return local;
     }
     const tm = try platform.native.localTime(ms);
     return .{
-        .year = @intCast(tm.year + 1900),
+        .year = std.math.cast(u16, tm.year + 1900) orelse return error.LocalTimeUnavailable,
         .month = @intCast(tm.mon + 1),
         .weekday = @intCast(tm.wday),
         .day = @intCast(tm.mday),
@@ -64,6 +68,17 @@ fn calendar(ms: i64) !Calendar {
         .second = @intCast(tm.sec),
         .millisecond = @intCast(@mod(ms, std.time.ms_per_s)),
     };
+}
+
+fn installTime(pack: t.Pack, buf: *[32]u8) Bytes {
+    const unknown = "0,0,0,0,0,0";
+    const data = pack.metadata orelse return unknown;
+    const seconds = data.install_time orelse return unknown;
+    const ms = std.math.cast(i64, @as(i128, seconds) * std.time.ms_per_s) orelse return unknown;
+    const local = calendar(ms) catch return unknown;
+    return std.fmt.bufPrint(buf, "{d},{d},{d},{d},{d},{d}", .{
+        local.year, local.month, local.day, local.hour, local.minute, local.second,
+    }) catch unreachable;
 }
 
 const Selector = struct {
@@ -118,6 +133,38 @@ fn matches(pack: t.Pack, name: Bytes, ghost: bool) bool {
     return is(name, pack.name) or is(name, pack.folder) or (ghost and is(name, pack.sakura));
 }
 
+const DescriptorProperty = enum {
+    craftmanw,
+    craftmanurl,
+    homeurl,
+    thumbnail,
+    icon,
+    craftman,
+    id,
+    type,
+    metainfo,
+    githubrepo,
+    uuid_base,
+    uuid,
+    @"recommended.ghost",
+    @"recommended.ghost.name",
+    @"recommended.ghost.path",
+
+    fn parse(key: Bytes) ?DescriptorProperty {
+        return std.meta.stringToEnum(DescriptorProperty, key);
+    }
+
+    fn read(field: DescriptorProperty, data: *const metadata.Metadata) ?Bytes {
+        return switch (field) {
+            .type => if (data.balloon) "balloon" else null,
+            .uuid => if (data.balloon and data.package_uuid != null) &data.package_uuid.? else null,
+            .@"recommended.ghost", .@"recommended.ghost.name" => data.recommended_ghost,
+            .@"recommended.ghost.path" => data.recommended_ghost_path,
+            inline else => |key| @field(data, @tagName(key)),
+        };
+    }
+};
+
 const Target = struct {
     field: Bytes,
     pack: t.Pack,
@@ -129,9 +176,7 @@ const Target = struct {
         const field = target.field;
         if (is(field, "name")) return pack.name;
         if (pack.metadata) |data| {
-            inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |key| {
-                if (is(field, key)) return @field(data, key);
-            }
+            if (DescriptorProperty.parse(field)) |property| return property.read(data);
         }
         if (is(field, "path")) return if (pack.path.len != 0) pack.path else null;
         if (!balloon and is(field, "sakuraname")) return pack.sakura;
@@ -261,6 +306,11 @@ const Snapshot = struct {
             if (target.local) return s.username;
             for (s.info.active) |peer| if (samePath(peer.path, target.pack.path)) return peer.username;
         }
+        if (is(target.field, "install_time")) {
+            if (s.live.external) return null;
+            if (s.live.confidential) |flag| flag.* = true;
+            return installTime(target.pack, buf);
+        }
         if (is(target.field, "update_time") or is(target.field, "update_result")) {
             if (target.pack.path.len == 0) return null;
             for (s.info.updates) |result| {
@@ -270,7 +320,8 @@ const Snapshot = struct {
             }
             return null;
         }
-        if (s.live.external and (is(target.field, "path") or is(target.field, "icon") or is(target.field, "thumbnail"))) return null;
+        if (s.live.external and (is(target.field, "path") or is(target.field, "icon") or
+            is(target.field, "thumbnail") or is(target.field, "recommended.ghost.path"))) return null;
         return target.read(packs, non_ghost, buf);
     }
 
@@ -337,7 +388,12 @@ const Snapshot = struct {
                         found = j;
                     }
                     if (ambiguous) return null;
-                    break :blk found orelse return null;
+                    if (found) |j| break :blk j;
+                    if (comptime is(kind, "balloon")) {
+                        const index = @import("library.zig").matchIndex(s.info.balloons, name, .unique) orelse return null;
+                        for (rows, 0..) |row, j| if (samePath(row.pack.path, s.info.balloons[index].path)) break :blk j;
+                    }
+                    return null;
                 };
                 if (i >= rows.len) return null;
                 const pack = rows[i].pack;
@@ -350,10 +406,15 @@ const Snapshot = struct {
                     if (is(sel.field, "id")) return rows[i].id;
                 }
                 const packs = if (ghost_kind) s.info.installed else @field(s.info, kind ++ "s");
-                if (is(sel.field, "craftmanw") or is(sel.field, "craftmanurl") or is(sel.field, "homeurl") or is(sel.field, "thumbnail") or is(sel.field, "icon")) {
-                    target.pack = if (local) s.current() else atPath(packs, pack.path) orelse return null;
+                if (is(sel.field, "install_time") or DescriptorProperty.parse(sel.field) != null) {
+                    target.pack = if (local)
+                        s.current()
+                    else if (is(kind, "balloon") and samePath(pack.path, s.info.balloon.path))
+                        s.info.balloon
+                    else
+                        atPath(packs, pack.path) orelse pack;
                     if (comptime is(kind, "plugin")) {
-                        if (!is(target.pack.plugin_id, rows[i].id)) return null;
+                        if (!is(target.pack.plugin_id, rows[i].id)) target.pack = pack;
                     }
                 }
                 return s.readTarget(target, packs, !ghost_kind, buf);
@@ -412,8 +473,9 @@ const Snapshot = struct {
         }
         if (is(key, "balloonlist.count")) return decimal(buf, info.balloons.len);
         if (Selector.parse(key, "balloonlist")) |sel| {
-            const target = sel.select(info.balloons, null, false) orelse return null;
-            return s.readTarget(target, info.balloons, true, buf);
+            const i = sel.index orelse @import("library.zig").matchIndex(info.balloons, sel.name orelse return null, .unique) orelse return null;
+            if (i >= info.balloons.len) return null;
+            return s.readTarget(.{ .field = sel.field, .pack = info.balloons[i], .index = i }, info.balloons, true, buf);
         }
         const target = s.ghost(key) orelse return null;
         if (s.readTarget(target, info.installed, false, buf)) |value| return value;
@@ -431,7 +493,10 @@ const Snapshot = struct {
                 if (after(name, "scope(")) |tail| {
                     const id, const metric = std.mem.cut(u8, tail, ").") orelse return null;
                     const actor_id = unsigned(u32, id) orelse return null;
-                    return decimal(buf, stage.balloon_metrics.read(stage, actor_id, metric) orelse return null);
+                    const value = stage.balloon_metrics.read(stage, actor_id, metric) orelse return null;
+                    // Balloon zoom is uniform; UKADOC reports both axes in percent.
+                    if (is(metric, "scaling")) return std.fmt.bufPrint(buf, "{d},{d}", .{ value, value }) catch unreachable;
+                    return decimal(buf, value);
                 }
             }
             const balloon = Target{ .field = name, .pack = info.balloon };
@@ -637,7 +702,7 @@ pub const Properties = struct {
         var count: usize = 0;
         var remaining: usize = 1024 * 1024;
         var own_name = false;
-        var peer_name = false;
+        var confidential = false;
         for (args[3..], refs, 0..) |key, *out, i| {
             if (key.len == 0) continue;
             var buf: [32]u8 = undefined;
@@ -649,8 +714,8 @@ pub const Properties = struct {
                     // next local property command. Never relay the response.
                     if (snap != null and is(snap.?.localField(key) orelse "", "username")) {
                         own_name = true;
-                    } else peer_name = true;
-                }
+                    } else confidential = true;
+                } else if (std.mem.endsWith(u8, key, ".install_time")) confidential = true;
                 remaining -= value.len;
                 out.* = try a.dupe(u8, value);
                 continue;
@@ -681,7 +746,7 @@ pub const Properties = struct {
             .sender_type = "internal,property",
             .refs = refs,
             .confine_reply = own_name,
-            .confidential = peer_name or count != 0,
+            .confidential = confidential or count != 0,
         };
     }
 };
@@ -849,6 +914,82 @@ test "profile activity survives close, reload and overlapping Ghosts without mix
     try testing.expect(old.refs[0] == null);
     try testing.expectEqualStrings("cloud.reader", old.refs[1].?);
     try testing.expectEqualStrings("Another Author", old.refs[2].?);
+}
+
+test "runtime Balloon properties follow the selected sidecar and live DPI without scaling counts or exposing peer metrics" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\n" });
+    try tmp.dir.createDirPath(io, "paper");
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data =
+        \\charset,UTF-8
+        \\dpi,144
+        \\validrect.left,8
+        \\validrect.top,4
+        \\validrect.right,-10
+        \\validrect.bottom,-6
+        \\origin.x,88
+        \\origin.y,20
+        \\font.height,14
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "paper/balloons1s.txt",
+        .data = "charset,Shift_JIS\n// \x95\x5c\nvertical,1\ndpi,96\nfont.height,\\s[2]\nfont.name,missing.ttf\n",
+    });
+    for ([_]Bytes{ "paper/balloons0.png", "paper/balloons1.png" }, [_]u32{ 3072, 130 }) |path, width| {
+        const bg = try @import("surface/model.zig").Bitmap.init(a, width, 90);
+        @memset(bg.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = try @import("surface/image.zig").encode(a, bg) });
+    }
+    var info = sample;
+    info.shell.path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    info.balloon.path = try tmp.dir.realPathFileAlloc(io, "paper", a);
+    const g: @import("ghost.zig").Ghost = .{ .root = info.root, .name = info.name, .sakura = info.sakura, .kero = info.kero, .dll = "", .shell = info.shell.path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: @import("relay.zig").Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .empty,
+        .config = .{ .base = info.shell.path, .identity = info, .headless = true, .trace = false },
+    };
+    defer bridge.deinit();
+    var stage = try @import("stage.zig").Stage.init(&bridge, &g);
+    defer stage.deinit();
+    stage.display.balloon_scale = 150;
+    bridge.balloon_views[0].store(.{ .side = .right }, .monotonic);
+    bridge.display_dpi.store(192, .monotonic);
+    try stage.start("A", false, 0);
+    _ = try stage.player.step(100);
+    var p: Properties = .{ .balloon_stage = &stage };
+    defer p.deinit(gpa);
+    const v = try p.variables(io, a, stage.info, .{}, "", .{ .player = &stage.player });
+    const prefix = "currentghost.balloon.scope(0).";
+    var buf: [32]u8 = undefined;
+    // 150% × 192/144 = 200%. Columns progress from x=88 towards x=8.
+    inline for ([_]Bytes{
+        "vertical",   "scaling",            "count",       "num",                 "lines",     "lines.initial", "char_width",
+        "validwidth", "validwidth.initial", "validheight", "validheight.initial", "basepos.x", "basepos.y",
+    }, [_]Bytes{
+        "1",   "200,200", "2",   "1",   "7",   "5",  "14",
+        "224", "160",     "160", "128", "176", "40",
+    }) |metric, want| {
+        try testing.expectEqualStrings(want, try expandValue(a, v, prefix ++ metric, &buf) orelse return error.MissingMetric);
+    }
+    try testing.expect(try expandValue(a, v, "activeghostlist(C).balloon.scope(0).scaling", &buf) == null);
+    try testing.expect(try expandValue(a, v, "ghostlist(Other).balloon.scope(0).vertical", &buf) == null);
+    bridge.display_dpi.store(0, .monotonic);
+    try testing.expectEqualStrings("100,100", (try expandValue(a, v, prefix ++ "scaling", &buf)).?);
+    try testing.expectEqualStrings("7", (try expandValue(a, v, prefix ++ "char_width", &buf)).?);
+    bridge.balloon_views[0].store(.{ .side = .left }, .monotonic);
+    bridge.display_dpi.store(144, .monotonic);
+    // The other image's width limits the effective zoom to 4096/3072.
+    try testing.expectEqualStrings("133,133", (try expandValue(a, v, prefix ++ "scaling", &buf)).?);
+    try testing.expectEqualStrings("0", (try expandValue(a, v, prefix ++ "vertical", &buf)).?);
+    try testing.expectEqualStrings("4", (try expandValue(a, v, prefix ++ "lines.initial", &buf)).?);
 }
 
 test "runtime properties preserve sparse get slots and delegate only local named extensions" {
@@ -1066,6 +1207,172 @@ test "runtime properties round trip actual package descriptors and keep identica
     try testing.expectEqual(0, peer.calls);
     try testing.expectEqualStrings("Cloud/plain \\\\s[7]", try @import("translate.zig").expand(a, "%property[balloonlist.index(0).craftmanw]/%property[currentghost.ext.profile.key]", v));
     try testing.expectEqual(1, peer.calls);
+}
+
+test "Balloon identity selectors do not let an ID shadow a package folder or title" {
+    const packs = [_]t.Pack{
+        .{ .name = "Unrelated", .folder = "other", .path = "/other", .metadata = &.{ .balloon = true, .id = "Blue" } },
+        .{ .name = "Blue Sky", .folder = "Blue", .path = "/Blue", .metadata = &.{ .balloon = true, .id = "Sky42" } },
+        .{ .name = "Cloud", .folder = "clouds", .path = "/clouds", .metadata = &.{ .balloon = true, .id = "Spare" } },
+        .{ .name = "Mist", .folder = "mist", .path = "/mist", .metadata = &.{ .balloon = true, .id = "Cloud" } },
+        .{ .name = "Twin", .folder = "first", .path = "/first" },
+        .{ .name = "Twin", .folder = "second", .path = "/second" },
+    };
+    var info = sample;
+    info.balloons = &packs;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Properties = .{};
+    defer p.deinit(testing.allocator);
+    var player = Player.init(testing.allocator, 0, null);
+    defer player.deinit();
+    const vars = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player });
+    var buf: [32]u8 = undefined;
+    for ([_]struct { Bytes, Bytes }{
+        .{ "Blue", "Blue Sky" }, .{ "blue", "Blue Sky" }, .{ "Cloud", "Cloud" }, .{ "Sky42", "Blue Sky" },
+    }) |pair| {
+        const pack = @import("library.zig").match(&packs, pair[0]) orelse return error.MissingBalloon;
+        try testing.expectEqualStrings(pair[1], pack.name);
+        const key = try a.print("balloonlist({s}).name", .{pair[0]});
+        try testing.expectEqualStrings(pair[1], try expandValue(a, vars, key, &buf) orelse return error.MissingValue);
+    }
+    try testing.expect(try expandValue(a, vars, "balloonlist(Twin).path", &buf) == null);
+}
+
+test "Balloon identity properties follow catalog metadata across installed, live and history selectors" {
+    const library = @import("library.zig");
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "balloon/a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/a/descript.txt", .data =
+        \\name,Blue
+        \\type,balloon
+        \\id,Blue42
+        \\craftman,Creator
+        \\craftmanw,Blue Studio
+        \\craftmanurl,https://studio.example/
+        \\homeurl,https://update.example/
+        \\metainfo,https://meta.example/blue/
+        \\githubrepo,https://github.com/Taromati2/Taromati2
+        \\uuid_base,alpha
+        \\recommended.ghost,One
+        \\recommended.ghost,Two,Three
+        \\recommended.ghost.path,ghost/1
+        \\recommended.ghost.path,ghost/2
+    });
+    try tmp.dir.createDirPath(io, "balloon/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/b/descript.txt", .data = "name,Cloud\ngithubrepo,https://github.com/Taromati2/Taromati2\n" });
+    // Same UUID as Blue, but a different name and a more recent use.
+    try tmp.dir.createDirPath(io, "balloon/c");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/c/descript.txt", .data = "name,Copy\nmetainfo,https://meta.example/blue/\nuuid_base,alpha\n" });
+    var info = sample;
+    info.balloons = try library.list(io, a, base, .balloon);
+    info.balloon = info.balloons[0];
+    var p: Properties = .{};
+    defer p.deinit(gpa);
+    _ = try p.activity.use(gpa, .balloon, .{ .pack = info.balloons[0] });
+    _ = try p.activity.use(gpa, .balloon, .{ .pack = info.balloons[2] });
+    _ = try p.activity.use(gpa, .balloon, .{ .pack = info.balloons[1] });
+    var player = Player.init(gpa, 0, null);
+    defer player.deinit();
+    const v = try p.variables(io, a, info, .{}, "", .{ .player = &player });
+    var peer: Peer = .{};
+    const result = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{
+        "get",                                             "property",                                    "OnBalloon",                                        "currentghost.balloon.uuid",                 "balloonlist(Blue42).name",
+        "history.balloon(8mc3ONt0xLsHOW9H63VrAw==).index", "balloonlist(8mc3ONt0xLsHOW9H63VrAw==).index", "history.balloon.index(2).uuid_base",               "balloonlist.index(0).metainfo",             "currentghost.balloon.githubrepo",
+        "history.balloon(Blue).recommended.ghost.name",    "balloonlist(Blue).recommended.ghost",         "ghostlist.current.balloon.recommended.ghost.path", "activeghostlist.current.balloon.craftmanw", "history.balloon(Blue).craftmanurl",
+        "currentghost.balloon.homeurl",                    "history.balloon.index(0).uuid",               "balloonlist(Cloud).metainfo",                      "history.balloon(Cloud).recommended.ghost",
+    } }, v, peer.dispatcher())).?;
+    const expected = [_]Bytes{
+        "8mc3ONt0xLsHOW9H63VrAw==",               "Blue",                     "2",             "0",               "alpha",       "https://meta.example/blue/",
+        "https://github.com/Taromati2/Taromati2", "One,Two,Three",            "One,Two,Three", "ghost/1,ghost/2", "Blue Studio", "https://studio.example/",
+        "https://update.example/",                "R5dVNluBvKjtQqjP0dAuoA==",
+    };
+    for (expected, result.refs[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got orelse return error.MissingValue);
+    for (result.refs[expected.len..]) |got| try testing.expect(got == null);
+    const external = try p.variables(io, a, info, .{}, "", .{ .player = &player, .external = true });
+    var buf: [32]u8 = undefined;
+    for ([_]Bytes{ "currentghost.balloon.recommended.ghost.path", "history.balloon(Blue).recommended.ghost.path", "balloonlist(Blue42).path" }) |field|
+        try testing.expect(try expandValue(a, external, field, &buf) == null);
+}
+
+test "install_time follows package identity, not history order or update times, and stays local" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const stamp = 1_709_164_807; // 2024-02-29 00:00:07 UTC
+    const blue: t.Pack = .{ .name = "Blue", .path = try std.fs.path.join(a, &.{ root, "blue" }), .metadata = &.{ .balloon = true, .install_time = stamp } };
+    const other: t.Pack = .{ .name = "Other", .path = try std.fs.path.join(a, &.{ root, "other" }) };
+    var info = sample;
+    info.balloon = .{ .name = blue.name, .path = blue.path };
+    info.balloons = &.{ other, blue };
+    info.updates = &.{.{ .path = blue.path, .status = .updated, .time = stamp + 500 }};
+    var p: Properties = .{};
+    defer p.deinit(gpa);
+    _ = try p.activity.use(gpa, .balloon, .{ .pack = .{ .name = "Removed", .path = root } });
+    _ = try p.activity.use(gpa, .balloon, .{ .pack = blue });
+    var player = Player.init(gpa, 0, null);
+    defer player.deinit();
+    var private = false;
+    const live = try p.variables(io, a, info, .{}, "", .{ .player = &player, .confidential = &private });
+    const local = try calendar(stamp * std.time.ms_per_s);
+    try testing.expectEqual(2024, local.year);
+    try testing.expectEqual(7, local.second);
+    const want = try a.print("2024,2,{d},{d},{d},7", .{ local.day, local.hour, local.minute });
+    const keys = [_]Bytes{
+        "currentghost.balloon.install_time",  "balloonlist(Blue).install_time",        "balloonlist.index(1).install_time",
+        "history.balloon(Blue).install_time", "history.balloon.index(0).install_time",
+    };
+    var buf: [32]u8 = undefined;
+    for (keys) |key| try testing.expectEqualStrings(want, try expandValue(a, live, key, &buf) orelse return error.MissingValue);
+    try testing.expect(private);
+    var peer: Peer = .{};
+    const result = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{
+        "get",                             "property",                         "OnInstallTime",                               "history.balloon.index(0).install_time", "history.balloon(Removed).install_time",
+        "balloonlist(Other).install_time", "balloonlist(Absent).install_time", "currentghost.shelllist.current.install_time",
+    } }, live, peer.dispatcher())).?;
+    try testing.expect(result.confidential);
+    try testing.expectEqualStrings(want, result.refs[0] orelse return error.MissingValue);
+    for ([_]usize{ 1, 2, 4 }) |i| try testing.expectEqualStrings("0,0,0,0,0,0", result.refs[i] orelse return error.MissingValue);
+    try testing.expectEqual(null, result.refs[3]);
+    const external = try p.variables(io, a, info, .{}, "", .{ .player = &player, .external = true });
+    for (keys) |key| try testing.expect(try expandValue(a, external, key, &buf) == null);
+}
+
+test "install_time comes from the Balloon directory, never a descriptor claim" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "balloon/a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/a/descript.txt", .data = "name,Blue\ninstall_time,1234\n" });
+    const rows = try @import("explorer/catalog.zig").list(io, a, base, .balloon, "");
+    const inventory = try @import("library.zig").inventory(io, a, base);
+    const data = inventory.balloons[0].metadata.?;
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var stat: linux.Statx = undefined;
+        if (linux.statx(tmp.dir.handle, "balloon/a", 0, .{ .BTIME = true }, &stat) != 0 or !stat.mask.BTIME) {
+            try testing.expectEqual(null, data.install_time);
+            return;
+        }
+    }
+    try testing.expectEqual(rows[0].installed, data.install_time orelse return error.MissingTime);
 }
 
 test "runtime properties reject malformed controls and header injection before any dispatch" {

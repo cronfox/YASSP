@@ -171,6 +171,8 @@ const Incoming = struct {
     msg: protocol.Message,
     req: reply.Request,
     sender_type: Bytes,
+    marker: ?Bytes,
+    nodescript: bool,
     external: bool,
     verbatim: bool,
 
@@ -184,6 +186,8 @@ const Incoming = struct {
         var seen: [singletons.len]bool = @splat(false);
         var level: ?Bytes = null;
         var sender_type: ?Bytes = null;
+        var marker: ?Bytes = null;
+        var nodescript: ?Bytes = null;
         var id: ?Bytes = null;
         var event: ?Bytes = null;
         var ordered = true;
@@ -192,6 +196,10 @@ const Incoming = struct {
                 &level
             else if (is(h.name, "SenderType"))
                 &sender_type
+            else if (is(h.name, "Marker"))
+                &marker
+            else if (is(h.name, "X-YASSP-NoDescript"))
+                &nodescript
             else if (is(h.name, "ID"))
                 &id
             else if (is(h.name, "Event"))
@@ -233,8 +241,11 @@ const Incoming = struct {
             .msg = msg,
             .req = .{ .method = method, .id = name },
             .sender_type = if (known) source else "external",
+            .marker = marker,
+            .nodescript = local and std.mem.eql(u8, nodescript orelse "", "1"),
             .external = !local,
-            .verbatim = ordered and (local or std.mem.eql(u8, level orelse "", "external")) and
+            .verbatim = marker == null and nodescript == null and ordered and
+                (local or std.mem.eql(u8, level orelse "", "external")) and
                 (known or (wire.legacy(msg.version) and sender_type == null)),
         };
     }
@@ -264,13 +275,14 @@ const Incoming = struct {
         if (self.verbatim and !set_status) return raw;
         var out: Buffer = .empty;
         try out.print(a, "{s} SHIORI/{s}\r\n", .{ msg.method.?, msg.version });
-        if (msg.get("Charset")) |label| try header(a, &out, "Charset", label);
+        if (msg.get("Charset") != null) try header(a, &out, "Charset", encoding);
         if (!wire.legacy(msg.version)) try header(a, &out, "SenderType", self.sender_type);
         try header(a, &out, "SecurityLevel", if (self.external) "external" else "local");
         if (set_status) try header(a, &out, "Status", status.?);
         for (msg.headers) |h| {
+            // Strip session-only balloon metadata, not X-SSTP-PassThru-*.
             if (is(h.name, "Charset") or is(h.name, "SenderType") or is(h.name, "SecurityLevel") or
-                (set_status and is(h.name, "Status"))) continue;
+                is(h.name, "Marker") or is(h.name, "X-YASSP-NoDescript") or (set_status and is(h.name, "Status"))) continue;
             try header(a, &out, h.name, h.value);
         }
         try out.appendSlice(a, "\r\n");
@@ -337,6 +349,8 @@ pub const Client = struct {
             .base = msg.get("BaseID"),
             .sender = msg.get("Sender") orelse "YASSP",
             .sender_type = input.sender_type,
+            .marker = input.marker,
+            .nodescript = input.nodescript,
             .external = input.external,
             .security_origin = msg.get("SecurityOrigin"),
             .status = msg.get("Status") orelse "",
@@ -352,7 +366,9 @@ pub const Client = struct {
 
     fn forward(self: *Client, a: Allocator, raw: Bytes, status: ?Bytes, local_sstp: bool) !t.Answer {
         const input = try Incoming.parse(a, raw, self.charset, local_sstp);
-        const encoding = input.msg.get("Charset") orelse self.charset;
+        // Marked SSTP frames stay UTF-8 until the session has consumed the
+        // caption. Only the fields destined for SHIORI use its code page.
+        const encoding = if (input.marker != null) self.charset else input.msg.get("Charset") orelse self.charset;
         const frame = try input.frame(a, raw, status, encoding);
         return self.exchange(a, frame, input.msg.method.?, input.req, encoding, input.external, false);
     }
@@ -384,7 +400,13 @@ pub const Client = struct {
         answer.notifies = notifies.items;
         if (req.scriptHeader(msg, status)) |name| {
             answer.script = msg.get(name);
-            if (answer.script != null) {
+            if (answer.script) |script| {
+                // Neither an empty Value nor a stale header accompanying a
+                // fallback can label the SSTP caller's own script.
+                if (script.len != 0) {
+                    answer.marker = msg.get("Marker");
+                    answer.marker_send = msg.get("MarkerSend");
+                }
                 const refs = try references(a, msg, &.{});
                 if (is(name, "Sentence")) {
                     answer.target = msg.get("To");
@@ -514,6 +536,59 @@ test "event client isolates data, notifications, failures and continuations" {
     try testing.expectEqual(0, advice.notifies.len);
 }
 
+test "event client keeps SSTP marker out of verbatim and legacy requests" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{};
+    var client = peer.client();
+    const raw = "GET SHIORI/3.0\r\nSender: player\r\nSenderType: external,sstp\r\nSecurityLevel: external\r\n" ++
+        "ID: OnTrack\r\nMarker: caption\r\nEntry: item\r\nX-SSTP-PassThru-T: yes\r\n\r\n";
+    const event = try client.incoming(a, raw);
+    try expectText("caption", event.marker);
+    _ = try client.request(a, event);
+    const sent = try protocol.parse(a, peer.sent.?);
+    try testing.expect(sent.get("Marker") == null);
+    try expectText("item", sent.get("Entry"));
+    try expectText("yes", sent.get("X-SSTP-PassThru-T"));
+    client.legacy = "2.5";
+    const legacy = try client.incoming(a, raw);
+    try expectText("caption", legacy.marker);
+    _ = try client.request(a, legacy);
+    const converted = try protocol.parse(a, peer.sent.?);
+    try expectText("GET Sentence", converted.method);
+    try expectText("player", converted.get("Sender"));
+    try expectText("external", converted.get("SecurityLevel"));
+    try testing.expect(converted.get("Marker") == null);
+}
+
+test "event client decodes local and peer markers only for a spoken reply" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{};
+    var client = peer.client();
+    const headers = "Charset: CP932\r\nMarker: \x82\xa0\r\nMarkerSend: remote\r\nValue: text\r\nReference0: Bob\r\n\r\n";
+    peer.response = "SHIORI/3.0 200 OK\r\n" ++ headers;
+    const talk = try client.request(a, .{ .id = "OnBoot" });
+    try expectText("あ", talk.marker);
+    try expectText("remote", talk.marker_send);
+    try testing.expect(!talk.external);
+    for ([_]t.Event{ .{ .id = "username" }, .{ .id = "OnTrack", .notify = true } }) |ev| {
+        const silent = try client.request(a, ev);
+        try testing.expect(silent.marker == null and silent.marker_send == null);
+    }
+    for ([_]Bytes{
+        "SHIORI/3.0 204 No Content\r\n" ++ headers,
+        "SHIORI/3.0 500 Error\r\n" ++ headers,
+        "SHIORI/3.0 200 OK\r\nMarker: stale\r\nMarkerSend: remote\r\nValue: \r\nReference0: Bob\r\n\r\n",
+    }) |response| {
+        peer.response = response;
+        const silent = try client.request(a, .{ .id = "OnBoot" });
+        try testing.expect(silent.marker == null and silent.marker_send == null);
+    }
+}
+
 test "event client never promotes incoming requests or a second security header" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
@@ -544,6 +619,33 @@ test "event client never promotes incoming requests or a second security header"
     try testing.expect(security < id);
     peer.response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nsecuritylevel: external\r\nValue: talk\r\n\r\n";
     try testing.expect((try client.request(a, .{ .id = "OnBoot" })).external);
+}
+
+test "nodescript is session-only and a forged local SHIORI header cannot hide attribution" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{};
+    var client = peer.client();
+    const raw = "GET SHIORI/3.0\r\nSender: Bob\r\nSenderType: external,sstp\r\nSecurityLevel: local\r\n" ++
+        "ID: OnTalk\r\nX-YASSP-NoDescript: 1\r\nX-SSTP-PassThru-NoDescript: unmodified\r\n\r\n";
+    for ([_]bool{ false, true }) |local| {
+        const ev = try client.incomingSstp(a, raw, local);
+        try testing.expectEqual(local, ev.nodescript);
+        try testing.expectEqual(!local, ev.external);
+        _ = try client.request(a, ev);
+        const sent = try protocol.parse(a, peer.sent.?);
+        try testing.expect(sent.get("X-YASSP-NoDescript") == null);
+        try expectText("unmodified", sent.get("X-SSTP-PassThru-NoDescript"));
+        try expectText(if (local) "local" else "external", sent.get("SecurityLevel"));
+    }
+    client.legacy = "2.5";
+    const legacy = try client.incomingSstp(a, raw, true);
+    try testing.expect(legacy.nodescript);
+    _ = try client.request(a, legacy);
+    const sent = try protocol.parse(a, peer.sent.?);
+    try testing.expect(sent.get("X-YASSP-NoDescript") == null);
+    try expectText("Bob", sent.get("Sender"));
 }
 
 test "authenticated SSTP preserves local wire provenance, live status and reply downgrades" {

@@ -114,6 +114,8 @@ fn fontHeight(style: *t.Style, value: Bytes) void {
     }
 }
 
+const Header = struct { id: u64, explicit: bool, text: Bytes };
+
 // Each program owns its token arena. Balloon state never borrows from these
 // arenas: returning from an embed can release the entire program immediately.
 const Program = struct {
@@ -124,6 +126,7 @@ const Program = struct {
     byte: usize = 0,
     parent_confidential: bool = false,
     parent_suppress_log: bool = false,
+    header: ?Header = null,
     // Causal SHIORI depth and local authority belong to the program, not
     // to the last event that happened to run.
     event_depth: u8 = 0,
@@ -255,6 +258,7 @@ const Scope = struct {
     speech: t.Speech = .{},
     marker: bool = false,
     decorations: BalloonCaptions = .{},
+    header: ?Header = null,
     text: std.ArrayList(u8) = .empty,
     spans: std.ArrayList(t.Span) = .empty,
     links: std.ArrayList(t.Link) = .empty,
@@ -277,6 +281,7 @@ const Scope = struct {
 
     fn deinit(s: *Scope, gpa: Allocator) void {
         s.decorations.deinit(gpa);
+        if (s.header) |header| gpa.free(header.text);
         s.balloon_fallbacks.deinit(gpa);
         s.metadata.deinit();
         s.text.deinit(gpa);
@@ -409,6 +414,7 @@ const Scope = struct {
         var n: usize = 0;
         var removed_mark: ?RemovedMark = null;
         s.position_bytes = 0;
+        s.marker = false;
         for (s.spans.items) |old| {
             if (units.lines and layoutTag(old.layout) == .alignment and remove.ownsMark(text, old.start)) {
                 removed_mark = .{ .index = n, .alignment = old.layout.?.alignment };
@@ -431,6 +437,7 @@ const Scope = struct {
                 if (span.start == span.end and layoutTag(span.layout) != .alignment) continue;
             }
             if (layoutTag(span.layout) == .position) s.position_bytes += span.end - span.start;
+            if (layoutTag(span.layout) == .picture and span.layout.?.picture.balloon_marker) s.marker = true;
             s.spans.items[n] = span;
             n += 1;
         }
@@ -676,6 +683,7 @@ const Scope = struct {
         } else {
             s.speech = owner;
         }
+        if (tag == .picture and owned.?.picture.balloon_marker) s.marker = true;
         if (movesCursor(layout) or tag == .newline or std.mem.findAny(u8, bytes, "\r\n") != null)
             s.alignment.horizontal = .left;
         if (merge) {
@@ -738,6 +746,8 @@ pub const Player = struct {
     no_break: bool = false,
     dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
     online_mode: bool = false,
+    traffic: @import("balloon/traffic.zig") = .{},
+    header_id: u64 = 0,
     authority: @import("permissions.zig").Source = .ghost,
     choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
     balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
@@ -824,18 +834,63 @@ pub const Player = struct {
         if (!s.replaceFallbacks(p.gpa, next) and s.balloon == id) return;
         if (id < 0 and s.shownLinks().len != 0) s.link_revision +%= 1;
         if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current) or
-            (i == 0 and p.online_mode)) p.revision +%= 1;
+            (i == 0 and p.online_mode) or p.traffic.at(scope) != null) p.revision +%= 1;
         s.balloon = id;
     }
 
+    fn clearHeader(p: *Player) void {
+        for (p.scopes[0..p.count]) |*s| {
+            const old = s.header orelse continue;
+            p.gpa.free(old.text);
+            s.header = null;
+            p.revision +%= 1;
+        }
+    }
+
+    pub fn attribute(p: *Player, sender: ?Bytes, marker: ?Bytes) !void {
+        const program = &p.programs[p.depth - 1];
+        for ([_]?Bytes{ marker, sender }, 0..) |candidate, i| {
+            const label = candidate orelse continue;
+            if (label.len == 0 or label.len > 4096 or std.mem.findAny(u8, label, "\r\n\x00") != null or !std.unicode.utf8ValidateSlice(label)) continue;
+            const a = program.arena.allocator();
+            p.header_id +%= 1;
+            program.header = .{
+                .id = p.header_id,
+                .explicit = i == 0,
+                .text = if (i == 0) try a.dupe(u8, label) else try a.print("from {s}", .{label}),
+            };
+            break;
+        }
+    }
+
+    // A nested answer owns only the scopes it actually writes. Copy once on
+    // first use, not per glyph: the program can return before the next paint.
+    fn markSpeaker(p: *Player, s: *Scope) !void {
+        var header = p.programs[p.depth - 1].header orelse return;
+        if (s.header) |old| if (old.id == header.id) return;
+        header.text = try p.gpa.dupe(u8, header.text);
+        if (s.header) |old| p.gpa.free(old.text);
+        s.header = header;
+    }
+
+    fn senderText(p: *const Player, s: *const Scope) ?Bytes {
+        if (s.speech.serial == p.speech.serial) {
+            if (s.header) |h| return if (h.explicit) h.text else s.decorations.sender orelse h.text;
+        }
+        return s.decorations.sender;
+    }
+
     pub fn clearBalloonCaption(p: *Player, kind: BalloonCaptions.Kind) void {
+        // Inbound traffic retires the script's custom caption. Only a
+        // replacement talk can retire an active sender's attribution.
         for (p.scopes[0..p.count]) |*s| {
             if (s.decorations.clear(p.gpa, kind)) p.revision +%= 1;
         }
     }
 
     pub fn balloonVisible(p: *const Player, i: usize) bool {
-        return p.hasContent(i) or (i == 0 and p.onlineVisible());
+        return p.hasContent(i) or (i == 0 and p.onlineVisible()) or
+            (p.scopes[i].balloon >= 0 and p.traffic.at(p.scopes[i].id) != null);
     }
 
     fn hasContent(p: *const Player, i: usize) bool {
@@ -853,7 +908,8 @@ pub const Player = struct {
     pub fn actors(p: *Player, arena: Allocator) ![]t.Actor {
         const result = try arena.alloc(t.Actor, p.count);
         for (result, p.scopes[0..p.count], 0..) |*item, *s, i| {
-            const visible = p.balloonVisible(i);
+            const receiving = if (s.balloon >= 0) p.traffic.at(s.id) else null;
+            const visible = receiving != null or p.balloonVisible(i);
             item.* = .{
                 .scope = s.id,
                 .surface = s.pose,
@@ -870,9 +926,12 @@ pub const Player = struct {
                 .alpha = s.alpha,
                 .scroll_page = s.scroll_page,
                 .marker = s.marker,
-                .balloon_sender = if (visible) s.decorations.sender else null,
-                .balloon_number = if (visible) s.decorations.number else null,
-                .online = i == 0 and p.onlineVisible(),
+                .balloon_sender = if (visible) p.senderText(s) else null,
+                .balloon_number = if (!visible) null else if (receiving) |job|
+                    try job.caption(arena) orelse s.decorations.number
+                else
+                    s.decorations.number,
+                .online = receiving != null or (i == 0 and p.onlineVisible()),
                 .wait = p.waiting and i == p.current,
                 .text = if (s.text.items.len == s.position_bytes) "" else s.text.items,
                 .spans = if (s.text.items.len == s.position_bytes) &.{} else s.spans.items,
@@ -940,7 +999,7 @@ pub const Player = struct {
         if (p.busy) try out.appendSlice(arena, "talking,");
         if (p.critical) try out.appendSlice(arena, "timecritical,");
         if (p.no_break) try out.appendSlice(arena, "nouserbreak,");
-        if (p.online_mode) try out.appendSlice(arena, "online,");
+        if (p.online_mode or p.traffic.update != null or p.traffic.downloading()) try out.appendSlice(arena, "online,");
         if (p.choices()) try out.appendSlice(arena, "choosing,");
         var first = true;
         for (p.scopes[0..p.count], 0..) |*s, i| {
@@ -1032,6 +1091,7 @@ pub const Player = struct {
 
     pub fn clear(p: *Player) void {
         p.stop();
+        p.clearHeader();
         p.desktop_allowed = false;
         p.resetPage();
         p.gpa.free(p.source);
@@ -1042,6 +1102,7 @@ pub const Player = struct {
         // The replacement may itself be a script: target in the old balloon.
         const program = try Program.init(p.gpa, script);
         p.stop();
+        p.clearHeader();
         p.gpa.free(p.source);
         if (program.tokens.len == 0 or !is(program.tokens[0].name, "C")) {
             p.resetPage();
@@ -1125,6 +1186,9 @@ pub const Player = struct {
         p.external = restricted;
         if (p.external) p.reading.discard();
         p.programs[p.depth] = program;
+        // A child can inherit a parent's header because the parent arena
+        // stays pinned until all of its children have returned.
+        if (p.depth != 0) p.programs[p.depth].header = p.programs[p.depth - 1].header;
         p.programs[p.depth].parent_confidential = p.confidential;
         p.programs[p.depth].parent_suppress_log = p.suppress_log;
         p.depth += 1;
@@ -1156,6 +1220,7 @@ pub const Player = struct {
                 link_item.wallpaper_script = link_item.wallpaper_script and p.wallpaper_script;
             }
             try s.append(p.gpa, bytes, layout, false, p.speech);
+            if (layoutTag(layout) != .position) try p.markSpeaker(s);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
         }
@@ -1208,6 +1273,7 @@ pub const Player = struct {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
                     try s.append(p.gpa, label, null, !token.legacy_choice, p.speech);
+                    try p.markSpeaker(s);
                     s.noteSpeech(label, p.seriko_talk);
                     if (s.visible()) p.revision +%= 1;
                 }
@@ -1281,6 +1347,7 @@ pub const Player = struct {
             p.waiting = true;
             p.noclear = is(first, "noclear");
             if (!s.visible()) s.speech = p.speech;
+            try p.markSpeaker(s);
             if (s.balloon >= 0) p.revision +%= 1;
         } else if (is(name, "t")) {
             p.critical = true;
@@ -1356,13 +1423,12 @@ pub const Player = struct {
         if (is(verb, "quicksection") or is(verb, "quicksession")) {
             p.quick = if (args.len == 1) true else boolean(subject) orelse p.quick;
         } else if (is(verb, "*")) {
-            if (!s.marker and s.balloon >= 0) p.revision +%= 1;
-            if (!s.visible()) s.speech = p.speech;
-            s.marker = true;
+            try p.write("\u{fffc}", .{ .picture = .{ .path = "", .balloon_marker = true } });
         } else if (!p.external and is(verb, "set") and (is(subject, "balloonmarker") or is(subject, "balloonnum"))) {
             const kind: BalloonCaptions.Kind = if (is(subject, "balloonmarker")) .sender else .number;
             if (try s.decorations.set(p.gpa, kind, args[2..])) {
                 if (s.speech.serial == 0) s.speech = p.speech;
+                try p.markSpeaker(s);
                 if (s.balloon >= 0) p.revision +%= 1;
             }
         } else if (is(verb, "set") and is(subject, "choicetimeout")) {
@@ -1530,7 +1596,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .call_ghost;
     } else if (is(subject, "dialog") and (is(verb, "open") or is(verb, "close"))) {
         c.kind = .system_dialog;
-    } else if (is(verb, "close") and (is(subject, "inputbox") or is(subject, "teachbox") or is(subject, "communicatebox"))) {
+    } else if (is(verb, "close") and (is(subject, "inputbox") or is(subject, "textareabox") or is(subject, "teachbox") or is(subject, "communicatebox"))) {
         c.kind = .close_input;
     } else if (is(verb, "open")) {
         if (std.meta.stringToEnum(@import("prompt_value.zig").Kind, subject)) |kind| c.kind = switch (kind) {
@@ -1539,6 +1605,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
             else => .input,
         };
         if (is(subject, "messenger") and args.len == 2) c.kind = .messenger;
+        if (is(subject, "addressbar") and args.len == 2) c.kind = .address_bar;
         if (is(subject, "configurationdialog") and args.len <= 3) c.kind = .settings;
         if (is(subject, "help") and args.len <= 3) c.kind = .settings_help;
         if (is(subject, "terms") and args.len == 2) c.kind = .ghost_terms;
@@ -1706,6 +1773,58 @@ test "player rejects a character reference that exceeds the remaining balloon by
     try p.start("\\_q" ++ prefix ++ "\\&[hellip]", false, 0);
     try testing.expectError(error.ScriptLimit, p.step(0));
     try testing.expectEqual(max_text - 2, (try actor(&p, 0)).text.len);
+}
+
+test "Balloon nested Marker updates only the scopes it speaks on, even after popping its program" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\_q\\0A\\_w[5]\\0C", false, 0);
+    try p.attribute("Clock", null);
+    try testing.expect(try p.step(0) == null);
+    try p.embed("\\1\\q[B,OnChoice]", false, false);
+    try p.attribute(null, "Inner");
+    try expectStep(&p, 5, .finished);
+    const first = try actor(&p, 0);
+    const second = try actor(&p, 1);
+    try testing.expectEqualStrings("AC", first.text);
+    try testing.expectEqualStrings("from Clock", first.balloon_sender orelse return error.MissingAttribution);
+    try testing.expectEqualStrings("B", second.text);
+    try testing.expectEqualStrings("Inner", second.balloon_sender orelse return error.MissingAttribution);
+}
+
+test "Balloon header attribution wins over a custom caption and only belongs to the speaking scope" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.start("\\_q\\0A\\1\\![set,balloonmarker,local]B", false, 0);
+    try p.attribute("Sender", "header");
+    try expectStep(&p, 0, .finished);
+    try testing.expectEqualStrings("header", (try actor(&p, 1)).balloon_sender.?);
+    try p.start("\\C\\_q\\0C\\![set,balloonmarker,custom]\\_w[1]\\![set,balloonmarker,]", false, 1);
+    try p.attribute("Sender", null);
+    try testing.expect(try p.step(1) == null);
+    try testing.expectEqualStrings("custom", (try actor(&p, 0)).balloon_sender.?);
+    try testing.expectEqualStrings("local", (try actor(&p, 1)).balloon_sender.?);
+    try expectStep(&p, 2, .finished);
+    try testing.expectEqualStrings("from Sender", (try actor(&p, 0)).balloon_sender.?);
+    p.clearBalloonCaption(.sender);
+    try testing.expectEqualStrings("from Sender", (try actor(&p, 0)).balloon_sender.?);
+    try testing.expect((try actor(&p, 1)).balloon_sender == null);
+}
+
+test "Balloon transfer-only scopes repaint immediately on hide and restore" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    try p.setBalloon(42, 0);
+    p.traffic.http[0] = .{ .scope = 42 };
+    const before = p.revision;
+    try testing.expect((try actor(&p, 42)).online);
+    try p.setBalloon(42, -1);
+    try testing.expect(p.revision != before);
+    try testing.expect(!(try actor(&p, 42)).online);
+    const hidden = p.revision;
+    try p.setBalloon(42, 2);
+    try testing.expect(p.revision != hidden);
+    try testing.expect((try actor(&p, 42)).online);
 }
 
 test "online mode follows live content across talks, never the selected speaker or the ordinary marker" {
@@ -1976,12 +2095,12 @@ test "player replaces interrupted scripts, treats literal tags as text, and keep
     try testing.expect(!p.choices() and !p.critical and !p.waiting);
     try testing.expect(p.balloon_timeout == null);
     const a = try actor(&p, 0);
-    try testing.expectEqualStrings("\\![raise,Inert]Help", a.text);
+    try testing.expectEqualStrings("\\![raise,Inert]Help\u{fffc}", a.text);
     try testing.expectEqual(1, a.links.len);
     try testing.expect(a.marker and a.links[0].anchor);
     try p.start("\\C\\_q!", false, 12);
     try expectStep(&p, 12, .finished);
-    try testing.expectEqualStrings("\\![raise,Inert]Help!", (try actor(&p, 0)).text);
+    try testing.expectEqualStrings("\\![raise,Inert]Help\u{fffc}!", (try actor(&p, 0)).text);
     try testing.expectEqualStrings("help", (try present(p.link(0, 0))).id);
     p.clear();
     try testing.expectEqualStrings("", (try actor(&p, 0)).text);

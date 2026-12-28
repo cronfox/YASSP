@@ -6,6 +6,8 @@ const t = @import("live_types.zig");
 const Face = @import("balloon/font.zig").Face;
 const positioning = @import("balloon/positioning.zig");
 const paint = @import("balloon/paint.zig");
+const Overlays = @import("balloon/overlays.zig");
+const FontFiles = @import("balloon/font_files.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
@@ -16,6 +18,7 @@ pub const geometry = @import("balloon/geometry.zig");
 pub const styles = @import("balloon/styles.zig");
 pub const names = @import("balloon/names.zig");
 pub const flow = @import("balloon/flow.zig");
+const clusters = @import("balloon/clusters.zig");
 pub const Options = model.Options;
 pub const max_text = 64 * 1024;
 
@@ -23,8 +26,13 @@ pub const slider = @import("balloon/slider.zig");
 pub const Buttons = struct {
     ok: ?model.Rect = null,
     cancel: ?model.Rect = null,
+    mode: ?model.Rect = null,
+    arrows: [2]?model.Rect = .{ null, null },
+    editor_arrows: [2]?model.Rect = .{ null, null },
     slider: ?slider.Track = null,
 };
+
+pub const EditorPage = struct { first: u32, visible: u32, lines: u32 };
 
 pub const Result = struct {
     canvas: sm.Canvas,
@@ -36,7 +44,12 @@ pub const Result = struct {
     page: model.Page,
     buttons: Buttons = .{},
     editor_height: u32 = 0,
+    editor_page: ?EditorPage = null,
     alternate: ?Alternate = null,
+    online_after_ms: ?u32 = null,
+    // Only an outlying decoration changes the canvas. Placement still uses
+    // the original image, not the decoration's bounding rectangle.
+    body_size: ?model.Point = null,
 };
 
 fn checkText(text: Bytes, remaining: *usize) !void {
@@ -85,44 +98,43 @@ const Parts = struct {
     scope: u32,
     outside: bool,
 
-    fn get(self: Parts, kind: model.Part, frame: u32, required: bool) !?sm.Bitmap {
-        const list = try names.parts(self.loader.arena, self.fields, self.scope, kind, frame);
-        if (try self.loader.firstImage(list)) |item| return item.bitmap;
+    fn load(self: Parts, list: []const Bytes, required: bool) !?sm.Bitmap {
+        const found = self.loader.firstImage(list) catch |err| switch (err) {
+            error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.UnexpectedEndOfFile, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnsafeShellPath, error.TooManyShellFiles, error.InputOutput => if (required) return err else return null,
+            else => return err,
+        };
+        if (found) |item| return item.bitmap;
         if (required) return error.BalloonPartNotFound;
         return null;
     }
 
-    fn online(self: Parts, frame: u32, optional: bool) !?sm.Bitmap {
-        return self.get(.online, frame, !optional) catch |err| {
-            if (!optional) return err;
-            // A damaged decoration must not take down the resident. Keep
-            // resource limits, cancellation and allocation failures intact.
-            return switch (err) {
-                error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.UnexpectedEndOfFile, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnsafeShellPath, error.TooManyShellFiles, error.InputOutput => null,
-                else => err,
-            };
-        };
+    fn get(self: Parts, kind: model.Part, frame: u32, required: bool) !?sm.Bitmap {
+        return self.load(try names.parts(self.loader.arena, self.fields, self.scope, kind, frame), required);
     }
 
-    fn draw(self: Parts, dst: sm.Bitmap, kind: model.Part, frame: u32, pos: model.Point, required: bool) !void {
-        const image = try self.get(kind, frame, required) orelse return;
-        paint.image(dst, image, pos, self.outside);
+    fn online(self: Parts, opt: Options, after: *?u32) !?sm.Bitmap {
+        const elapsed = opt.online_elapsed_ms orelse return self.get(.online, opt.online.?, !opt.optional_online);
+        const next = @import("balloon/online.zig").select(self.loader, self.fields, self.scope, elapsed) catch |err| switch (err) {
+            error.UnsafeShellPath, error.TooManyShellFiles, error.AccessDenied, error.PermissionDenied => return null,
+            else => return err,
+        } orelse return null;
+        after.* = next.after_ms;
+        return self.load(&.{next.path}, false);
     }
 
-    fn buttons(self: Parts, dst: sm.Bitmap, box: *model.Rect, id: u32, opt: Options) !Buttons {
+    fn buttons(self: Parts, dst: sm.Bitmap, box: *model.Rect, id: u32, opt: Options, live: ?bool) !Buttons {
         var hits: Buttons = .{};
         var right = box.right;
         var top = box.bottom;
         inline for (.{ "cancel", "ok", "mode" }) |button| {
             const pressed = opt.pressed != null and std.mem.eql(u8, @tagName(opt.pressed.?), button);
-            const kind = if (pressed) @field(model.Part, button ++ "_down") else @field(model.Part, button ++ "_up");
-            if (try self.get(kind, 0, pressed)) |image| {
+            const enabled = !std.mem.eql(u8, button, "mode") or (live orelse true);
+            const down = if (enabled and pressed) try self.get(@field(model.Part, button ++ "_down"), 0, live == null) else null;
+            if (if (enabled) down orelse try self.get(@field(model.Part, button ++ "_up"), 0, false) else null) |image| {
                 right -= @intCast(image.width);
                 const y = box.bottom - @as(i32, @intCast(image.height));
                 paint.image(dst, image, .{ .x = right, .y = y }, self.outside);
-                if (comptime @hasField(Buttons, button)) {
-                    @field(hits, button) = .{ .left = right, .right = right + @as(i32, @intCast(image.width)), .top = y, .bottom = box.bottom };
-                }
+                @field(hits, button) = .{ .left = right, .right = right + @as(i32, @intCast(image.width)), .top = y, .bottom = box.bottom };
                 right -= 2;
                 top = @min(top, y - 2);
             }
@@ -173,6 +185,7 @@ const BodyFonts = struct {
 
     fn get(self: *BodyFonts, spec: model.Font) !*Face {
         var shape = spec;
+        shape.vertical = self.vertical;
         if (self.vertical) shape.underline = false;
         for (&self.entries) |*slot| {
             const entry = if (slot.*) |*value| value else break;
@@ -236,7 +249,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     const page = try flow.layout(arena, geo, layout, metrics, indent);
     // The hit map consumes this same order: foreground wins, and later
     // elements within a layer win without reordering text during layout.
-    if (opt.pictures.len != 0) std.mem.sort(model.Run, page.runs, opt.spans, below);
+    if (opt.pictures.len != 0 or opt.inline_marker != null) std.mem.sort(model.Run, page.runs, opt.spans, below);
     const clip = if (opt.input) geo.box else geo.valid;
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
@@ -248,7 +261,8 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         if (run.picture) |index| {
             const picture = &opt.spans[index].layout.?.picture;
             if (!over_ink) if (link) |s| paint.marker(dst, run.bounds, clip, s.decoration, vertical, .brush);
-            @import("balloon/inline.zig").paint(dst, opt.pictures[index].?, run.bounds, clip, picture.foreground);
+            const artwork = if (picture.balloon_marker) opt.inline_marker.? else opt.pictures[index].?;
+            @import("balloon/inline.zig").paint(dst, artwork, run.bounds, clip, if (picture.balloon_marker) opt.marker_outside else picture.foreground);
             if (link) |s| paint.marker(dst, run.bounds, clip, s.decoration, vertical, if (over_ink) .whole else .frame);
             continue;
         }
@@ -267,7 +281,8 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         };
         if (run.span) |index| opt.spans[index].style.effects.apply(&font, theme, run.label != null);
         paint.text(dst, mask, pos, clip, font);
-        if (vertical and font.underline) paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
+        if (vertical and font.underline and (link == null or (!link.?.decoration.underline and !link.?.decoration.square)))
+            paint.decorate(dst, cell, clip, .{ .underline = true, .pen = font.color }, true);
         if (over_ink) paint.decorate(dst, cell, clip, link.?.decoration, vertical);
     }
     // A suggestion must never add a line to the editor or scroll the
@@ -290,7 +305,9 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
 // but is clipped by sstpmessage.xr/yb. Neither is part of the body page.
 fn caption(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, spec: model.Font, text: Bytes, counter: bool) !void {
     if (text.len == 0) return;
-    var face = try Face.init(arena, spec);
+    var font = spec;
+    font.vertical = geo.vertical;
+    var face = try Face.init(arena, font);
     defer face.deinit();
     var pos = if (counter) geo.number else geo.sender;
     var clip: model.Rect = .{ .left = 0, .top = 0, .right = @intCast(dst.width), .bottom = @intCast(dst.height) };
@@ -305,13 +322,13 @@ fn caption(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, spec: model.Fo
     }
     const step: i32 = @intCast(face.line_height);
     if (counter) {
-        const n: i32 = @intCast(try std.unicode.utf8CountCodepoints(text));
+        const n: i32 = @intCast(clusters.count(text));
         pos.y = try std.math.sub(i32, pos.y, try std.math.mul(i32, step, n));
     } else clip.bottom = @min(clip.bottom, geo.sender_end);
-    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+    var at: usize = 0;
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
-    while (it.nextCodepointSlice()) |glyph| : (pos.y += step) {
+    while (clusters.next(text, &at)) |glyph| : (pos.y += step) {
         if (pos.y >= clip.bottom) break;
         if (pos.y + step <= 0) continue;
         const advance: i32 = @intCast(try face.measure(glyph));
@@ -345,16 +362,17 @@ const Alternate = struct {
     width: u32,
     height: u32,
     offset: model.Point,
+    limit: bool,
 
     fn probe(loader: *surface.Loader, name: Bytes, fields: *const model.Fields) !Alternate {
         const size = try loader.imageSize(name);
-        return .{ .width = size.width, .height = size.height, .offset = try geometry.windowOffset(fields) };
+        return .{ .width = size.width, .height = size.height, .offset = try geometry.windowOffset(fields), .limit = geometry.windowLimit(fields) };
     }
 };
 
 fn readSidecar(loader: *surface.Loader, fields: *model.Fields, name: Bytes) !void {
     const sidecar = try std.fmt.allocPrint(loader.arena, "{s}s.txt", .{name[0 .. name.len - 4]});
-    if (try loader.textFile(sidecar)) |local| fields.local = (try descriptor.parse(loader.arena, "", local)).local;
+    if (try loader.balloonText(sidecar)) |local| fields.local = (try descriptor.parse(loader.arena, "", local)).local;
 }
 
 const Background = struct {
@@ -386,24 +404,50 @@ const Background = struct {
         return select(loader, fields, scope, inventory.selected orelse return error.BalloonNotFound, false, facing);
     }
 
+    // Only the selected picture's definition is authoritative. An unusable
+    // opposite definition must not prevent drawing this side of the pair.
+    fn probeSidecar(loader: *surface.Loader, fields: *model.Fields, name: Bytes) !bool {
+        readSidecar(loader, fields, name) catch |err| switch (err) {
+            error.InvalidBalloonDescriptor,
+            error.TooManyBalloonFields,
+            error.UnsafeBalloonPath,
+            error.InvalidUtf8,
+            error.InvalidEncoding,
+            error.UnsupportedCharset,
+            error.FileTooBig,
+            error.UnsafeShellPath,
+            error.AccessDenied,
+            error.PermissionDenied,
+            => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     // An automatic preference applies only to a left/right pair. Check the
     // image-specific geometry before decoding or laying out either bitmap.
     fn face(self: *Background, loader: *surface.Loader, fields: *model.Fields, scope: u32, facing: Facing) !void {
         const flip = if (facing.right) |right| (self.id % 2 == 1) != right else false;
         if (!flip and !facing.automatic) return;
         const paired = try names.backgrounds(loader.arena, scope, self.id ^ 1, false);
-        const next = try loader.firstRootName(paired) orelse return;
+        const next = (if (facing.automatic) try loader.pairedImage(paired) else try loader.firstRootName(paired)) orelse return;
         if (facing.automatic) {
             if (try loader.firstRootName(self.candidates)) |original| {
-                try readSidecar(loader, fields, original);
+                if (flip) {
+                    if (!try probeSidecar(loader, fields, original)) {
+                        self.candidates = paired;
+                        self.id ^= 1;
+                        return;
+                    }
+                } else try readSidecar(loader, fields, original);
                 self.sidecar_loaded = true;
                 if (geometry.position(fields) != .side) return;
                 var alternative: model.Fields = .{ .base = fields.base };
-                try readSidecar(loader, &alternative, next);
+                if (!try probeSidecar(loader, &alternative, next)) return;
                 if (geometry.position(&alternative) != .side) return;
                 // Retain the other side's placement data, not a second bitmap.
                 self.alternate = Alternate.probe(loader, if (flip) original else next, if (flip) fields else &alternative) catch |err| switch (err) {
-                    error.FileNotFound, error.InvalidImageSize, error.InvalidPng, error.InvalidBalloonCoordinate => null,
+                    error.FileNotFound, error.InvalidImageSize, error.InvalidPng, error.InvalidBalloonCoordinate, error.UnsafeShellPath, error.PermissionDenied, error.AccessDenied, error.FileTooBig => null,
                     else => return err,
                 };
                 if (flip) fields.local = alternative.local;
@@ -439,7 +483,7 @@ pub fn describeBody(io: Io, arena: Allocator, dir: Bytes, scope: u32, requested:
     };
     var loader = try surface.Loader.open(io, arena, dir);
     defer loader.close();
-    const base = try loader.textFile("descript.txt") orelse return error.MissingBalloonDescriptor;
+    const base = try loader.balloonText("descript.txt") orelse return error.MissingBalloonDescriptor;
     var fields = try descriptor.parse(arena, base, "");
     var count: u32 = undefined;
     const bg = try Background.dialogue(&loader, &fields, scope, requested, fallbacks, facing, &count);
@@ -460,30 +504,38 @@ pub fn renderFacing(io: Io, arena: Allocator, dir: Bytes, requested: u32, fallba
     return renderPack(io, arena, dir, requested, opt, .{ .dialogue = .{ .facing = facing, .fallbacks = fallbacks } });
 }
 
-/// A live single-line editor can request arbitrary balloonc IDs. This is a
-/// skin override, not a change of input mode (not even for balloonc5).
-pub fn renderEditor(io: Io, arena: Allocator, dir: Bytes, actor: *const t.Actor) !Result {
+/// A skin override never changes the editing mode. Only a multiline editor
+/// can fall back to the speaking character's current dialogue background.
+pub fn renderEditor(io: Io, arena: Allocator, dir: Bytes, actor: *const t.Actor, facing: ?Facing, online_elapsed_ms: u64, plain_question: *bool) !Result {
     const editor = actor.editor.?;
     const completion = std.mem.trimEnd(u8, actor.text[editor.completion_start..editor.field_start], "\n");
-    return renderPack(io, arena, dir, 3, .{
+    return renderPack(io, arena, dir, if (editor.multiline) 5 else 3, .{
+        .scope = actor.scope,
         .input = true,
         .text = actor.text[editor.field_start..],
         .placeholder = editor.placeholder,
-        .scroll = std.math.maxInt(u32),
-    }, .{ .editor = .{ .skin = editor.skin, .completion = completion } });
+        .pressed = editor.pressed,
+        .scroll = editor.scroll,
+        .sender = actor.balloon_sender,
+        .number = actor.balloon_number,
+        .online = if (actor.online) 0 else null,
+        .online_elapsed_ms = if (actor.online) online_elapsed_ms else null,
+        .optional_online = true,
+    }, .{ .editor = .{ .actor = actor, .facing = facing, .completion = completion, .plain_question = plain_question } });
 }
 
 const RenderMode = union(enum) {
     snapshot,
     dialogue: struct { facing: ?Facing, fallbacks: []const u32 },
-    editor: struct { skin: u32, completion: Bytes },
+    editor: struct { actor: *const t.Actor, facing: ?Facing, completion: Bytes, plain_question: *bool },
 };
 
-fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options, mode: RenderMode) !Result {
+fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, options: Options, mode: RenderMode) !Result {
+    var opt = options;
     try validate(requested, opt);
     var loader = try surface.Loader.open(io, arena, dir);
     defer loader.close();
-    const base = try loader.textFile("descript.txt") orelse return error.MissingBalloonDescriptor;
+    const base = try loader.balloonText("descript.txt") orelse return error.MissingBalloonDescriptor;
     var fields = try descriptor.parse(arena, base, "");
     loader.alpha = surface.alphaMode(fields.get("use_self_alpha") orelse "0");
     loader.paint_black = descriptor.boolean(fields.get("paint_transparent_region_black"), loader.alpha == .key);
@@ -492,7 +544,11 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
         .snapshot => try Background.select(&loader, &fields, opt.scope, requested, opt.input, null),
         .dialogue => |live| try Background.dialogue(&loader, &fields, opt.scope, requested, live.fallbacks, live.facing, null),
         .editor => |editor| blk: {
-            editor_names = .{ try arena.print("balloonc{d}.png", .{editor.skin}), "balloonc0.png" };
+            const actor = editor.actor;
+            editor_names = .{ try arena.print("balloonc{d}.png", .{actor.editor.?.skin}), "balloonc0.png" };
+            if (actor.editor.?.multiline and try loader.firstRootName(editor_names[0..1]) == null) {
+                break :blk try Background.dialogue(&loader, &fields, actor.scope, @intCast(@max(0, actor.balloon)), actor.balloon_fallbacks, editor.facing, null);
+            }
             break :blk .{ .id = requested, .candidates = &editor_names };
         },
     };
@@ -502,15 +558,36 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
     const dst = bg.bitmap;
     // This is now the mutable output, never a source in the overlay cache.
     loader.cache.clearRetainingCapacity();
-    const fallback = opt.input and id == 5 and !std.mem.eql(u8, bg.name, "balloonc5.png");
-    if (opt.input and !fallback and !descriptor.boolean(fields.get("use_input_alpha"), false)) {
+    const fallback = opt.input and requested == 5 and !std.ascii.startsWithIgnoreCase(bg.name, "balloonc");
+    // A stacked question owns status unless only the editor has artwork.
+    // In an input-only pack, the built-in question cannot animate the pack's
+    // icons. Use the editor sidecar and avoid reopening the missing dialogue.
+    if (mode == .editor and mode.editor.actor.editor.?.dialogue_end != 0 and
+        (opt.online != null or opt.sender != null or opt.number != null))
+    {
+        const actor = mode.editor.actor;
+        const body: u32 = @intCast(@max(0, actor.balloon));
+        const skinned = fallback or try loader.firstRootName(try names.backgrounds(arena, actor.scope, body, false)) != null or
+            (try names.inventory(&loader, actor.scope, body, actor.balloon_fallbacks)).selected != null;
+        mode.editor.plain_question.* = !skinned;
+        if (skinned) {
+            opt.sender = null;
+            opt.number = null;
+            opt.online = null;
+            opt.online_elapsed_ms = null;
+        }
+    }
+    if (opt.input and !descriptor.boolean(fields.get("use_input_alpha"), false)) {
         for (dst.pixels) |*p| if (p.a != 0) {
             p.a = 255;
         };
     }
     var geo = try geometry.resolve(&fields, dst.width, dst.height, if (opt.input and !fallback) id else null);
-    const center = dst.at(dst.width / 2, dst.height / 2);
-    var theme = try styles.resolve(&fields, .{ .r = center.r, .g = center.g, .b = center.b });
+    const disabled_used = opt.disabled or for (opt.spans) |span| {
+        if (span.link_palette != null) break true;
+        if (span.style.color) |color| if (color == .disable) break true;
+    } else false;
+    var theme = try styles.resolveImage(&fields, dst, disabled_used);
     const parts = Parts{
         .loader = &loader,
         .fields = &fields,
@@ -523,33 +600,75 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
             geo.box = geo.valid;
             theme.box = theme.body;
         }
-        if (id == 5) theme.box.height = theme.body.height;
-        buttons = try parts.buttons(dst, &geo.box, id, opt);
+        if (requested == 5) theme.box.height = theme.body.height;
+        buttons = try parts.buttons(dst, &geo.box, requested, opt, if (mode == .editor) mode.editor.actor.editor.?.mode_switch else null);
         paint.fill(dst, geo.box, theme.box_background);
     }
-    const marker = if (opt.marker) try parts.get(.marker, 0, true) else null;
-    const indent = if (marker) |icon| (if (geo.vertical) icon.height else icon.width) + 2 else 0;
-    const page = try drawBody(arena, dst, geo, opt, &theme, indent, if (mode == .editor) mode.editor.completion else "");
-    if (marker) |icon| {
-        var pos = geo.origin;
-        if (geo.vertical) pos.x -= @intCast(icon.width);
-        if (page.first == 0) paint.image(dst, icon, pos, parts.outside);
+    var local_fonts: FontFiles = .{};
+    defer local_fonts.deinit();
+    if (opt.input or !geo.vertical) {
+        const body = !opt.input and (opt.text.len != 0 or opt.labels.len != 0);
+        try local_fonts.loadBalloon(io, arena, dir, &.{
+            if (body) theme.body.name else "",
+            if (body and (opt.disabled or opt.spans.len > 0)) theme.disabled.name else "",
+            if (opt.input and opt.text.len != 0) theme.box.name else "",
+            if (opt.sender != null) theme.sender.name else "",
+            if (opt.number != null) theme.number.name else "",
+        });
+        for ([_]*model.Font{ &theme.body, &theme.disabled, &theme.box, &theme.sender, &theme.number }) |font| {
+            font.name = try local_fonts.families(arena, font.name);
+            if (font.name.len == 0) font.name = (model.Font{}).name;
+            if (local_fonts.len != 0) font.files = &local_fonts;
+        }
     }
-    if (opt.up or page.first != 0) try parts.draw(dst, .arrow_up, 0, geo.arrow[0], opt.up);
-    if (opt.down or page.first + page.visible < page.lines) try parts.draw(dst, .arrow_down, 0, geo.arrow[1], opt.down);
-    if (opt.wait) try parts.draw(dst, .wait, 0, geo.wait, !opt.optional_wait);
-    if (opt.online) |frame| {
-        if (try parts.online(frame, opt.optional_online)) |icon| {
-            paint.image(dst, icon, geo.online, parts.outside);
-        } else onlineIndicator(dst, geo.online);
+    var overlays = Overlays{ .outside = parts.outside };
+    const alpha = if (opt.marker or opt.up or opt.down or opt.online != null or opt.sender != null or opt.wait or opt.text.len != 0 or opt.labels.len != 0)
+        try overlays.silhouette(arena, dst)
+    else
+        &.{};
+    const marker = if (opt.marker or opt.inline_markers) try parts.get(.marker, 0, opt.marker) else null;
+    var body_options = opt;
+    body_options.inline_marker = marker;
+    body_options.marker_outside = parts.outside;
+    const indent = if (opt.marker and marker != null) (if (geo.vertical) marker.?.height else marker.?.width) + 2 else 0;
+    const page = try drawBody(arena, dst, geo, body_options, &theme, indent, if (mode == .editor) mode.editor.completion else "");
+    if (opt.marker and page.first == 0) {
+        var pos = geo.origin;
+        if (geo.vertical) pos.x -= @intCast(marker.?.width);
+        _ = overlays.add(marker.?, pos);
+    }
+    if (opt.up or page.first != 0) {
+        if (try parts.get(.arrow_up, 0, opt.up)) |icon| buttons.arrows[0] = overlays.add(icon, geo.arrow[0]);
+    }
+    if (opt.down or page.first + page.visible < page.lines) {
+        if (try parts.get(.arrow_down, 0, opt.down)) |icon| buttons.arrows[1] = overlays.add(icon, geo.arrow[1]);
+    }
+    if (opt.wait) {
+        if (try parts.get(.wait, 0, !opt.optional_wait)) |icon| _ = overlays.add(icon, geo.wait);
+    }
+    var after: ?u32 = null;
+    var indicator: [49]sm.Pixel = undefined;
+    if (opt.online != null) {
+        const icon = try parts.online(opt, &after) orelse blk: {
+            @memset(&indicator, .{ .r = 0, .g = 148, .b = 94, .a = 255 });
+            break :blk sm.Bitmap{ .width = 7, .height = 7, .pixels = &indicator };
+        };
+        _ = overlays.add(icon, geo.online);
     }
     if (opt.sender) |sender| {
-        try parts.draw(dst, .sstp, 0, geo.sstp, false);
+        if (try parts.get(.sstp, 0, false)) |icon| _ = overlays.add(icon, geo.sstp);
         try caption(arena, dst, geo, theme.sender, sender, false);
     }
     if (opt.number) |number| try caption(arena, dst, geo, theme.number, number, true);
+    const canvas = try overlays.finish(arena, dst, alpha);
+    if (mode == .editor) {
+        buttons.editor_arrows = buttons.arrows;
+        buttons.arrows = .{ null, null };
+    }
     return .{
-        .canvas = .{ .bitmap = dst },
+        .canvas = canvas,
+        .body_size = if (canvas.bitmap.width != dst.width or canvas.bitmap.height != dst.height) .{ .x = @intCast(dst.width), .y = @intCast(dst.height) } else null,
+        .online_after_ms = after,
         .asset = bg.name,
         .scope = opt.scope,
         .id = id,
@@ -558,6 +677,7 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, opt: Options
         .page = page,
         .buttons = buttons,
         .editor_height = if (mode == .editor) dst.height else 0,
+        .editor_page = if (mode == .editor) .{ .first = page.first, .visible = page.visible, .lines = page.lines } else null,
         .alternate = background.alternate,
     };
 }
@@ -615,7 +735,13 @@ pub fn plain(arena: Allocator, id: u32, opt: Options) !Result {
         .selected = selected,
         .hovered = selected,
     };
-    const page = try drawBody(arena, dst, geo, opt, &theme, if (opt.marker) 12 else 0, "");
+    var body_options = opt;
+    var marker_pixels: [36]sm.Pixel = undefined;
+    if (opt.inline_markers) {
+        @memset(&marker_pixels, .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = 255 });
+        body_options.inline_marker = .{ .width = 6, .height = 6, .pixels = &marker_pixels };
+    }
+    const page = try drawBody(arena, dst, geo, body_options, &theme, if (opt.marker) 12 else 0, "");
     if (opt.marker and page.first == 0) {
         const x = geo.origin.x;
         const y = geo.origin.y + 5;
@@ -639,7 +765,10 @@ pub fn beside(io: Io, arena: Allocator, output: Allocator, result: Result, dir: 
     const balloon = result.canvas.bitmap;
     // Input numbers select box types, never the side of the character.
     const body_id = if (result.input) 0 else result.id;
-    const point = try positioning.place(meta.descriptor, meta.surface, result.scope, body_id, character, balloon, result.geometry);
+    const body = if (result.body_size) |size| sm.Bitmap{ .width = @intCast(size.x), .height = @intCast(size.y), .pixels = &.{} } else balloon;
+    var point = try positioning.place(meta.descriptor, meta.surface, result.scope, body_id, character, body, result.geometry);
+    point.x += result.canvas.x;
+    point.y += result.canvas.y;
     const left = @min(0, point.x);
     const top = @min(0, point.y);
     const width = @max(@as(i32, @intCast(character.bitmap.width)), point.x + @as(i32, @intCast(balloon.width))) - left;

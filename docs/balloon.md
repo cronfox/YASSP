@@ -83,7 +83,22 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 | `--online FRAME` | 选择在线状态图的单帧，如 `3` 对应通用资源 `online3.png`，不会自动播放。 |
 | `--sender TEXT`、`--number TEXT` | 绘制 SSTP 发送者信息、编号文字，不会发送网络请求。 |
 
-正文按底图的 `origin`、`validrect` 和 `wordwrappoint` 确定起点、裁剪区域和折行位置。例如 `watersurface` 的 `wordwrappoint.x,-32` 表示在距右边缘 32 像素处折行。竖排按字符自上而下、从右向左排列，不等同于完整的日文竖排字形处理。状态图的有无和位置也由素材决定；例如 `watersurface` 的下箭头和等待图标在同一位置，宜分开查看。
+正文按底图的 `origin`、`validrect` 和 `wordwrappoint` 确定起点、裁剪与折行位置。负坐标从右边或下边反算，`--4` 才是相对左上角的负四像素。横排用 `wordwrappoint.x`，竖排用 `wordwrappoint.y`。`windowposition` 和 `communicatebox` 使用各自的规则，不做这种反算。
+
+`vertical,1` 使正文从上到下、从右到左排列，组合字符留在同一格，换行向左移动，下线画在列的右边。发送者文字和计数器也竖排，输入框仍然横排。竖排字体不可用时选系统日文 Gothic 字体；实际字形取决于已安装的字体和平台。横排的 `font.name` 等字体列表可混用系统字体名和气球包内的 TTF、OTF、TTC 文件名。字体仅在当前渲染中使用，不安装到系统。
+
+`font.*` 定义正文，`disable.font.*` 定义禁用文字；未指定禁用颜色时按可见底图主色与正文色 2:1 混合。主色从最多 4096 个像素估算。选项用 `cursor` / `cursor.notselect`，锚点用 `anchor` / `anchor.notselect` / `anchor.visited` 的字体颜色、阴影、框、下线和画笔、画刷设置。`blendmethod` 可指定 `none` 或去掉 `R2_` 前缀的 Win32 光栅操作名。
+
+### 逐图配置与状态图
+
+- 文件按自身的 BOM、`charset` 和「常规」中的气球定义编码读取。未声明且未配置时，先尝试 UTF-8，再用日文兼容编码。值开头的 `\` 与 `%` 需写成 `\\` 与 `\%`，它们不会作为脚本或环境变量执行。
+- `name`、作者与更新地址、`dpi`、`mousecursor.*` 和透明设置只读包级定义。`number.font`、`sstpmessage.font`、`communicatebox.font` 的默认字体名在包级确定；只改逐图正文不改变它们。只在逐图文件启用竖排时，坐标默认值仍来自包级的横排布局。
+- `use_self_alpha` 为 `1` 时启用内嵌透明度，无透明通道或遮罩时仍使用色键；`full` 可使无透明通道的图片全不透明。`paint_transparent_region_black` 控制仍可见的透明键色是否转为黑色。输入框半透明还须启用 `use_input_alpha`，编辑区域背景保持不透明。`overlay_outside_balloon,1` 允许配件越过轮廓，必要时扩展画布；定位仍以底图为准。
+- 逐图 `arrow.filename`、`marker.filename`、`sstpmarker.filename`、`onlinemarker.filename`、`clickwaitmarker.filename` 填不带扩展名的文件主名。未指定时先找当前角色的配件（例如 `arrowp2def0.png`、`markerk.png`），再查全局主名。`sstp` 先试 `_new`，正文标记缺图可借用旧 `sstp.png`。
+- 常驻时 `\![*]` 和 `%*` 在当前笔位插入标记。`\x` 显示等待图标。滚轮和箭头都按行滚动，竖排按列。`\![enter,onlinemode]` 强制主角显示在线状态，`\![leave,onlinemode]` 解除。HTTP/RSS 请求按发起角色显示在线动画和流量，`--nodescript` 抑制该提示。帧按编号循环，`onlinemarker.interval` 默认 500 毫秒、最小 50 毫秒。
+- `Marker` 是发送者栏的纯文字；`MarkerSend` 传给通信对象。受信任的本地 SSTP 可用 `Option: nodescript` 关闭发送者提示，外部来源或受限模式不能隐藏来源。`sstpmessage.xr` 限制横排终点，竖排改用 `sstpmessage.yb`。计数器用 `number.x` / `number.xr` 与 `number.y` / `number.yb` 设置末端，显示网络更新进度或脚本自定义文字。
+- `dpi` 是底图设计值，默认为 96。常驻窗口将屏幕逻辑 DPI 与用户倍率合并；静态导出保留原始像素。`windowposition.x` 可为像素、`center`、`top` 或 `bottom`。不支持的关键字（例如 `left`）按偏移 0 处理并记录警告。`windowposition.limit,0` 允许越过工作区边缘，不解除窗口管理器或合成器自身的限制。
+- `cursor` 与 `mousecursor` 都指定可操作区域（如选项、按钮与滚动箭头）的指针。`mousecursor.text`、`.wait`、`.arrow` 分别用于编辑、等待和不可操作区域。先找气球本地资源，失败后回退到 Ghost 与系统默认值。
 
 ## 常驻对话中的定位与图片
 
@@ -101,6 +116,10 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 
 运行中可用 `\![open,sliderinput,level,0,50,0,100]` 打开滑块。拖动或点按轨道后按回车，`OnUserInput` 的前三个引用依次是 `level`、当前数值、`0,100`。手指或鼠标离开轨道时继续本次拖动，不移动气球。普通输入、通信和教学支持 SHIORI 候选；密码框不请求候选。日期、时间、IP 和滑块的格式与事件差异见 [S208–S220](ssp-2025.md#sakurascript) 及[输入事件](shiori-events.md#输入框)。
 
+运行中，`\![open,textareabox,memo,-1,,--placeholder=请输入内容]` 打开多行框。Enter 换行，Ctrl+Enter 或 OK 提交，Esc 取消；回传文本以 SOH（字节 1）分行。`balloonc5s.txt` 的 `communicatebox.x/y/width/height` 同时框住正文和按钮行，不继承单行框尺寸，默认四边各留 8 像素。字高取正文的 `font.height`。缺少 c5 时借用当前说话角色实际选中的底图。
+
+`ok_up/down.png`、`cancel_up/down.png` 和 `mode_up/down.png` 表示抬起、按下两种状态，只有在同一按钮上松开才生效。开启开发者模式后，Ctrl+S 或 Ctrl+Shift+Insert 打开 Send 框，模式键切换为通信。普通 Ghost 草稿不能切入 Send。地址栏优先使用 c4，缺图时使用原生对话框；两者都保留安装确认。
+
 加 `--input` 后，`ID` 改指 `ballooncID.png`，不再表示左右。`0` 至 `5` 依次是 Send、Communicate、Teach、Input、Address Bar、Textarea。只有 `5` 缺图时回退到说话角色的普通 `0` 号底图。输入区用 `communicatebox.*` 布局，横排显示。`--placeholder` 将给出的文字按提示文字样式显示；`--pressed ok`、`--pressed cancel` 或 `--pressed mode` 选择按下的按钮图。这些输入状态须配合 `--input`，按钮外观取决于包内资源。
 
 ```sh
@@ -112,6 +131,14 @@ K=zig-out/examples/kitsune/shell/master
 ```
 
 `--shell DIR` 把一张静态立绘和气球合成到同一画布，既可输出 PNG，也可预览。`--surface ID` 仅与 `--shell` 一起用，默认 `0`；`--scope` 同时选择立绘的默认换装和气球角色，不会帮你改 surface 编号。位置还受 Shell 的对齐方式、立绘偏移和气球的 `windowposition` 影响。预览显示的是这张合成图，不是两个独立的交互窗口。只看立绘、手动换装或选帧见[上手指南](usage.md)。
+
+### 选择、说明与移除
+
+在气球菜单或管理器中选择条目可预览 `thumbnail.png`、`thumbnail.pnr` 或 JPEG。PNR 会把与左上角像素 RGB 相同的所有像素设为透明。「信息 → 关于此气球」会打开当前包内的说明。优先使用 `readme` 指定的文件，再依次尝试 `readme.md`、`readme.rtf` 和 `readme.txt`。RTF 只提取可读文字，不执行嵌入对象。`readme.charset` 优先于「常规」中的说明文件编码。修改这两个编码选项后重启生效。
+
+`recommended.ghost` 接受 Ghost 名或 UUID，`recommended.ghost.path` 接受相对目录。若不匹配，桌面会先显示警告，拒绝保留原选择；启动时改用相容气球，没有则使用内置气球。无界面启动不自动确认不匹配的选择。移除 Ghost 后，只有不再匹配其他安装、未被占用的专属气球才会列入单独的回收站询问。
+
+在 `currentghost.balloon`、`balloonlist`、`history.balloon` 可查询 `id`、`uuid`、`metainfo`、`githubrepo`、`uuid_base` 和推荐信息。`currentghost.balloon.scope(0).scaling` 返回实际横纵倍率，`vertical` 返回当前图片的书写方向。
 
 ## 读结果、与 SSP 比图
 
@@ -125,4 +152,4 @@ K=zig-out/examples/kitsune/shell/master
 
 本页的 `balloon` 命令对照的是资源选取、排版和指定状态下的一帧。它与 `boot`、`request` 等诊断命令独立，不执行 SakuraScript，也不能点击选项。要让真实 Ghost 驱动气球、接收输入和派发选择或锚点事件，请用[无参数桌面启动](usage.md#准备桌面角色)或 `yassp --ghost 包目录 --balloon 气球目录`。
 
-规格参考：UKADOC [气球目录与文件命名](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md)、[气球 descript.txt 各项定义](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/descript-txt/index.md)、[逐图覆盖规则与例外](https://ukatech.shillest.net/ukadoc-spec/descript/balloon/balloonsoption/caption_override.md)。
+规格参考：UKADOC [气球目录与文件命名](https://ukatech.shillest.net/ukadoc-spec/manual_balloon.html)、[气球 descript.txt 各项定义](https://ukatech.shillest.net/ukadoc-spec/descript_balloon.html)、[逐图覆盖规则与例外](https://ukatech.shillest.net/ukadoc-spec/descript_balloon.html#caption_override)。

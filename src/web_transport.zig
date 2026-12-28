@@ -23,6 +23,7 @@ pub fn decode(a: Allocator, payload: Bytes) !request.Request {
 }
 
 pub const Response = struct {
+    content_length: ?u64 = null,
     status: u16 = 0,
     headers: Bytes = "",
     version: Bytes = "",
@@ -128,6 +129,7 @@ fn exchange(io: Io, a: Allocator, req: request.Request, sink: anytype) !void {
     var response = try r.receiveHead(&.{});
     const h = response.head;
     meta.status = @backingInt(h.status);
+    if (h.content_encoding == .identity) meta.content_length = h.content_length;
     meta.headers = try responseHeaders(a, h);
     try sink.head(meta);
     // Only the original target was validated; never follow a redirect.

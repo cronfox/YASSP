@@ -5,6 +5,7 @@ const Bytes = t.Bytes;
 
 pub const Kind = enum {
     inputbox,
+    textareabox,
     passwordinput,
     dateinput,
     timeinput,

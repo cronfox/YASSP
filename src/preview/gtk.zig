@@ -91,6 +91,7 @@ const Api = struct {
     gtk_widget_set_size_request: *const fn (*W, c_int, c_int) callconv(.c) void,
     gtk_widget_get_allocated_width: *const fn (*W) callconv(.c) c_int,
     gtk_widget_get_allocated_height: *const fn (*W) callconv(.c) c_int,
+    gtk_widget_get_scale_factor: *const fn (*W) callconv(.c) c_int,
     gtk_widget_get_settings: *const fn (*W) callconv(.c) Handle,
     g_object_get: *const fn (Handle, [*:0]const u8, ...) callconv(.c) void,
     gtk_widget_set_opacity: *const fn (*W, f64) callconv(.c) void,
@@ -122,6 +123,7 @@ const Api = struct {
     gdk_display_get_monitor_at_point: *const fn (Handle, c_int, c_int) callconv(.c) ?Handle,
     gdk_monitor_get_workarea: *const fn (Handle, *Rect) callconv(.c) void,
     gdk_monitor_get_geometry: *const fn (Handle, *Rect) callconv(.c) void,
+    gdk_monitor_get_scale_factor: *const fn (Handle) callconv(.c) c_int,
     gdk_event_get_root_coords: *const fn (*const Event, *f64, *f64) callconv(.c) c_int,
     gdk_event_get_source_device: *const fn (*const Event) callconv(.c) ?Handle,
     gdk_device_get_source: *const fn (Handle) callconv(.c) c_int,
@@ -348,6 +350,32 @@ fn virtualKey(key: u32, code: u16) u32 {
     };
 }
 
+fn keyInput(symbol: u32, code: u16, state: u32) t.Input {
+    return .{
+        .kind = .key,
+        .vk = virtualKey(symbol, code),
+        .ctrl = state & 4 != 0,
+        .shift = state & 1 != 0,
+        .alt = state & 8 != 0,
+    };
+}
+
+fn offerToIme(input: *const t.Input) bool {
+    // Plain Return can confirm an in-progress composition. Ctrl+Return
+    // is an editor command, not text for the IM to commit.
+    if (input.ctrl and input.vk == 13) return false;
+    return @import("../interaction.zig").shortcut(input) == null;
+}
+
+// GDK scales the window's logical coordinates when it paints our Cairo
+// surface. Only a difference between output and backing scales remains.
+// GdkScreen resolution and gtk-xft-dpi are font settings, not UI zoom.
+fn logicalDpi(monitor_scale: c_int, backing_scale: c_int) u32 {
+    if (monitor_scale <= 0 or backing_scale <= 0) return 96;
+    const physical = @as(i64, monitor_scale) * 96;
+    return std.math.lossyCast(u32, @divTrunc(physical + @divTrunc(backing_scale, 2), backing_scale));
+}
+
 const Mode = union(enum) { preview: Bitmap, desktop: t.Driver };
 
 fn relativePosition(at: t.Point, origin: t.Point) t.Point {
@@ -512,13 +540,13 @@ const Pump = struct {
             self.api.gdk_display_get_monitor(self.display, 0) orelse error.NoMonitor;
     }
 
-    fn monitor(self: *const Pump, point: ?Point) !Handle {
-        if (point) |p| {
-            if (self.api.gdk_display_get_monitor_at_point(self.display, p.x, p.y)) |m| return m;
-        } else if (self.front()) |w| {
-            if (gtk.api.gtk_widget_get_window(w.widget)) |window| {
-                if (self.api.gdk_display_get_monitor_at_window(self.display, window)) |m| return m;
-            }
+    fn monitor(self: *const Pump, point: Point) !Handle {
+        return self.api.gdk_display_get_monitor_at_point(self.display, point.x, point.y) orelse self.primaryMonitor();
+    }
+
+    fn widgetMonitor(self: *const Pump, widget: *W) !Handle {
+        if (gtk.api.gtk_widget_get_window(widget)) |window| {
+            if (self.api.gdk_display_get_monitor_at_window(self.display, window)) |m| return m;
         }
         return self.primaryMonitor();
     }
@@ -936,15 +964,20 @@ const Pump = struct {
             }
         }
         const resized = if (self.layer) |layer| try self.refreshOutputs(layer) else false;
-        const front_window = if (self.x11) self.front() else null;
-        const current = try self.monitor(if (front_window) |w| monitorPoint(w.rectangle(w.at)) else null);
+        const front_window = self.front();
         const primary = try self.primaryMonitor();
+        const current = if (front_window) |w|
+            if (self.x11) try self.monitor(monitorPoint(w.rectangle(w.at))) else try self.widgetMonitor(w.widget)
+        else
+            primary;
         var area: Rect = undefined;
         self.api.gdk_monitor_get_geometry(primary, &area);
         const origin = t.Point{ .x = area.x, .y = area.y };
         const bounds_now = self.bounds(current);
         var input: t.Input = .{
             .kind = .tick,
+            // Before mapping, GTK will choose the target output's scale.
+            .display_dpi = if (front_window) |w| w.displayDpi(current) else 96,
             .screen = .{ .x = area.w, .y = area.h },
             .area = workArea(bounds_now),
             .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
@@ -1024,7 +1057,7 @@ const Pump = struct {
                 self.count = 1;
                 const size = Size.from(image);
                 if (self.x11) {
-                    const area = self.bounds(try self.monitor(null));
+                    const area = self.bounds(try self.primaryMonitor());
                     w.move(area.place(area.center(), size));
                 }
                 try w.present(.{ .image = image, .size = size }, null);
@@ -1062,6 +1095,7 @@ const Window = struct {
     id: t.WindowId,
     api: *const Api,
     widget: *W,
+    dpi: ?struct { monitor: Handle, value: u32 } = null,
     size: Size = .{ .w = 0, .h = 0 },
     surface: ?Handle = null,
     uploaded: u64 = 0,
@@ -1101,6 +1135,17 @@ const Window = struct {
         self.api.gtk_window_set_skip_pager_hint(self.widget, @intFromBool(!listed));
     }
 
+    fn scaleChanged(_: *W, _: Handle, self: *Window) callconv(.c) void {
+        self.dpi = null;
+    }
+
+    fn displayDpi(self: *Window, monitor: Handle) u32 {
+        if (self.dpi) |dpi| if (dpi.monitor == monitor) return dpi.value;
+        const value = logicalDpi(self.api.gdk_monitor_get_scale_factor(monitor), self.api.gtk_widget_get_scale_factor(self.widget));
+        self.dpi = .{ .monitor = monitor, .value = value };
+        return value;
+    }
+
     fn configure(self: *Window, title: [*:0]const u8, parent: ?*Window) void {
         const api = self.api;
         const widget = self.widget;
@@ -1125,6 +1170,7 @@ const Window = struct {
             self.api.gtk_drag_dest_set(widget, 1, null, 0, 2); // default motion, copy only
             self.api.gtk_drag_dest_add_uri_targets(widget);
             self.api.gtk_drag_dest_add_text_targets(widget);
+            gtk.connect(widget, "notify::scale-factor", scaleChanged, self);
             gtk.connect(widget, "drag-motion", dragMotion, self);
             gtk.connect(widget, "drag-leave", dragLeave, self);
             gtk.connect(widget, "drag-drop", dragDrop, self);
@@ -1161,14 +1207,15 @@ const Window = struct {
         defer gtk.api.g_object_unref(loader);
         const ok = api.gdk_pixbuf_loader_write(loader, data.ptr, data.len, null);
         if (api.gdk_pixbuf_loader_close(loader, null) == 0 or ok == 0) return null;
+        const pixels = api.gdk_pixbuf_loader_get_pixbuf(loader) orelse return null;
+        // -1 selects the hotspot recorded in the CUR pixbuf options.
+        const cursor = api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1) orelse return null;
         if (kind[0] == 'a') {
             if (api.gdk_pixbuf_loader_get_animation(loader)) |animation| {
                 self.animation = api.gdk_pixbuf_animation_get_iter(animation, null);
             }
         }
-        const pixels = api.gdk_pixbuf_loader_get_pixbuf(loader) orelse return null;
-        // -1 selects the hotspot recorded in the CUR pixbuf options.
-        return api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1);
+        return cursor;
     }
 
     fn animateCursor(self: *Window) void {
@@ -1188,9 +1235,11 @@ const Window = struct {
             self.api.gtk_widget_set_tooltip_text(self.widget, if (display.tip.len == 0) null else display.tip.ptr);
         if (display.stationary and display.tip.len != 0) self.api.gtk_widget_trigger_tooltip_query(self.widget);
         const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
-        self.has_pointer = display.tip.len != 0 or display.cursor.file.len != 0 or display.cursor.shape != .arrow;
-        if (display.cursor.file.len != 0) {
-            if (self.customCursor(display.cursor.file)) |cursor| {
+        const files = display.cursor.files();
+        self.has_pointer = display.tip.len != 0 or files[0].len != 0 or display.cursor.shape != .arrow;
+        for (files) |data| {
+            if (data.len == 0) break;
+            if (self.customCursor(data)) |cursor| {
                 defer gtk.api.g_object_unref(cursor);
                 self.api.gdk_window_set_cursor(native, cursor);
                 return;
@@ -1414,7 +1463,7 @@ const Window = struct {
         if (self.pump.x11) {
             const p = self.position();
             const old: Rect = .{ .x = p.x, .y = p.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
-            self.move(self.pump.bounds(try self.pump.monitor(null)).place(old.center(), size));
+            self.move(self.pump.bounds(try self.pump.widgetMonitor(self.widget)).place(old.center(), size));
         }
         try self.present(.{ .image = image, .size = size }, null);
     }
@@ -1446,23 +1495,16 @@ const Window = struct {
             }
             return self.resizePreview(zoomKey(key.value) orelse return);
         }
-        const vk = virtualKey(key.value, key.code);
+        var input = keyInput(key.value, key.code, key.state);
+        const vk = input.vk;
         if (pump.suppressed[vk]) return;
-        const interaction = @import("../interaction.zig");
-        var input: t.Input = .{
-            .kind = .key,
-            .vk = vk,
-            .ctrl = key.state & 4 != 0,
-            .shift = key.state & 1 != 0,
-            .alt = key.state & 8 != 0,
-        };
-        if (pump.text_input and interaction.shortcut(&input) == null) {
+        if (pump.text_input and offerToIme(&input)) {
             if (self.api.gtk_im_context_filter_keypress(pump.im.?, key) != 0) return;
         }
         if (!pressed or vk == 0) return;
         pump.repeats[vk] +|= 1;
         input.repeat = pump.repeats[vk];
-        input.key = interaction.keyName(vk);
+        input.key = @import("../interaction.zig").keyName(vk);
         try self.send(input);
     }
 
@@ -2036,6 +2078,26 @@ test "live drop keeps one file list and rejects paths that could inject another 
         try appendDrop(std.testing.allocator, &paths, path);
     }
     try std.testing.expectEqualStrings("/tmp/あ\x01/tmp/b", paths.items);
+}
+
+test "GTK logical DPI removes the backing scale once, including across mixed-scale outputs" {
+    try std.testing.expectEqual(96, logicalDpi(2, 2));
+    try std.testing.expectEqual(192, logicalDpi(2, 1));
+    try std.testing.expectEqual(144, logicalDpi(3, 2));
+    try std.testing.expectEqual(96, logicalDpi(0, 2));
+    try std.testing.expectEqual(96, logicalDpi(2, 0));
+}
+
+test "GTK Ctrl+Return and keypad Ctrl+Enter reach the editor before the input method" {
+    for ([_]u32{ 0xff0d, 0xff8d }) |symbol| {
+        const submit = keyInput(symbol, 0, 4);
+        try std.testing.expectEqual(13, submit.vk);
+        try std.testing.expect(submit.ctrl);
+        try std.testing.expect(!offerToIme(&submit));
+        const plain = keyInput(symbol, 0, 0);
+        try std.testing.expect(!plain.ctrl);
+        try std.testing.expect(offerToIme(&plain));
+    }
 }
 
 test "live keyboard maps GDK navigation, keypad and shortcuts to Windows virtual keys" {

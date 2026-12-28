@@ -6,6 +6,7 @@ const wx = @import("../ui/wx.zig");
 const c = wx.c;
 const gtk = @import("../platform/gtk.zig");
 const lang = @import("../i18n.zig");
+const Fallback = @import("../charset.zig").Fallback;
 const model = @import("model.zig");
 const form = @import("form.zig");
 const Allocator = std.mem.Allocator;
@@ -14,6 +15,7 @@ const String = [*:0]const u8;
 fn kind(comptime k: form.Kind) c.YasspWxKind {
     return switch (k) {
         .language => c.YWX_LANGUAGE,
+        .encoding => c.YWX_CHOICE,
         .check => c.YWX_CHECK,
         .note => c.YWX_NOTE,
         .slider => c.YWX_SLIDER,
@@ -28,10 +30,12 @@ fn kind(comptime k: form.Kind) c.YasspWxKind {
 pub const Adapter = struct {
     api: wx.Api,
     view: *c.YasspWxView,
+    choice: ?wx.Choice,
     modal_depth: usize = 0,
 
     pub fn open() !Adapter {
         const api = try wx.get();
+        const choice = wx.choice();
         const view = api.create.?() orelse return error.SettingsDialogFailed;
         errdefer api.destroy.?(view);
         inline for (std.enums.values(model.Page)) |page| {
@@ -46,12 +50,13 @@ pub const Adapter = struct {
                         .min = r.min,
                         .max = r.max,
                     };
-                    if (api.row.?(view, &row) == 0) return error.SettingsDialogFailed;
+                    if ((r.kind != .encoding or choice != null) and api.row.?(view, &row) == 0)
+                        return error.SettingsDialogFailed;
                 }
             }
         }
         if (api.finish.?(view) == 0) return error.SettingsDialogFailed;
-        return .{ .api = api, .view = view };
+        return .{ .api = api, .view = view, .choice = choice };
     }
 
     pub fn deinit(self: *Adapter) void {
@@ -93,7 +98,7 @@ pub const Adapter = struct {
                         .build => model.build,
                         else => labels.text(@field(lang.Key, r.id)),
                     };
-                    try self.label(r.id.ptr, text);
+                    if (r.kind != .encoding or self.choice != null) try self.label(r.id.ptr, text);
                     if (r.other) |id| try self.label(id.ptr, labels.text(@field(lang.Key, id)));
                 }
             }
@@ -129,6 +134,24 @@ pub const Adapter = struct {
 
     pub fn number(self: *Adapter, comptime key: lang.Key) u16 {
         return @intCast(self.api.get_value.?(self.view, @tagName(key).ptr));
+    }
+
+    pub fn encoding(self: *Adapter, comptime key: lang.Key, value: Fallback, labels: model.Labels) !void {
+        const choices = std.enums.values(Fallback);
+        var names: [choices.len]String = undefined;
+        inline for (choices, 0..) |item, i| {
+            const name: [:0]const u8 = if (item == .automatic) labels.text(.automatic) else comptime item.label() ++ "";
+            names[i] = name.ptr;
+        }
+        if (self.choice.?(self.view, @tagName(key).ptr, @ptrCast(&names), names.len, @backingInt(value)) == 0)
+            return error.SettingsDialogFailed;
+    }
+
+    pub fn selectedEncoding(self: *Adapter, comptime key: lang.Key) !Fallback {
+        const selected = self.api.get_value.?(self.view, @tagName(key).ptr);
+        const choices = std.enums.values(Fallback);
+        if (selected < 0 or selected >= choices.len) return error.InvalidSelection;
+        return choices[@intCast(selected)];
     }
 
     pub fn languages(self: *Adapter, list: model.Languages, labels: model.Labels) !void {

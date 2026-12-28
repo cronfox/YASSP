@@ -33,6 +33,7 @@ pub const Effect = union(enum) {
     refresh,
     settings,
     ghost_options: ?t.Pack,
+    removed_ghosts: []const t.Pack,
     install: Bytes,
     import_language,
     language: lang.Code,
@@ -233,6 +234,7 @@ test "site menus never transfer readme or check requests to a different or disab
 
 pub const Manager = struct {
     io: Io,
+    readme_fallback: @import("charset.zig").Fallback = .automatic,
     gpa: Allocator,
     base: Bytes,
     exe: Bytes,
@@ -488,7 +490,7 @@ pub const Manager = struct {
                 return null;
             },
             c.YEX_README => {
-                const content = try files.readme(self.io, a, p.path, first.entry.readme, first.entry.readme_charset);
+                const content = try files.readmeWithFallback(self.io, a, p.path, first.entry.readme, first.entry.readme_charset, self.readme_fallback);
                 try view.text(a, p.name, content);
                 return null;
             },
@@ -599,11 +601,19 @@ pub const Manager = struct {
             }
             try self.store.save(draft);
         }
+        if (action == c.YEX_TRASH and kind == .ghost) {
+            const removed = try a.alloc(t.Pack, selected.len);
+            for (selected, removed) |row, *pack| pack.* = row.entry.pack;
+            return .{ .removed_ghosts = removed };
+        }
         return null;
     }
 
     fn recommended(self: *Manager, a: Allocator, selected: Selection) !bool {
         for (try library.list(self.io, a, self.base, .ghost)) |ghost| {
+            for (selected) |row| {
+                if (@import("balloon/recommend.zig").associated(row.entry.pack, &.{ghost}, &.{})) return true;
+            }
             const preferred = nar.preferredBalloon(self.io, a, ghost.path) catch continue;
             const name = preferred orelse continue;
             for (selected) |row| {

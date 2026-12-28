@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Settings = @This();
 const lang = @import("i18n.zig");
+const Fallback = @import("charset.zig").Fallback;
 const Mode = @import("permissions.zig").Mode;
 const filename = ".yassp-settings.json";
 const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
@@ -16,6 +17,8 @@ permission_mode: Mode = .ssp,
 ghost_menu: bool = true,
 choose_ghost: bool = false,
 language: lang.Code = .{},
+balloon_encoding: Fallback = .automatic,
+readme_encoding: Fallback = .automatic,
 developer: bool = false,
 trace_shiori: bool = false, // Live session only; never part of Stored.
 topmost: bool = false,
@@ -67,6 +70,10 @@ const Stored = struct {
     ghost_menu: bool = defaults.ghost_menu,
     choose_ghost: bool = defaults.choose_ghost,
     language: []const u8 = "",
+    // Only canonical string labels override automatic detection. Ignore a
+    // malformed choice without discarding the other settings.
+    balloon_encoding: std.json.Value = .null,
+    readme_encoding: std.json.Value = .null,
     developer: bool = defaults.developer,
     topmost: bool = defaults.topmost,
     show_taskbar: bool = defaults.show_taskbar,
@@ -107,6 +114,94 @@ pub const Change = union(enum) {
         };
     }
 };
+
+test "Balloon and README encodings only persist on Apply and reopen as independent charset labels" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data = "{\"language\":\"ja\",\"audio_cd\":true}",
+        .flags = .{ .permissions = permissions },
+    });
+    var saved = try load(io, a, base);
+    const session = saved.forLaunch(true);
+    try std.testing.expectEqual(.automatic, session.balloon_encoding);
+    try std.testing.expectEqual(.automatic, session.readme_encoding);
+
+    var draft = session;
+    draft.balloon_encoding = .shift_jis;
+    draft.readme_encoding = .euc_kr;
+    const enable: Change = .{ .developer = true };
+    const live = enable.resolve(session);
+    saved.update(session, live);
+    try saved.save(io, a, base);
+    const unchanged = try load(io, a, base);
+    try std.testing.expectEqual(.automatic, unchanged.balloon_encoding);
+    try std.testing.expectEqual(.automatic, unchanged.readme_encoding);
+
+    draft.developer = live.developer;
+    const change: Change = .{ .apply = draft };
+    const next = change.resolve(live);
+    try std.testing.expect(!live.presentationChanged(next));
+    saved.update(live, next);
+    try saved.save(io, a, base);
+    {
+        const file = try tmp.dir.openFile(io, filename, .{});
+        defer file.close(io);
+        var bytes: [4096]u8 = undefined;
+        const len = try file.readPositionalAll(io, &bytes, 0);
+        const json = try std.json.parseFromSlice(std.json.Value, a, bytes[0..len], .{});
+        defer json.deinit();
+        try std.testing.expectEqualStrings("Shift_JIS", json.value.object.get("balloon_encoding").?.string);
+        try std.testing.expectEqualStrings("EUC-KR", json.value.object.get("readme_encoding").?.string);
+    }
+    var reopened = try load(io, a, base);
+    try std.testing.expectEqual(.shift_jis, reopened.balloon_encoding);
+    try std.testing.expectEqual(.euc_kr, reopened.readme_encoding);
+    try std.testing.expect(reopened.audio_cd and !reopened.music and !reopened.video);
+    try std.testing.expectEqualStrings("ja", reopened.language.slice());
+
+    reopened.balloon_encoding = .automatic;
+    try reopened.save(io, a, base);
+    const reset = try load(io, a, base);
+    try std.testing.expectEqual(.automatic, reset.balloon_encoding);
+    try std.testing.expectEqual(.euc_kr, reset.readme_encoding);
+}
+
+test "bad encoding values do not discard valid settings or select a noncanonical charset" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data =
+        \\{"music":true,"balloon_encoding":932,"readme_encoding":"GB18030"}
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    const partial = try load(io, a, base);
+    try std.testing.expect(partial.music and !partial.video);
+    try std.testing.expectEqual(.automatic, partial.balloon_encoding);
+    try std.testing.expectEqual(.gb18030, partial.readme_encoding);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = filename,
+        .data =
+        \\{"topmost":true,"balloon_encoding":"Big5","readme_encoding":"cp932"}
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    const other = try load(io, a, base);
+    try std.testing.expect(other.topmost);
+    try std.testing.expectEqual(.big5, other.balloon_encoding);
+    try std.testing.expectEqual(.automatic, other.readme_encoding);
+}
 
 test "permission mode defaults to SSP only for new or legacy profiles and survives unrelated Apply" {
     const io = std.testing.io;
@@ -428,7 +523,11 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
         .display_revision = record.display_revision,
     };
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
-        if (@FieldType(Stored, field) == bool) @field(result, field) = @field(record, field);
+        if (@FieldType(Settings, field) == bool) @field(result, field) = @field(record, field);
+        if (@FieldType(Settings, field) == Fallback) {
+            const token = @field(record, field);
+            if (token == .string) @field(result, field) = Fallback.parse(token.string) orelse .automatic;
+        }
     }
     inline for (std.enums.values(Numeric)) |key| {
         const bounds = range(key);
@@ -442,14 +541,15 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
 pub fn save(self: Settings, io: Io, a: Allocator, base: []const u8) !void {
     const dir = try Io.Dir.openDirAbsolute(io, base, .{});
     defer dir.close(io);
-    var data = Stored{ .language = self.language.slice() };
+    var data = Stored{};
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
-        switch (@FieldType(Stored, field)) {
-            []const u8 => {},
-            bool, Mode, DisplayRevision => @field(data, field) = @field(self, field),
-            std.json.Value => @field(data, field) = .{ .integer = @field(self, field) },
+        @field(data, field) = switch (@FieldType(Settings, field)) {
+            lang.Code => self.language.slice(),
+            bool, Mode, DisplayRevision => @field(self, field),
+            Fallback => .{ .string = @field(self, field).label() },
+            u16 => .{ .integer = @field(self, field) },
             else => unreachable,
-        }
+        };
     }
     const json = try std.json.Stringify.valueAlloc(a, data, .{});
     defer a.free(json);

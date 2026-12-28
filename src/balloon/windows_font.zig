@@ -5,8 +5,13 @@ const Allocator = std.mem.Allocator;
 const Bytes = m.Bytes;
 const win = std.os.windows;
 
+const Writing = enum { horizontal, vertical, no_vertical_face };
+const Presentation = enum { upright, clockwise, upper_right };
+
 pub const Face = struct {
     line_height: u32,
+    writing: Writing,
+    raster_height: u32,
     dc: win.HDC,
     font: win.HANDLE,
     arena: Allocator,
@@ -22,10 +27,10 @@ pub const Face = struct {
             .height = -@as(i32, spec.height), // em height in pixels, not points
             .weight = if (spec.bold) 700 else 400,
             .italic = @intFromBool(spec.italic),
-            .underline = @intFromBool(spec.underline),
+            .underline = @intFromBool(spec.underline and !spec.vertical),
             .strike = @intFromBool(spec.strike),
         };
-        try desc.chooseFamily(dc, spec);
+        const writing = try desc.chooseFamily(dc, spec);
         const font = CreateFontIndirectW(&desc) orelse return error.FontCreationFailed;
         errdefer _ = DeleteObject(font);
         const old = SelectObject(dc, font) orelse return error.FontSelectionFailed;
@@ -34,7 +39,14 @@ pub const Face = struct {
             return error.FontSelectionFailed; // white ink, TRANSPARENT background
         const size = try extent(dc, &.{'M'});
         if (size.height <= 0 or size.height > 32768) return error.FontMeasurementFailed;
-        return .{ .dc = dc, .font = font, .line_height = @intCast(size.height), .arena = arena };
+        return .{
+            .dc = dc,
+            .font = font,
+            .line_height = if (spec.vertical) spec.height else @intCast(size.height),
+            .raster_height = @intCast(size.height),
+            .arena = arena,
+            .writing = writing,
+        };
     }
 
     pub fn deinit(self: *Face) void {
@@ -62,7 +74,36 @@ pub const Face = struct {
         return width;
     }
 
+    fn presentation(self: *const Face, text: []const u16) Presentation {
+        switch (self.writing) {
+            .horizontal => return .upright,
+            // At zero escapement GDI's @ face lays the column on its side:
+            // CJK glyphs are turned left, Latin is not, and punctuation has
+            // already been replaced with the font's vertical alternates.
+            .vertical => return .clockwise,
+            .no_vertical_face => {},
+        }
+        // Windows installations without East Asian fonts can still supply
+        // horizontal glyphs through font linking. Keep wide characters upright.
+        const ch = text[0];
+        switch (ch) {
+            '、', '。', '，', '．' => return .upper_right,
+            'ー', '～', '…', '‥', '（', '）', '［', '］', '｛', '｝', '〈'...'】', '〔'...'〟' => return .clockwise,
+            else => {},
+        }
+        return switch (ch) {
+            0x2e80...0xa4cf, 0xac00...0xdbff, 0xf900...0xfaff, 0xff01...0xffef => .upright,
+            else => .clockwise,
+        };
+    }
+
     pub fn measure(self: *Face, utf8: Bytes) !u32 {
+        // Flow supplies a single cluster per vertical cell. Native leading
+        // and sideways advances affect ink placement, not the column width.
+        if (self.writing != .horizontal) {
+            if (!std.unicode.utf8ValidateSlice(utf8)) return error.InvalidUtf8;
+            return if (utf8.len == 0) 0 else self.line_height;
+        }
         return self.advance(try self.encode(utf8));
     }
 
@@ -71,9 +112,9 @@ pub const Face = struct {
         const text = try self.encode(utf8);
         const advance_px = try self.advance(text);
         // Advances exclude ink overhangs, notably italic endpoints and marks.
-        const pad_x = (self.line_height + 2) / 3;
-        const pad_y = (self.line_height + 7) / 8;
-        const height = self.line_height + 2 * pad_y;
+        const pad_x = (self.raster_height + 2) / 3;
+        const pad_y = (self.raster_height + 7) / 8;
+        const height = self.raster_height + 2 * pad_y;
         if (advance_px > 32768 or height > 32768) return error.TextMaskTooLarge;
         const width = advance_px + 2 * pad_x;
         if (width > 32768 or width * height > 64 * 1024 * 1024) return error.TextMaskTooLarge;
@@ -91,18 +132,79 @@ pub const Face = struct {
 
         // GDI does not populate alpha. Grayscale white on black makes the blue
         // byte of each BGRX pixel the coverage, independent of the text color.
+        const form = self.presentation(text);
+        const cell: i32 = @intCast(self.line_height);
+        const centered_x = @divFloor(cell - @as(i32, @intCast(width)), 2);
+        const centered_y = @divFloor(cell - @as(i32, @intCast(height)), 2);
+        if (form == .clockwise) {
+            // A substitute face can have asymmetric leading and Latin ink
+            // taller than its em. Fit overhanging sideways ink across the
+            // cell; never recenter Japanese punctuation or its bearings.
+            var top: u32 = 0;
+            var bottom = height;
+            if (text[0] < 0x2000) {
+                while (top < bottom and std.mem.allEqual(u32, self.bits[top * self.stride ..][0..width], 0)) top += 1;
+                while (bottom > top and std.mem.allEqual(u32, self.bits[(bottom - 1) * self.stride ..][0..width], 0)) bottom -= 1;
+                if (top == bottom) return .{ .pixels = &.{}, .width = 0, .height = 0, .stride = 0 };
+                const left = centered_y + @as(i32, @intCast(height - bottom));
+                const right = centered_y + @as(i32, @intCast(height - top));
+                if (left < 0 or right > cell) {
+                    const fitted = @min(bottom - top, self.line_height);
+                    return self.turn(arena, width, top, bottom, fitted, centered_x);
+                }
+            }
+            return self.turn(arena, width, 0, height, height, centered_x);
+        }
         const pixels = try arena.alloc(u8, width * height);
         for (0..height) |y| {
             const row = self.bits[y * self.stride ..][0..width];
             for (row, pixels[y * width ..][0..width]) |pixel, *alpha| alpha.* = @truncate(pixel);
+        }
+        const corner = if (form == .upper_right) @divTrunc(cell, 2) else 0;
+        return .{
+            .pixels = pixels,
+            .width = width,
+            .height = height,
+            .stride = width,
+            .x = if (self.writing == .horizontal) -@as(i32, @intCast(pad_x)) else centered_x + corner,
+            .y = centered_y - corner,
+        };
+    }
+
+    // Rotate directly from the DIB. Only oversized ink needs area averaging;
+    // each source row contributes to at most two adjacent output columns.
+    fn turn(self: *const Face, arena: Allocator, height: u32, top: u32, bottom: u32, width: u32, y: i32) !m.Mask {
+        const pixels = try arena.alloc(u8, width * height);
+        const span = bottom - top;
+        for (0..height) |column| {
+            const row = pixels[column * width ..][0..width];
+            if (span == width) {
+                for (row, 0..) |*alpha, i| alpha.* = @truncate(self.bits[(bottom - 1 - i) * self.stride + column]);
+                continue;
+            }
+            var dst: usize = 0;
+            var weight: u32 = 0;
+            var sum: u32 = 0;
+            for (0..span) |i| {
+                const alpha = self.bits[(bottom - 1 - i) * self.stride + column] & 0xff;
+                const take = @min(width, span - weight);
+                sum += alpha * take;
+                weight += take;
+                if (weight == span) {
+                    row[dst] = @intCast((sum + span / 2) / span);
+                    dst += 1;
+                    weight = width - take;
+                    sum = alpha * weight;
+                }
+            }
         }
         return .{
             .pixels = pixels,
             .width = width,
             .height = height,
             .stride = width,
-            .x = -@as(i32, @intCast(pad_x)),
-            .y = -@as(i32, @intCast(pad_y)),
+            .x = @divFloor(@as(i32, @intCast(self.line_height)) - @as(i32, @intCast(width)), 2),
+            .y = y,
         };
     }
 
@@ -156,18 +258,29 @@ const LogFont = extern struct {
     pitch_and_family: u8 = 0,
     name: [32]u16 = @splat(0),
 
-    fn chooseFamily(self: *LogFont, dc: win.HDC, spec: m.Font) !void {
-        if (try self.firstFamily(dc, spec.name, spec.files)) return;
-        if (spec.fallback) |fallback| if (try self.firstFamily(dc, fallback, null)) return;
+    fn chooseFamily(self: *LogFont, dc: win.HDC, spec: m.Font) !Writing {
+        // Resolve the list before asking for its variant: if the first
+        // installed family is Western, use Gothic, not a later list entry.
+        const selected = try self.firstFamily(dc, spec.name, spec.files, false) or
+            (if (spec.fallback) |name| try self.firstFamily(dc, name, null, false) else false);
+        if (spec.vertical) {
+            // A private horizontal face is not evidence of a usable @ face.
+            const gothic = "MS Gothic,ＭＳ ゴシック,Yu Gothic,Meiryo,MS PGothic,Noto Sans CJK JP,Noto Sans JP," ++
+                "Microsoft YaHei,Microsoft JhengHei,Malgun Gothic";
+            if (selected and self.installed(dc, true)) return .vertical;
+            if (try self.firstFamily(dc, gothic, null, true)) return .vertical;
+            if (try self.firstFamily(dc, gothic, null, false)) return .no_vertical_face;
+        } else if (selected) return .horizontal;
         // With no installed match, use the system dialog face and smoothing
         // policy rather than the font mapper's arbitrary substitute.
         const dialog = std.unicode.utf8ToUtf16LeStringLiteral("MS Shell Dlg 2");
         @memcpy(self.name[0..dialog.len], dialog);
         self.name[dialog.len] = 0;
         self.quality = 0; // DEFAULT_QUALITY
+        return if (spec.vertical) .no_vertical_face else .horizontal;
     }
 
-    fn firstFamily(self: *LogFont, dc: win.HDC, names: Bytes, local: ?*const @import("font_files.zig")) !bool {
+    fn firstFamily(self: *LogFont, dc: win.HDC, names: Bytes, local: ?*const @import("font_files.zig"), vertical: bool) !bool {
         var candidates = std.mem.splitScalar(u8, names, ',');
         while (candidates.next()) |raw| {
             const family = std.mem.trim(u8, raw, " \t");
@@ -177,12 +290,27 @@ const LogFont = extern struct {
             if (local) |files| for (files.entries[0..files.len]) |entry| {
                 if (std.mem.eql(u8, entry.family, family)) return true;
             };
-            // CreateFontIndirectW silently substitutes unavailable families.
-            var found = false;
-            _ = EnumFontFamiliesExW(dc, self, familyFound, &found, 0);
-            if (found) return true;
+            if (self.installed(dc, vertical)) return true;
         }
         return false;
+    }
+
+    // CreateFontIndirectW silently substitutes unavailable families.
+    fn installed(self: *LogFont, dc: win.HDC, vertical: bool) bool {
+        if (vertical and self.name[0] != '@') {
+            const n = std.mem.sliceTo(&self.name, 0).len + 1;
+            if (n == self.name.len) return false;
+            @memmove(self.name[1..][0..n], self.name[0..n]);
+            self.name[0] = '@';
+        }
+        var found = false;
+        _ = EnumFontFamiliesExW(dc, self, if (vertical) verticalFound else familyFound, &found, 0);
+        return found;
+    }
+
+    fn verticalFound(font: *const LogFont, metrics: *const anyopaque, kind: u32, ctx: *anyopaque) callconv(.winapi) i32 {
+        if (font.name[0] != '@') return 1;
+        return familyFound(font, metrics, kind, ctx);
     }
 
     fn familyFound(_: *const LogFont, _: *const anyopaque, _: u32, ctx: *anyopaque) callconv(.winapi) i32 {
@@ -239,6 +367,7 @@ extern "gdi32" fn SelectObject(win.HDC, win.HANDLE) callconv(.winapi) ?win.HANDL
 extern "gdi32" fn DeleteObject(win.HANDLE) callconv(.winapi) i32;
 extern "gdi32" fn CreateFontIndirectW(*const LogFont) callconv(.winapi) ?win.HANDLE;
 extern "gdi32" fn EnumFontFamiliesExW(win.HDC, *LogFont, *const @TypeOf(LogFont.familyFound), *anyopaque, u32) callconv(.winapi) i32;
+extern "gdi32" fn GetTextFaceW(win.HDC, i32, [*]u16) callconv(.winapi) i32;
 extern "gdi32" fn SetTextColor(win.HDC, u32) callconv(.winapi) u32;
 extern "gdi32" fn SetBkMode(win.HDC, i32) callconv(.winapi) i32;
 extern "gdi32" fn GetTextExtentPoint32W(win.HDC, [*]const u16, i32, *Size) callconv(.winapi) i32;
@@ -286,4 +415,68 @@ test "GDI respects pixel size and draws decorations but not an opaque space back
     try std.testing.expect(std.mem.min(u8, decorated.pixels) == 0);
     const too_wide: [4096]u8 = @splat('W');
     try std.testing.expectError(error.TextMaskTooLarge, styled.paint(allocator, &too_wide));
+}
+
+fn inkBounds(face: *Face, glyph: Bytes) !m.Rect {
+    const mask = try face.paint(std.testing.allocator, glyph);
+    defer std.testing.allocator.free(mask.pixels);
+    var bounds = m.Rect{ .left = 32768, .top = 32768, .right = -32768, .bottom = -32768 };
+    for (mask.pixels, 0..) |alpha, i| {
+        if (alpha < 64) continue;
+        const x = mask.x + @as(i32, @intCast(i % mask.stride));
+        const y = mask.y + @as(i32, @intCast(i / mask.stride));
+        bounds.left = @min(bounds.left, x);
+        bounds.top = @min(bounds.top, y);
+        bounds.right = @max(bounds.right, x + 1);
+        bounds.bottom = @max(bounds.bottom, y + 1);
+    }
+    try std.testing.expect(bounds.width() > 0 and bounds.height() > 0);
+    return bounds;
+}
+
+test "GDI vertical western fallback turns narrow Latin ink and centers it in the measured cell" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var face = try Face.init(std.testing.allocator, .{ .name = "Arial", .height = 48, .vertical = true });
+    defer face.deinit();
+    const width: i32 = @intCast(try face.measure("|"));
+    const height: i32 = @intCast(face.line_height);
+    try std.testing.expectEqual(48, width);
+    try std.testing.expectEqual(48, height);
+    const bar = try inkBounds(&face, "|");
+    try std.testing.expect(bar.width() > 3 * bar.height());
+    try std.testing.expect(@abs(bar.left + bar.right - width) < 16);
+    try std.testing.expect(@abs(bar.top + bar.bottom - height) < 8);
+    try std.testing.expect(bar.left >= 0 and bar.right <= width);
+    try std.testing.expectEqual(0, try face.measure(""));
+    try std.testing.expectError(error.InvalidUtf8, face.measure("\xf0\x90"));
+}
+
+test "GDI vertical Gothic keeps kanji upright and uses Japanese punctuation forms" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    // The Japanese supplemental fonts are optional on non-Japanese Windows.
+    const dc = CreateCompatibleDC(null) orelse return error.DeviceContextFailed;
+    defer _ = DeleteDC(dc);
+    var query = std.mem.zeroes(LogFont);
+    query.charset = 1;
+    var available = false;
+    for ([_]Bytes{ "@MS Gothic", "@ＭＳ ゴシック", "@Yu Gothic", "@Meiryo" }) |name| {
+        query.name[try std.unicode.utf8ToUtf16Le(&query.name, name)] = 0;
+        _ = EnumFontFamiliesExW(dc, &query, LogFont.familyFound, &available, 0);
+        if (available) break;
+    }
+    if (!available) return error.SkipZigTest;
+
+    for ([_]Bytes{ "Missing Face, MS Gothic", "Arial", "@MS Gothic" }) |family| {
+        var face = try Face.init(std.testing.allocator, .{ .name = family, .height = 48, .vertical = true });
+        defer face.deinit();
+        var actual: [32]u16 = undefined;
+        try std.testing.expect(GetTextFaceW(face.dc, actual.len, &actual) > 0 and actual[0] == '@');
+        const one = try inkBounds(&face, "一");
+        const prolong = try inkBounds(&face, "ー");
+        const stop = try inkBounds(&face, "。");
+        try std.testing.expect(one.width() > 3 * one.height());
+        try std.testing.expect(prolong.height() > 3 * prolong.width());
+        try std.testing.expect(stop.left + stop.right > try face.measure("。"));
+        try std.testing.expect(stop.top + stop.bottom < face.line_height);
+    }
 }

@@ -281,6 +281,10 @@ pub const Trash = struct {
 };
 
 pub fn readme(io: Io, a: Allocator, path: Bytes, filename: Bytes, encoding: Bytes) !Bytes {
+    return readmeWithFallback(io, a, path, filename, encoding, .automatic);
+}
+
+pub fn readmeWithFallback(io: Io, a: Allocator, path: Bytes, filename: Bytes, encoding: Bytes, fallback: charset.Fallback) !Bytes {
     const entry = try Entry.resolve(io, a, path, try below(path, filename));
     defer entry.parent.close(io);
     const st = try entry.parent.statFile(io, entry.name, .{ .follow_symlinks = false });
@@ -292,12 +296,18 @@ pub fn readme(io: Io, a: Allocator, path: Bytes, filename: Bytes, encoding: Byte
     if (opened.size > 4 * 1024 * 1024) return error.FileTooBig;
     const bytes = try a.alloc(u8, @intCast(opened.size));
     if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.EndOfStream;
-    const text = if (encoding.len == 0) try charset.text(a, bytes) else try charset.decode(a, bytes, encoding);
-    const bom = "\u{feff}";
-    const plain = if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text;
-    if (std.ascii.endsWithIgnoreCase(filename, ".rtf") or
-        std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, plain, " \t\r\n"), "{\\rtf"))
-        return error.UnsupportedFormat;
+    // RTF controls, hex escapes and binary lengths refer to the original
+    // bytes. Only the text runs may be transcoded, not the container.
+    const unmarked = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
+    const body = std.mem.trim(u8, unmarked, " \t\r\n");
+    const text = if (std.ascii.endsWithIgnoreCase(filename, ".rtf") or std.ascii.startsWithIgnoreCase(body, "{\\rtf")) blk: {
+        const label = if (encoding.len != 0) encoding else if (unmarked.len != bytes.len) "UTF-8" else fallback.label();
+        break :blk try @import("rtf.zig").decode(a, body, label);
+    } else if (encoding.len != 0)
+        try charset.decode(a, bytes, encoding)
+    else
+        try fallback.selected(a, bytes) orelse try charset.text(a, bytes);
+    const plain = std.mem.cutPrefix(u8, text, "\u{feff}") orelse text;
     for (plain) |b| if (std.ascii.isControl(b) and b != '\n' and b != '\r' and b != '\t') return error.InvalidText;
     return plain;
 }
@@ -471,6 +481,24 @@ test "Explorer rejects linked groups, linked package contents and linked README 
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "groups", .{}));
 }
 
+test "Balloon README fallback applies only to unmarked files without an explicit charset" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = try fs.join(a, &.{ root, "README.txt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.txt", .data = "\xd6\xd0" });
+    try testing.expectEqualStrings("中", try readmeWithFallback(io, a, root, file, "", .gbk));
+    try testing.expectEqualStrings("ﾖﾐ", try readmeWithFallback(io, a, root, file, "CP932", .gbk));
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.txt", .data = "charset,GBK\n\xd6\xd0" });
+    try testing.expectEqualStrings("charset,GBK\n中", try readmeWithFallback(io, a, root, file, "", .shift_jis));
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.txt", .data = "\u{feff}±" });
+    try testing.expectEqualStrings("±", try readmeWithFallback(io, a, root, file, "", .shift_jis));
+}
+
 test "Explorer README decodes declared and legacy text but rejects binary and traversal" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -489,7 +517,12 @@ test "Explorer README decodes declared and legacy text but rejects binary and tr
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/docs/readme.txt", .data = "first\x00second" });
     try testing.expectError(error.InvalidText, readme(io, a, root, file, "UTF-8"));
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/docs/readme.txt", .data = "\u{feff}{\\rtf1\\ansi text}" });
-    try testing.expectError(error.UnsupportedFormat, readme(io, a, root, file, "UTF-8"));
+    try testing.expectEqualStrings("text", try readme(io, a, root, file, "UTF-8"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/docs/readme.txt", .data = "{\\rtf1 before\\u0?after}" });
+    try testing.expectError(error.InvalidText, readme(io, a, root, file, ""));
+    const rich = try fs.join(a, &.{ root, "docs", "readme.rtf" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/docs/readme.rtf", .data = "not rich text" });
+    try testing.expectError(error.UnsupportedFormat, readme(io, a, root, rich, ""));
     try testing.expectError(error.UnsafePath, readme(io, a, root, try fs.join(a, &.{ root, "..", "secret" }), ""));
     try testing.expectError(error.UnsafePath, readme(io, a, root, try fs.join(a, &.{ base, "pack2", "secret" }), ""));
 }

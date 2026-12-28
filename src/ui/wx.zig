@@ -21,6 +21,13 @@ var sound_window: ?SoundWindow = null;
 const Diagnostics = *const c.YasspWxDiagnostics;
 var diagnostics_dialog: ?Diagnostics = null;
 var script_inspector: ?*const c.YasspInspectorApi = null;
+pub const Choice = *const c.YasspWxChoice;
+var choice_api: ?Choice = null;
+
+pub fn choice() ?Choice {
+    _ = get() catch return null;
+    return choice_api;
+}
 
 pub fn diagnostics() ?Diagnostics {
     _ = get() catch return null;
@@ -94,6 +101,7 @@ fn load(dir: []const u8) !Api {
     const api = bind() orelse return error.ToolkitInitializationFailed;
     sound_window = library.lookup(SoundWindow, "yassp_wx_sound_v1");
     diagnostics_dialog = library.lookup(Diagnostics, "yassp_wx_diagnostics_v1");
+    choice_api = library.lookup(Choice, "yassp_wx_choice_v1");
     if (library.lookup(*const fn () callconv(.c) ?*const c.YasspInspectorApi, "yassp_wx_inspector_v2")) |inspector|
         script_inspector = inspector();
     wallpaper_api = library.lookup(*const Wallpaper, "yassp_wx_wallpaper_v1");

@@ -127,7 +127,7 @@ pub fn isResource(id: Bytes) bool {
         return matches(key[part + 1 ..], &.{ "r", "g", "b" }) and
             matches(key[0..part], &.{ "background.font.color", "foreground.font.color", "separator.color", "frame.color", "disable.font.color" });
     }
-    if (matches(scope, &.{ "communicatebox", "scriptbox", "addressbar", "teachbox", "dateinput", "timeinput", "ipinput", "sliderinput", "passwordinput", "inputbox" }))
+    if (matches(scope, &.{ "communicatebox", "scriptbox", "addressbar", "teachbox", "dateinput", "timeinput", "ipinput", "sliderinput", "passwordinput", "inputbox", "textareabox" }))
         return matches(key, &.{ "defaultleft", "defaulttop" });
     if (!matches(scope, &.{ "sakura", "kero" })) {
         if (!std.mem.startsWith(u8, scope, "char") or scope.len == 4) return false;

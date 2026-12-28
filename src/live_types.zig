@@ -84,6 +84,8 @@ pub const Event = struct {
     base: ?Bytes = null,
     sender: Bytes = "YASSP",
     sender_type: Bytes = "internal",
+    marker: ?Bytes = null,
+    nodescript: bool = false,
     external: bool = false,
     security_origin: ?Bytes = null,
     status: Bytes = "",
@@ -110,6 +112,8 @@ pub const Event = struct {
 };
 pub const Answer = struct {
     status: u16 = 204,
+    marker: ?Bytes = null,
+    marker_send: ?Bytes = null,
     raw: Bytes = "",
     value: ?Bytes = null,
     script: ?Bytes = null,
@@ -209,6 +213,7 @@ pub const Axis = struct {
 pub const Cursor = struct { x: ?Axis = null, y: ?Axis = null };
 pub const Picture = struct {
     path: Bytes,
+    balloon_marker: bool = false,
     at: ?Cursor = null,
     alpha: enum { key, @"opaque", self } = .key,
     clip: ?[4]i32 = null,
@@ -309,6 +314,10 @@ pub const Actor = struct {
         completion_start: usize,
         field_start: usize,
         placeholder: bool,
+        multiline: bool = false,
+        scroll: u32 = std.math.maxInt(u32),
+        pressed: ?@import("balloon/model.zig").Pressed = null,
+        mode_switch: bool = false,
         slider: ?@import("prompt_value.zig").Slider.Display = null,
     } = null,
     // UI-only automatic side preference, separate from script alignment.
@@ -322,6 +331,8 @@ pub const DragPolicy = struct {
 };
 pub const Scene = struct {
     actors: []const Actor,
+    display_dpi: u32 = 96,
+    now_ms: u64 = 0,
     selection_epoch: u64 = 0,
     collision_mode: CollisionMode = .off,
     drag: DragPolicy = .{},
@@ -349,7 +360,8 @@ pub const Hit = struct {
     scope: u32 = 0,
     point: Point = .{},
     region: Region = .{},
-    editor: enum { none, field, slider, ok, cancel } = .none,
+    editor: enum { none, field, slider, ok, cancel, mode } = .none,
+    scroll_arrow: ?enum { up, down } = null,
     editor_serial: u64 = 0,
     // Only a primary press or its captured samples edit the value, never hover.
     slider_value: ?i32 = null,
@@ -400,6 +412,10 @@ pub const Frame = struct {
     alternate: ?Point = null,
     // The opposite artwork can have different scaled dimensions (width, height).
     alternate_size: ?Point = null,
+    // Visible decorations can extend beyond the body used to choose sides.
+    balloon_body: ?Area = null,
+    balloon_limit: bool = true,
+    alternate_limit: ?bool = null,
     right: bool = false,
     position: Point = .{},
     editor_position: EditorPosition = .{},
@@ -419,6 +435,7 @@ pub const TalkWindow = struct {
 pub const SpeechOrder = enum { front, back };
 
 pub const Input = struct {
+    display_dpi: u32 = 0,
     kind: enum { tick, close, focus_lost, leave, move, down, up, double_click, wheel, drag_start, drag_end, reposition, key, text, drop, minimize, restore },
     window: WindowId = .{},
     // Local bitmap coordinates except .reposition: desired desktop top-left.

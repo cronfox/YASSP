@@ -14,6 +14,7 @@ const Attribute = opaque {};
 const Surface = opaque {};
 const Cairo = opaque {};
 const Rectangle = extern struct { x: c_int, y: c_int, width: c_int, height: c_int };
+const Matrix = extern struct { xx: f64, yx: f64, xy: f64, yy: f64, x0: f64, y0: f64 };
 
 const pango_scale = 1024;
 const cairo_format_a8 = 2;
@@ -24,6 +25,10 @@ const Api = struct {
     g_object_unref: *const fn (*anyopaque) callconv(.c) void,
     pango_cairo_font_map_new: *const fn () callconv(.c) ?*FontMap,
     pango_font_map_create_context: *const fn (*FontMap) callconv(.c) *Context,
+    pango_language_from_string: *const fn ([*:0]const u8) callconv(.c) *Language,
+    pango_context_set_language: *const fn (*Context, *Language) callconv(.c) void,
+    pango_context_set_base_gravity: *const fn (*Context, c_int) callconv(.c) void,
+    pango_context_load_font: *const fn (*Context, *Description) callconv(.c) ?*anyopaque,
     pango_layout_new: *const fn (*Context) callconv(.c) *Layout,
     pango_font_description_new: *const fn () callconv(.c) *Description,
     pango_font_description_free: *const fn (*Description) callconv(.c) void,
@@ -57,6 +62,7 @@ const Api = struct {
     cairo_surface_status: *const fn (*Surface) callconv(.c) c_int,
     cairo_create: *const fn (*Surface) callconv(.c) *Cairo,
     cairo_destroy: *const fn (*Cairo) callconv(.c) void,
+    cairo_set_matrix: *const fn (*Cairo, *const Matrix) callconv(.c) void,
     cairo_move_to: *const fn (*Cairo, f64, f64) callconv(.c) void,
     cairo_rectangle: *const fn (*Cairo, f64, f64, f64, f64) callconv(.c) void,
     cairo_fill: *const fn (*Cairo) callconv(.c) void,
@@ -143,30 +149,69 @@ fn addFiles(map: *FontMap, files: *const @import("font_files.zig")) void {
     attach(map, config);
 }
 
+const gothic = "Noto Sans CJK JP,Noto Sans JP,Source Han Sans JP,IPAGothic,VL Gothic,sans-serif";
+const LookupFamily = *const fn (*FontMap, [*:0]const u8) callconv(.c) ?*anyopaque;
+
 // Appending the Balloon name to the selected face also changes Pango's
 // per-glyph fallback (notably for mixed Latin and CJK). Choose one installed
 // script family first, falling back to the original Balloon list as a unit.
-fn familyName(arena: Allocator, map: *FontMap, spec: m.Font) ![:0]u8 {
-    const fallback = spec.fallback orelse return arena.dupeSentinel(u8, spec.name, 0);
-    const lookup = Runtime.lib.lookup(*const fn (*FontMap, [*:0]const u8) callconv(.c) ?*anyopaque, "pango_font_map_get_family") orelse
-        return arena.printSentinel("{s},{s}", .{ spec.name, fallback }, 0);
-    var candidates = std.mem.tokenizeScalar(u8, spec.name, ',');
-    while (candidates.next()) |raw| {
-        const name = std.mem.trim(u8, raw, " \t");
-        if (name.len == 0) continue;
-        const family = try arena.dupeSentinel(u8, name, 0);
-        if (std.ascii.eqlIgnoreCase(name, "serif") or std.ascii.eqlIgnoreCase(name, "sans-serif") or
-            std.ascii.eqlIgnoreCase(name, "monospace") or lookup(map, family) != null)
-            return family;
-        arena.free(family);
+// A null selection requests the system vertical Gothic fallback directly.
+fn familyName(arena: Allocator, map: *FontMap, spec: m.Font) !?[:0]u8 {
+    if (!spec.vertical and spec.fallback == null) return try arena.dupeSentinel(u8, spec.name, 0);
+    const lookup = Runtime.lib.lookup(LookupFamily, "pango_font_map_get_family") orelse
+        return try arena.printSentinel("{s},{s}", .{ spec.name, spec.fallback orelse gothic }, 0);
+    const lists = [_]?Bytes{ spec.name, if (spec.vertical) spec.fallback else null };
+    for (lists) |list| {
+        var candidates = std.mem.tokenizeScalar(u8, list orelse break, ',');
+        while (candidates.next()) |raw| {
+            // The @ prefix names a Windows vertical variant. Linux uses
+            // the original family with vertical OpenType substitutions.
+            var name = std.mem.trim(u8, raw, " \t");
+            if (spec.vertical and std.mem.startsWith(u8, name, "@")) name = name[1..];
+            if (name.len == 0) continue;
+            const family = try arena.dupeSentinel(u8, name, 0);
+            if (std.ascii.eqlIgnoreCase(name, "serif") or std.ascii.eqlIgnoreCase(name, "sans-serif") or
+                std.ascii.eqlIgnoreCase(name, "monospace") or lookup(map, family) != null)
+                return family;
+            arena.free(family);
+        }
     }
-    return arena.dupeSentinel(u8, fallback, 0);
+    if (spec.vertical) return null;
+    return try arena.dupeSentinel(u8, spec.fallback.?, 0);
+}
+
+// Ask about the selected face, not the fallback Pango would find for a
+// Japanese sample. Latin-only and packaged fonts must switch *as a whole*.
+// Pango exposes its borrowed HarfBuzz font since 1.44; older versions can
+// still render with the system Gothic list without loading another library.
+fn hasVerticalVariant(api: *const Api, context: *Context, desc: *Description) bool {
+    const HbFont = opaque {};
+    const HbFace = opaque {};
+    const lib = &Runtime.lib;
+    const hbFont = lib.lookup(*const fn (*anyopaque) callconv(.c) ?*HbFont, "pango_font_get_hb_font") orelse return false;
+    const hbFace = lib.lookup(*const fn (*HbFont) callconv(.c) *HbFace, "hb_font_get_face") orelse return false;
+    const features = lib.lookup(*const fn (*HbFace, u32, c_uint, *c_uint, [*]u32) callconv(.c) c_uint, "hb_ot_layout_table_get_feature_tags") orelse return false;
+    const font = api.pango_context_load_font(context, desc) orelse return false;
+    defer api.g_object_unref(font);
+    const face = hbFace(hbFont(font) orelse return false);
+    var offset: c_uint = 0;
+    var tags: [32]u32 = undefined;
+    while (true) {
+        var count: c_uint = tags.len;
+        const total = features(face, std.mem.readInt(u32, "GSUB", .big), offset, &count, &tags);
+        for (tags[0..count]) |tag| {
+            if (tag == std.mem.readInt(u32, "vert", .big) or tag == std.mem.readInt(u32, "vrt2", .big)) return true;
+        }
+        offset += count;
+        if (count == 0 or offset >= total) return false;
+    }
 }
 
 pub const Face = struct {
     api: *const Api,
     layout: *Layout,
     line_height: u32,
+    vertical: bool,
     strike: ?Strike,
 
     pub fn init(arena: Allocator, spec: m.Font) !Face {
@@ -179,19 +224,36 @@ pub const Face = struct {
         if (spec.files) |files| addFiles(map, files);
         const context = api.pango_font_map_create_context(map);
         defer api.g_object_unref(context);
+        if (spec.vertical) {
+            // Natural gravity keeps wide glyphs upright and uses vertical
+            // punctuation, while narrow Latin follows the rotated baseline.
+            api.pango_context_set_language(context, api.pango_language_from_string("ja"));
+            api.pango_context_set_base_gravity(context, 1); // PANGO_GRAVITY_EAST
+        }
         const layout = api.pango_layout_new(context);
         errdefer api.g_object_unref(layout);
 
         const desc = api.pango_font_description_new();
         defer api.pango_font_description_free(desc);
         const family = try familyName(arena, map, spec);
-        defer arena.free(family);
-        api.pango_font_description_set_family(desc, family);
+        if (family) |name| {
+            defer arena.free(name);
+            api.pango_font_description_set_family(desc, name);
+        }
         api.pango_font_description_set_absolute_size(desc, @as(f64, @floatFromInt(spec.height)) * pango_scale);
         if (spec.bold) api.pango_font_description_set_weight(desc, 700); // PANGO_WEIGHT_BOLD
         if (spec.italic) api.pango_font_description_set_style(desc, 2); // PANGO_STYLE_ITALIC
+        if (spec.vertical and (family == null or !hasVerticalVariant(api, context, desc))) {
+            if (spec.files != null) {
+                // Discard the private config as well: a package may use the
+                // same family name as one of the system fallback fonts.
+                if (Runtime.lib.lookup(*const fn (*FontMap, ?*anyopaque) callconv(.c) void, "pango_fc_font_map_set_config")) |attach|
+                    attach(map, null);
+            }
+            api.pango_font_description_set_family(desc, gothic);
+        }
         api.pango_layout_set_font_description(layout, desc);
-        if (spec.underline) {
+        if (spec.underline and !spec.vertical) {
             const attrs = api.pango_attr_list_new();
             defer api.pango_attr_list_unref(attrs);
             api.pango_attr_list_insert(attrs, api.pango_attr_underline_new(1)); // PANGO_UNDERLINE_SINGLE
@@ -218,7 +280,13 @@ pub const Face = struct {
         var logical: Rectangle = undefined;
         api.pango_layout_get_pixel_extents(layout, null, &logical);
         if (logical.height <= 0) return error.FontUnavailable;
-        return .{ .api = api, .layout = layout, .line_height = @intCast(logical.height), .strike = strike };
+        return .{
+            .api = api,
+            .layout = layout,
+            .line_height = if (spec.vertical) spec.height else @intCast(logical.height),
+            .vertical = spec.vertical,
+            .strike = strike,
+        };
     }
 
     pub fn deinit(self: *Face) void {
@@ -236,19 +304,38 @@ pub const Face = struct {
     }
 
     pub fn measure(self: *Face, utf8: Bytes) !u32 {
+        // Flow submits one cluster per vertical cell, including sideways
+        // Latin. Its shaped advance affects centering, not the column width.
+        if (self.vertical) {
+            if (std.mem.findScalar(u8, utf8, 0) != null) return error.InvalidText;
+            return if (utf8.len == 0) 0 else self.line_height;
+        }
         const logical = try self.shape(utf8, null);
         return @intCast(logical.width);
     }
 
     pub fn paint(self: *Face, arena: Allocator, utf8: Bytes) !m.Mask {
         var ink: Rectangle = undefined;
-        const logical = try self.shape(utf8, &ink);
+        var logical = try self.shape(utf8, &ink);
+        if (self.vertical and utf8.len != 0) {
+            // Work in the unrotated layout coordinates until rasterization.
+            // Center the logical box, not the ink: a vertical stop belongs
+            // in the upper right of the cell, not at its center.
+            const cell: c_int = @intCast(self.line_height);
+            logical.x += @divFloor(logical.width - cell, 2);
+            logical.y += @divFloor(logical.height - cell, 2);
+            logical.width = cell;
+            logical.height = cell;
+        }
         const api = self.api;
         var strike_y: f64 = undefined;
         if (self.strike) |strike| {
             // The baseline can move with fallback fonts. Include the strike
             // even if the glyphs lie entirely below it (e.g. a period).
-            strike_y = pixelsFromPango(api.pango_layout_get_baseline(self.layout)) - strike.position;
+            strike_y = if (self.vertical)
+                @as(f64, @floatFromInt(logical.y)) + (@as(f64, @floatFromInt(logical.height)) - strike.thickness) / 2
+            else
+                pixelsFromPango(api.pango_layout_get_baseline(self.layout)) - strike.position;
             const top: c_int = @intFromFloat(@floor(strike_y));
             const bottom: c_int = @intFromFloat(@ceil(strike_y + strike.thickness));
             if (ink.width == 0 or ink.height == 0) {
@@ -265,15 +352,27 @@ pub const Face = struct {
         if (ink.width == 0 or ink.height == 0) return .{ .pixels = &.{}, .width = 0, .height = 0, .stride = 0 };
         // Cairo image surfaces are limited to signed 16-bit dimensions.
         if (ink.width > 32767 or ink.height > 32767) return error.MaskTooLarge;
-        const stride = api.cairo_format_stride_for_width(cairo_format_a8, ink.width);
-        if (stride <= 0 or stride * ink.height > 64 * 1024 * 1024) return error.MaskTooLarge;
-        const pixels = try arena.alignedAlloc(u8, .@"16", @intCast(stride * ink.height));
+        const width = if (self.vertical) ink.height else ink.width;
+        const height = if (self.vertical) ink.width else ink.height;
+        const stride = api.cairo_format_stride_for_width(cairo_format_a8, width);
+        if (stride <= 0 or stride * height > 64 * 1024 * 1024) return error.MaskTooLarge;
+        const pixels = try arena.alignedAlloc(u8, .@"16", @intCast(stride * height));
         errdefer arena.free(pixels);
         @memset(pixels, 0);
-        const surface = api.cairo_image_surface_create_for_data(pixels.ptr, cairo_format_a8, ink.width, ink.height, stride);
+        const surface = api.cairo_image_surface_create_for_data(pixels.ptr, cairo_format_a8, width, height, stride);
         defer api.cairo_surface_destroy(surface);
         const cr = api.cairo_create(surface);
         defer api.cairo_destroy(cr);
+        // Rotate clockwise directly into the final A8 surface. East-gravity
+        // glyphs have already been counter-rotated by Pango.
+        if (self.vertical) api.cairo_set_matrix(cr, &.{
+            .xx = 0,
+            .yx = 1,
+            .xy = -1,
+            .yy = 0,
+            .x0 = @floatFromInt(width),
+            .y0 = 0,
+        });
         // The default source is opaque. Targeting A8 records only coverage,
         // including bearings and overhang outside the logical advance.
         api.cairo_move_to(cr, @floatFromInt(-ink.x), @floatFromInt(-ink.y));
@@ -286,11 +385,11 @@ pub const Face = struct {
         if (api.cairo_status(cr) != 0 or api.cairo_surface_status(surface) != 0) return error.FontRenderFailed;
         return .{
             .pixels = pixels,
-            .width = @intCast(ink.width),
-            .height = @intCast(ink.height),
+            .width = @intCast(width),
+            .height = @intCast(height),
             .stride = @intCast(stride),
-            .x = ink.x - logical.x,
-            .y = ink.y - logical.y,
+            .x = if (self.vertical) logical.y + logical.height - ink.y - ink.height else ink.x - logical.x,
+            .y = if (self.vertical) ink.x - logical.x else ink.y - logical.y,
         };
     }
 };
@@ -408,6 +507,92 @@ test "Pango resolves Japanese through installed fallback fonts for a Latin famil
     const decomposed = try face.paint(arena.allocator(), "は\u{3099}");
     try std.testing.expect(hasInk(composed));
     try std.testing.expectEqualSlices(u8, composed.pixels, decomposed.pixels);
+}
+
+test "Pango vertical centers sideways Latin in one cell and leaves the underline to the renderer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face = try testFace(.{ .height = 40, .vertical = true, .underline = true });
+    defer face.deinit();
+    try std.testing.expectEqual(40, face.line_height);
+    try std.testing.expectEqual(40, try face.measure("i"));
+    try std.testing.expectEqual(40, try face.measure("e\u{301}"));
+    try std.testing.expectEqual(0, try face.measure(""));
+    try std.testing.expectError(error.InvalidText, face.measure("i\x00"));
+    try std.testing.expect(!hasInk(try face.paint(arena.allocator(), " ")));
+    const latin = try face.paint(arena.allocator(), "i");
+    try std.testing.expect(hasInk(latin) and latin.width > latin.height);
+    const center_y = latin.y + @as(i32, @intCast(latin.height / 2));
+    try std.testing.expect(@abs(center_y - 20) <= 5);
+}
+
+fn requireFamilies(api: *const Api, names: []const [:0]const u8) !void {
+    const family = Runtime.lib.lookup(LookupFamily, "pango_font_map_get_family") orelse return error.SkipZigTest;
+    const map = api.pango_cairo_font_map_new() orelse return error.FontUnavailable;
+    defer api.g_object_unref(map);
+    for (names) |name| if (family(map, name) == null) return error.SkipZigTest;
+}
+
+test "Pango vertical shapes Japanese punctuation and keeps fullwidth text upright" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var face = try testFace(.{ .name = "Noto Sans CJK JP", .height = 48, .vertical = true });
+    defer face.deinit();
+    // Skip systems without the Japanese font used for the ink comparisons.
+    try requireFamilies(face.api, &.{"Noto Sans CJK JP"});
+
+    const one = try face.paint(a, "一");
+    const prolonged = try face.paint(a, "ー");
+    const stop = try face.paint(a, "。");
+    const wide = try face.paint(a, "Ｉ");
+    try std.testing.expect(hasInk(one) and one.width > one.height);
+    try std.testing.expect(hasInk(prolonged) and prolonged.height > prolonged.width);
+    try std.testing.expect(hasInk(stop) and stop.x > 24 and stop.y < 24);
+    try std.testing.expect(hasInk(wide) and wide.height > wide.width);
+    try std.testing.expectEqual(48, try face.measure("は\u{3099}"));
+    try std.testing.expectEqualSlices(u8, (try face.paint(a, "ば")).pixels, (try face.paint(a, "は\u{3099}")).pixels);
+}
+
+test "Pango vertical replaces a Latin-only face with Japanese Gothic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var missing = try testFace(.{ .name = "YASSP Missing Family", .height = 40, .vertical = true });
+    defer missing.deinit();
+    var latin = try testFace(.{ .name = "DejaVu Sans Mono", .height = 40, .vertical = true });
+    defer latin.deinit();
+    // A test using only kana would also pass with per-glyph fallback, leaving
+    // the Latin portion of the vertical column in the wrong family.
+    const fallback = try missing.paint(a, "W");
+    try std.testing.expect(hasInk(fallback));
+    try std.testing.expectEqualSlices(u8, fallback.pixels, (try latin.paint(a, "W")).pixels);
+}
+
+test "Pango vertical preserves the first installed vertical serif in an explicit family list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var missing = try testFace(.{ .name = "YASSP Missing Family", .height = 40, .vertical = true });
+    defer missing.deinit();
+    try requireFamilies(missing.api, &.{ "Noto Serif CJK JP", "Noto Sans CJK JP" });
+    var serif = try testFace(.{ .name = "YASSP Missing Family, @Noto Serif CJK JP", .height = 40, .vertical = true });
+    defer serif.deinit();
+    const mincho = try serif.paint(a, "永");
+    try std.testing.expect(hasInk(mincho));
+    try std.testing.expect(!std.mem.eql(u8, mincho.pixels, (try missing.paint(a, "永")).pixels));
+}
+
+test "Pango vertical strike covers the height of a blank cell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face = try testFace(.{ .height = 40, .vertical = true, .strike = true });
+    defer face.deinit();
+    const strike = try face.paint(arena.allocator(), " ");
+    try std.testing.expect(hasInk(strike) and strike.width < strike.height);
+    try std.testing.expectEqual(0, strike.y);
+    try std.testing.expectEqual(40, strike.height);
+    try std.testing.expect(@abs(strike.x - 20) <= 3);
 }
 
 test "Pango RTL ink is relative to the logical origin, not the layout limit" {

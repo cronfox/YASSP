@@ -10,6 +10,7 @@ const Arena = std.heap.ArenaAllocator;
 const Allocator = mem.Allocator;
 const Bytes = []const u8;
 const t = @import("live_types.zig");
+const Traffic = @import("balloon/traffic.zig");
 const relay = @import("relay.zig");
 const request = @import("web_request.zig");
 const transport = @import("web_transport.zig");
@@ -104,6 +105,9 @@ const Job = struct {
     memory: Arena,
     request: request.Request,
     command: Bytes = "",
+    scope: u32 = 0,
+    total: std.atomic.Value(u32) = .init(0),
+    received: std.atomic.Value(u32) = .init(0),
     response: transport.Response = .{},
     path: Bytes = "",
     id: u32 = 0,
@@ -194,6 +198,7 @@ const Job = struct {
 
     pub fn head(self: *Job, response: transport.Response) !void {
         self.response = response;
+        self.total.store(std.math.cast(u32, response.content_length orelse 0) orelse 0, .monotonic);
         self.last.store(relay.time(self.bridge.io), .release);
         if (response.version.len != 0) try self.publish(try self.ssl(self.memory.allocator()));
     }
@@ -202,6 +207,7 @@ const Job = struct {
         self.last.store(relay.time(self.bridge.io), .release);
         if (self.bytes.items.len + bytes.len > self.request.limit()) return error.StreamTooLong;
         try self.bytes.appendSlice(self.bridge.gpa, bytes);
+        self.received.store(@intCast(self.bytes.items.len), .monotonic);
         if (self.request.progress and self.bytes.items.len >= self.next_progress) {
             self.next_progress = self.bytes.items.len + self.request.limit() / 16;
             var scratch = Arena.init(self.bridge.gpa);
@@ -250,8 +256,28 @@ pub const Delivery = struct {
     }
 };
 
+test "Balloon web counters follow only active jobs, respect nodescript and stop on completion" {
+    var job = Job{ .memory = Arena.init(testing.allocator), .request = .{ .method = .GET, .rss = false, .url = "http://example.org/" }, .scope = 5 };
+    defer job.memory.deinit();
+    var manager: Manager = .{};
+    manager.jobs[2] = &job;
+    try testing.expect(manager.downloads()[2] == null);
+    job.started = 1;
+    job.received.store(12, .monotonic);
+    job.total.store(48, .monotonic);
+    const progress = manager.downloads()[2].?;
+    try testing.expectEqual(5, progress.scope);
+    try testing.expectEqual(12, progress.current.?);
+    try testing.expectEqual(48, progress.total);
+    job.request.nodescript = true;
+    try testing.expect(manager.downloads()[2] == null);
+    job.request.nodescript = false;
+    job.done.set(testing.io);
+    try testing.expect(manager.downloads()[2] == null);
+}
+
 pub const Manager = struct {
-    jobs: [4]?*Job = @splat(null),
+    jobs: [@typeInfo(Traffic.Downloads).array.len]?*Job = @splat(null),
     serial: u32 = 0,
 
     pub fn deinit(self: *Manager) void {
@@ -287,7 +313,17 @@ pub const Manager = struct {
         return due;
     }
 
-    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, depth: u8, args: []const Bytes, exe: Bytes, source: @import("permissions.zig").Source) !?t.Event {
+    pub fn downloads(self: *const Manager) Traffic.Downloads {
+        var status: Traffic.Downloads = @splat(null);
+        for (self.jobs, &status) |entry, *out| {
+            const job = entry orelse continue;
+            if (job.started == 0 or job.request.nodescript or job.reason != null or job.done.isSet()) continue;
+            out.* = .{ .scope = job.scope, .current = job.received.load(.monotonic), .total = job.total.load(.monotonic) };
+        }
+        return status;
+    }
+
+    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, scope: u32, depth: u8, args: []const Bytes, exe: Bytes, source: @import("permissions.zig").Source) !?t.Event {
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
         } else null;
@@ -316,6 +352,7 @@ pub const Manager = struct {
             .memory = memory,
             .request = req,
             .command = command,
+            .scope = scope,
             .path = path,
             .id = self.serial,
             .generation = generation,
@@ -531,7 +568,7 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
     defer manager.deinit();
     for ([_]Bytes{ "http-get", "rss-get" }, [_]bool{ false, true }) |method, headless| {
         bridge.config.headless = headless;
-        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile" }, exe, .ghost) == null);
+        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile" }, exe, .ghost) == null);
         try testing.expectEqualStrings("", bridge.outbox.items);
         try testing.expect(manager.waiting(1));
         try manager.jobs[0].?.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
@@ -550,7 +587,7 @@ test "web restricted refuses headless requests without a ticket or worker" {
     defer bridge.deinit();
     var manager: Manager = .{};
     defer manager.deinit();
-    const result = (try manager.start(pool.allocator(), &bridge, &test_ghost, 1, 1, &.{ "rss-get", "https://news.example/feed", "--sync=OnFeed" }, "", .ghost)).?;
+    const result = (try manager.start(pool.allocator(), &bridge, &test_ghost, 1, 0, 1, &.{ "rss-get", "https://news.example/feed", "--sync=OnFeed" }, "", .ghost)).?;
     try testing.expectEqualStrings("OnFeedFailure", result.id);
     try testing.expectEqualStrings("artificial", result.refs[4].?);
     try testing.expect(!manager.waiting(1));
@@ -573,7 +610,7 @@ test "web output stays in the requesting package after descriptor replacement" {
     defer bridge.deinit();
     var manager: Manager = .{};
     defer manager.deinit();
-    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }, "", .ghost) == null);
+    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 0, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }, "", .ghost) == null);
     const job = manager.jobs[0].?;
     const prompt = try relay.decode(relay.Notice, a, bridge.outbox.items);
     try testing.expect(prompt.kind == .web_permission and prompt.scope == job.id and job.future == null);

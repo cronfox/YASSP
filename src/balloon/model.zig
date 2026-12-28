@@ -44,10 +44,13 @@ pub const Geometry = struct {
     box: Rect,
     offset: Point,
     position: Position,
+    limit: bool = true,
+    dpi: u32 = 96,
 };
 
 pub const Color = struct { r: u8 = 0, g: u8 = 0, b: u8 = 0 };
 pub const Font = struct {
+    vertical: bool = false,
     files: ?*const @import("font_files.zig") = null,
     fallback: ?Bytes = null,
     name: Bytes = "ＭＳ ゴシック",
@@ -103,6 +106,7 @@ pub const Label = struct {
     text: Bytes,
     kind: enum { choice, anchor, visited } = .choice,
 };
+pub const Pressed = enum { ok, cancel, mode };
 pub const Options = struct {
     scope: u32 = 0,
     input: bool = false,
@@ -121,6 +125,10 @@ pub const Options = struct {
     optional_wait: bool = false,
     online: ?u32 = null,
     optional_online: bool = false,
+    online_elapsed_ms: ?u64 = null,
+    inline_markers: bool = false,
+    inline_marker: ?@import("../surface/model.zig").Bitmap = null,
+    marker_outside: bool = false,
     sender: ?Bytes = null,
     number: ?Bytes = null,
     scroll: u32 = 0,
@@ -130,7 +138,7 @@ pub const Options = struct {
     font_height: ?u16 = null,
     disabled_height: u16 = 12,
     font_files: ?*const @import("font_files.zig") = null,
-    pressed: ?enum { ok, cancel, mode } = null,
+    pressed: ?Pressed = null,
 };
 
 pub const Run = struct {

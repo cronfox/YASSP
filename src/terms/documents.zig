@@ -8,6 +8,7 @@ const Bytes = []const u8;
 const t = @import("../live_types.zig");
 const Pack = t.Pack;
 const library = @import("../library.zig");
+const charset = @import("../charset.zig");
 const catalog = @import("../explorer/catalog.zig");
 const files = @import("../explorer/files.zig");
 const manifest = @import("../nar/manifest.zig");
@@ -27,18 +28,22 @@ fn select(io: Io, a: Allocator, base: Bytes, ghost: Pack, kind: Kind, name: Byte
 
 const Readme = struct { title: Bytes, body: Bytes };
 
-fn readme(io: Io, a: Allocator, base: Bytes, ghost: Pack, requested: Bytes, name: Bytes) !Readme {
+fn readme(io: Io, a: Allocator, base: Bytes, ghost: Pack, requested: Bytes, name: Bytes, fallback: charset.Fallback) !Readme {
     const kind = if (requested.len == 0 and name.len == 0) Kind.ghost else std.meta.stringToEnum(Kind, requested) orelse return error.InvalidSelection;
     switch (kind) {
         .ghost, .shell, .balloon, .headline, .plugin => {},
         else => return error.InvalidSelection,
     }
-    const pack = try select(io, a, base, ghost, kind, name);
+    return packageReadme(io, a, kind, try select(io, a, base, ghost, kind, name), fallback);
+}
+
+fn packageReadme(io: Io, a: Allocator, kind: Kind, pack: Pack, fallback: charset.Fallback) !Readme {
     const dir = try files.openAbsolute(io, pack.path, true);
     defer dir.close(io);
     const raw = if (kind == .ghost) try library.ghostDescriptor(io, a, dir) else try library.descriptor(io, a, dir);
-    const text = try @import("../charset.zig").text(a, raw);
-    return .{ .title = pack.name, .body = try catalog.scriptReadme(io, a, dir, kind, pack, text) };
+    const balloon = @import("../balloon/descriptor.zig");
+    const fields = if (kind == .balloon) try balloon.cleanText(a, try balloon.decode(a, raw)) else try charset.text(a, raw);
+    return .{ .title = pack.name, .body = try catalog.scriptReadme(io, a, dir, kind, pack, fields, fallback) };
 }
 
 fn terms(io: Io, a: Allocator, root: Bytes) !Bytes {
@@ -57,6 +62,16 @@ pub fn hasTerms(io: Io, a: Allocator, root: Bytes) bool {
     const dir = files.openAbsolute(io, root, true) catch return false;
     defer dir.close(io);
     return (manifest.readTermsFile(io, a, dir, "terms.txt") catch return false) != null;
+}
+
+pub fn hasBalloonReadme(io: Io, a: Allocator, pack: Pack) bool {
+    if (pack.path.len == 0) return false;
+    const dir = files.openAbsolute(io, pack.path, true) catch return false;
+    defer dir.close(io);
+    const balloon = @import("../balloon/descriptor.zig");
+    const raw = library.descriptor(io, a, dir) catch return false;
+    const text = balloon.cleanText(a, balloon.decode(a, raw) catch return false) catch return false;
+    return catalog.hasBalloonReadme(io, a, dir, pack, text) catch false;
 }
 
 fn termsEvent(result: c_int) ?t.Event {
@@ -99,6 +114,7 @@ pub const Windows = struct {
     // Bound both the number of native windows and the retained text.
     readers: [8]Reader = undefined,
     count: usize = 0,
+    readme_fallback: charset.Fallback = .automatic,
 
     pub fn deinit(self: *Windows) void {
         for (self.readers[0..self.count]) |r| r.api.reader_destroy.?(r.view);
@@ -128,7 +144,28 @@ pub const Windows = struct {
 
     pub fn openReadme(self: *Windows, io: Io, a: Allocator, base: Bytes, ghost: Pack, requested: Bytes, name: Bytes) !void {
         if (self.count == self.readers.len) return error.TooManyWindows;
-        const doc = try readme(io, a, base, ghost, requested, name);
+        try self.showReadme(a, try readme(io, a, base, ghost, requested, name, self.readme_fallback));
+    }
+
+    /// Install and menu selections already identify a specific package.
+    /// A same-named Balloon in another group must not replace it.
+    pub fn openBalloonReadme(self: *Windows, io: Io, a: Allocator, pack: Pack) !void {
+        if (self.count == self.readers.len) return error.TooManyWindows;
+        try self.showReadme(a, try packageReadme(io, a, .balloon, pack, self.readme_fallback));
+    }
+
+    pub fn installedBalloons(self: *Windows, io: Io, a: Allocator, result: @import("../nar/types.zig").Result) void {
+        for (result.items) |item| {
+            if (item.kind != .balloon or item.replaced) continue;
+            self.openBalloonReadme(io, a, .{ .name = item.name, .path = item.path }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.TooManyWindows, error.DialogUnavailable => return,
+                else => std.log.warn("Balloon README: {t}", .{err}),
+            };
+        }
+    }
+
+    fn showReadme(self: *Windows, a: Allocator, doc: Readme) !void {
         const caption = try title(a, .ex_readme, doc.title);
         try self.show(caption, &.{.{ .title = caption.ptr, .body = (try a.dupeSentinel(u8, doc.body, 0)).ptr, .url = null }}, 0, false);
     }
@@ -167,7 +204,7 @@ test "script README resolves a running Ghost outside the profile and grouped pac
     try tmp.dir.writeFile(io, .{ .sub_path = "live/ghost/master/descript.txt", .data = "name,A\nreadme,docs\\info.txt\nreadme.charset,GBK" });
     try tmp.dir.writeFile(io, .{ .sub_path = "live/Docs/INFO.txt", .data = "\xd6\xd0" });
     try tmp.dir.writeFile(io, .{ .sub_path = "live/readme.txt", .data = "wrong" });
-    try testing.expectEqualStrings("中", (try readme(io, a, root, ghost, "", "")).body);
+    try testing.expectEqualStrings("中", (try readme(io, a, root, ghost, "", "", .automatic)).body);
     const cases = [_]struct { Bytes, Bytes, Bytes }{
         .{ "ghost", "groups/g/ghost/B", "Emily/Phase4" }, .{ "shell", "live/shell/B", "B" },
         .{ "balloon", "balloon/B", "B" },                 .{ "headline", "headline/B", "B" },
@@ -179,10 +216,61 @@ test "script README resolves a running Ghost outside the profile and grouped pac
         try tmp.dir.createDirPath(io, dir);
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/descript.txt", .{dir}), .data = try std.fmt.allocPrint(a, "name,{s}", .{name}) });
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/README.TXT", .{folder}), .data = kind });
-        try testing.expectEqualStrings(kind, (try readme(io, a, root, ghost, kind, name)).body);
+        try testing.expectEqualStrings(kind, (try readme(io, a, root, ghost, kind, name, .automatic)).body);
     }
-    try testing.expectError(error.FileNotFound, readme(io, a, root, ghost, "ghost", ghost.path));
-    try testing.expectError(error.InvalidSelection, readme(io, a, root, ghost, "language", "B"));
+    try testing.expectError(error.FileNotFound, readme(io, a, root, ghost, "ghost", ghost.path, .automatic));
+    try testing.expectError(error.InvalidSelection, readme(io, a, root, ghost, "language", "B", .automatic));
+}
+
+test "script Balloon README cleans descriptor escapes and selects safe fallbacks in Explorer order" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ghost = Pack{ .name = "A", .path = root };
+    try tmp.dir.createDirPath(io, "balloon/B");
+    const desc = "balloon/B/descript.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = desc, .data = "name,B\nreadme,\\%notes.txt\nreadme.charset,GBK" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/%notes.txt", .data = "\xd6\xd0" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/readme.txt", .data = "Plain" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/readme.md", .data = "Markdown" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/README.RTF", .data = "{\\rtf1\\ansicpg932 \\'82\\'a0}" });
+    try testing.expectEqualStrings("中", (try readme(io, a, root, ghost, "balloon", "B", .automatic)).body);
+    try tmp.dir.writeFile(io, .{ .sub_path = desc, .data = "name,B\nreadme,missing" });
+    try testing.expectEqualStrings("Markdown", (try readme(io, a, root, ghost, "balloon", "B", .automatic)).body);
+    try tmp.dir.deleteFile(io, "balloon/B/readme.md");
+    try tmp.dir.writeFile(io, .{ .sub_path = desc, .data = "name,B" });
+    try testing.expectEqualStrings("あ", (try readme(io, a, root, ghost, "balloon", "B", .automatic)).body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/secret.rtf", .data = "{\\rtf1 private}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = desc, .data = "name,B\nreadme,../secret.rtf" });
+    try tmp.dir.deleteFile(io, "balloon/B/README.RTF");
+    if (@import("builtin").os.tag == .linux)
+        try tmp.dir.symLink(io, "../secret.rtf", "balloon/B/README.RTF", .{});
+    try testing.expectEqualStrings("Plain", (try readme(io, a, root, ghost, "balloon", "B", .automatic)).body);
+    try tmp.dir.deleteFile(io, "balloon/B/readme.txt");
+    var windows: Windows = .{};
+    defer windows.deinit();
+    try testing.expectError(error.FileNotFound, windows.openBalloonReadme(io, a, .{ .name = "B", .path = try tmp.dir.realPathFileAlloc(io, "balloon/B", a) }));
+}
+
+test "Balloon README uses the installed directory rather than a namesake and honors the reader fallback" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "balloon/B");
+    try tmp.dir.createDirPath(io, "groups/Shelf/balloon/B");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/descript.txt", .data = "name,B" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/B/readme.md", .data = "wrong" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "groups/Shelf/balloon/B/descript.txt", .data = "name,B" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "groups/Shelf/balloon/B/readme.txt", .data = "\xd6\xd0" });
+    const installed = Pack{ .name = "B", .path = try tmp.dir.realPathFileAlloc(io, "groups/Shelf/balloon/B", a) };
+    try testing.expectEqualStrings("中", (try packageReadme(io, a, .balloon, installed, .gbk)).body);
 }
 
 test "script viewer prefers the SSP text default unless the descriptor selects Markdown" {
@@ -197,9 +285,9 @@ test "script viewer prefers the SSP text default unless the descriptor selects M
     try tmp.dir.writeFile(io, .{ .sub_path = "readme.txt", .data = "default" });
     try tmp.dir.writeFile(io, .{ .sub_path = "readme.md", .data = "markdown" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,A" });
-    try testing.expectEqualStrings("default", (try readme(io, a, "", ghost, "", "")).body);
+    try testing.expectEqualStrings("default", (try readme(io, a, "", ghost, "", "", .automatic)).body);
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,A\nreadme,readme.md" });
-    try testing.expectEqualStrings("markdown", (try readme(io, a, "", ghost, "", "")).body);
+    try testing.expectEqualStrings("markdown", (try readme(io, a, "", ghost, "", "", .automatic)).body);
 }
 
 test "unavailable desktop cannot leave a reader alive or return a Ghost decision" {
@@ -227,7 +315,7 @@ test "script documents reject linked and escaped files and only accept root term
     const ghost = Pack{ .name = "A", .path = try tmp.dir.realPathFileAlloc(io, "pack", a) };
     try tmp.dir.writeFile(io, .{ .sub_path = "hidden.txt", .data = "private" });
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/ghost/master/descript.txt", .data = "name,A\nreadme,../hidden.txt" });
-    try testing.expectError(error.FileNotFound, readme(io, a, "", ghost, "", ""));
+    try testing.expectError(error.FileNotFound, readme(io, a, "", ghost, "", "", .automatic));
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/terms.md", .data = "not applicable" });
     try tmp.dir.writeFile(io, .{ .sub_path = "pack/ghost/master/terms.txt", .data = "not applicable" });
     try testing.expectError(error.FileNotFound, terms(io, a, ghost.path));
@@ -240,7 +328,7 @@ test "script documents reject linked and escaped files and only accept root term
         try tmp.dir.symLink(io, "../hidden.txt", "pack/terms.txt", .{});
         try tmp.dir.symLink(io, "../hidden.txt", "pack/readme.txt", .{});
         try testing.expectError(error.UnsafePath, terms(io, a, ghost.path));
-        try testing.expectError(error.FileNotFound, readme(io, a, "", ghost, "", ""));
+        try testing.expectError(error.FileNotFound, readme(io, a, "", ghost, "", "", .automatic));
     }
 }
 

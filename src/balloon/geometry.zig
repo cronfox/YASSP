@@ -73,12 +73,18 @@ pub fn position(fields: *const m.Fields) m.Position {
     return alignment(fields.get("windowposition.x")) orelse alignment(fields.base.get("windowposition.x")) orelse .side;
 }
 
+// Layout and metrics can read the same descriptor on every animation tick.
+var warned_window_x: std.atomic.Value(bool) = .init(false);
+
 fn windowX(raw: ?m.Bytes) !i32 {
     const text = raw orelse return 0;
-    // Unknown keywords (including "left" and "right") mean a zero offset.
+    if (alignment(text) != null) return 0;
     const digits = std.mem.trimStart(u8, text, "+-");
-    if (digits.len == 0 or text.len - digits.len > 1) return 0;
-    for (digits) |c| if (!std.ascii.isDigit(c)) return 0;
+    if (digits.len == 0 or text.len - digits.len > 1 or std.mem.findNone(u8, digits, "0123456789") != null) {
+        if (!warned_window_x.swap(true, .monotonic))
+            std.log.warn("Balloon: unsupported windowposition.x; expected an offset, center, top or bottom. Using 0.", .{});
+        return 0;
+    }
     return integer(text);
 }
 
@@ -91,6 +97,35 @@ pub fn windowOffset(fields: *const m.Fields) !m.Point {
 
 fn numberAxis(fields: *const m.Fields, comptime key: m.Bytes, comptime alias: m.Bytes) ?m.Bytes {
     return fields.local.get(key) orelse fields.local.get(alias) orelse fields.base.get(key) orelse fields.base.get(alias);
+}
+
+test "Balloon DPI is global while screen containment follows the selected image" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fields = try @import("descriptor.zig").parse(arena.allocator(), "dpi,144\nwindowposition.limit,0", "dpi,192\nwindowposition.limit,1");
+    const side = try resolve(&fields, 360, 160, null);
+    try testing.expect(side.limit);
+    try testing.expectEqual(144, side.dpi);
+    try testing.expectEqual(100, displayPercent(150, 96, side.dpi));
+    try testing.expectEqual(125, displayPercent(125, 144, side.dpi));
+    const global = try resolve(&.{ .base = fields.base }, 360, 160, null);
+    try testing.expect(!global.limit);
+    try testing.expectEqual(150, displayPercent(100, 144, (try resolve(&.{}, 300, 160, null)).dpi));
+}
+
+pub fn displayPercent(user_zoom: u32, display_dpi: u32, recommended: u32) u32 {
+    const physical = if (display_dpi == 0) 96 else display_dpi;
+    const percent = (@as(u64, user_zoom) * physical + recommended / 2) / recommended;
+    return @intCast(std.math.clamp(percent, 1, 400));
+}
+
+fn preferredDpi(fields: *const m.Fields) u32 {
+    const dpi = std.fmt.parseUnsigned(u32, fields.base.get("dpi") orelse return 96, 10) catch return 96;
+    return if (dpi == 0) 96 else dpi;
+}
+
+pub fn windowLimit(fields: *const m.Fields) bool {
+    return @import("descriptor.zig").boolean(fields.get("windowposition.limit"), true);
 }
 
 /// Resolve relative coordinates for this bitmap, not for the whole resource.
@@ -149,6 +184,8 @@ pub fn resolve(fields: *const m.Fields, width: u32, height: u32, input: ?u32) !m
         .box = try inputBox(fields, size, input == 5),
         .offset = try windowOffset(fields),
         .position = position(fields),
+        .limit = windowLimit(fields),
+        .dpi = preferredDpi(fields),
     };
 }
 
@@ -242,6 +279,13 @@ test "window offsets are signed, and numeric overrides keep global centering" {
     const side = try resolve(&fields, 100, 50, null);
     try testing.expectEqual(m.Position.side, side.position);
     try testing.expectEqual(m.Point{ .x = -12, .y = -8 }, side.offset);
+    for ([_]m.Bytes{ "left", "right", "free" }) |invalid| {
+        try fields.local.put(testing.allocator, "windowposition.x", invalid);
+        const fallback = try resolve(&fields, 100, 50, null);
+        try testing.expectEqual(m.Position.side, fallback.position);
+        try testing.expectEqual(m.Point{ .x = 0, .y = -8 }, fallback.offset);
+    }
+    try fields.local.put(testing.allocator, "windowposition.x", "-12");
     try fields.base.put(testing.allocator, "windowposition.x", "center");
     try testing.expectEqual(m.Position.top, (try resolve(&fields, 100, 50, null)).position);
     try fields.local.put(testing.allocator, "windowposition.x", "bottom");

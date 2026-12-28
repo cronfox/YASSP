@@ -12,6 +12,13 @@ const Arena = std.heap.ArenaAllocator;
 pub const Cursor = struct {
     shape: Shape = .arrow,
     file: Bytes = "",
+    fallback_file: Bytes = "",
+
+    // The native decoder can still reject a structurally valid file. Keep
+    // both candidates in the reply, followed by the stock shape.
+    pub fn files(self: Cursor) [2]Bytes {
+        return .{ self.file, self.fallback_file };
+    }
 };
 
 pub const Display = struct {
@@ -22,11 +29,12 @@ pub const Display = struct {
     stationary: bool = false,
 };
 
-fn cursorRole(editor: @FieldType(t.Hit, "editor"), link: bool, name: Bytes) Shape {
-    return switch (editor) {
+fn cursorRole(hit: t.Hit) Shape {
+    return switch (hit.editor) {
         .field => .text,
-        .ok, .cancel, .slider => .finger,
-        .none => if (link or name.len != 0) .finger else .arrow,
+        .ok, .cancel, .mode, .slider => .finger,
+        .none => if (hit.label != null or hit.scroll_arrow != null or
+            (hit.part == .shell and hit.region.name.len != 0)) .finger else .arrow,
     };
 }
 
@@ -42,12 +50,15 @@ pub const Feedback = struct {
     wait: Cursor = .{ .shape = .wait },
 
     pub fn create(io: std.Io, gpa: Allocator, stage: anytype, hit: t.Hit, id: u64, tip: Bytes) !Feedback {
+        return init(io, gpa, stage.pointerState(), .{ stage.info.shell.path, stage.g.master, stage.info.balloon.path }, hit, id, tip);
+    }
+
+    fn init(io: std.Io, gpa: Allocator, state: *const pointer.State, paths: [3]Bytes, hit: t.Hit, id: u64, tip: Bytes) !Feedback {
         var result: Feedback = .{ .memory = .init(gpa), .id = id };
         errdefer result.memory.deinit();
         const a = result.memory.allocator();
         if (tip.len != 0 and tip.len <= 65536 and std.mem.findScalar(u8, tip, 0) == null and std.unicode.utf8ValidateSlice(tip))
             result.tip = try a.dupeSentinel(u8, tip, 0);
-        const state = stage.pointerState();
         const speech = hit.part == .balloon;
         var scratch = Arena.init(gpa);
         defer scratch.deinit();
@@ -55,12 +66,12 @@ pub const Feedback = struct {
             .io = io,
             .scratch = scratch.allocator(),
             .arena = a,
-            .paths = .{ stage.info.shell.path, stage.g.master, stage.info.balloon.path },
+            .paths = paths,
         };
         defer files.close();
         const name = hit.region.name;
         const bust = !speech and std.ascii.eqlIgnoreCase(name, "Bust");
-        const normal: Shape = if (bust) .hand else cursorRole(hit.editor, hit.label != null, name);
+        const normal: Shape = if (bust) .hand else cursorRole(hit);
         const pressed: Shape = if (bust) .grip else normal;
         result.wait = try files.default(state, speech, .wait);
         if (speech or name.len == 0) {
@@ -77,7 +88,7 @@ pub const Feedback = struct {
         inline for (.{ .mouseup, .mousedown, .mouserightdown, .mousehover, .mousewheel }, .{ "up", "down", "right", "hover", "wheel" }, .{ normal, pressed, Shape.finger, Shape.arrow, Shape.arrow }) |kind, field, role| {
             const path = state.lookup(hit.scope, kind, name) orelse "";
             if (path.len != 0) {
-                @field(result, field) = try files.resolve(path, role, false);
+                @field(result, field) = try files.resolve(path, role);
             } else {
                 const cached = defaults.getPtr(role);
                 if (cached.* == null) cached.* = try files.default(state, false, role);
@@ -103,25 +114,65 @@ const Files = struct {
     }
 
     fn default(self: *Files, state: *const pointer.State, speech: bool, shape: Shape) !Cursor {
-        return self.resolve(state.cursor(speech, shape), shape, speech and state.fromBalloon(shape));
+        const sources = state.cursor(speech, shape);
+        var primary: Bytes = "";
+        if (sources.balloon) |path| {
+            if (pointer.system(path)) |system| return .{ .shape = system };
+            if (sources.local or !std.mem.eql(u8, path, sources.ghost orelse ""))
+                primary = try self.file(path, sources.local);
+        }
+        const fallback = if (sources.ghost) |path| try self.resolve(path, sources.fallback) else Cursor{ .shape = sources.fallback };
+        if (primary.len == 0) return fallback;
+        return .{ .shape = fallback.shape, .file = primary, .fallback_file = fallback.file };
     }
 
-    fn resolve(self: *Files, path: Bytes, fallback: Shape, balloon: bool) !Cursor {
+    fn resolve(self: *Files, path: Bytes, fallback: Shape) !Cursor {
         if (pointer.system(path)) |shape| return .{ .shape = shape };
-        const order = if (balloon) [_]usize{ 2, 0, 1 } else [_]usize{ 0, 1, 2 };
-        for (order) |i| {
-            if ((!balloon and i == 2) or self.paths[i].len == 0) continue;
+        return .{ .shape = fallback, .file = try self.file(path, false) };
+    }
+
+    fn file(self: *Files, path: Bytes, local: bool) !Bytes {
+        const roots: []const usize = if (local) &.{2} else &.{ 0, 1 };
+        for (roots) |i| {
+            if (self.paths[i].len == 0) continue;
             if (!self.attempted[i]) {
                 self.attempted[i] = true;
-                self.loaders[i] = Loader.open(self.io, self.scratch, self.paths[i]) catch null;
+                var loader = Loader.open(self.io, self.scratch, self.paths[i]) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => continue,
+                };
+                loader.index_arena = self.scratch;
+                loader.arena = self.arena;
+                self.loaders[i] = loader;
             }
             const loader = if (self.loaders[i]) |*l| l else continue;
-            const data = loader.cursor(path) catch continue;
-            if (!std.mem.startsWith(u8, data, "\x00\x00\x02\x00") and
-                !(data.len >= 12 and std.mem.eql(u8, data[0..4], "RIFF") and std.mem.eql(u8, data[8..12], "ACON"))) continue;
-            return .{ .shape = fallback, .file = try self.arena.dupe(u8, data) };
+            const data = loader.cursor(path) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            if (validContainer(data)) return data;
+            self.arena.free(data);
         }
-        return .{ .shape = fallback };
+        return "";
+    }
+
+    fn validContainer(data: Bytes) bool {
+        if (std.mem.startsWith(u8, data, "RIFF")) {
+            if (data.len < 20 or !std.mem.eql(u8, data[8..12], "ACON")) return false;
+            const size = std.mem.readInt(u32, data[4..8], .little);
+            return size >= 12 and size <= data.len - 8;
+        }
+        if (data.len < 22 or !std.mem.startsWith(u8, data, "\x00\x00\x02\x00")) return false;
+        const count: usize = std.mem.readInt(u16, data[4..6], .little);
+        const end = 6 + count * 16;
+        if (count == 0 or end > data.len) return false;
+        for (0..count) |i| {
+            const entry = data[6 + i * 16 ..][0..16];
+            const size = std.mem.readInt(u32, entry[8..12], .little);
+            const offset = std.mem.readInt(u32, entry[12..16], .little);
+            if (offset < end or offset > data.len or size == 0 or size > data.len - offset) return false;
+        }
+        return true;
     }
 };
 
@@ -135,6 +186,9 @@ pub const Tracker = struct {
     choice_revision: u64 = 0,
     editor: @FieldType(t.Hit, "editor") = .none,
     editor_serial: u64 = 0,
+    scroll_arrow: @FieldType(t.Hit, "scroll_arrow") = null,
+    provisional: Shape = .arrow,
+    busy: bool = false,
     button: ?u8 = null,
     reply: ?Feedback = null,
     due: u64 = 0,
@@ -161,6 +215,7 @@ pub const Tracker = struct {
     pub fn changedTarget(self: *const Tracker, hit: t.Hit) bool {
         return self.invalidate or hit.part == .empty or self.label != hit.label or
             self.editor != hit.editor or self.editor_serial != hit.editor_serial or
+            self.scroll_arrow != hit.scroll_arrow or
             (hit.label != null and (self.link_revision != hit.link_revision or self.choice_revision != hit.choice_revision)) or
             !std.mem.eql(u8, self.name.items, hit.region.name);
     }
@@ -195,6 +250,8 @@ pub const Tracker = struct {
             self.choice_revision = hit.choice_revision;
             self.editor = hit.editor;
             self.editor_serial = hit.editor_serial;
+            self.scroll_arrow = hit.scroll_arrow;
+            self.provisional = pointer.stock(hit.part == .balloon, cursorRole(hit));
             self.discard();
         }
         self.point = input.point;
@@ -205,7 +262,7 @@ pub const Tracker = struct {
             .up, .drag_end, .double_click => self.button = null,
             else => {},
         }
-        self.show(now, false, changed, result);
+        self.show(now, changed, result);
         return self.serial;
     }
 
@@ -221,11 +278,12 @@ pub const Tracker = struct {
                 retired.deinit();
             }
         }
-        if (self.window != null) self.show(now, busy, refresh, result);
+        self.busy = busy;
+        if (self.window != null) self.show(now, refresh, result);
     }
 
-    fn show(self: *Tracker, now: u64, busy: bool, refresh: bool, result: *t.Update) void {
-        const phase: @FieldType(Tracker, "phase") = if (busy) .wait else if (self.button) |b| (if (b == 1) .right else .down) else if (now >= self.due) .hover else if (self.wheel) .wheel else .normal;
+    fn show(self: *Tracker, now: u64, refresh: bool, result: *t.Update) void {
+        const phase: @FieldType(Tracker, "phase") = if (self.busy) .wait else if (self.button) |b| (if (b == 1) .right else .down) else if (now >= self.due) .hover else if (self.wheel) .wheel else .normal;
         if (!refresh and phase == self.phase) return;
         self.phase = phase;
         var display: Display = .{ .window = self.window.?, .tip_changed = refresh, .stationary = phase == .hover };
@@ -239,10 +297,103 @@ pub const Tracker = struct {
                 .wheel => f.wheel,
                 .wait => f.wait,
             };
-        } else display.cursor.shape = if (busy) .wait else cursorRole(self.editor, self.label != null, self.name.items);
+        } else display.cursor.shape = if (self.busy) .wait else self.provisional;
         result.feedback = display;
     }
 };
+
+test "Balloon cursor files respect descriptor roots, native decode fallback and property reset" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var paths = Arena.init(a);
+    defer paths.deinit();
+    var roots: [3]Bytes = undefined;
+    for ([_]Bytes{ "shell", "master", "balloon" }, &roots) |name, *root| {
+        try tmp.dir.createDirPath(io, name);
+        root.* = try tmp.dir.realPathFileAlloc(io, name, paths.allocator());
+    }
+    // Distinct one-pixel DIBs, including a same-name decoy outside the Balloon.
+    const header = "\x00\x00\x02\x00\x01\x00\x01\x01\x00\x00\x00\x00\x00\x00\x30\x00\x00\x00\x16\x00\x00\x00" ++
+        "\x28\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x01\x00\x20\x00" ++ @as([24]u8, @splat(0));
+    const local = header ++ "\xff\x00\x00\xff\x00\x00\x00\x00";
+    const ghost = header ++ "\x00\xff\x00\xff\x00\x00\x00\x00";
+    const other = header ++ "\x00\x00\xff\xff\x00\x00\x00\x00";
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/Point.cur", .data = local });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/broken.cur", .data = header });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/invalid.ani", .data = "RIFF\x44\x00\x00\x00ACON" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/point.cur", .data = other });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/missing.cur", .data = other });
+    try tmp.dir.writeFile(io, .{ .sub_path = "master/missing.cur", .data = other });
+    try tmp.dir.writeFile(io, .{ .sub_path = "master/ghost.cur", .data = ghost });
+
+    var state: pointer.State = .{};
+    defer state.deinit(a);
+    state.bind(&.{}, pointer.descriptor("cursor,ghost.cur\nmousecursor.text,system:help\nmousecursor.wait,ghost.cur"));
+    state.balloon(pointer.descriptor("mousecursor,point.CUR\nmousecursor.text,broken.cur\nmousecursor.wait,invalid.ani\nmousecursor.arrow,missing.cur"));
+    var packet = try Feedback.init(io, a, &state, roots, .{ .part = .balloon, .label = 0 }, 1, "");
+    defer packet.memory.deinit();
+    try std.testing.expectEqualSlices(u8, local, packet.up.files()[0]);
+    try std.testing.expectEqualSlices(u8, ghost, packet.up.files()[1]);
+    try std.testing.expectEqual(.arrow, packet.up.shape);
+    try std.testing.expectEqualSlices(u8, ghost, packet.wait.file);
+    try std.testing.expectEqual(.wait, packet.wait.shape);
+
+    var field = try Feedback.init(io, a, &state, roots, .{ .part = .balloon, .editor = .field }, 2, "");
+    defer field.memory.deinit();
+    try std.testing.expectEqual(.help, field.up.shape);
+    try std.testing.expectEqual(0, field.up.file.len);
+    var empty = try Feedback.init(io, a, &state, roots, .{ .part = .balloon }, 3, "");
+    defer empty.memory.deinit();
+    try std.testing.expectEqual(.arrow, empty.up.shape);
+    try std.testing.expectEqual(0, empty.up.file.len);
+
+    try state.write(a, "balloon.mousecursor", "point.cur");
+    var overridden = try Feedback.init(io, a, &state, roots, .{ .part = .balloon, .scroll_arrow = .up }, 4, "");
+    defer overridden.memory.deinit();
+    try std.testing.expectEqualSlices(u8, other, overridden.up.file);
+    try state.write(a, "balloon.mousecursor", "");
+    state.balloon(pointer.descriptor("cursor,missing.cur"));
+    var missing = try Feedback.init(io, a, &state, roots, .{ .part = .balloon, .scroll_arrow = .down }, 5, "");
+    defer missing.memory.deinit();
+    try std.testing.expectEqualSlices(u8, ghost, missing.up.file);
+}
+
+test "Balloon cursor roles follow arrow and editor transitions and keep wait during motion" {
+    const a = std.testing.allocator;
+    var state: pointer.State = .{};
+    state.balloon(pointer.descriptor("cursor,system:help\nmousecursor.text,system:cross\nmousecursor.arrow,system:no\nmousecursor.wait,system:move"));
+    var tracker: Tracker = .{};
+    defer tracker.deinit(a);
+    const input: t.Input = .{ .kind = .move, .window = .{ .part = .balloon } };
+    const cases = [_]t.Hit{
+        .{ .part = .balloon },
+        .{ .part = .balloon, .scroll_arrow = .up },
+        .{ .part = .balloon, .scroll_arrow = .down },
+        .{ .part = .balloon },
+        .{ .part = .balloon, .editor = .field },
+        .{ .part = .balloon, .editor = .mode },
+        .{ .part = .balloon, .editor = .ok },
+        .{ .part = .balloon, .editor = .cancel },
+        .{ .part = .balloon, .editor = .slider },
+        .{ .part = .balloon, .label = 1 },
+    };
+    for (cases, [_]Shape{ .no, .help, .help, .no, .cross, .help, .help, .help, .help, .help }) |hit, expected| {
+        var result = t.Update{};
+        const id = try tracker.observe(a, input, hit, 1, &result);
+        try std.testing.expectEqual(if (hit.editor == .field) Shape.text else Shape.arrow, result.feedback.?.cursor.shape);
+        const packet = try Feedback.init(std.testing.io, a, &state, @splat(""), hit, id, "");
+        tracker.tick(packet, 2, false, &result);
+        try std.testing.expectEqual(expected, result.feedback.?.cursor.shape);
+        tracker.tick(null, 510, true, &result);
+        try std.testing.expectEqual(.move, result.feedback.?.cursor.shape);
+        _ = try tracker.observe(a, input, hit, 520, &result);
+        try std.testing.expectEqual(.move, result.feedback.?.cursor.shape);
+        tracker.tick(null, 530, false, &result);
+        try std.testing.expectEqual(expected, result.feedback.?.cursor.shape);
+    }
+}
 
 test "pointer feedback forgets retired tips immediately and ignores delayed replies" {
     const a = std.testing.allocator;

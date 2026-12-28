@@ -316,7 +316,7 @@ const Parser = struct {
             // entire field. Do not relax quote handling for arbitrary refs.
             if (is(name, "!") and is(first, "open") and args.items.len >= 2 and
                 (is(args.items[1], "communicatebox") or (args.items.len >= 3 and
-                    oneOf(args.items[1], &.{ "inputbox", "passwordinput", "dateinput", "timeinput", "ipinput", "sliderinput" }))) and
+                    oneOf(args.items[1], &.{ "inputbox", "passwordinput", "textareabox", "dateinput", "timeinput", "ipinput", "sliderinput" }))) and
                 std.mem.startsWith(u8, self.source[self.pos..], "--"))
             {
                 const start = self.pos;

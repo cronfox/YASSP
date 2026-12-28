@@ -1,4 +1,4 @@
-//! Only descriptor data needed by properties survives catalog discovery.
+//! Only package data needed by properties survives catalog discovery.
 //! Character defaults borrow the active outfit and are rebuilt on shell change.
 const std = @import("std");
 const ghost = @import("ghost.zig");
@@ -9,26 +9,41 @@ const eq = std.ascii.eqlIgnoreCase;
 
 pub const Metadata = struct {
     package_uuid: ?[24]u8 = null,
+    // Unix seconds from the supervisor's package directory handle, not descript.txt.
+    install_time: ?i64 = null,
+    balloon: bool = false,
+    id: ?Bytes = null,
+    craftman: ?Bytes = null,
     craftmanw: ?Bytes = null,
     craftmanurl: ?Bytes = null,
     homeurl: ?Bytes = null,
+    metainfo: ?Bytes = null,
+    githubrepo: ?Bytes = null,
+    uuid_base: ?Bytes = null,
+    recommended_ghost: ?Bytes = null,
+    recommended_ghost_path: ?Bytes = null,
     thumbnail: ?Bytes = null,
     icon: ?Bytes = null,
     hidden: bool = false,
 
     pub fn same(self: Metadata, other: Metadata) bool {
-        if (self.hidden != other.hidden or !std.meta.eql(self.package_uuid, other.package_uuid)) return false;
-        inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |key| {
-            if (!std.mem.eql(u8, @field(self, key) orelse "", @field(other, key) orelse "")) return false;
+        inline for (comptime std.meta.fieldNames(Metadata)) |key| {
+            const left = @field(self, key);
+            const right = @field(other, key);
+            if (@TypeOf(left) == ?Bytes) {
+                if (!std.mem.eql(u8, left orelse "", right orelse "")) return false;
+            } else if (!std.meta.eql(left, right)) return false;
         }
         return true;
     }
 
     pub fn copy(self: Metadata, a: Allocator) !*const Metadata {
         const result = try a.create(Metadata);
-        result.* = .{ .hidden = self.hidden, .package_uuid = self.package_uuid };
-        inline for (.{ "craftmanw", "craftmanurl", "homeurl", "thumbnail", "icon" }) |field| {
-            if (@field(self, field)) |value| @field(result, field) = try a.dupe(u8, value);
+        result.* = self;
+        inline for (comptime std.meta.fieldNames(Metadata)) |key| {
+            if (@FieldType(Metadata, key) == ?Bytes) {
+                if (@field(self, key)) |value| @field(result, key) = try a.dupe(u8, value);
+            }
         }
         return result;
     }
@@ -38,20 +53,43 @@ pub const Descriptor = struct {
     data: Metadata = .{},
     author: ?Bytes = null,
     icon: ?Bytes = null,
+    recommended: std.ArrayList(u8) = .empty,
+    paths: std.ArrayList(u8) = .empty,
 
-    fn publicUrl(value: Bytes) ?Bytes {
+    fn publicUrl(value: Bytes, balloon: bool) ?Bytes {
         // Descriptor URLs are public metadata, but embedded authentication
         // must not leave the package even on the supervisor channel.
         const uri = std.Uri.parse(value) catch return null;
+        if (balloon and (uri.host == null or (!eq(uri.scheme, "http") and !eq(uri.scheme, "https")) or
+            std.mem.findAny(u8, value, " \t\\") != null)) return null;
         return if (uri.user == null and uri.password == null) value else null;
+    }
+
+    fn asciiLabel(value: Bytes) ?Bytes {
+        for (value) |byte| if (!std.ascii.isAlphanumeric(byte)) return null;
+        return value;
+    }
+
+    pub fn balloonField(self: *Descriptor, temp: Allocator, key: Bytes, value: Bytes) !void {
+        if (eq(key, "recommended.ghost") or eq(key, "recommended.ghost.path")) {
+            const list = if (eq(key, "recommended.ghost")) &self.recommended else &self.paths;
+            if (list.items.len != 0) try list.append(temp, ',');
+            try list.appendSlice(temp, value);
+            return;
+        }
+        if (value.len > 4096) return;
+        if (eq(key, "id")) self.data.id = asciiLabel(value);
+        if (eq(key, "metainfo")) self.data.metainfo = publicUrl(value, true);
+        if (eq(key, "githubrepo")) self.data.githubrepo = publicUrl(value, true);
+        if (eq(key, "uuid_base")) self.data.uuid_base = value;
     }
 
     pub fn field(self: *Descriptor, key: Bytes, value: Bytes) void {
         if (value.len == 0 or value.len > 4096) return;
-        if (eq(key, "craftman")) self.author = value;
+        if (eq(key, "craftman")) self.author = if (self.data.balloon) asciiLabel(value) else value;
         if (eq(key, "craftmanw")) self.data.craftmanw = value;
-        if (eq(key, "craftmanurl")) self.data.craftmanurl = publicUrl(value);
-        if (eq(key, "homeurl")) self.data.homeurl = publicUrl(value);
+        if (eq(key, "craftmanurl")) self.data.craftmanurl = publicUrl(value, self.data.balloon);
+        if (eq(key, "homeurl")) self.data.homeurl = publicUrl(value, self.data.balloon);
         if (eq(key, "menu")) self.data.hidden = eq(value, "hidden");
         if (eq(key, "icon")) self.icon = value;
     }
@@ -80,11 +118,17 @@ pub const Descriptor = struct {
         var data = self.data;
         data.craftmanw = data.craftmanw orelse self.author;
         const dirs: []const Bytes = if (ghost_dir.len == 0) &.{""} else &.{ ghost_dir, "" };
-        data.thumbnail = try asset(io, temp, root, dirs, &.{ "thumbnail.png", "thumbnail.pnr" });
+        const thumbnails = [_]Bytes{ "thumbnail.png", "thumbnail.pnr", "thumbnail.jpg", "thumbnail.jpeg" };
+        data.thumbnail = try asset(io, temp, root, dirs, if (data.balloon) &thumbnails else thumbnails[0..2]);
+        if (data.balloon) {
+            data.craftman = self.author;
+            if (self.recommended.items.len != 0) data.recommended_ghost = self.recommended.items;
+            if (self.paths.items.len != 0) data.recommended_ghost_path = self.paths.items;
+        }
         if (ghost_dir.len != 0) {
             if (self.icon) |name| data.icon = try asset(io, temp, root, &.{ghost_dir}, &.{name});
         }
-        if (data.package_uuid == null and data.craftmanw == null and data.craftmanurl == null and data.homeurl == null and data.thumbnail == null and data.icon == null and !data.hidden) return null;
+        if (data.same(.{})) return null;
         return try data.copy(a);
     }
 };

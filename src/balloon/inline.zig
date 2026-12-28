@@ -107,7 +107,7 @@ pub fn load(io: Io, a: Allocator, master: Bytes, spans: []const t.Span, embedded
     if (spans.len > 64 * 1024) return &.{};
     const first = for (spans, 0..) |span, i| {
         const layout = span.layout orelse continue;
-        if (layout == .picture) break i;
+        if (layout == .picture and !layout.picture.balloon_marker) break i;
     } else return &.{};
     const pictures = try a.alloc(?sm.Bitmap, spans.len);
     @memset(pictures, null);
@@ -117,7 +117,7 @@ pub fn load(io: Io, a: Allocator, master: Bytes, spans: []const t.Span, embedded
     var attempts: usize = 0;
     for (spans[first..], pictures[first..]) |span, *slot| {
         const layout = span.layout orelse continue;
-        if (layout != .picture) continue;
+        if (layout != .picture or layout.picture.balloon_marker) continue;
         if (attempts == 256) break;
         attempts += 1;
         slot.* = loader.render(layout.picture) catch |err| switch (err) {

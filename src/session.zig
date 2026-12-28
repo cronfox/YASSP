@@ -39,6 +39,7 @@ const voice = @import("voice.zig");
 const lang = @import("i18n.zig");
 const Stage = @import("stage.zig").Stage;
 const appearance = @import("appearance.zig");
+const advice = @import("balloon/recommend.zig");
 const scaling = @import("scaling.zig");
 const window_move = @import("window_move.zig");
 const Wallpaper = @import("wallpaper.zig").Request;
@@ -1857,7 +1858,7 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     try s.play(a, local, "\\_a%ms%*", .replace, 0);
     try s.advance(s.stage.player.due);
     const actor = (try s.stage.player.actors(a))[0];
-    try std.testing.expectEqualStrings("[script:bad]", actor.text);
+    try std.testing.expectEqualStrings("[script:bad]\u{fffc}", actor.text);
     try std.testing.expect(actor.marker and actor.links.len == 0);
     try std.testing.expectEqual(0, s.bytes_left);
     try std.testing.expectError(error.EventChainLimit, s.play(a, local, "%ms", .replace, 0));
@@ -1873,7 +1874,7 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     try s.advance(s.stage.player.due);
     try std.testing.expectEqual(3, peer.count);
     const downgraded = (try s.stage.player.actors(a))[0];
-    try std.testing.expectEqualStrings("firstA", downgraded.text);
+    try std.testing.expectEqualStrings("firstA\u{fffc}", downgraded.text);
     try std.testing.expect(downgraded.marker);
     try std.testing.expect(s.stage.player.external and !s.done);
     s.bridge.stop.set(s.io);
@@ -5207,6 +5208,95 @@ test "resident Balloon fallback resolves each pair in order and reports the artw
     try std.testing.expectEqualStrings("0:4294967295", try translate.expand(a, probe, try session.variables(a, false, null)));
 }
 
+test "Balloon measurements use the displayed overlay extent until the next layout" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    var jobs: [4]relay.Job = undefined;
+    f.bridge.jobs = .initBuffer(&jobs);
+    defer f.bridge.finish();
+    const stage = &f.session.stage;
+    const Desktop = @import("desktop.zig").Desktop;
+    var ui = Desktop.init(&f.bridge, stage.info.shell);
+    defer ui.deinit();
+    try tmp.dir.createDir(io, "paper", .default_dir);
+    stage.info.balloon = .{ .name = "Paper", .path = try tmp.dir.realPathFileAlloc(io, "paper", a) };
+    try tmp.dir.writeFile(io, .{ .sub_path = "paper/descript.txt", .data =
+        \\use_self_alpha,full
+        \\overlay_outside_balloon,1
+        \\onlinemarker.x,2048
+        \\onlinemarker.y,0
+    });
+    const Bitmap = @import("surface/model.zig").Bitmap;
+    for ([_]Bytes{ "paper/balloons0.png", "paper/online0.png" }, [_]u32{ 2048, 512 }) |file, width| {
+        const pixels = try Bitmap.init(a, width, 48);
+        @memset(pixels.pixels, .{ .r = 5, .g = 10, .b = 15, .a = 255 });
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = try @import("surface/image.zig").encode(a, pixels) });
+    }
+    stage.display.balloon_scale = 200;
+    try stage.start("\\![enter,onlinemode]x", false, 0);
+    try f.session.advance(0);
+    try stage.publish(&f.session.properties, null, 0, &.{});
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 4800, .h = 480 } };
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expectEqual(4096, ui.view.frames[1].bitmap.?.width);
+    try std.testing.expectEqual(160, stage.balloon_metrics.read(stage, 0, "scaling").?);
+    try std.testing.expectEqual(3276, stage.balloon_metrics.read(stage, 0, "validwidth").?);
+    for ([_]Bytes{ "-1", "0" }) |id| {
+        const notify = try a.print("\\![set,property,currentghost.balloon.scope(0).num,{s}]", .{id});
+        try f.session.restricted(a, notify, false, 0, false);
+        try stage.publish(&f.session.properties, null, 0, &.{});
+        _ = try Desktop.update(&ui, tick);
+    }
+    try std.testing.expectEqual(4096, ui.view.frames[1].bitmap.?.width);
+    try std.testing.expectEqual(160, stage.balloon_metrics.read(stage, 0, "scaling").?);
+    try stage.start("\\![leave,onlinemode]y", false, 10);
+    try f.session.advance(10);
+    try stage.publish(&f.session.properties, null, 0, &.{});
+    try std.testing.expectEqual(200, stage.balloon_metrics.read(stage, 0, "scaling").?);
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expectEqual(200, stage.balloon_metrics.read(stage, 0, "scaling").?);
+}
+
+test "Balloon typing after a wheel scroll reveals the caret in an unskinned textarea" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    var jobs: [4]relay.Job = undefined;
+    f.bridge.jobs = .initBuffer(&jobs);
+    defer f.bridge.finish();
+    const stage = &f.session.stage;
+    const Desktop = @import("desktop.zig").Desktop;
+    var ui = Desktop.init(&f.bridge, stage.info.shell);
+    defer ui.deinit();
+    const lines: [24][2]u8 = @splat("a\x01".*);
+    try stage.prompt.open(f.session.gpa, .{ .kind = .input, .value = "memo", .args = &.{ "open", "textareabox", "memo", "-1", std.mem.asBytes(&lines) ++ "end" } }, 0, .{});
+    const tick: t.Input = .{ .kind = .tick, .area = .{ .w = 800, .h = 600 } };
+    try stage.publish(&f.session.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    const bottom = ui.view.sizes[0].first;
+    try std.testing.expect(bottom > 0);
+    _ = try Desktop.update(&ui, .{ .kind = .wheel, .point = .{ .x = 15, .y = 15 }, .window = .{ .part = .balloon }, .wheel = 1 });
+    try std.testing.expect(ui.view.sizes[0].first < bottom);
+    const key: t.Input = .{ .kind = .text, .text = "!" };
+    _ = try Desktop.update(&ui, key);
+    try f.session.edit(a, key);
+    try stage.publish(&f.session.properties, null, 0, &.{});
+    _ = try Desktop.update(&ui, tick);
+    try std.testing.expectEqual(bottom, ui.view.sizes[0].first);
+}
+
 test "resident Balloon metrics follow sparse actors, directional artwork, independent zoom and resource changes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5271,9 +5361,9 @@ test "resident Balloon metrics follow sparse actors, directional artwork, indepe
     try std.testing.expectEqualStrings("2:124:4", try translate.expand(a, probe, try session.variables(a, false, null)));
     try stage.start("\\p[42]\\b[2]\\![set,balloonalign,none]D", false, 400);
     _ = try stage.player.step(500);
-    fixture.bridge.balloon_sides[1].store(.right, .monotonic);
+    fixture.bridge.balloon_views[1].store(.{ .side = .right }, .monotonic);
     try std.testing.expectEqualStrings("3:134:8", try translate.expand(a, probe, try session.variables(a, false, null)));
-    fixture.bridge.balloon_sides[1].store(.left, .monotonic);
+    fixture.bridge.balloon_views[1].store(.{ .side = .left }, .monotonic);
     try std.testing.expectEqualStrings("2:124:4", try translate.expand(a, probe, try session.variables(a, false, null)));
     _ = try session.control(a, .{ .kind = .balloon, .value = "Night" });
     try std.testing.expectEqualStrings("0:160:5", try translate.expand(a, probe, try session.variables(a, false, null)));
@@ -5482,6 +5572,73 @@ test "speech foreground keeps the owner of retained dialogue through silent cont
     }
 }
 
+test "Balloon sender survives silent SSTP during a wait and only trusted nodescript hides attribution" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const p = &s.stage.player;
+    const sender = relay.ExternalScript{ .text = "A\\x", .sender = "First", .nodescript = true };
+    const payload = try relay.encode(a, sender);
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = payload } });
+    try s.advance(p.due);
+    try std.testing.expect(p.waiting);
+    const silent = "GET SHIORI/3.0\r\nSender: Second\r\nSenderType: external,sstp\r\nID: OnSilent\r\n\r\n";
+    _ = try s.handle(a, .{ .frame = .{ .kind = .request, .payload = silent } });
+    try std.testing.expectEqualStrings("from First", (try p.actors(a))[0].balloon_sender orelse return error.MissingAttribution);
+    _ = try s.handle(a, .{ .frame = .{ .kind = .local_script_untranslated, .payload = payload } });
+    try s.advance(p.due);
+    try std.testing.expect((try p.actors(a))[0].balloon_sender == null);
+    fixture.bridge.config.personal.permission_mode = .restricted;
+    _ = try s.handle(a, .{ .frame = .{ .kind = .local_script_untranslated, .payload = payload } });
+    try s.advance(p.due);
+    try std.testing.expectEqualStrings("from First", (try p.actors(a))[0].balloon_sender orelse return error.MissingAttribution);
+}
+
+test "Balloon update status retires while the SHIORI channel is unloaded" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    _ = try s.send(a, .{ .id = "OnUpdateBegin", .update_started = true });
+    try std.testing.expect(std.mem.find(u8, try s.status(a), "online") != null);
+    var channel = Channel.init(s.io, s.gpa);
+    defer channel.deinit();
+    s.channel = &channel;
+    defer s.channel = null;
+    try s.notice(a, .{ .kind = .event, .event = .{ .id = "OnUpdateOtherFailure", .update_talk = true } });
+    try std.testing.expect(std.mem.find(u8, try s.status(a), "online") == null);
+    try std.testing.expect(!(try s.stage.player.actors(a))[0].online);
+}
+
+test "Balloon SHIORI Marker on an embedded talk is literal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("tail", false, 0);
+    try s.play(a, .{ .id = "OnInner", .marker = "inner\\e" }, "X", .embed, 1);
+    try s.advance(1);
+    const actor = (try s.stage.player.actors(a))[0];
+    try std.testing.expectEqualStrings("inner\\e", actor.balloon_sender orelse return error.MissingAttribution);
+    try std.testing.expectEqualStrings("Xtail", actor.text);
+}
+
 test "resident Balloon captions yield independently to SSTP and update traffic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5495,10 +5652,11 @@ test "resident Balloon captions yield independently to SSTP and update traffic" 
     const player = &session.stage.player;
     try player.start("\\![set,balloonmarker,local]\\![set,balloonnum,file,2,3]A", false, 0);
     _ = try player.step(0);
-    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "B", .sender = "Test" }) } });
+    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "B", .sender = "Clock", .marker = "UTC\\![raise,NotScript]" }) } });
     _ = try player.step(player.due);
     const incoming = (try player.actors(a))[0];
-    try std.testing.expect(incoming.balloon_sender == null);
+    try std.testing.expectEqualStrings("UTC\\![raise,NotScript]", incoming.balloon_sender.?);
+    try std.testing.expectEqualStrings("B", incoming.text);
     try std.testing.expectEqualStrings("file 2/3", incoming.balloon_number.?);
     try player.start("\\![set,balloonmarker,second]C", false, 10);
     _ = try player.step(10);
@@ -6544,8 +6702,10 @@ test "resident web sync plays each progress reply before the next one and before
                 self.progress += 1;
                 return arena.print("SHIORI/3.0 200 OK\r\nValue: {c}\\w1.\\e\r\n\r\n", .{letter});
             }
-            if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null)
-                return "SHIORI/3.0 200 OK\r\nValue: F\\e\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null) {
+                try std.testing.expect(std.mem.find(u8, raw, "online") == null);
+                return "SHIORI/3.0 200 OK\r\nMarker: stopped\r\nValue: F\\e\r\n\r\n";
+            }
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
@@ -6569,9 +6729,12 @@ test "resident web sync plays each progress reply before the next one and before
         try s.advance(now);
         try std.testing.expectEqualStrings(expected[0 .. (i + 1) * 2], (try s.stage.player.actors(a))[0].text);
     }
+    // A prior presentation sampled this job while it was still running.
+    s.stage.player.traffic.http[0] = .{ .current = 10, .total = 20 };
     try s.scheduled(a, now);
     try s.advance(now);
     try std.testing.expectEqualStrings(expected ++ "Fnext", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("stopped", (try s.stage.player.actors(a))[0].balloon_sender orelse return error.MissingAttribution);
     try std.testing.expect(!s.stage.player.external and !s.stage.player.confidential and s.depth == 0);
 }
 
@@ -7777,7 +7940,7 @@ test "desktop frozen partner edits leave primary choices live and reject stale p
         try stage.publish(&s.properties, null, 0, &.{});
         _ = try Desktop.update(&ui, tick);
     }
-    try std.testing.expect((try Desktop.update(&ui, .{ .kind = .move, .window = partner, .point = point })).feedback.?.cursor.shape == .finger);
+    try std.testing.expect((try Desktop.update(&ui, .{ .kind = .move, .window = partner, .point = point })).feedback.?.cursor.shape == .arrow);
     _ = try Desktop.update(&ui, .{ .kind = .up, .window = primary, .point = point });
     try drainGestures(a, s);
     try std.testing.expectEqual(0, recorder.entered);
@@ -8351,7 +8514,7 @@ test "pointer text cursor belongs only to the hit editor even with an active pro
         .{ .part = .balloon },
         .{ .part = .balloon, .editor = .field, .editor_serial = s.stage.prompt.serial },
         .{ .part = .balloon, .editor = .ok, .editor_serial = s.stage.prompt.serial },
-    }, [_]Shape{ .arrow, .arrow, .arrow, .text, .finger }, [_]Shape{ .arrow, .cross, .cross, .help, .finger }) |hit, immediate, resolved| {
+    }, [_]Shape{ .arrow, .arrow, .arrow, .text, .arrow }, [_]Shape{ .arrow, .cross, .cross, .help, .arrow }) |hit, immediate, resolved| {
         const input: t.Input = .{ .kind = .move, .window = .{ .scope = hit.scope, .part = if (hit.part == .shell) .shell else .balloon } };
         var result: t.Update = .{};
         const id = try tracker.observe(s.gpa, input, hit, 0, &result);
@@ -8628,7 +8791,7 @@ test "pointer properties restore defaults and reject invalid selectors and reado
     defer fixture.deinit();
     const s = &fixture.session;
     const fields = [_]Bytes{ "mousecursor", "mousecursor.text", "mousecursor.wait", "mousecursor.hand", "mousecursor.grip", "mousecursor.arrow", "balloon.mousecursor", "balloon.mousecursor.text", "balloon.mousecursor.wait", "balloon.mousecursor.arrow" };
-    for (fields, [_]Bytes{ "system:finger", "system:text", "system:wait", "system:hand", "system:grip", "system:arrow", "system:finger", "system:text", "system:wait", "system:arrow" }) |field, default| {
+    for (fields, [_]Bytes{ "system:finger", "system:text", "system:wait", "system:hand", "system:grip", "system:arrow", "system:arrow", "system:text", "system:wait", "system:arrow" }) |field, default| {
         const key = try a.print("currentghost.{s}", .{field});
         const script = try a.print("%property[{s}]", .{key});
         for ([_]Bytes{ "system:cross", "" }, [_]Bytes{ "system:cross", default }) |value, expected| {
@@ -11032,6 +11195,104 @@ test "script install legacy recipient keeps URL and scope when a temporary path 
     try std.testing.expectEqual(2, wire.seen);
 }
 
+test "Balloon live Ghost UUID survives borrowed metadata and a question cannot suspend the farewell" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const io = std.testing.io;
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    fixture.ghost.package_uuid = "R5dVNluBvKjtQqjP0dAuoA==".*;
+    try tmp.dir.createDirPath(io, "balloon/own");
+    try tmp.dir.createDirPath(io, "balloon/other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/own/descript.txt", .data = "name,Own\nrecommended.ghost,R5dVNluBvKjtQqjP0dAuoA==" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/other/descript.txt", .data = "name,Other\nrecommended.ghost,Elsewhere" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    try std.testing.expect(try s.control(a, .{ .kind = .balloon, .value = "Own" }));
+    try std.testing.expectEqualStrings("Own", s.stage.info.balloon.name);
+    _ = try fixture.bridge.poll(a);
+    try std.testing.expect(try s.control(a, .{ .kind = .balloon, .value = "Other" }));
+    const question = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.balloon_question, question.kind);
+    s.client.call = struct {
+        fn respond(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnGhostChanging\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: bye\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.respond;
+    try s.close(a, .{ .kind = .switch_ghost, .destination = .{ .name = "Next", .sakura = "Next", .path = "/next" } });
+    try s.notice(a, .{ .kind = .balloon_accept, .balloon_ticket = question.balloon_ticket });
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(!s.stage.player.busy);
+    try std.testing.expectEqualStrings("Own", s.stage.info.balloon.name);
+}
+
+test "Balloon mismatch decisions bind the package and never revive a stale or declined change" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const io = std.testing.io;
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try tmp.dir.createDirPath(io, "balloon/cloud");
+    const path = "balloon/cloud/descript.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "type,balloon\nname,Cloud\nrecommended.ghost,Other" });
+    try s.stage.refresh(null, .{ .items = &.{} });
+    const cmd: t.Control = .{ .kind = .balloon, .value = "Cloud" };
+    for (0..3) |i| {
+        try std.testing.expect(try s.control(a, cmd));
+        const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+        try std.testing.expectEqual(.balloon_question, msg.kind);
+        try std.testing.expectEqualStrings("", s.stage.info.balloon.path);
+        try s.notice(a, .{ .kind = .balloon_accept, .balloon_ticket = msg.balloon_ticket.? - 1 });
+        try std.testing.expectEqualStrings("", s.stage.info.balloon.path);
+        if (i == 1) try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "type,balloon\nname,Cloud\nrecommended.ghost,New" });
+        try s.notice(a, .{ .kind = if (i == 0) .balloon_decline else .balloon_accept, .balloon_ticket = msg.balloon_ticket });
+        if (i != 2) try std.testing.expectEqualStrings("", s.stage.info.balloon.path);
+    }
+    try std.testing.expectEqualStrings("Cloud", s.stage.info.balloon.name);
+}
+
+test "Balloon native Send is developer-only, switches modes and does not execute a Ghost draft" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    stage.ghost_menu = false;
+    const key = relay.Gesture{ .input = .{ .kind = .key, .vk = 'S', .ctrl = true } };
+    try s.gesture(a, key);
+    try std.testing.expect(!stage.prompt.active());
+    s.inspector.unlocked = true;
+    try s.gesture(a, key);
+    try std.testing.expect(stage.prompt.send_mode and stage.prompt.skin == 0);
+    const click = relay.Gesture{ .input = .{ .kind = .up }, .generation = stage.generation, .hit = .{ .part = .balloon, .editor = .mode, .editor_serial = stage.prompt.serial } };
+    try s.gesture(a, click);
+    try std.testing.expect(!stage.prompt.send_mode and stage.prompt.skin == 1);
+    try s.gesture(a, click);
+    try s.edit(a, .{ .kind = .text, .text = "\\_qHello\\e" });
+    try s.edit(a, .{ .kind = .key, .vk = 13 });
+    try s.advance(stage.player.due);
+    try std.testing.expectEqualStrings("Hello", (try stage.player.actors(a))[0].text);
+    try stage.prompt.open(s.gpa, .{ .kind = .communicate, .args = &.{ "open", "communicatebox", "untrusted" } }, 0, .{});
+    stage.prompt.toggleSend();
+    try std.testing.expect(!stage.prompt.send_mode);
+}
+
 test "package menu address bar requests screen coordinates and sends only a scoped external URL query before consent" {
     const Wire = struct {
         const url = "https://example.org/a.nar?mode=2";
@@ -11084,11 +11345,26 @@ test "package menu address bar requests screen coordinates and sends only a scop
     try s.userControl(a, cmd);
     const plain = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
     try std.testing.expect(plain.address.?.left == null and plain.address.?.top == null);
+
+    // A c4 skin replaces the native dialog, not URL validation or consent.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "balloonc4.png", .data = "" });
+    s.stage.info.balloon.path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    try s.userControl(a, cmd);
+    try std.testing.expect(s.stage.prompt.mode == .address and s.stage.prompt.skin == 4);
+    try s.edit(a, .{ .kind = .text, .text = "file:///tmp/bad.nar" });
+    try s.edit(a, .{ .kind = .key, .vk = 13 });
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.userControl(a, cmd);
+    try s.edit(a, .{ .kind = .text, .text = Wire.url });
+    try s.edit(a, .{ .kind = .key, .vk = 13 });
+    const skin_request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.request_install, skin_request.kind);
+    try std.testing.expectEqual(3, skin_request.scope);
     s.close_by = 1;
     try s.notice(a, .{ .kind = .address_result, .target = Wire.url, .scope = 3 });
     try s.userControl(a, .{ .kind = .reload_info });
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try std.testing.expectEqual(1, wire.queries);
+    try std.testing.expectEqual(2, wire.queries);
 }
 
 test "FMO refresh is a native menu gesture scoped to an active desktop instance" {
@@ -15107,6 +15383,16 @@ const Session = struct {
     reserved_packages: []const Bytes = &.{},
     reservation_memory: ?Arena = null,
     pending_shell: ?struct { path: Bytes, generation: u64, user: bool, cause: u8 } = null,
+    balloon_serial: u64 = 0,
+    pending_balloon: ?struct {
+        memory: Arena,
+        pack: t.Pack,
+        inode: u64,
+        user: bool,
+        cause: u8,
+        generation: u64,
+        expires: u64,
+    } = null,
     display_reset_pending: bool = false,
     deferred_display: std.Deque(DisplayGesture) = .empty,
     scaling_due: ?u64 = null,
@@ -15199,6 +15485,7 @@ const Session = struct {
         if (self.inspector_memory) |*memory| memory.deinit();
         self.power.deinit(self.io);
         self.cancelShell();
+        self.cancelBalloon();
         self.inspector.clearScripts();
         self.deferred_display.deinit(self.gpa);
         self.bridge.sound.stop(self.io, self.gpa);
@@ -15478,6 +15765,7 @@ const Session = struct {
         // Player slots are append-only. Ask once per scope, including late
         // charN entries. A reset can reuse the numbers without re-entering SHIORI.
         const player = &self.stage.player;
+        self.syncDownloads();
         while (self.placed_scopes < player.count) : (self.placed_scopes += 1) {
             const slot = &player.scopes[self.placed_scopes];
             slot.default_position = t.DefaultPosition.load(a, self.dispatcher(), slot.id, player.external) catch |err| switch (err) {
@@ -15674,7 +15962,18 @@ const Session = struct {
         return vars;
     }
 
+    fn syncDownloads(self: *Session) void {
+        const player = &self.stage.player;
+        const downloads = self.web.downloads();
+        if (!std.meta.eql(player.traffic.http, downloads)) {
+            player.traffic.http = downloads;
+            self.stage.dirty = true;
+        }
+    }
+
     fn status(self: *Session, a: Allocator) !Bytes {
+        // Poll removes completed jobs before dispatching their callbacks.
+        self.syncDownloads();
         const stage = &self.stage;
         var displayed: [t.max_scopes]?u32 = @splat(null);
         const installed = stage.info.balloon.path.len != 0;
@@ -15683,8 +15982,9 @@ const Session = struct {
         };
         const flags = try stage.player.status(a, if (installed) &displayed else null);
         const opening: Bytes = switch (self.stage.prompt.mode) {
-            .input => "opening(input)",
-            .communicate => "opening(communicate)",
+            .input => if (self.stage.prompt.kind == .textareabox) "opening(textarea)" else "opening(input)",
+            .address => "opening(addressbar)",
+            .communicate => if (self.stage.prompt.send_mode) "opening(script)" else "opening(communicate)",
             .teach => "opening(teach)",
             .closed, .awaiting_teach => "",
         };
@@ -15738,6 +16038,9 @@ const Session = struct {
 
     fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
         if (inspector.reserved(event.id)) return error.DeveloperOnly;
+        // The supervisor's update outlives a SHIORI unload/reload cycle.
+        if (event.update_started) self.stage.clearBalloonCaption(.number);
+        if (self.stage.player.traffic.observe(event)) self.stage.dirty = true;
         if (!self.online()) return .{};
         if (depth > max_depth or self.nesting >= 8) return error.EventChainLimit;
         self.nesting += 1;
@@ -15756,7 +16059,7 @@ const Session = struct {
             is(ev.id, "OnUserInput") or is(ev.id, "OnTeach") or is(ev.id, "OnCommunicate");
         self.suppress_log = ev.suppress_log;
         defer self.suppress_log = old_suppression;
-        if (ev.update_started) self.stage.clearBalloonCaption(.number);
+
         const prior_update = self.update_context;
         self.update_context = prior_update or ev.update_started or ev.update_talk;
         defer self.update_context = prior_update;
@@ -15767,6 +16070,7 @@ const Session = struct {
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
         const answer = try self.exchange(a, ev, mode);
+        if (answer.marker) |marker| ev.marker = marker;
         // Both calls are data-only. A profile echo in a ValueNotify must not
         // become a nested request, a timer or a peer communication.
         if (ev.confidential and (is(ev.id, "OnNotifyUserInfo") or is(ev.id, "username"))) return answer;
@@ -15785,7 +16089,8 @@ const Session = struct {
                 args[0] = self.stage.info.sakura;
                 args[1] = script;
                 @memcpy(args[2..], answer.extras);
-                try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .sender_type = "external,communicate", .external = ev.external, .suppress_log = ev.suppress_log } });
+                const marker = if (answer.marker_send) |label| (if (label.len <= 4096 and !privateScript(label)) label else null) else null;
+                try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .marker = marker, .sender_type = "external,communicate", .external = ev.external, .suppress_log = ev.suppress_log } });
             };
             try self.play(a, ev, script, mode, depth);
         }
@@ -15879,6 +16184,7 @@ const Session = struct {
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
+            if (ev.marker) |marker| try self.stage.player.attribute(null, marker);
             self.web_caller_confidential = self.stage.player.confidential;
             self.stage.player.confidential = true;
             self.stage.player.programs[self.stage.player.depth - 1].event_depth = depth;
@@ -15890,6 +16196,7 @@ const Session = struct {
         if (!player.busy or script.len == 0) return;
         const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
+        if (ev.marker) |marker| try player.attribute(null, marker);
         if (mode == .restart) {
             // Replacing the root without changing the generation must
             // invalidate both unused eligibility and pending consent.
@@ -15972,6 +16279,7 @@ const Session = struct {
             self.stage.player.suppress_log = ev.suppress_log;
             self.stage.player.speech.updating = ev.update_talk;
             self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
+            if (!ev.nodescript) try self.stage.player.attribute(if (self.sstp_talk) ev.sender else null, ev.marker);
             if (!confidential and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
         }
         self.depth = talk.depth;
@@ -16283,6 +16591,70 @@ const Session = struct {
         try lifecycle.changed(a, self.dispatcher(), self.stage.info);
     }
 
+    fn cancelBalloon(self: *Session) void {
+        if (self.pending_balloon) |*pending| pending.memory.deinit();
+        self.pending_balloon = null;
+    }
+
+    fn askBalloon(self: *Session, a: Allocator, pack: t.Pack, user: bool) !bool {
+        const info = self.stage.info;
+        const owner = t.Pack{ .name = info.name, .path = self.stage.g.root, .metadata = &.{ .package_uuid = self.stage.g.package_uuid } };
+        if (advice.matches(pack, owner)) return self.applyBalloon(a, pack, user);
+        if (self.bridge.config.headless or self.close_by != null or self.done) return false;
+        const key = t.RecentKey.capture(self.io, pack) orelse return false;
+        var memory = Arena.init(self.gpa);
+        errdefer memory.deinit();
+        const keep = memory.allocator();
+        const saved = try library.copyPack(keep, pack);
+        self.balloon_serial +%= 1;
+        try self.bridge.signal(a, .{
+            .kind = .balloon_question,
+            .balloon_ticket = self.balloon_serial,
+            .target = try advice.description(a, pack, owner, info.installed),
+        });
+        self.pending_balloon = .{
+            .memory = memory,
+            .pack = saved,
+            .inode = key.inode,
+            .generation = self.stage.generation,
+            .user = user,
+            .cause = self.cause,
+            .expires = relay.time(self.io) +| 300_000,
+        };
+        return true;
+    }
+
+    fn decideBalloon(self: *Session, a: Allocator, msg: relay.Notice) !void {
+        if (msg.balloon_ticket != self.balloon_serial) return;
+        var pending = self.pending_balloon orelse return;
+        self.pending_balloon = null;
+        defer pending.memory.deinit();
+        if (msg.kind != .balloon_accept or self.close_by != null or self.done or
+            pending.expires <= relay.time(self.io) or pending.generation != self.stage.generation or
+            self.reserved(pending.pack.path) or (pending.user and self.stage.player.dialogue_mode != .normal)) return;
+        // Modal interaction can outlive a catalog refresh or a re-install.
+        try self.stage.refresh(null, .{ .items = &.{} });
+        const pack = library.match(self.stage.info.balloons, pending.pack.path) orelse return;
+        const key = t.RecentKey.capture(self.io, pack) orelse return;
+        if (key.inode != pending.inode or !is(pack.name, pending.pack.name) or
+            !library.samePath(pack.path, pending.pack.path) or pack.metadata == null or
+            !pending.pack.metadata.?.same(pack.metadata.?.*)) return;
+        const prior = self.cause;
+        self.cause = pending.cause;
+        defer self.cause = prior;
+        _ = try self.applyBalloon(a, pack, pending.user);
+    }
+
+    fn applyBalloon(self: *Session, a: Allocator, pack: t.Pack, user: bool) !bool {
+        self.explorerChanged();
+        try self.stage.changeBalloon(pack);
+        try self.used(a, .balloon, .{ .pack = pack });
+        if (user) try self.persist(a, .{ .balloon = pack.path });
+        try lifecycle.balloonChanged(a, self.dispatcher(), self.stage.info);
+        _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
+        return true;
+    }
+
     fn switchAppearance(self: *Session, a: Allocator, c: t.Control, user: bool) !bool {
         const info = &self.stage.info;
         const shell = c.kind == .shell;
@@ -16291,6 +16663,7 @@ const Session = struct {
         const last = if (shell) self.stage.last_installed.shell else self.stage.last_installed.balloon;
         const pack = appearance.select(self.io, packs, c.value, current, last, self.reserved_packages) orelse return false;
         if (self.reserved(pack.path)) return false;
+        if (!shell) self.cancelBalloon();
         if (library.samePath(pack.path, current)) {
             // A checked menu entry can be a transient script choice. Save
             // the user's selection without reloading or replaying callbacks.
@@ -16299,15 +16672,7 @@ const Session = struct {
             try self.persist(a, if (shell) .{ .shell = pack.path } else .{ .balloon = pack.path });
             return true;
         }
-        if (!shell) {
-            self.explorerChanged();
-            try self.stage.changeBalloon(pack);
-            try self.used(a, .balloon, .{ .pack = pack });
-            if (user) try self.persist(a, .{ .balloon = pack.path });
-            try lifecycle.balloonChanged(a, self.dispatcher(), info.*);
-            _ = try self.send(a, .{ .id = "OnBalloonChange", .refs = &.{ pack.name, pack.path } });
-            return true;
-        }
+        if (!shell) return self.askBalloon(a, pack, user);
         self.cancelShell();
         var raise = user;
         if (c.args.len > 3) {
@@ -16665,6 +17030,10 @@ const Session = struct {
                     else => unreachable,
                 });
             },
+            .package_readme => if (is(cmd.value, "balloon")) {
+                if (self.close_by != null or self.done or self.bridge.config.headless) return;
+                return self.bridge.signal(a, .{ .kind = .open_balloon_readme, .target = self.stage.info.balloon.path });
+            },
             .address_bar, .purge_ghost_cache, .reload_info, .update_fmo => {
                 if (self.bridge.config.headless or self.close_by != null or self.done) return;
                 if (cmd.kind == .update_fmo) {
@@ -16673,15 +17042,7 @@ const Session = struct {
                 }
                 if (cmd.kind != .address_bar)
                     return self.bridge.signal(a, .{ .kind = if (cmd.kind == .reload_info) .reload_info else .purge_ghost_cache });
-                var address = relay.AddressBar{ .scope = cmd.scope };
-                if (self.stage.ghost_menu) {
-                    inline for (.{ "left", "top" }) |axis| {
-                        const answer = try self.send(a, .{ .id = "addressbar.default" ++ axis });
-                        if (answer.value) |value|
-                            @field(address, axis) = std.fmt.parseInt(i32, std.mem.trim(u8, value, " \t"), 10) catch null;
-                    }
-                }
-                return self.bridge.signal(a, .{ .kind = .open_address_bar, .address = address });
+                return self.openAddress(a, cmd.scope);
             },
             inline .defined_only, .ignore_seriko_move => |kind| {
                 const stage = &self.stage;
@@ -16830,7 +17191,13 @@ const Session = struct {
         const now = relay.time(self.io);
         switch (c.kind) {
             .none => {},
-            .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .call_temporary, .keep_temporary, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .install, .portal, .recommend, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .call_temporary, .keep_temporary, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
+            .address_bar => {
+                if (c.args.len == 0) return error.NativeMenuOnly;
+                if (stage.player.external or self.bridge.config.headless or self.close_by != null) return false;
+                try self.openAddress(a, c.scope);
+                return true;
+            },
             .package_update => {
                 const player = &stage.player;
                 if (player.external or player.confidential or self.close_by != null or self.cause > max_depth) return false;
@@ -16894,7 +17261,7 @@ const Session = struct {
             },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
-                if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..], self.exe, stage.player.authority)) |failure| {
+                if (try self.web.start(a, self.bridge, stage.g, stage.generation, c.scope, self.depth + 1, c.args[1..], self.exe, stage.player.authority)) |failure| {
                     _ = try self.fire(a, try detached(a, failure), .web_reply, self.depth + 1);
                 }
                 return true;
@@ -17081,6 +17448,49 @@ const Session = struct {
         return true;
     }
 
+    fn editorPosition(self: *Session, a: Allocator, name: Bytes) !t.EditorPosition {
+        var position: t.EditorPosition = .{};
+        inline for (.{ "left", "top" }) |axis| {
+            var buf: [40]u8 = undefined;
+            const id = std.fmt.bufPrint(&buf, "{s}.default" ++ axis, .{name}) catch unreachable;
+            const answer = try self.send(a, .{ .id = id });
+            if (answer.value) |v| @field(position, axis) = std.fmt.parseInt(i32, std.mem.trim(u8, v, " \t"), 10) catch null;
+        }
+        return position;
+    }
+
+    fn openAddress(self: *Session, a: Allocator, scope: u32) !void {
+        const position: t.EditorPosition = if (self.stage.ghost_menu) try self.editorPosition(a, "addressbar") else .{};
+        const path = self.stage.info.balloon.path;
+        if (path.len != 0 and !self.stage.prompt.active()) {
+            if (surface.Loader.open(self.io, a, path)) |opened| {
+                var loader = opened;
+                defer loader.close();
+                if (try loader.firstRootName(&.{"balloonc4.png"}) != null) {
+                    try self.stage.prompt.openAddress(self.gpa, scope, position);
+                    self.stage.dirty = true;
+                    return;
+                }
+            } else |err| switch (err) {
+                error.FileNotFound, error.AccessDenied, error.PermissionDenied => {},
+                else => return err,
+            }
+        }
+        try self.bridge.signal(a, .{ .kind = .open_address_bar, .address = .{ .scope = scope, .left = position.left, .top = position.top } });
+    }
+
+    fn addressResult(self: *Session, a: Allocator, scope: u32, raw: Bytes) !void {
+        if (self.bridge.config.headless or self.close_by != null or self.done) return;
+        const url = std.mem.trim(u8, raw, " \t");
+        _ = @import("nar/requests.zig").parse(&.{ "url", url }) catch return;
+        try drops.dispatch(a, self.bridge, self.dispatcher(), .{
+            .kind = .drop,
+            .drop_kind = .text,
+            .window = .{ .scope = scope },
+            .text = url,
+        }, self.client.charset, &self.pending_drop);
+    }
+
     fn openPrompt(self: *Session, a: Allocator, c: t.Control, now: u64) !void {
         const prompt = &self.stage.prompt;
         const kind = @import("prompt_value.zig").Kind.of(c);
@@ -17097,12 +17507,7 @@ const Session = struct {
         // No borrowed program arguments survive a possibly replacing SHIORI call.
         if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed, .replace);
         const name = @tagName(kind);
-        inline for (.{ "left", "top" }) |axis| {
-            var buf: [40]u8 = undefined;
-            const id = std.fmt.bufPrint(&buf, "{s}.default" ++ axis, .{name}) catch unreachable;
-            const answer = try self.send(a, .{ .id = id });
-            if (answer.value) |v| @field(prompt.position, axis) = std.fmt.parseInt(i32, v, 10) catch null;
-        }
+        prompt.position = try self.editorPosition(a, name);
         if (kind.completes()) {
             const answer = try self.send(a, .{
                 .id = "inputbox.autocomplete",
@@ -17128,12 +17533,14 @@ const Session = struct {
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
         const resources = if (self.stage.ghost_menu) try menu.query(a, self.gpa, .{ .context = self, .call = menuResource }, scope) else &.{};
-        var local: [3]t.Resource = undefined;
+        var local: [4]t.Resource = undefined;
         var flags = std.ArrayList(t.Resource).initBuffer(&local);
         if (self.synthesis != null) flags.appendAssumeCapacity(.{ .id = "yassp.synthesis", .value = "1" });
         if (self.inspector.unlocked) flags.appendAssumeCapacity(.{ .id = "yassp.developer", .value = "1" });
         if (@import("terms/documents.zig").hasTerms(self.io, a, self.stage.g.root))
             flags.appendAssumeCapacity(.{ .id = "yassp.terms", .value = "1" });
+        if (@import("terms/documents.zig").hasBalloonReadme(self.io, a, self.stage.info.balloon))
+            flags.appendAssumeCapacity(.{ .id = "yassp.balloon_readme", .value = "1" });
         if (resources.len == 0) return self.publish(a, point, scope, flags.items);
         if (flags.items.len == 0) return self.publish(a, point, scope, resources);
         try self.publish(a, point, scope, try std.mem.concat(a, t.Resource, &.{ resources, flags.items }));
@@ -17220,8 +17627,20 @@ const Session = struct {
 
     fn edit(self: *Session, a: Allocator, input: t.Input) !void {
         self.stage.dirty = true;
-        const allowed = self.stage.prompt.desktop_allowed;
-        const ev = try self.stage.prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
+        const prompt = &self.stage.prompt;
+        if (prompt.mode == .address) {
+            const scope = prompt.scope;
+            const url = try prompt.addressResult(self.gpa, a, input) orelse return;
+            return self.addressResult(a, scope, url);
+        }
+        const script_box = prompt.send_mode;
+        const allowed = prompt.desktop_allowed;
+        const ev = try prompt.handle(self.gpa, a, input, relay.time(self.io)) orelse return;
+        if (script_box) {
+            if (!self.inspector.unlocked or !is(ev.id, "OnCommunicate")) return;
+            // A developer's preview is never a privileged Ghost reply.
+            return self.play(a, .{ .id = "", .external = true, .notranslate = true, .suppress_log = true }, ev.refs[1] orelse return, .replace, 0);
+        }
         const blocked = self.desktop_blocked;
         self.desktop_blocked = blocked or !allowed;
         defer self.desktop_blocked = blocked;
@@ -17540,6 +17959,18 @@ const Session = struct {
                 });
             },
             .key => {
+                if (self.inspector.unlocked and input.ctrl and !input.alt and
+                    ((!input.shift and input.vk == 'S') or (input.shift and input.vk == 45)))
+                {
+                    if (input.repeat != 1 or player.dialogue_mode != .normal or player.balloon_lock != .unlocked) return;
+                    const prompt = &self.stage.prompt;
+                    try prompt.open(self.gpa, .{ .kind = .communicate }, now, .{});
+                    prompt.mode_switch = true;
+                    prompt.toggleSend();
+                    if (self.stage.ghost_menu) prompt.position = try self.editorPosition(a, "scriptbox");
+                    self.stage.dirty = true;
+                    return;
+                }
                 if (self.inspector.unlocked and input.ctrl and input.shift and !input.alt and input.vk == 'I')
                     return self.userControl(a, .{ .kind = .open_inspector, .scope = input.window.scope, .value = "developer" });
                 if (input.ctrl and input.shift and (input.vk == 123 or input.vk == 121)) return self.userControl(a, .{ .kind = .reset, .value = "all" });
@@ -17613,12 +18044,17 @@ const Session = struct {
                         try self.stage.publish(&self.properties, input.point, hit.scope, &.{});
                     return;
                 }
+                if (hit.scroll_arrow != null and input.button == 0) return;
                 if (hit.editor != .none) {
                     if (player.balloon_lock != .unlocked or !self.stage.prompt.active() or hit.editor_serial != self.stage.prompt.serial or
                         input.kind != .up or input.button != 0 or g.moved or g.generation != self.stage.generation) return;
                     switch (hit.editor) {
-                        .ok => try self.edit(a, .{ .kind = .key, .vk = 13 }),
+                        .ok => try self.edit(a, .{ .kind = .key, .vk = 13, .ctrl = self.stage.prompt.kind == .textareabox }),
                         .cancel => try self.edit(a, .{ .kind = .key, .vk = 27 }),
+                        .mode => if (self.inspector.unlocked) {
+                            self.stage.prompt.toggleSend();
+                            self.stage.dirty = true;
+                        },
                         else => {},
                     }
                     return;
@@ -17824,6 +18260,10 @@ const Session = struct {
         self.plugins.developer = settings.developer;
         self.inspector.unlocked = settings.developer and !self.bridge.config.headless;
         if (!self.inspector.unlocked or update.reset_inspector) self.inspector.reset(a, self.inspectorDispatcher());
+        if (!self.inspector.unlocked and self.stage.prompt.mode_switch) {
+            self.stage.prompt.deinit(self.gpa);
+            self.stage.dirty = true;
+        }
         // Scaling and language replies can replace the farewell. Keep the
         // update until it is safe to dispatch them, even across suspension.
         if (self.switching) return self.deferSettings(update);
@@ -17848,6 +18288,7 @@ const Session = struct {
             .activate => self.bridge.activate.set(self.io),
             .web_decision => if (self.close_by == null) self.web.decide(self.exe, self.stage.generation, msg.scope, msg.web_allowed orelse false),
             .vanish_accepted, .vanish_declined => try self.decideVanish(a, msg),
+            .balloon_accept, .balloon_decline => try self.decideBalloon(a, msg),
             .other_ghost_vanished => if (self.close_by == null) {
                 try @import("vanish.zig").observe(a, self.dispatcher(), msg.vanished orelse return error.InvalidWorkerCommand, msg.target);
             },
@@ -17988,17 +18429,7 @@ const Session = struct {
                     try self.mailProvider().notify(a, self.dispatcher());
                 }
             },
-            .address_result => {
-                if (self.bridge.config.headless or self.close_by != null or self.done) return;
-                // Treat a typed address like a committed browser link, including
-                // the external OnURLQuery handler's right to consume the drop.
-                try drops.dispatch(a, self.bridge, self.dispatcher(), .{
-                    .kind = .drop,
-                    .drop_kind = .text,
-                    .window = .{ .scope = msg.scope },
-                    .text = msg.target,
-                }, self.client.charset, &self.pending_drop);
-            },
+            .address_result => try self.addressResult(a, msg.scope, msg.target),
             .install_url, .install_begin, .install_success, .install_reroute, .install_error, .install_all => try self.installation(a, msg),
             .update_results => try self.replaceUpdates(msg),
             .event, .talk_before, .talk_after, .surface => {
@@ -18066,6 +18497,7 @@ const Session = struct {
         self.switching = false;
         self.parking = false;
         self.awaiting_peer = false;
+        self.cancelBalloon();
         self.revokeMenuActions();
         self.abortVanish(a);
         self.close_by = relay.time(self.io) +| 10000;
@@ -18444,6 +18876,8 @@ const Session = struct {
                     .sender_type = "external,sstp",
                     .sender = incoming.sender,
                     .security_origin = incoming.origin,
+                    .marker = incoming.marker,
+                    .nodescript = local and incoming.nodescript,
                     .notranslate = (frame.kind == .script_untranslated or frame.kind == .local_script_untranslated) and !self.stage.g.always_translate,
                 }, incoming.text, .replace, 0);
             },
@@ -18459,7 +18893,7 @@ const Session = struct {
         if (!self.stage.temporary or self.done or self.close_by != null or self.bridge.config.headless or
             self.minimize_reason != .system or self.offscreen or !self.shell_visible or
             !self.canTalk() or self.stage.player.hasBalloon() or self.stage.shell_modes.active.count() != 0 or
-            self.awaiting_peer or self.boot_pending or self.calendar_speaking or self.stage.waiting != null) return false;
+            self.pending_balloon != null or self.awaiting_peer or self.boot_pending or self.calendar_speaking or self.stage.waiting != null) return false;
         for (self.web.jobs) |job| if (job != null) return false;
         for (self.asset_requests.slots) |slot| if (slot != null) return false;
         return !self.bridge.interacting();
@@ -18631,6 +19065,9 @@ const Session = struct {
     }
 
     fn scheduled(self: *Session, a: Allocator, now: u64) !void {
+        if (self.pending_balloon) |pending| {
+            if (pending.generation != self.stage.generation or now >= pending.expires or self.close_by != null) self.cancelBalloon();
+        }
         if (self.vanish.turn_due) |due| if (now >= due) self.turnPage(now);
         try self.sntp.poll(a, self.clockHost(), now);
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
@@ -18730,7 +19167,7 @@ const Session = struct {
             return;
         };
         for (0..64) |_| {
-            if (!stage.player.busy or self.done or self.awaiting_peer or self.webBlocked() or self.archives.blocked(stage.generation) or self.asset_requests.waiting(stage.generation) or !stage.ready(now)) break;
+            if (!stage.player.busy or self.done or self.pending_balloon != null or self.awaiting_peer or self.webBlocked() or self.archives.blocked(stage.generation) or self.asset_requests.waiting(stage.generation) or !stage.ready(now)) break;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
@@ -18859,8 +19296,9 @@ const Session = struct {
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
         if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
+        if (player.traffic.downloading()) next = @min(next, now +| 125);
         if (self.sntp.active) |ticket| next = @min(next, ticket.expires);
-        if (player.busy and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
+        if (player.busy and self.pending_balloon == null and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
             next = @min(next, player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;

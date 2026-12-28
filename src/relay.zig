@@ -52,6 +52,8 @@ pub const ExternalScript = struct {
     text: Bytes,
     sender: Bytes,
     origin: Bytes = "null",
+    marker: ?Bytes = null,
+    nodescript: bool = false,
 };
 
 pub const AddressBar = struct {
@@ -62,7 +64,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
     manager_proxy: ?bool = null,
     temporary: bool = false,
     idle_allowed: ?bool = null,
@@ -94,6 +96,7 @@ pub const Notice = struct {
     menu_scope: ?u32 = null,
     script: Bytes = "",
     shell: Bytes = "",
+    balloon_ticket: ?u64 = null,
     vanish_id: ?u64 = null,
     vanished: ?t.Vanished = null,
     descriptors: ?@import("reload.zig").Selection = null,
@@ -335,6 +338,7 @@ pub const Snapshot = struct {
     shell: t.Pack,
     balloon: t.Pack,
     generation: u64,
+    balloon_frame: u32 = 0,
     pointer_version: u64 = 0,
     input: bool = false,
     editor_serial: u64 = 0,
@@ -379,8 +383,8 @@ pub const Snapshot = struct {
     pub fn freeze(self: *Snapshot, actors: []t.Actor) !void {
         const a = self.memory.allocator();
         for (actors) |*actor| {
-            // An active editor has already composed scope 0 in this arena.
-            if (!self.input or actor.scope != 0) actor.text = try a.dupe(u8, actor.text);
+            // Only the edited scope was already composed into this arena.
+            if (actor.editor == null) actor.text = try a.dupe(u8, actor.text);
             actor.balloon_fallbacks = try a.dupe(u32, actor.balloon_fallbacks);
             if (actor.balloon_sender) |text| actor.balloon_sender = try a.dupe(u8, text);
             if (actor.balloon_number) |text| actor.balloon_number = try a.dupe(u8, text);
@@ -470,6 +474,12 @@ test "web consent expires with a peer departure carrying script and Shell refere
 // One live native popup per resident. Its one-shot choice must not compete
 // for space with pointer events. Only sites can return a URL to the UI;
 // a clock selection is bound to the page on which its menu was opened.
+const BalloonView = packed struct(u64) {
+    side: enum(u2) { auto, left, right } = .auto,
+    extent: u30 = 0,
+    frame: u32 = 0,
+};
+
 const SiteMailbox = struct {
     serial: u64 = 0,
     state: enum { idle, open, processing } = .idle,
@@ -524,6 +534,7 @@ pub const Bridge = struct {
     stop: Io.Event = .unset,
     activate: Io.Event = .unset,
     tray_available: std.atomic.Value(bool) = .init(false),
+    display_dpi: std.atomic.Value(u32) = .init(96),
     restore_minimized: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
     pending: ?Snapshot = null,
@@ -544,9 +555,9 @@ pub const Bridge = struct {
     open_settings: std.atomic.Value(bool) = .init(false),
     explorer_changed: std.atomic.Value(bool) = .init(false),
     sound: @import("sound/engine.zig").Engine = .{},
-    // Actor slots are append-only. Return just the UI's current automatic
-    // side preference, never a borrowed frame or a native callback.
-    balloon_sides: [t.max_scopes]std.atomic.Value(enum(u8) { auto, left, right }) = @splat(.init(.auto)),
+    // Actor slots are append-only. Publish the actual unscaled canvas and
+    // its side as one sample; the VM never borrows a frame or native handle.
+    balloon_views: [t.max_scopes]std.atomic.Value(BalloonView) = @splat(.init(.{})),
     calendar: @import("explorer/calendar/delivery.zig").Inbox = .{},
 
     pub fn deinit(self: *Bridge) void {
@@ -685,6 +696,8 @@ pub const Bridge = struct {
             .voice_enable,
             .asset_done,
             .address_result,
+            .balloon_accept,
+            .balloon_decline,
             .other_ghost_vanished,
             .peer_declined,
             .vanish_declined,

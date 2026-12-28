@@ -456,9 +456,24 @@ const Signals = struct {
     capture_changed: bool = false,
     work_changed: bool = false,
     display_changed: bool = false,
+    dpi: ?struct { monitor: ?win.HANDLE, value: u32 } = null,
     close_requested: bool = false,
     modal: bool = false,
     failed: bool = false,
+
+    fn cachedDpi(self: *const Signals, monitor: ?win.HANDLE) ?u32 {
+        const dpi = self.dpi orelse return null;
+        return if (dpi.monitor == monitor) dpi.value else null;
+    }
+
+    fn displayChange(self: *Signals, repaint: bool) void {
+        self.observed = null;
+        self.work_changed = true;
+        self.dpi = null;
+        // WM_DPICHANGED alone does not invalidate a physical-pixel DIB.
+        // The driver decides which Balloons to repaint on the next tick.
+        if (repaint) self.display_changed = true;
+    }
 
     fn moved(self: *Signals, point: t.Point) void {
         if (self.applying or self.minimized or std.meta.eql(point, self.position)) return;
@@ -539,13 +554,7 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
                 if (msg == 0x0018 and wp != 0 and lp != 0 and !signals.visible) return 0;
                 return user.DefWindowProcW(hwnd, msg, wp, lp);
             },
-            0x007e, 0x02e0 => { // WM_DISPLAYCHANGE / WM_DPICHANGED
-                signals.observed = null;
-                signals.work_changed = true;
-                // Per-monitor aware, with physical-pixel DIBs. Crossing a DPI
-                // boundary alone changes neither the bitmap nor its region.
-                if (msg == 0x007e) signals.display_changed = true;
-            },
+            0x007e, 0x02e0 => signals.displayChange(msg == 0x007e), // WM_DISPLAYCHANGE / WM_DPICHANGED
             0x0102 => { // WM_CHAR sent synchronously by an IME
                 if (!signals.modal and PostMessageW(hwnd, deferred_char, wp, lp) == 0) signals.failed = true;
             },
@@ -732,7 +741,12 @@ const Part = struct {
 
     fn setPointer(self: *Part, display: feedback.Display) void {
         const old = self.custom;
-        self.custom = if (display.cursor.file.len != 0) customCursor(self.app.gpa, display.cursor.file) else null;
+        self.custom = null;
+        for (display.cursor.files()) |data| {
+            if (data.len == 0) break;
+            self.custom = customCursor(self.app.gpa, data);
+            if (self.custom != null) break;
+        }
         const stock: usize = switch (display.cursor.shape) {
             .arrow => 32512,
             .text => 32513,
@@ -1352,6 +1366,17 @@ const Live = struct {
         return 1;
     }
 
+    fn displayDpi(self: *Live, monitor: ?win.HANDLE) u32 {
+        // The initial tick must size the Balloon before any HWND exists.
+        // Once running, retain the last DPI while scope zero is absent.
+        const primary = self.primary orelse return if (self.started) 0 else GetDpiForSystem();
+        if (primary.signals.cachedDpi(monitor)) |dpi| return dpi;
+        const dpi = GetDpiForWindow(primary.hwnd);
+        const value = if (dpi == 0) 96 else dpi;
+        primary.signals.dpi = .{ .monitor = monitor, .value = value };
+        return value;
+    }
+
     fn tick(self: *Live) !void {
         try self.lifecycle.poll(self.driver, user.GetTickCount64());
         // The first layout precedes HWND creation. The primary work area is
@@ -1377,6 +1402,7 @@ const Live = struct {
         var cursor: Point = undefined;
         _ = try self.send(.{
             .kind = .tick,
+            .display_dpi = self.displayDpi(current),
             .screen = .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) },
             .area = info.work.desktop(),
             .primary = primary.desktop(),
@@ -1617,6 +1643,8 @@ const setWindowLong = if (@sizeOf(usize) == 4) SetWindowLongW else SetWindowLong
 extern "kernel32" fn GetModuleHandleW(?win.LPCWSTR) callconv(.winapi) ?win.HANDLE;
 extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn SetThreadDpiAwarenessContext(isize) callconv(.winapi) isize;
+extern "user32" fn GetDpiForSystem() callconv(.winapi) u32;
+extern "user32" fn GetDpiForWindow(usize) callconv(.winapi) u32;
 extern "user32" fn RegisterClassW(*const WindowClass) callconv(.winapi) u16;
 extern "user32" fn UnregisterClassW(win.LPCWSTR, win.HANDLE) callconv(.winapi) i32;
 // MAKEINTRESOURCEW encodes an integer (possibly odd) rather than a string.
@@ -1756,6 +1784,22 @@ test "offscreen reporting includes partially or completely displaced Shells on a
     try std.testing.expect(work.clips(Rect.from(.{ .x = -2100, .y = 60, .w = 100, .h = 100 })));
     try std.testing.expect(work.clips(Rect.from(.{ .x = -710, .y = 29, .w = 100, .h = 100 })));
     try std.testing.expect(work.clips(Rect.from(.{ .x = -100, .y = 651, .w = 100, .h = 100 })));
+}
+
+test "Windows monitor changes and in-place DPI changes invalidate the primary scale during scripted moves" {
+    const left: win.HANDLE = @ptrFromInt(1);
+    const right: win.HANDLE = @ptrFromInt(2);
+    var shell: Signals = .{ .cursor = undefined, .primary = true, .applying = true };
+    shell.dpi = .{ .monitor = left, .value = 120 };
+    try std.testing.expectEqual(120, shell.cachedDpi(left).?);
+    try std.testing.expect(shell.cachedDpi(right) == null);
+    shell.displayChange(false);
+    try std.testing.expect(shell.cachedDpi(left) == null);
+    try std.testing.expect(!shell.display_changed);
+    shell.dpi = .{ .monitor = left, .value = 144 };
+    shell.displayChange(true);
+    try std.testing.expect(shell.cachedDpi(left) == null);
+    try std.testing.expect(shell.display_changed);
 }
 
 test "restoring a helper schedules a local repaint without changing the minimized Ghost" {
@@ -1915,6 +1959,7 @@ test "translated text joins split UTF-16 pairs, never inserts control keys or st
     var keys: Keys = .{};
     var buf: [4]u8 = undefined;
     try std.testing.expect(keys.character(13, &buf) == null);
+    try std.testing.expect(keys.character(10, &buf) == null); // Ctrl+Enter must not insert a second newline.
     try std.testing.expect(keys.character(0xd842, &buf) == null);
     try std.testing.expectEqualStrings("𠮷", keys.character(0xdfb7, &buf) orelse return error.MissingCharacter);
     try std.testing.expect(keys.character(0xd842, &buf) == null);

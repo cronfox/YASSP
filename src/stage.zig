@@ -229,6 +229,7 @@ pub const Stage = struct {
     cursor_pool: Arena,
     player: Player,
     balloon_metrics: @import("balloon/metrics.zig").Cache = .{},
+    balloon_frame: u32 = 0,
     prompt: Prompt = .{},
     ghost_menu: bool,
     temporary: bool = false,
@@ -337,7 +338,8 @@ pub const Stage = struct {
         const dir = Io.Dir.openDirAbsolute(io, self.info.balloon.path, .{ .iterate = true, .follow_symlinks = false }) catch return;
         defer dir.close(io);
         const bytes = library.descriptor(io, a, dir) catch return;
-        self.balloon_cursors = pointer.descriptor(charset.text(a, bytes) catch return);
+        const text = @import("balloon/descriptor.zig").decode(a, bytes) catch return;
+        self.balloon_cursors = pointer.descriptor(@import("balloon/descriptor.zig").cleanText(a, text) catch return);
     }
 
     pub fn pointerState(self: *Stage) *pointer.State {
@@ -419,11 +421,10 @@ pub const Stage = struct {
         const installed = try self.last_installed.updated(a, .{ .items = &.{} });
         info.shells = if (selection.shell) try library.list(io, a, self.g.root, .shell) else try library.copyList(a, info.shells);
         info.shell = library.match(info.shells, info.shell.path) orelse try library.copyPack(a, info.shell);
-        info.balloon = library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
-        if (selection.balloon and info.balloon.path.len != 0) {
-            const text = try descriptor(io, scratch, info.balloon.path, null);
-            if (try ghost.descriptorName(scratch, text)) |name| info.balloon.name = try a.dupe(u8, name);
-        }
+        info.balloon = if (selection.balloon and info.balloon.path.len != 0)
+            try library.resolve(io, a, null, info.balloons, info.balloon.path)
+        else
+            library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
 
         // Character names borrow descriptor bytes. When replacing the Ghost
         // arena, build them only from the replacement, even on a Shell reload.
@@ -892,8 +893,11 @@ pub const Stage = struct {
         const actors = try self.player.actors(a);
         if (data.input) {
             data.editor_serial = self.prompt.serial;
-            try self.prompt.appendEditor(a, &actors[0]);
-            actors[0].online = self.player.online_mode;
+            const editor = for (actors) |*actor| {
+                if (actor.scope == self.prompt.scope) break actor;
+            } else &actors[0];
+            try self.prompt.appendEditor(a, editor);
+            if (self.player.online_mode) actors[0].online = true;
         }
         for (actors) |*actor| {
             // The UI owns the last displayed pixels. Do not copy intermediate
@@ -956,6 +960,8 @@ pub const Stage = struct {
             data.resources = theme;
         }
         try data.freeze(actors);
+        self.balloon_frame +%= 1;
+        data.balloon_frame = self.balloon_frame;
         self.bridge.publish(data);
         self.dirty = false;
         self.reset = false;

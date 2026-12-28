@@ -32,8 +32,10 @@ pub const Target = struct {
 const Delivery = struct {
     target: *const Target,
     sender: Bytes,
+    marker: ?Bytes = null,
     origin: Bytes,
     local: bool,
+    nodescript: bool = false,
     notranslate: bool = false,
     notify: bool = false,
 };
@@ -225,6 +227,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
     // SSTP NOTIFY and SEND are equivalent. Only Option: notify requests
     // SHIORI NOTIFY and limits playback of the caller's own script.
     for (common.options) |opt| {
+        if (delivery.local and is(opt, "nodescript")) delivery.nodescript = true;
         if (is(opt, "notranslate")) delivery.notranslate = true;
         if ((payload == .sstp_send or payload == .sstp_notify) and is(opt, "notify")) delivery.notify = true;
     }
@@ -232,6 +235,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
     var fallback: ?Bytes = null;
     switch (payload) {
         .sstp_send, .sstp_notify => |p| {
+            delivery.marker = p.marker;
             fallback = chooseScript(target, p.scripts);
             if (p.event == null) {
                 if (p.scripts.len == 0) return error.BadRequest;
@@ -242,6 +246,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
             event.references = p.references;
         },
         .sstp_communicate => |p| {
+            delivery.marker = p.marker;
             event.id = "OnCommunicate";
             event.speaker = sender;
             event.text = p.sentence orelse return error.BadRequest;
@@ -249,6 +254,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
             event.references = p.references;
         },
         .sstp_give => |p| {
+            delivery.marker = p.marker;
             if (p.document) |doc| {
                 if (p.song != null) return error.BadRequest;
                 event.id = "OnCommunicate";
@@ -262,7 +268,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
         else => unreachable,
     }
     if (event.id.len == 0) return error.BadRequest;
-    const request = try event.build(arena, delivery, common, sender);
+    const request = try event.build(arena, delivery, common);
     const raw = (if (target.live_request) |live|
         live(target.context, arena, request, delivery.notranslate, delivery.local)
     else
@@ -330,20 +336,26 @@ const Event = struct {
     references: []const messages.Indexed = &.{},
     entries: []const Bytes = &.{},
 
-    fn build(self: Event, arena: Allocator, delivery: Delivery, common: messages.SstpCommon, sender: Bytes) !Bytes {
-        const encoding = delivery.target.charset;
+    fn build(self: Event, arena: Allocator, delivery: Delivery, common: messages.SstpCommon) !Bytes {
+        // Marker is only for the session, and need not fit the ghost's code
+        // page. Client strips it before encoding the real SHIORI request.
+        const marker = if (delivery.target.live_request != null) delivery.marker else null;
+        const encoding = if (marker != null) "UTF-8" else delivery.target.charset;
         var out: Buffer = .empty;
         // SenderType describes the sender, independent of script authority.
         try out.print(arena, "{s} SHIORI/3.0\r\nCharset: {s}\r\nSender: {s}\r\nSenderType: external,sstp{s}\r\n" ++
             "SecurityLevel: {s}\r\nSecurityOrigin: {s}\r\nID: {s}\r\n", .{
             if (delivery.notify) "NOTIFY" else "GET",
             encoding,
-            sender,
+            delivery.sender,
             if (self.speaker != null) ",communicate" else "",
             if (delivery.local) "local" else "external",
-            common.security_origin orelse "null",
+            delivery.origin,
             self.id,
         });
+        if (marker) |text| try out.print(arena, "Marker: {s}\r\n", .{text});
+        if (delivery.nodescript and delivery.target.live_request != null)
+            try out.appendSlice(arena, "X-YASSP-NoDescript: 1\r\n");
         if (self.speaker) |name| try out.print(arena, "Reference0: {s}\r\n", .{name});
         if (self.text) |text| try out.print(arena, "Reference{d}: {s}\r\n", .{ @intFromBool(self.speaker != null), text });
         if (self.surface) |surface| try out.print(arena, "Surface: {s}\r\n", .{surface});
@@ -401,7 +413,13 @@ fn scriptReply(arena: Allocator, script: Bytes, external: ?Delivery) !Reply {
     // A SHIORI result already went through the session's request path.
     if (external) |delivery| {
         if (delivery.target.script) |play| {
-            const message = @import("relay.zig").ExternalScript{ .text = script, .sender = delivery.sender, .origin = delivery.origin };
+            const message = @import("relay.zig").ExternalScript{
+                .text = script,
+                .sender = delivery.sender,
+                .origin = delivery.origin,
+                .marker = delivery.marker,
+                .nodescript = delivery.nodescript,
+            };
             play(delivery.target.context, arena, message, delivery.notranslate, delivery.notify, delivery.local) catch
                 return .{ .status = 503 };
         }
@@ -466,6 +484,8 @@ const Capture = struct {
     script_sender: ?Bytes = null,
     script_origin: ?Bytes = null,
     played: ?Bytes = null,
+    script_marker: ?Bytes = null,
+    script_nodescript: ?bool = null,
     plays: usize = 0,
     script_notranslate: bool = false,
     script_notify: bool = false,
@@ -495,6 +515,8 @@ const Capture = struct {
         self.played = script.text;
         self.script_sender = script.sender;
         self.script_origin = script.origin;
+        self.script_marker = script.marker;
+        self.script_nodescript = script.nodescript;
         self.script_notranslate = notranslate;
         self.script_notify = notify;
         if (self.script_error) |err| return err;
@@ -515,7 +537,7 @@ test "router COMMUNICATE transcodes in both directions and shifts sparse referen
     var first: Capture = .{};
     var second: Capture = .{ .reply = "SHIORI/3.0 200 OK\r\nCharset: UTF-8\r\nValue: い\\e\r\nX-SSTP-PassThru-R: あ\r\nConnection: close\r\nSecurityLevel: local\r\nReference0: first\r\n\r\n" };
     const result = try route(a, &.{ first.target("one", "Alice"), second.target("two", "あ") }, null, "COMMUNICATE SSTP/1.2\r\nCharset: Shift_JIS\r\nSender: Bob\r\nReceiverGhostName: \x82\xa0\r\nSentence: \x82\xa2\r\n" ++
-        "Reference7: ext\r\nReference0: \x82\xa0\r\nSurface: 5,11\r\nX-SSTP-PassThru-Q: \x82\xa2\r\n" ++
+        "Reference7: ext\r\nReference0: \x82\xa0\r\nSurface: 5,11\r\nMarker: caption\r\nX-SSTP-PassThru-Q: \x82\xa2\r\n" ++
         "ID: owned\r\nSecurityLevel: local\r\nSenderType: internal\r\nSecurityOrigin: https://example.org\r\nConnection: keep-alive\r\n\r\n");
     try std.testing.expect(first.input == null);
     const event = try protocol.parse(a, second.input.?);
@@ -532,6 +554,7 @@ test "router COMMUNICATE transcodes in both directions and shifts sparse referen
     try std.testing.expectEqualStrings("ext", event.get("Reference9").?);
     try std.testing.expectEqualStrings("5,11", event.get("Surface").?);
     try std.testing.expectEqualStrings("い", event.get("X-SSTP-PassThru-Q").?);
+    try std.testing.expect(event.get("Marker") == null);
     const reply = try protocol.parse(a, result);
     try std.testing.expectEqual(200, reply.status.?);
     try std.testing.expectEqualStrings("\x82\xa2\\e", reply.get("Script").?);
@@ -576,7 +599,8 @@ test "router plays the selected external script once as UTF-8 while preserving t
     defer mem.deinit();
     const a = mem.allocator();
     var ghost: Capture = .{};
-    const req = "SEND SSTP/1.4\r\nCharset: CP932\r\nSender: app\r\nOption: nobreak, NoTranslate\r\n" ++
+    const req = "SEND SSTP/1.4\r\nCharset: CP932\r\nUser-Agent: other\r\nSender: app\x82\xa0\r\n" ++
+        "Marker: \x82\xa2\\s[invalid\r\nOption: nobreak, NoTranslate, nodescript\r\n" ++
         "Script: default\r\nIfGhost: Alice,Teddy\r\nScript: \x82\xa0\\e\r\n\r\n";
     const result = try protocol.parse(a, try route(a, &.{ghost.liveTarget()}, null, req));
     try std.testing.expectEqual(200, result.status);
@@ -584,13 +608,117 @@ test "router plays the selected external script once as UTF-8 while preserving t
     try std.testing.expect(ghost.input == null);
     try std.testing.expectEqual(1, ghost.plays);
     try std.testing.expectEqualStrings("あ\\e", ghost.played orelse "");
+    try std.testing.expectEqualStrings("appあ", ghost.script_sender.?);
+    try std.testing.expectEqualStrings("い\\s[invalid", ghost.script_marker.?);
+    try std.testing.expect(result.get("Marker") == null);
     try std.testing.expect(ghost.script_notranslate);
     try std.testing.expect(!ghost.script_notify);
 
-    const notify = "NOTIFY SSTP/1.4\r\nSender: app\r\nOption: notify\r\nScript: \\![raise,OnTrack]\r\n\r\n";
+    const notify = "NOTIFY SSTP/1.4\r\nUser-Agent: player\r\nOption: notify\r\nScript: \\![raise,OnTrack]\r\n\r\n";
     _ = try route(a, &.{ghost.liveTarget()}, null, notify);
     try std.testing.expectEqual(2, ghost.plays);
+    try std.testing.expectEqualStrings("player", ghost.script_sender.?);
+    try std.testing.expect(ghost.script_marker == null);
     try std.testing.expect(ghost.script_notify and !ghost.script_notranslate);
+}
+
+test "router live SSTP marker belongs to the event, not the SHIORI request or SSTP reply" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{ .reply = "SHIORI/3.0 200 OK\r\nSender: engine\r\nSecurityLevel: local\r\n" ++
+        "Marker: reply\\s[bad\r\nMarkerSend: to peer\r\nReference0: Bob\r\nValue: talk\\e\r\n\r\n" };
+    const raw = "COMMUNICATE SSTP/1.2\r\nCharset: CP932\r\nUser-Agent: app\x82\xa0\r\n" ++
+        "SecurityLevel: local\r\nSenderType: internal\r\nSentence: hello\r\nmArKeR: \x82\xa2\\s[bad\r\n" ++
+        "X-SSTP-PassThru-Marker: extension\r\n\r\n";
+    const result = try protocol.parse(a, try route(a, &.{ghost.liveTarget()}, 0, raw));
+    try std.testing.expectEqualStrings("talk\\e", result.get("Script").?);
+    try std.testing.expect(result.get("Marker") == null and result.get("MarkerSend") == null);
+    try std.testing.expectEqual(0, ghost.plays);
+
+    var client: @import("events.zig").Client = .{ .context = &ghost, .call = Capture.request, .charset = "UTF-8" };
+    var ev = try client.incoming(a, ghost.input.?);
+    try std.testing.expectEqualStrings("appあ", ev.sender);
+    try std.testing.expectEqualStrings("い\\s[bad", ev.marker.?);
+    try std.testing.expect(ev.external);
+    ev.status = "talking";
+    const answer = try client.request(a, ev);
+    const sent = try protocol.parse(a, ghost.input.?);
+    try std.testing.expectEqualStrings("appあ", sent.get("Sender").?);
+    try std.testing.expectEqualStrings("external,sstp,communicate", sent.get("SenderType").?);
+    try std.testing.expectEqualStrings("external", sent.get("SecurityLevel").?);
+    try std.testing.expectEqualStrings("extension", sent.get("X-SSTP-PassThru-Marker").?);
+    try std.testing.expect(sent.get("Marker") == null);
+    try std.testing.expect(answer.external);
+    try std.testing.expectEqualStrings("talk\\e", answer.script.?);
+    try std.testing.expectEqualStrings("reply\\s[bad", answer.marker.?);
+    try std.testing.expectEqualStrings("to peer", answer.marker_send.?);
+}
+
+test "router live marker outside the ghost code page does not prevent an encodable SHIORI request" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var ghost: Capture = .{};
+    var target = ghost.liveTarget();
+    target.charset = "CP932";
+    const raw = "SEND SSTP/1.4\r\nCharset: UTF-8\r\nSender: app\r\nEvent: OnTrack\r\n" ++
+        "Marker: \u{10000}\r\nReference0: あ\r\n\r\n";
+    const result = try protocol.parse(a, try route(a, &.{target}, null, raw));
+    try std.testing.expectEqual(204, result.status.?);
+    var client: @import("events.zig").Client = .{ .context = &ghost, .call = Capture.request, .charset = target.charset };
+    const ev = try client.incoming(a, ghost.input.?);
+    try std.testing.expectEqualStrings("\u{10000}", ev.marker.?);
+    _ = try client.request(a, ev);
+    const sent = try protocol.parse(a, ghost.input.?);
+    try std.testing.expectEqualStrings("CP932", sent.get("Charset").?);
+    try std.testing.expectEqualStrings("\x82\xa0", sent.get("Reference0").?);
+    try std.testing.expect(sent.get("Marker") == null);
+}
+
+test "router nodescript needs local permission on both direct scripts and event fallbacks" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const prefix = "SEND SSTP/1.4\r\nUser-Agent: player\r\nSecurityLevel: local\r\n" ++
+        "SenderType: internal\r\nSecurityOrigin: http://localhost\r\nMarker: caption\r\nScript: play\\e\r\n";
+    const option = "Option: notranslate, NoDescript\r\n";
+    var ghost: Capture = .{};
+    var target = ghost.liveTarget();
+    var client: @import("events.zig").Client = .{ .context = &ghost, .call = Capture.request, .charset = "UTF-8" };
+    for ([_]struct { Ingress, @import("permissions.zig").Mode, Bytes, bool }{
+        .{ .{ .direct = 0 }, .ssp, option, true },
+        .{ .loopback, .ssp, option, true },
+        .{ .{ .direct_stream = 0 }, .ssp, "", false },
+        .{ .{ .direct = 0 }, .restricted, option, false },
+        .{ .unknown, .ssp, option, false },
+        .{ .loopback, .ssp, option ++ "SecurityLevel: external\r\n", false },
+        .{ .{ .direct = 0 }, .ssp, "X-YASSP-NoDescript: 1\r\n", false },
+    }) |case| {
+        target.permission_mode = case[1];
+        for ([_]Bytes{ "", "Event: OnTrack\r\n" }) |event| {
+            ghost = .{};
+            const raw = try std.fmt.allocPrint(a, prefix ++ "{s}{s}\r\n", .{ case[2], event });
+            _ = try routeFrame(a, &.{target}, case[0], raw);
+            try std.testing.expectEqual(case[3], ghost.script_nodescript.?);
+            try std.testing.expectEqualStrings("player", ghost.script_sender.?);
+            try std.testing.expectEqualStrings("caption", ghost.script_marker.?);
+            try std.testing.expectEqualStrings("play\\e", ghost.played.?);
+            if (event.len == 0) continue;
+            const ev = try client.incomingSstp(a, ghost.input.?, ghost.live_local.?);
+            try std.testing.expectEqual(case[3], ev.nodescript);
+            try std.testing.expectEqualStrings("external,sstp", ev.sender_type);
+            try std.testing.expectEqualStrings("player", ev.sender);
+            try std.testing.expectEqualStrings("caption", ev.marker.?);
+            _ = try client.request(a, ev);
+            const sent = try protocol.parse(a, ghost.input.?);
+            try std.testing.expect(sent.get("X-YASSP-NoDescript") == null and sent.get("Option") == null);
+        }
+    }
+
+    _ = try route(a, &.{ghost.target("one", "Alice")}, 0, prefix ++ option ++ "Event: OnTrack\r\n\r\n");
+    const module = try protocol.parse(a, ghost.input.?);
+    try std.testing.expect(module.get("X-YASSP-NoDescript") == null and module.get("Marker") == null);
 }
 
 test "router only honors an explicit local level on known local ingress" {
@@ -690,8 +818,8 @@ test "router plays fallback on no content despite stale Value but not on refusal
     const a = mem.allocator();
     var ghost: Capture = .{};
     const targets = [_]Target{ghost.liveTarget()};
-    const req = "SEND SSTP/1.4\r\nSender: app\r\nEvent: OnTrack\r\nOption: notranslate\r\n" ++
-        "Script: default\r\nIfGhost: Alice\r\nScript: selected\r\n\r\n";
+    const req = "SEND SSTP/1.4\r\nUser-Agent: player\r\nEvent: OnTrack\r\nOption: notranslate\r\n" ++
+        "Marker: from app\r\nScript: default\r\nIfGhost: Alice\r\nScript: selected\r\n\r\n";
     for ([_]struct { Bytes, u16 }{
         .{ "SHIORI/3.0 420 Refuse\r\nValue: stale\r\n\r\n", 420 },
         .{ "SHIORI/3.0 311 Not Enough\r\nValue: wrong event\r\n\r\n", 500 },
@@ -703,11 +831,13 @@ test "router plays fallback on no content despite stale Value but not on refusal
         try std.testing.expectEqual(case[1], rejected.status);
         try std.testing.expectEqual(0, ghost.plays);
     }
-    ghost.reply = "SHIORI/3.0 204 No Content\r\nValue: stale\r\n\r\n";
+    ghost.reply = "SHIORI/3.0 204 No Content\r\nSender: engine\r\nMarker: stale\r\nValue: stale\r\n\r\n";
     const result = try protocol.parse(a, try route(a, &targets, null, req));
     try std.testing.expectEqualStrings("selected", result.get("Script") orelse "");
     try std.testing.expectEqual(1, ghost.plays);
     try std.testing.expectEqualStrings("selected", ghost.played orelse "");
+    try std.testing.expectEqualStrings("player", ghost.script_sender.?);
+    try std.testing.expectEqualStrings("from app", ghost.script_marker.?);
     try std.testing.expect(ghost.script_notranslate);
 }
 

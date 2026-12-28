@@ -36,10 +36,35 @@ fn fit(area: t.Area, size: common.Size, point: Point) Point {
     return .{ .x = area.x +| pos.x, .y = area.y +| pos.y };
 }
 
+// During a side change, placement can precede repainting the opposite bitmap.
+const BalloonSide = struct {
+    origin: Point,
+    size: common.Size,
+    limit: bool,
+
+    fn from(frame: *const t.Frame, alternate: bool) BalloonSide {
+        const size = common.Size.from(frame.bitmap.?);
+        if (!alternate) return .{ .origin = frame.origin, .size = size, .limit = frame.balloon_limit };
+        return .{
+            .origin = frame.alternate.?,
+            .size = if (frame.alternate_size) |s|
+                .{ .w = @intCast(s.x), .h = @intCast(s.y) }
+            else if (frame.balloon_body) |body|
+                .{ .w = @intCast(body.w), .h = @intCast(body.h) }
+            else
+                size,
+            .limit = frame.alternate_limit orelse frame.balloon_limit,
+        };
+    }
+};
+
+const Destination = struct { rect: t.Area, work: t.Area };
+
 const Candidate = struct {
     natural: Point,
     position: Point,
-    clipping: u64,
+    clipping: u64 = 0,
+    destination: ?Destination = null,
 };
 
 const Tween = struct {
@@ -83,6 +108,7 @@ const Pair = struct {
     dragged_anchor: ?Point = null,
     drag: Point = .{},
     natural: Point = .{},
+    balloon_destination: ?Destination = null,
     right: ?bool = null,
     last_bounds: ?t.Area = null,
     // null until a real Shell has been placed. A Balloon can appear first.
@@ -92,18 +118,27 @@ const Pair = struct {
     motion: ?Tween = null,
     last_serial: u64 = 0,
 
-    // A user can park the Balloon on another monitor. Fit it at the
-    // requested destination, without changing the Shell's work area.
-    fn candidate(self: *const Pair, layout: *const Layout, size: common.Size, natural: Point, drag: Point) Candidate {
-        const desired = add(natural, drag);
-        var pos = if (layout.can_position) fit(self.area, size, desired) else desired;
-        if (!std.meta.eql(pos, desired) and (drag.x != 0 or drag.y != 0)) {
+    fn candidate(self: *const Pair, layout: *const Layout, side: BalloonSide, drag: Point, editor: t.EditorPosition) Candidate {
+        const natural = add(self.anchor.?, side.origin);
+        const adjusted = add(natural, drag);
+        // Resolve both axes before fitting: an editor can specify just one
+        // screen coordinate and thereby choose a different monitor.
+        const desired = Point{ .x = editor.left orelse adjusted.x, .y = editor.top orelse adjusted.y };
+        var result = Candidate{ .natural = natural, .position = desired };
+        if (!layout.can_position or !side.limit) return result;
+
+        result.position = fit(self.area, side.size, desired);
+        if (std.meta.eql(result.position, desired)) return result;
+        if (drag.x != 0 or drag.y != 0 or editor.left != null or editor.top != null) {
             if (layout.monitors) |lookup| {
-                if (lookup.at(lookup.context, rectangle(desired, size))) |area| pos = fit(area, size, desired);
+                const rect = rectangle(desired, side.size);
+                const work = lookup.at(lookup.context, rect) orelse self.area;
+                result.destination = .{ .rect = rect, .work = work };
+                if (!std.meta.eql(work, self.area)) result.position = fit(work, side.size, desired);
             }
         }
-        const delta = sub(pos, desired);
-        return .{ .natural = natural, .position = pos, .clipping = @as(u64, @abs(delta.x)) + @abs(delta.y) };
+        result.clipping = @abs(@as(i64, result.position.x) - desired.x) + @abs(@as(i64, result.position.y) - desired.y);
+        return result;
     }
 
     fn park(self: *Pair, shell: *const t.Frame, alignment: t.DesktopAlignment, point: Point, cause: enum { initial, restore, drag, resize }) void {
@@ -152,32 +187,34 @@ const Pair = struct {
         }
         shell.reference = if (self.absolute) .output else if (self.docked and (self.alignment == .auto or self.alignment == .bottom)) .bottom else .top;
         balloon.reference = shell.reference;
-        const anchor = self.anchor.?;
-        const size = common.Size.from(balloon.bitmap orelse return);
+        self.balloon_destination = null;
+        if (balloon.bitmap == null) return;
         const drag = if (balloon.locked) Point{} else self.drag;
-        var selected = self.candidate(layout, size, add(anchor, balloon.origin), drag);
-        if (layout.can_position and balloon.alternate != null) {
-            // Compare both actual backgrounds, including their sidecar offsets.
-            // Predicting the other side from the current bitmap can cause
-            // asymmetric pairs to switch sides on every glyph.
-            const alt_size: common.Size = if (balloon.alternate_size) |s| .{ .w = @intCast(s.x), .h = @intCast(s.y) } else size;
-            const other = self.candidate(layout, alt_size, add(anchor, balloon.alternate.?), drag);
-            if (choose_side or self.right == null) {
-                const width = if (shell.bitmap) |image| image.width else 0;
-                const left_half = 2 * @as(i64, shell.position.x) + width < 2 * @as(i64, self.area.x) + self.area.w;
-                self.right = if (selected.clipping == other.clipping) left_half else if (selected.clipping < other.clipping) balloon.right else !balloon.right;
-            }
+        const editor = if (layout.can_position) balloon.editor_position else t.EditorPosition{};
+        if (editor.left != null or editor.top != null) balloon.reference = .output;
+        if (!layout.can_position or balloon.alternate == null) self.right = null;
+        const compare = layout.can_position and balloon.alternate != null and (choose_side or self.right == null);
+        const opposite = !compare and self.right != null and self.right.? != balloon.right;
+        var selected = self.candidate(layout, .from(balloon, opposite), drag, editor);
+        if (compare) {
+            // Compare each background's own dimensions, offsets and limit.
+            // An unrestricted side incurs no correction for leaving the screen.
+            const other = self.candidate(layout, .from(balloon, true), drag, editor);
+            const width = if (shell.bitmap) |image| image.width else 0;
+            const left_half = 2 * @as(i64, shell.position.x) + width < 2 * @as(i64, self.area.x) + self.area.w;
+            // The opposite side is probed from its undecorated PNG. Use
+            // the same bounds here or each animation frame can flip sides.
+            const clipping = if (balloon.balloon_body) |body| self.candidate(layout, .{
+                .origin = add(balloon.origin, .{ .x = body.x, .y = body.y }),
+                .size = .{ .w = @intCast(body.w), .h = @intCast(body.h) },
+                .limit = balloon.balloon_limit,
+            }, drag, editor).clipping else selected.clipping;
+            self.right = if (clipping == other.clipping) left_half else if (clipping < other.clipping) balloon.right else !balloon.right;
             if (self.right.? != balloon.right) selected = other;
-        } else self.right = null;
-        self.natural = selected.natural;
-        balloon.position = selected.position;
-        const editor = balloon.editor_position;
-        if (layout.can_position and (editor.left != null or editor.top != null)) {
-            const desired = Point{ .x = editor.left orelse balloon.position.x, .y = editor.top orelse balloon.position.y };
-            const area = if (layout.monitors) |lookup| lookup.at(lookup.context, rectangle(desired, size)) orelse self.area else self.area;
-            balloon.position = fit(area, size, desired);
-            balloon.reference = .output;
         }
+        self.natural = selected.natural;
+        self.balloon_destination = selected.destination;
+        balloon.position = selected.position;
     }
 
     fn restore(self: *Pair, layout: *const Layout, shell: *const t.Frame) void {
@@ -285,9 +322,18 @@ pub const Layout = struct {
         self.monitors = input.monitors;
         var reflow_needed = changed;
         for (self.pairs[0..self.count]) |*pair| {
+            // An editor or dragged Balloon can be on another output. A panel
+            // change there must not replace the Shell's script coordinate base.
+            if (!reflow_needed) {
+                if (pair.balloon_destination) |dest| {
+                    if (self.monitors) |lookup| {
+                        const work = lookup.at(lookup.context, dest.rect) orelse pair.area;
+                        reflow_needed = !std.meta.eql(work, dest.work);
+                    }
+                }
+            }
             // The tick already supplies the active and primary work areas.
-            // Only a dock on a different output needs a separate panel query.
-            if (!changed and (!pair.docked or pair.last_bounds == null or self.monitors == null or
+            if (!changed and (pair.last_bounds == null or self.monitors == null or
                 std.meta.eql(pair.area, area) or std.meta.eql(pair.area, primary))) continue;
             var work = if (std.meta.eql(pair.area, self.primary)) primary else area;
             if (self.monitors) |lookup| {
@@ -563,10 +609,12 @@ pub const Layout = struct {
         const shell = &frames[2 * i];
         const balloon = &frames[2 * i + 1];
         const frame = if (id.part == .shell) shell else balloon;
-        if (frame.locked or (id.part == .shell and !self.can_position)) return false;
-        const size = common.Size.from(frame.bitmap orelse return false);
+        if (frame.locked or frame.bitmap == null or (id.part == .shell and !self.can_position)) return false;
+        const side_info = if (id.part == .balloon) BalloonSide.from(balloon, pair.right != null and pair.right.? != balloon.right) else null;
+        const size = if (side_info) |s| s.size else common.Size.from(frame.bitmap.?);
+        const bounded = if (side_info) |s| self.can_position and s.limit else true;
         var dest = area;
-        if (dest.w <= 0 or dest.h <= 0) {
+        if (bounded and (dest.w <= 0 or dest.h <= 0)) {
             dest = pair.area;
             if (self.monitors) |lookup| dest = lookup.at(lookup.context, rectangle(pos, size)) orelse dest;
         }
@@ -582,7 +630,11 @@ pub const Layout = struct {
                 }
             },
             .balloon => {
-                const point = if (self.can_position) fit(dest, size, pos) else pos;
+                const point = if (bounded) fit(dest, size, pos) else pos;
+                pair.balloon_destination = if (bounded and self.monitors != null and !std.meta.eql(dest, pair.area))
+                    .{ .rect = rectangle(point, size), .work = dest }
+                else
+                    null;
                 pair.drag = sub(point, pair.natural);
                 balloon.position = point;
             },
@@ -636,6 +688,111 @@ test "prompt screen coordinates affect only the editor and respect signed work a
     frames[1].editor_position = .{};
     layout.sync(&frames, &.{}, false, false, 2);
     try testing.expectEqual(original, frames[1].position);
+}
+
+test "windowposition.limit never replaces a dragged offset, a drag lock or a script anchor" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    frames[1].balloon_limit = false;
+    layout.sync(&frames, &.{}, false, false, 0);
+    try testing.expectEqual(Point{ .x = -227, .y = 473 }, frames[1].position);
+    const dragged = Point{ .x = -819, .y = 550 };
+    layout.startDrag(&frames, frames[1].id, 1);
+    try testing.expect(layout.reposition(&frames, frames[1].id, dragged, test_area, 2));
+    try testing.expectEqual(dragged, frames[1].position);
+    try layout.endDrag(frames[1].id);
+
+    frames[1].balloon_limit = true;
+    layout.sync(&frames, &.{}, false, false, 3);
+    try testing.expectEqual(Point{ .x = -800, .y = 468 }, frames[1].position);
+    frames[1].balloon_limit = false;
+    frames[1].locked = true;
+    frames[0].locked = true;
+    layout.sync(&frames, &.{.{ .serial = 1, .scope = 0, .base = .global, .x = -870, .y = 570 }}, false, false, 4);
+    try testing.expectEqual(Point{ .x = -870, .y = 570 }, frames[0].position);
+    try testing.expectEqual(Point{ .x = -887, .y = 575 }, frames[1].position);
+    try testing.expect(!layout.reposition(&frames, frames[1].id, dragged, test_area, 5));
+    frames[1].locked = false;
+    layout.sync(&frames, &.{}, false, false, 6);
+    try testing.expectEqual(Point{ .x = -1479, .y = 652 }, frames[1].position);
+}
+
+test "windowposition.limit follows the automatic side and its dimensions before and after repaint" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .bridge = &bridge };
+    const speech = &frames[1];
+    speech.alternate = .{ .x = 17, .y = -275 };
+    speech.alternate_size = .{ .x = 52, .y = 48 };
+    speech.alternate_limit = false;
+    layout.sync(&frames, &.{}, false, false, 0);
+    try testing.expect(layout.reposition(&frames, frames[0].id, .{ .x = -700, .y = 12 }, test_area, 1));
+    try testing.expectEqual(true, layout.side(0).?);
+    try testing.expectEqual(Point{ .x = -680, .y = -258 }, speech.position);
+    const beyond = Point{ .x = -2, .y = 490 };
+    try testing.expect(layout.reposition(&frames, speech.id, beyond, test_area, 2));
+    try testing.expectEqual(beyond, speech.position);
+
+    speech.alternate_limit = true;
+    speech.alternate.?.y = 0;
+    speech.balloon_limit = false;
+    layout.sync(&frames, &.{}, false, true, 3);
+    try testing.expectEqual(true, layout.side(0).?);
+    try testing.expect(layout.reposition(&frames, speech.id, beyond, test_area, 4));
+    try testing.expectEqual(Point{ .x = -52, .y = 452 }, speech.position);
+    speech.editor_position = .{ .left = -4, .top = 512 };
+    layout.reflow(&frames);
+    try testing.expectEqual(Point{ .x = -52, .y = 452 }, speech.position);
+
+    // One-sided artwork shares the same limit in either direction.
+    speech.alternate_limit = null;
+    layout.reflow(&frames);
+    try testing.expectEqual(Point{ .x = -4, .y = 512 }, speech.position);
+    try testing.expectEqual(.output, speech.reference);
+}
+
+test "windowposition.limit follows a remote drag and partial editor coordinates through panel changes" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .bridge = &bridge };
+    const Displays = struct {
+        fn resolve(ctx: *anyopaque, rect: t.Area) ?t.Area {
+            const remote: *const t.Area = @ptrCast(@alignCast(ctx));
+            return if (rect.x >= 100) remote.* else test_area;
+        }
+    };
+    var second = t.Area{ .x = 100, .y = -170, .w = 400, .h = 800 };
+    const tick = t.Input{ .kind = .tick, .area = test_area, .monitors = .{ .context = &second, .at = Displays.resolve } };
+    _ = layout.configure(tick);
+    layout.sync(&frames, &.{}, false, false, 0);
+    const anchor = frames[0].position;
+    try testing.expect(layout.reposition(&frames, frames[1].id, .{ .x = 470, .y = 512 }, .{}, 1));
+    second.w = 250;
+    second.h = 640;
+    try testing.expect(layout.configure(tick));
+    layout.sync(&frames, &.{}, false, false, 2);
+    try testing.expectEqual(Point{ .x = 330, .y = 438 }, frames[1].position);
+    try testing.expect(!layout.configure(tick));
+
+    frames[1].editor_position = .{ .left = 410 };
+    layout.sync(&frames, &.{}, false, true, 3);
+    try testing.expectEqual(Point{ .x = 330, .y = 438 }, frames[1].position);
+    second.h = 800;
+    try testing.expect(layout.configure(tick));
+    layout.sync(&frames, &.{}, false, false, 4);
+    // The unspecified Y comes from the anchor, not the Shell monitor's clamp.
+    try testing.expectEqual(Point{ .x = 330, .y = 473 }, frames[1].position);
+    frames[1].balloon_limit = false;
+    layout.sync(&frames, &.{}, false, false, 5);
+    try testing.expectEqual(Point{ .x = 410, .y = 473 }, frames[1].position);
+    try testing.expectEqual(anchor, frames[0].position);
 }
 
 test "a late Shell docks its bitmap, not the Balloon or signed origin, through scaling and work area changes" {
@@ -997,6 +1154,24 @@ test "an independently dragged Balloon follows only its own Shell across redraws
     layout.sync(&frames, &.{}, false, true, 5);
     try testing.expectEqual(body.y + step.y + 5 + 9, frames[1].position.y);
     try testing.expectEqual(body.x + step.x - 4, frames[0].position.x);
+}
+
+test "Balloon automatic side compares both bodies before fitting a protruding online frame" {
+    var frames = try testWindows(testing.allocator);
+    defer testing.allocator.free(frames[0].bitmap.?.pixels);
+    var bridge = testBridge();
+    defer bridge.deinit();
+    var layout = Layout{ .area = test_area, .primary = test_area, .bridge = &bridge };
+    const speech = &frames[1];
+    speech.alternate = .{ .x = 17 };
+    speech.balloon_body = .{ .w = 20, .h = 24 };
+    layout.sync(&frames, &.{}, false, false, 0);
+    const near_bottom = Point{ .x = -200, .y = 468 };
+    try testing.expect(layout.reposition(&frames, frames[0].id, near_bottom, test_area, 1));
+    try testing.expectEqual(false, layout.side(0).?);
+    try testing.expectEqual(468, speech.position.y);
+    layout.sync(&frames, &.{}, false, false, 2);
+    try testing.expectEqual(false, layout.side(0).?);
 }
 
 test "an automatic Balloon can change sides at the edge without displacing the Shell" {

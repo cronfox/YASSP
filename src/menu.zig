@@ -189,6 +189,7 @@ const items = [_]Item{
     } },
     .{ .id = button("inforootbutton"), .label = .menu_information, .group = .information, .children = &.{
         .{ .kind = .about, .id = button("firststaffbutton"), .label = .about_heading },
+        .{ .kind = .package_readme, .value = "balloon", .id = null, .label = .menu_balloon_readme },
         .{ .kind = .ghost_terms, .id = button("termsbutton"), .label = .ghost_terms_title },
         .{ .kind = .settings_help, .id = button("helpbutton"), .label = .help },
         .{ .kind = .statistics, .graph = .ai, .id = button("aistatebutton"), .label = .graph_ai },
@@ -527,7 +528,7 @@ fn rootList(buffer: *Rows, o: *const Options) List {
 
 fn caption(o: *const Options, item: Item, synthesis: bool) ?Bytes {
     const r = o.resources;
-    const id = item.id orelse return "Language";
+    const id = item.id orelse return if (item.kind == .language) "Language" else lang.text(item.label);
     var visible = resource(r, id.visible);
     var label = resource(r, id.caption);
     if (item.kind == .recommend) {
@@ -567,7 +568,9 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
         const synthesis = item.kind == .voice_synthesis and std.mem.eql(u8, resource(o.resources, "yassp.synthesis"), "1");
         const label = caption(o, item, synthesis) orelse continue;
         var action = t.Control{ .kind = item.kind, .scope = o.scope, .value = item.value, .graph = item.graph };
-        if (item.kind == .package_readme or item.kind == .vanish_ghost) {
+        if (item.label == .menu_balloon_readme) {
+            if (!eq(u8, resource(o.resources, "yassp.balloon_readme"), "1")) continue;
+        } else if (item.kind == .package_readme or item.kind == .vanish_ghost) {
             if (o.ghost.path.len == 0) continue;
             // Explorer needs a current catalog row. A namesake is not the owner.
             if (installed == null) installed = for (o.ghosts) |pack| {
@@ -796,6 +799,17 @@ test "site menus resolve modern and legacy commands including the confirmed remo
     const hidden = rootList(&rows, &o);
     try std.testing.expect(byLabel(hidden, "About me") == null);
     try std.testing.expect(byLabel(hidden, "Remove") == null);
+}
+
+test "Balloon README menu follows readable artwork independently of the Ghost README button" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    const title = lang.text(.menu_balloon_readme);
+    try std.testing.expect(byLabel(rootList(&rows, &o), title) == null);
+    o.resources = &.{.{ .id = "yassp.balloon_readme", .value = "1" }};
+    const info = byLabel(rootList(&rows, &o), lang.text(.menu_information)) orelse return error.MissingMenu;
+    const readme = byLabel(info.submenu.?, title) orelse return error.MissingReadme;
+    try std.testing.expectEqualStrings("balloon", readme.action.value);
 }
 
 test "loose Ghost README never follows an installed namesake or a hidden or ownerless button" {

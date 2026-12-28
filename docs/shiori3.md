@@ -101,7 +101,7 @@
 | `SecurityLevel` | 为返回的脚本指定执行级别 | 支持。按来源和响应中更严格的级别处理；缺失时沿用请求限制 | 否（SSP 扩展） |
 | `SecurityLevel: local` | 按本机脚本执行 | 支持。本地请求可保持本地级别；外部请求不能借响应升为本地 | 否（SSP 扩展） |
 | `SecurityLevel: external` | 按外部脚本执行，部分指令受限 | 支持。任一非 `local` 值均触发限制，例如不调用本地插件或执行属性写入；翻译响应也能收紧限制 | 否（SSP 扩展） |
-| `Marker` | 在本方气球下方显示附加文字 | 仅解析。不把此标头显示在气球上；脚本控制的标记不是该标头 | 否（SSP 扩展） |
+| `Marker` | 在本方气球下方显示附加文字 | 支持。按气球设置绘制发送者和图片，文字不执行脚本；无台词的回复不产生新气球 | 否（SSP 扩展） |
 | `BalloonOffset` | 以 `X,Y` 指定气球偏移 | 仅解析。保留字符串，不据此调整气球坐标 | 否（SSP 扩展） |
 
 依据：[编码](../src/charset.zig)、[字段解析](../src/messages.zig)、[响应处理](../src/events.zig)、[资源与脚本分类](../src/shiori/reply.zig)、[会话执行](../src/session.zig)和[播放器](../src/player.zig)。
@@ -152,7 +152,7 @@
 | `Reference0` | 指定通信目标 Ghost 的 `\0` 侧名称 | 部分。有非空脚本和目标时，向同一进程内匹配的 Ghost 派发 `OnCommunicate`；不由此对外发送 SSTP | 未标注 |
 | `Reference1` 起 | 附加信息。响应 `Reference1` 对应 SSTP `COMMUNICATE` 的 `Reference0`，对应接收方 `OnCommunicate` 的 `Reference2`，后续依次顺延 | 部分。进程内直送时前两项为发送者和脚本，附加信息从 `Reference2` 开始；收到 SSTP `COMMUNICATE` 时也将其序号加二 | 未标注 |
 | `Age` | 通信代数，从 `0` 开始，每轮加一；兼容 SHIORI/2.x | 部分。进程内转发取响应代数，否则沿用事件代数，再缺省为 `0`，加一后交给接收方。SSTP 入站的 `Age` 可解析但未转交 | 否（SSP 扩展） |
-| `MarkerSend` | 希望对方显示的气球标记，以 SSTP `Marker` 发送 | 仅解析。不传给对方，也不构造 SSTP `Marker` | 否（SSP 扩展） |
+| `MarkerSend` | 希望对方显示的气球标记，以 SSTP `Marker` 发送 | 部分。转给本进程内接收 `OnCommunicate` 的 Ghost，按文字显示；不对外建立 SSTP 连接 | 否（SSP 扩展） |
 | `X-SSTP-PassThru-*`（2.5.03 起） | 仅 SSTP 触发时回传；多项应使用不同名称。旧前缀 `X-SSTP-Return-` 预定废弃 | 支持。SSTP 路由逐项回写新前缀标头，不强制名称唯一；不回传旧前缀。普通会话不使用这些标头 | 否（SSP 扩展） |
 
 依据：[响应目标与附加参数](../src/events.zig)、[通信事件构造](../src/session.zig)、[实例投递](../src/app.zig)、[SSTP 请求与响应](../src/router.zig)。

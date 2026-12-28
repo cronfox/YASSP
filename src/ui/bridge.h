@@ -83,7 +83,8 @@ typedef int (*YasspWxPath)(void *context, const char *path, size_t length);
 
 typedef enum {
     YWX_LANGUAGE, YWX_CHECK, YWX_NOTE, YWX_SLIDER, YWX_BUTTON,
-    YWX_PAIR, YWX_VERSION, YWX_BUILD, YWX_STATUS = 9  // Keep the v4 status row ID.
+    YWX_PAIR, YWX_VERSION, YWX_BUILD, YWX_STATUS = 9, // Keep the v4 status row ID.
+    YWX_CHOICE // Requires yassp_wx_choice_v1.
 } YasspWxKind;
 
 typedef struct {
@@ -191,6 +192,9 @@ YWX_EXPORT const YasspWxApi *yassp_wx_api_v6(void);
 
 // Optional capabilities. The v6 inspector predates the script log page.
 YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2(void);
+// Populate a YWX_CHOICE row. Read its zero-based selection with get_value.
+typedef int YasspWxChoice(YasspWxView *, const char *id, const char *const *names, int count, int selected);
+YWX_EXPORT YasspWxChoice yassp_wx_choice_v1;
 // 1 explicitly selected for export, 0 dismissed, -1 unavailable.
 typedef int YasspWxDiagnostics(const char *title, const char *heading, const char *report, const char *close,
                                const char *save, YasspWxPulse pulse, void *context, YasspWxPath receive);

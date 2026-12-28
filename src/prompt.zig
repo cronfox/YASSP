@@ -13,11 +13,23 @@ fn millis(value: Bytes) u64 {
     return std.fmt.parseUnsigned(u64, value, 10) catch 0;
 }
 
-/// One live, single-line balloon editor. The script and each input event may
+// The editor and renderer use LF; SHIORI fields represent each break with SOH.
+fn copyLines(a: Allocator, text: Bytes, from: u8, to: u8) !Bytes {
+    const result = try a.alloc(u8, text.len);
+    for (text, result) |byte, *out| out.* = if (byte == from) to else byte;
+    return result;
+}
+
+/// One live balloon editor. The script and each input event may
 /// disappear between calls; submitted events and actors belong to the caller's
 /// arena and survive closing or replacing the editor.
 pub const Prompt = struct {
-    mode: enum { closed, input, communicate, teach, awaiting_teach } = .closed,
+    mode: enum { closed, input, communicate, teach, awaiting_teach, address } = .closed,
+    scope: u32 = 0,
+    // Only a native developer entry may opt in, never a script option.
+    mode_switch: bool = false,
+    send_mode: bool = false,
+    communicate_skin: u32 = 1,
     // A script can replace an editor without turning the page or changing ID.
     serial: u64 = 0,
     id: Bytes = "",
@@ -73,9 +85,11 @@ pub const Prompt = struct {
         errdefer self.deinit(gpa);
         self.serial +%= 1;
         self.kind = .of(c);
+        if (self.kind == .textareabox) self.scope = c.scope;
         self.skin = switch (self.kind) {
             .communicatebox => 1,
             .teachbox => 2,
+            .textareabox => 5,
             else => 3,
         };
         self.mode = switch (c.kind) {
@@ -124,20 +138,38 @@ pub const Prompt = struct {
                 self.refs.appendAssumeCapacity(try gpa.dupe(u8, value));
             }
         }
-        self.placeholder = try gpa.dupe(u8, hint);
+        const multiline = self.kind == .textareabox;
+        self.placeholder = if (multiline) try copyLines(gpa, hint, 1, '\n') else try gpa.dupe(u8, hint);
         if (self.kind.structured()) {
             const positional = if (args.len > 1 and !std.mem.startsWith(u8, args[0], "--")) args[1..] else &.{};
             var buf: [64]u8 = undefined;
             const draft = values.initial(self.kind, &self.slider, positional, named, clock, &buf) orelse return self.deinit(gpa);
             self.limit = buf.len;
-            try self.insert(gpa, draft);
+            try self.insert(gpa, draft, null);
             self.replace = true;
-        } else try self.insert(gpa, named orelse initial);
+        } else try self.insert(gpa, named orelse initial, if (multiline) 1 else null);
         self.arm(now);
     }
 
+    pub fn openAddress(self: *Prompt, gpa: Allocator, scope: u32, position: t.EditorPosition) !void {
+        self.deinit(gpa);
+        self.serial +%= 1;
+        self.mode = .address;
+        self.scope = scope;
+        self.skin = 4;
+        self.position = position;
+    }
+
+    pub fn toggleSend(self: *Prompt) void {
+        if (self.mode != .communicate or !self.mode_switch) return;
+        if (!self.send_mode) self.communicate_skin = self.skin;
+        self.send_mode = !self.send_mode;
+        self.skin = if (self.send_mode) 0 else self.communicate_skin;
+        self.match = null;
+    }
+
     pub fn setCompletions(self: *Prompt, gpa: Allocator, list: Bytes) !void {
-        if (!self.kind.completes() or list.len > max_text) return;
+        if (self.mode == .address or self.mode_switch or !self.kind.completes() or list.len > max_text) return;
         const owned = try gpa.dupe(u8, list);
         gpa.free(self.completions);
         self.completions = owned;
@@ -147,7 +179,7 @@ pub const Prompt = struct {
     fn suggest(self: *Prompt, direction: enum { first, next, previous }) void {
         const old = self.match;
         self.match = null;
-        if (self.completions.len == 0 or self.count == self.limit) return;
+        if (self.mode_switch or self.completions.len == 0 or self.count == self.limit) return;
         var candidates = std.mem.tokenizeScalar(u8, self.completions, 1);
         var prior: ?Bytes = null;
         while (candidates.next()) |word| {
@@ -176,19 +208,20 @@ pub const Prompt = struct {
 
     pub fn closeBox(self: *Prompt, gpa: Allocator, c: t.Control) void {
         const subject = if (c.args.len > 1) c.args[1] else "inputbox";
-        if (is(u8, subject, "inputbox")) {
-            self.closeInput(gpa, c.value);
-        } else if (is(u8, subject, @tagName(self.kind))) self.deinit(gpa);
+        if (self.mode == .input) {
+            const family: Bytes = if (self.kind == .textareabox) "textareabox" else "inputbox";
+            if (!is(u8, subject, family)) return;
+            if (!is(u8, c.value, self.id) and !is(u8, c.value, "__SYSTEM_ALL_INPUT__")) return;
+        } else if (self.mode == .address or !is(u8, subject, @tagName(self.kind))) return;
+        self.deinit(gpa);
     }
 
-    fn insert(self: *Prompt, gpa: Allocator, text: Bytes) !void {
+    fn insert(self: *Prompt, gpa: Allocator, text: Bytes, line_break: ?u8) !void {
         const view = std.unicode.Utf8View.init(text) catch return;
         var it = view.iterator();
         while (self.replace or self.count < self.limit) {
-            const scalar = it.nextCodepointSlice() orelse break;
-            // Native text input can include Return/Backspace as well as the
-            // corresponding key. Never put those or wire delimiters in a field.
-            if (std.ascii.isControl(scalar[0])) continue;
+            const raw = it.nextCodepointSlice() orelse break;
+            const scalar: Bytes = if (raw[0] == line_break) "\n" else if (std.ascii.isControl(raw[0])) continue else raw;
             if (self.replace) self.clear();
             if (self.text.items.len + scalar.len > max_text) break;
             self.invalid = false;
@@ -211,23 +244,50 @@ pub const Prompt = struct {
         const draft = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
         if (!self.invalid and self.replace and is(u8, self.text.items, draft)) return false;
         self.clear();
-        try self.insert(gpa, draft);
+        try self.insert(gpa, draft, null);
         self.replace = true;
         return true;
     }
 
     pub fn handle(self: *Prompt, gpa: Allocator, a: Allocator, input: t.Input, now: u64) !?t.Event {
-        if (!self.active()) return null;
+        if (!self.active() or self.mode == .address) return null;
         if (self.expires) |at| if (now >= at) return try self.finish(gpa, a, "timeout");
+        return switch (try self.edit(gpa, input)) {
+            .pending => null,
+            .cancel => try self.finish(gpa, a, "close"),
+            .submit => try self.finish(gpa, a, null),
+        };
+    }
+
+    /// Return the unvalidated address in the caller's arena, never as a SHIORI event.
+    pub fn addressResult(self: *Prompt, gpa: Allocator, a: Allocator, input: t.Input) !?Bytes {
+        if (self.mode != .address) return null;
+        const result: ?Bytes = switch (try self.edit(gpa, input)) {
+            .pending => return null,
+            .cancel => null,
+            .submit => try a.dupe(u8, self.text.items),
+        };
+        self.deinit(gpa);
+        return result;
+    }
+
+    fn edit(self: *Prompt, gpa: Allocator, input: t.Input) !enum { pending, cancel, submit } {
         switch (input.kind) {
             .text => {
-                try self.insert(gpa, input.text);
+                // Native Return also emits a text event. Only the key inserts
+                // its break, but keep embedded LF/CRLF from pasted text.
+                const multiline = self.kind == .textareabox and input.text.len > 1 and !is(u8, input.text, "\r\n");
+                try self.insert(gpa, input.text, if (multiline) '\n' else null);
                 self.suggest(.first);
             },
             .key => {
                 const vk = input.vk;
-                if (vk == 27 or is(u8, input.key, "escape")) return try self.finish(gpa, a, "close");
-                if (vk == 13 or is(u8, input.key, "return")) return try self.finish(gpa, a, null);
+                if (vk == 27 or is(u8, input.key, "escape")) return .cancel;
+                if (vk == 13 or is(u8, input.key, "return")) {
+                    if (self.kind != .textareabox or input.ctrl) return .submit;
+                    try self.insert(gpa, "\n", '\n');
+                    return .pending;
+                }
                 if (vk == 'A' and input.ctrl) {
                     self.replace = true;
                 } else if (vk == 8 or is(u8, input.key, "back")) {
@@ -240,20 +300,20 @@ pub const Prompt = struct {
                     }
                     self.suggest(.first);
                 } else if (self.kind == .sliderinput) {
-                    const n = self.slider.adjust(self.text.items, vk) orelse return null;
+                    const n = self.slider.adjust(self.text.items, vk) orelse return .pending;
                     _ = try self.setSlider(gpa, n);
                 } else if (vk == 38 or vk == 40) {
                     self.suggest(if (vk == 38) .previous else .next);
                 } else if (vk == 9 or vk == 39 or is(u8, input.key, "tab")) {
-                    const word = self.match orelse return null;
+                    const word = self.match orelse return .pending;
                     self.clear();
-                    try self.insert(gpa, word);
+                    try self.insert(gpa, word, null);
                     self.suggest(.first);
                 }
             },
             else => {},
         }
-        return null;
+        return .pending;
     }
 
     fn finish(self: *Prompt, gpa: Allocator, a: Allocator, reason: ?Bytes) !?t.Event {
@@ -274,7 +334,7 @@ pub const Prompt = struct {
         } else if (reason == null and self.noclose) {
             if (self.kind.structured()) {
                 self.clear();
-                try self.insert(gpa, text);
+                try self.insert(gpa, text, null);
                 self.replace = true;
             } else if (!self.noclear) {
                 self.clear();
@@ -291,10 +351,18 @@ pub const Prompt = struct {
             const refs = try a.alloc(?Bytes, start + 2 + self.refs.items.len);
             const id = try a.dupe(u8, self.id);
             if (!direct) refs[0] = id;
-            refs[start] = reason orelse try a.dupe(u8, submitted);
-            refs[start + 1] = if (self.kind == .sliderinput) try a.print("{d},{d}", .{ self.slider.min, self.slider.max }) else "";
+            const event_id: Bytes = if (self.kind == .textareabox) blk: {
+                const draft = try copyLines(a, self.text.items, '\n', 1);
+                refs[start] = reason orelse draft;
+                refs[start + 1] = if (reason != null) draft else "";
+                break :blk if (reason != null) "OnTextAreaInputCancel" else "OnTextAreaInput";
+            } else blk: {
+                refs[start] = reason orelse try a.dupe(u8, submitted);
+                refs[start + 1] = if (self.kind == .sliderinput) try a.print("{d},{d}", .{ self.slider.min, self.slider.max }) else "";
+                break :blk if (reason != null) "OnUserInputCancel" else "OnUserInput";
+            };
             for (refs[start + 2 ..], self.refs.items) |*dest, ref| dest.* = try a.dupe(u8, ref);
-            return .{ .id = if (direct) id else if (reason != null) "OnUserInputCancel" else "OnUserInput", .refs = refs, .confidential = self.kind == .passwordinput };
+            return .{ .id = if (direct) id else event_id, .refs = refs, .confidential = self.kind == .passwordinput };
         }
         if (reason != null) return .{
             .id = if (self.mode == .teach) "OnTeachInputCancel" else "OnCommunicateInputCancel",
@@ -329,7 +397,7 @@ pub const Prompt = struct {
     }
 
     pub fn closeInput(self: *Prompt, gpa: Allocator, id: Bytes) void {
-        if (self.mode == .input and (is(u8, id, self.id) or is(u8, id, "__SYSTEM_ALL_INPUT__"))) self.deinit(gpa);
+        self.closeBox(gpa, .{ .kind = .close_input, .value = id });
     }
 
     fn tail(text: Bytes, limit: usize) Bytes {
@@ -356,7 +424,7 @@ pub const Prompt = struct {
         if (kept.len == 0) target.links = &.{};
     }
 
-    /// An editor makes the primary balloon visible without changing the
+    /// An editor makes its host balloon visible without changing the
     /// script's selection, including an explicit hide restored on close.
     pub fn editorBalloon(self: *const Prompt, requested: i32) ?i32 {
         return if (self.active()) @max(0, requested) else null;
@@ -367,7 +435,8 @@ pub const Prompt = struct {
         const balloon = self.editorBalloon(target.balloon) orelse return;
         const heading: Bytes = switch (self.mode) {
             .input => lang.text(if (self.kind == .passwordinput) .password else .input),
-            .communicate => lang.text(.communicate),
+            .communicate => lang.text(if (self.send_mode) .send_box else .communicate),
+            .address => lang.text(.menu_address_bar),
             .teach => lang.text(.teach),
             else => unreachable,
         };
@@ -378,7 +447,8 @@ pub const Prompt = struct {
             target.balloon = balloon;
         }
         target.wait = false;
-        const hint = lang.text(.input_help);
+        const multiline = self.kind == .textareabox;
+        const hint = lang.text(if (multiline) .textarea_help else .input_help);
         const id = tail(self.id, 256);
         const divider: Bytes = if (id.len == 0) "" else ": ";
         var buf: [64]u8 = undefined;
@@ -416,6 +486,8 @@ pub const Prompt = struct {
             .serial = self.serial,
             .skin = self.skin,
             .position = self.position,
+            .multiline = multiline,
+            .mode_switch = self.mode_switch,
             .dialogue_end = target.text.len,
             .completion_start = completion_start,
             .field_start = line.items.len,
@@ -433,6 +505,7 @@ pub const Prompt = struct {
 const testing = std.testing;
 const g = testing.allocator;
 const enter: t.Input = .{ .kind = .key, .key = "return" };
+const ctrl_enter: t.Input = .{ .kind = .key, .vk = 13, .ctrl = true };
 const esc: t.Input = .{ .kind = .key, .vk = 27 };
 
 fn expectEvent(result: ?t.Event, id: Bytes, refs: []const Bytes) !void {
@@ -440,6 +513,139 @@ fn expectEvent(result: ?t.Event, id: Bytes, refs: []const Bytes) !void {
     try testing.expectEqualStrings(id, event.id);
     try testing.expectEqual(refs.len, event.refs.len);
     for (refs, event.refs) |want, got| try testing.expectEqualStrings(want, got orelse return error.MissingReference);
+}
+
+test "prompt textareabox counts Unicode and line breaks, suppresses native Return, and clears to a multiline hint" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.open(g, .{ .kind = .input, .scope = 2, .value = "memo", .args = &.{
+        "open",              "textareabox",              "memo",             "0",
+        "春\x01夏",
+        "--limit=5",         "--placeholder=one\x01two", "--option=noclose", "--reference=",
+        "--reference=extra",
+    } }, 0, .{});
+    try testing.expectEqual(2, p.scope);
+    try testing.expect(try p.handle(g, a, enter, 1) == null);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "\r\n" }, 2);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "𠮟秋" }, 3);
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(actor.editor.?.multiline);
+    try testing.expectEqual(5, actor.editor.?.skin);
+    try testing.expectEqualStrings("春\n夏\n𠮟|", actor.text[actor.editor.?.field_start..]);
+    try expectEvent(try p.handle(g, a, ctrl_enter, 4), "OnTextAreaInput", &.{ "memo", "春\x01夏\x01𠮟", "", "", "extra" });
+
+    try p.setCompletions(g, "ghost");
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 9 }, 5);
+    actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(actor.editor.?.placeholder);
+    try testing.expectEqualStrings("one\ntwo|", actor.text[actor.editor.?.field_start..]);
+    try expectEvent(try p.handle(g, a, esc, 6), "OnTextAreaInputCancel", &.{ "memo", "close", "", "", "extra" });
+}
+
+test "prompt textareabox retains direct drafts across submission but always cancels with ID, reason, and draft" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    const control: t.Control = .{ .kind = .input, .value = "OnMemo", .args = &.{
+        "open",             "textareabox",      "OnMemo",        "--balloon=8", "--timeout=10",
+        "--text=春\x01夏",
+        "--option=noclose", "--option=noclear", "--reference=x",
+    } };
+    try p.open(g, control, 20, .{});
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(actor.editor.?.multiline);
+    try testing.expectEqual(8, actor.editor.?.skin);
+    const submitted = try p.handle(g, a, ctrl_enter, 21);
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 8 }, 22);
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "冬" }, 23);
+    try expectEvent(try p.handle(g, a, ctrl_enter, 30), "OnTextAreaInputCancel", &.{ "OnMemo", "timeout", "春\x01冬", "x" });
+    try testing.expect(!p.active());
+    try expectEvent(submitted, "OnMemo", &.{ "春\x01夏", "", "x" });
+    try p.open(g, control, 40, .{});
+    _ = try p.handle(g, a, enter, 41);
+    try expectEvent(try p.handle(g, a, esc, 42), "OnTextAreaInputCancel", &.{ "OnMemo", "close", "春\x01夏\x01", "x" });
+}
+
+test "prompt textareabox and single-line IDs and wildcards close only the requested family" {
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    const area: t.Control = .{ .kind = .input, .scope = 3, .value = "same", .args = &.{ "open", "textareabox", "same" } };
+    const close_area: t.Control = .{ .kind = .close_input, .value = "same", .args = &.{ "close", "textareabox", "same" } };
+    const all_areas: t.Control = .{ .kind = .close_input, .value = "__SYSTEM_ALL_INPUT__", .args = &.{ "close", "textareabox", "__SYSTEM_ALL_INPUT__" } };
+    try p.open(g, area, 0, .{});
+    p.closeInput(g, "same");
+    p.closeBox(g, .{ .kind = .close_input, .value = "__SYSTEM_ALL_INPUT__", .args = &.{ "close", "inputbox", "__SYSTEM_ALL_INPUT__" } });
+    p.closeBox(g, .{ .kind = .close_input, .value = "other", .args = &.{ "close", "textareabox", "other" } });
+    try testing.expect(p.active());
+    p.closeBox(g, close_area);
+    try testing.expect(!p.active());
+    try p.open(g, area, 0, .{});
+    p.closeBox(g, all_areas);
+    try testing.expect(!p.active());
+    try p.open(g, .{ .kind = .input, .scope = 3, .value = "same" }, 0, .{});
+    p.closeBox(g, close_area);
+    p.closeBox(g, all_areas);
+    try testing.expect(p.active() and p.scope == 0);
+}
+
+test "prompt address delivers the owned raw URL once to the local caller and never to SHIORI" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.openAddress(g, 3, .{ .left = -5, .top = 20 });
+    const url = "https://example.test/雨?q=x%20y";
+    try testing.expect(try p.addressResult(g, a, .{ .kind = .text, .text = url ++ "a" }) == null);
+    _ = try p.addressResult(g, a, .{ .kind = .key, .vk = 8 });
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(p.scope == 3 and actor.editor.?.skin == 4 and !actor.editor.?.multiline);
+    try testing.expectEqual(@as(?i32, -5), actor.editor.?.position.left);
+    try testing.expect(try p.handle(g, a, enter, 0) == null);
+    const result = try p.addressResult(g, a, enter) orelse return error.MissingAddress;
+    try testing.expect(!p.active());
+    try testing.expect(try p.addressResult(g, a, enter) == null);
+    try p.openAddress(g, 0, .{});
+    _ = try p.addressResult(g, a, .{ .kind = .text, .text = "cancelled" });
+    try testing.expect(try p.addressResult(g, a, esc) == null);
+    try testing.expect(!p.active());
+    try testing.expectEqualStrings(url, result);
+}
+
+test "prompt Send is a native-only mode and restores the communicate skin without changing the draft" {
+    var arena = std.heap.ArenaAllocator.init(g);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Prompt = .{};
+    defer p.deinit(g);
+    try p.open(g, .{ .kind = .communicate, .args = &.{ "open", "communicatebox", "script" } }, 0, .{});
+    p.toggleSend();
+    try testing.expect(!p.send_mode);
+    try p.open(g, .{ .kind = .communicate, .args = &.{ "open", "communicatebox", "--balloon=7" } }, 0, .{});
+    p.mode_switch = true;
+    _ = try p.handle(g, a, .{ .kind = .text, .text = "draft" }, 1);
+    p.toggleSend();
+    var actor: t.Actor = .{};
+    try p.appendEditor(a, &actor);
+    try testing.expect(p.send_mode and actor.editor.?.mode_switch and actor.editor.?.skin == 0);
+    try p.setCompletions(g, "draft-injected");
+    _ = try p.handle(g, a, .{ .kind = .key, .vk = 9 }, 2);
+    p.toggleSend();
+    try testing.expect(!p.send_mode and p.skin == 7);
+    p.toggleSend();
+    try expectEvent(try p.handle(g, a, enter, 3), "OnCommunicate", &.{ "user", "draft" });
+    try p.open(g, .{ .kind = .communicate }, 4, .{});
+    p.toggleSend();
+    try testing.expect(!p.mode_switch and !p.send_mode);
 }
 
 test "prompt edits UTF-8 scalars, owns script fields and submits one line with ordered extras" {

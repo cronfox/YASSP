@@ -1,5 +1,6 @@
 const std = @import("std");
 const m = @import("model.zig");
+const sm = @import("../surface/model.zig");
 const boolean = @import("descriptor.zig").boolean;
 const Bytes = m.Bytes;
 const eq = std.ascii.eqlIgnoreCase;
@@ -66,12 +67,15 @@ fn fullFont(f: *const m.Fields, comptime key: Bytes, fallback: m.Font) !m.Font {
     var font = fallback;
     font.name = f.get(key ++ ".name") orelse font.name;
     font.height = try height(f.get(key ++ ".height"), font.height);
-    font.color = color(f, key ++ ".color") orelse font.color;
     inline for (.{ "bold", "italic", "underline", "strike", "outline" }) |flag| {
         @field(font, flag) = boolean(f.get(key ++ "." ++ flag), @field(font, flag));
     }
     setShadow(f, key, &font);
     return font;
+}
+
+fn bodyFont(f: *const m.Fields) !m.Font {
+    return fullFont(f, "font", .{ .color = color(f, "font.color") orelse .{} });
 }
 
 fn marker(f: *const m.Fields, comptime key: Bytes, font: m.Font, blend: Bytes, default_style: Bytes) m.Decoration {
@@ -155,23 +159,73 @@ pub fn linkStyle(theme: *const m.Styles, label: m.Label, selected: bool, palette
         result.explicit_ink = true;
         d.font.color = ink.resolve(theme);
     }
-    if (marker_style.method) |method| d.blend = method;
+    // Script *method applies only to rectangles. A script choosing a
+    // plain underline uses its pen, not the previous rectangle's brush ROP.
+    if (d.square) {
+        if (marker_style.method) |method| d.blend = method;
+    } else if (marker_style.shape != .default) d.blend = "none";
     // A frame-only change does not change how the inherited brush blends.
     result.script_marker = result.explicit_ink or marker_style.method != null or marker_style.brush != .default or
         (d.square and !inherited_square);
     return result;
 }
 
-/// The caller samples the balloon image; font names and blend modes borrow
-/// the descriptor strings. No font lookup or rasterization takes place here.
-pub fn resolve(fields: *const m.Fields, center: m.Color) !m.Styles {
+// UKADOC specifies the main color but not a sampling algorithm. Count visible
+// RGB triples (not alpha variants), breaking ties by the lowest RGB value.
+noinline fn dominant(image: sm.Bitmap) ?m.Color {
+    var samples: [4096]u32 = undefined;
+    const stride = (image.pixels.len + samples.len - 1) / samples.len;
+    var count: usize = 0;
+    var start: usize = 0;
+    var phase: u16 = 0;
+    while (start < image.pixels.len) : (start += stride) {
+        // For large artwork, vary the offset within each interval by the
+        // golden ratio so periodic borders or stripes don't dominate.
+        const width = @min(stride, image.pixels.len - start);
+        const pixel = image.pixels[start + ((width * phase) >> 16)];
+        phase +%= 40503;
+        if (pixel.a == 0) continue;
+        samples[count] = (@as(u32, pixel.r) << 16) | (@as(u32, pixel.g) << 8) | pixel.b;
+        count += 1;
+    }
+    if (count == 0) return null;
+
+    std.mem.sort(u32, samples[0..count], {}, std.sort.asc(u32));
+    var best = samples[0];
+    var longest: usize = 1;
+    var first: usize = 0;
+    for (samples[0..count], 0..) |rgb, i| {
+        if (rgb != samples[first]) first = i;
+        if (i + 1 - first > longest) {
+            best = rgb;
+            longest = i + 1 - first;
+        }
+    }
+    return .{ .r = @truncate(best >> 16), .g = @truncate(best >> 8), .b = @truncate(best) };
+}
+
+/// Without artwork, use a uniform background for all image-derived colors.
+pub fn resolve(fields: *const m.Fields, background: m.Color) !m.Styles {
+    return resolveColors(fields, background, null);
+}
+
+/// Sample before painting. Only request disabled ink when the text uses it.
+pub fn resolveImage(fields: *const m.Fields, image: sm.Bitmap, disabled_used: bool) !m.Styles {
+    const center = image.at(image.width / 2, image.height / 2);
+    return resolveColors(fields, .{ .r = center.r, .g = center.g, .b = center.b }, if (disabled_used) image else null);
+}
+
+fn resolveColors(fields: *const m.Fields, center: m.Color, artwork: ?sm.Bitmap) !m.Styles {
     // Some defaults are captured when descript.txt is read, before the
     // per-image file changes the body font.
-    const global = try fullFont(&.{ .base = fields.base }, "font", .{});
+    const global = try bodyFont(&.{ .base = fields.base });
     var s: m.Styles = .{};
-    s.body = if (fields.local.count() == 0) global else try fullFont(fields, "font", .{});
+    s.body = if (fields.local.count() == 0) global else try bodyFont(fields);
     var disabled = global;
-    disabled.color = mixTwoToOne(center, s.body.color);
+    disabled.color = color(fields, "disable.font.color") orelse blk: {
+        const paper = if (artwork) |image| dominant(image) orelse s.body.color else center;
+        break :blk mixTwoToOne(paper, s.body.color);
+    };
     disabled.shadow = s.body.shadow;
     s.disabled = try fullFont(fields, "disable.font", disabled);
 
@@ -294,6 +348,42 @@ test "inactive anchor follows explicit hover settings while visited uses mixed c
     try testing.expectEqual(m.Color{ .b = 19 }, s.visited.font.shadow.?);
     try testing.expectEqual(m.Color{ .g = 14, .b = 134 }, s.visited.font.color);
     try testing.expectEqual(m.Color{ .g = 14, .b = 134 }, s.visited.pen);
+}
+
+test "disabled ink uses dominant visible RGB while input keeps the image center" {
+    const Pixel = sm.Pixel;
+    const hidden = Pixel{ .r = 255, .g = 255, .b = 255, .a = 0 };
+    const paper = Pixel{ .r = 153, .g = 36, .b = 90, .a = 255 };
+    const edge = Pixel{ .r = 153, .g = 36, .b = 90, .a = 128 };
+    const accent = Pixel{ .r = 91, .g = 47, .b = 255, .a = 255 };
+    var pixels = [_]Pixel{ hidden, accent, hidden, edge, accent, paper, hidden, paper, hidden };
+    const image = sm.Bitmap{ .width = 3, .height = 3, .pixels = &pixels };
+    const a = testing.allocator;
+    var fields: m.Fields = .{};
+    defer fields.local.deinit(a);
+    try fields.local.put(a, "font.color.r", "30");
+    const s = try resolveImage(&fields, image, true);
+    try testing.expectEqual(m.Color{ .r = 112, .g = 24, .b = 60 }, s.disabled.color);
+    try testing.expectEqual(m.Color{ .r = 91, .g = 47, .b = 255 }, s.box_background);
+
+    try fields.local.put(a, "disable.font.color.g", "15");
+    try testing.expectEqual(m.Color{ .g = 15 }, (try resolveImage(&fields, image, true)).disabled.color);
+}
+
+test "disabled ink follows the paper rather than a repeating narrow stripe" {
+    const Pixel = sm.Pixel;
+    var pixels: [128 * 128]Pixel = @splat(.{ .r = 240, .g = 150, .b = 90, .a = 255 });
+    for (&pixels, 0..) |*pixel, i| {
+        if (i % 4 == 0) pixel.* = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    }
+    const s = try resolveImage(&.{}, .{ .width = 128, .height = 128, .pixels = &pixels }, true);
+    try testing.expectEqual(m.Color{ .r = 160, .g = 100, .b = 60 }, s.disabled.color);
+}
+
+test "disabled ink ignores hidden RGB on a fully transparent image" {
+    var pixels = [_]sm.Pixel{.{ .r = 255, .g = 255, .b = 255, .a = 0 }};
+    const s = try resolveImage(&.{}, .{ .width = 1, .height = 1, .pixels = &pixels }, true);
+    try testing.expectEqual(s.body.color, s.disabled.color);
 }
 
 test "input uses sampled background unless explicit colors replace its derived palette" {

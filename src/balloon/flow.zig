@@ -1,5 +1,6 @@
 //! Layout of literal text and labels in Balloon bitmap coordinates.
 const std = @import("std");
+const clusters = @import("clusters.zig");
 const m = @import("model.zig");
 const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
@@ -206,9 +207,9 @@ fn appendRun(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, text: 
 
 fn appendColumn(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, style: anytype, text: Bytes, label: ?u32, span: ?u32, left: i32, top: i32, step: i32) !i32 {
     var pen = top;
-    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
-    while (it.nextCodepointSlice()) |glyph| : (pen += step) {
-        if (pen >= clip.bottom) break;
+    var index: usize = 0;
+    while (pen < clip.bottom) : (pen += step) {
+        const glyph = clusters.next(text, &index) orelse break;
         if (pen + step <= clip.top) continue;
         try appendRun(arena, runs, clip, glyph, label, span, left, pen, step, try style.measure(glyph), true);
     }
@@ -338,7 +339,7 @@ const Rich = struct {
                     const piece = bytes[cursor.offset..part.end];
                     const height: i32 = @intCast(part.step);
                     const width = br.width orelse if (self.window.vertical)
-                        @as(u32, @intCast(try std.unicode.utf8CountCodepoints(piece))) * part.step
+                        @as(u32, @intCast(clusters.count(piece))) * part.step
                     else
                         try (try selectFace(face, part.span)).measure(piece);
                     if (width > 1 << 20) return error.InvalidFontMetrics;
@@ -359,8 +360,12 @@ const Rich = struct {
     }
 
     fn picture(self: *Rich, id: u32, pic: *const t.Picture, step: i32) !void {
-        if (id >= self.opt.pictures.len) return;
-        const image = self.opt.pictures[id] orelse return;
+        const image = if (pic.balloon_marker)
+            self.opt.inline_marker orelse return
+        else if (id < self.opt.pictures.len)
+            self.opt.pictures[id] orelse return
+        else
+            return;
         if (image.width > 32768 or image.height > 32768) return error.InvalidImageSize;
         const w: i32 = @intCast(image.width);
         const h: i32 = @intCast(image.height);
@@ -371,6 +376,7 @@ const Rich = struct {
         const advance = if (self.window.vertical) h else w;
         if (!self.opt.spans[id].style.no_wrap and self.occupied and advance > self.wrap - self.along().*) try self.newline(step, 100);
         try self.place(id, id, "", self.pen, w, h);
+        if (pic.balloon_marker) self.along().* += 2;
     }
 
     fn positioned(self: *const Rich, run: m.Run) ?*const t.Picture {
@@ -664,13 +670,13 @@ const Window = struct {
 const Fit = struct { end: usize, width: ?u32 = null };
 
 fn columnFit(text: Bytes, step: u32, limit: u32) Fit {
-    var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+    var end: usize = 0;
     var advance: u32 = 0;
     for (0..@max(1, limit / step)) |_| {
-        _ = it.nextCodepointSlice() orelse break;
+        _ = clusters.next(text, &end) orelse break;
         advance += step;
     }
-    return .{ .end = it.i, .width = advance };
+    return .{ .end = end, .width = advance };
 }
 
 /// Keep the visible part of a left- or right-aligned caption, including a
@@ -750,25 +756,30 @@ const Break = struct { end: usize, next: usize, width: ?u32 = null };
 
 fn wordBreak(text: Bytes, fit: usize, protected: usize) Break {
     const hard: Break = .{ .end = fit, .next = fit };
-    if (fit == text.len) return hard;
-    var at = fit;
-    // The end of a compact title may itself be a legal break, but no
-    // earlier boundary within the title is available.
-    while (at > 0 and at >= protected) {
-        if (text[at] == ' ' or text[at] == '\t') {
-            const end = protected + std.mem.trimEnd(u8, text[protected..at], " \t").len;
-            if (end == 0) return hard;
-            const next = text.len - std.mem.trimStart(u8, text[at..], " \t").len;
-            return .{ .end = end, .next = next };
+    if (fit == 0 or fit == text.len) return hard;
+    if (text[fit - 1] != ' ' and text[fit - 1] != '\t' and isCjk(text[fit..])) return hard;
+
+    // Remember the last break while walking forward: searching backwards
+    // by scalar can back up into a hyphen or ideograph's combining sequence.
+    var best = hard;
+    var at: usize = 0;
+    var end = protected;
+    while (clusters.next(text[0..fit], &at)) |cell| {
+        // A compact title can end at a legal break but cannot be split.
+        if (at < protected) continue;
+        if (cell.len == 1 and (cell[0] == ' ' or cell[0] == '\t')) {
+            if (at > protected and end > 0) best = .{ .end = end, .next = at };
+        } else {
+            end = at;
+            if (cell[0] == '-' or isCjk(cell)) best = .{ .end = at, .next = at };
         }
-        var prev = at - 1;
-        while (text[prev] & 0xc0 == 0x80) prev -= 1;
-        if (text[prev] == '-' or isCjk(text[prev..at]) or
-            (at == fit and text[prev] != ' ' and text[prev] != '\t' and isCjk(text[at..])))
-            return .{ .end = at, .next = at };
-        at = prev;
     }
-    return hard;
+    // A separator with a combining mark is a visible cell, not whitespace.
+    while (end > 0 and at < text.len and (text[at] == ' ' or text[at] == '\t')) {
+        if (clusters.next(text, &at).?.len != 1) break;
+        best = .{ .end = end, .next = at };
+    }
+    return best;
 }
 
 // Let kana, Han and Hangul share a line with space-separated words without
@@ -1176,6 +1187,71 @@ test "mixed hard line breaks preserve blank lines and clamp scrolling to the las
     try std.testing.expectEqual(1, end.runs.len);
     try std.testing.expectEqualStrings("C", end.runs[0].text);
     try std.testing.expectEqual(5, end.runs[0].bounds.top);
+}
+
+test "vertical clusters wrap in one-cell columns without separating marks or variation selectors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 43;
+    geo.wrap = 15;
+    const page = try layout(arena.allocator(), geo, .{ .text = "は\u{3099}葛\u{e0100}e\u{301}Z" }, &face, 0);
+    try std.testing.expectEqual(4, page.lines);
+    try std.testing.expectEqual(4, page.runs.len);
+    for (page.runs, [_]Bytes{ "は\u{3099}", "葛\u{e0100}", "e\u{301}", "Z" }, [_]i32{ 38, 28, 18, 8 }) |run, glyph, center| {
+        try std.testing.expectEqualStrings(glyph, run.text);
+        try std.testing.expectEqual(5, run.bounds.top);
+        try std.testing.expectEqual(center, run.bounds.left + @divTrunc(run.bounds.width(), 2));
+    }
+}
+
+test "rich vertical clusters align and advance a joined emoji link as one cell" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 33;
+    geo.wrap = 45;
+    const kana = "は\u{3099}";
+    const link = "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}";
+    const page = try layout(arena.allocator(), geo, .{
+        .text = kana ++ link ++ "X",
+        .spans = &.{
+            .{ .start = 0, .end = 0, .layout = .{ .alignment = .{ .horizontal = .right } } },
+            .{ .start = kana.len, .end = kana.len + link.len, .label = 0 },
+        },
+        .labels = &.{.{ .text = link }},
+    }, &face, 0);
+    try std.testing.expectEqual(1, page.lines);
+    try std.testing.expectEqual(3, page.runs.len);
+    for (page.runs, [_]Bytes{ kana, link, "X" }, [_]i32{ 15, 25, 35 }, [_]?u32{ null, 0, null }) |run, glyph, top, label| {
+        try std.testing.expectEqualStrings(glyph, run.text);
+        try std.testing.expectEqual(top, run.bounds.top);
+        try std.testing.expectEqual(label, run.label);
+    }
+}
+
+test "vertical clusters survive word-break backtracking and separator skipping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var face: TestFace = .{};
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 43;
+    geo.wrap = 25;
+    const page = try layout(arena.allocator(), geo, .{ .text = "-\u{301}ab" }, &face, 0);
+    try std.testing.expectEqual(3, page.runs.len);
+    try std.testing.expectEqualStrings("-\u{301}", page.runs[0].text);
+    try std.testing.expectEqualStrings("a", page.runs[1].text);
+    try std.testing.expectEqual(5, page.runs[1].bounds.top);
+
+    geo.wrap = 15;
+    const spaces = try layout(arena.allocator(), geo, .{ .text = "a \u{301}b" }, &face, 0);
+    try std.testing.expectEqual(3, spaces.runs.len);
+    try std.testing.expectEqualStrings(" \u{301}", spaces.runs[1].text);
 }
 
 test "vertical text scrolls by right-to-left column and centers each upright glyph" {

@@ -274,10 +274,26 @@ pub const Loader = struct {
         return try self.readText(entry);
     }
 
+    pub fn balloonText(self: *Loader, name: Bytes) !?Bytes {
+        const entry = try Entry.find(self.entries, name) orelse return null;
+        const raw = try self.readFile(self.root, entry, 8 << 20, &self.text_left);
+        return try @import("balloon/descriptor.zig").decode(self.arena, raw);
+    }
+
     /// Probe root-level artwork names before choosing which image to decode.
     pub fn firstRootName(self: *const Loader, names: []const Bytes) !?Bytes {
         for (names) |name| {
             if (try Entry.find(self.entries, name) != null) return name;
+        }
+        return null;
+    }
+
+    /// Only speculative alternate artwork may be ignored when it is unsafe.
+    /// Explicit requests still go through openResource and report the error.
+    pub fn pairedImage(self: *const Loader, names: []const Bytes) !?Bytes {
+        for (names) |name| {
+            const entry = try Entry.find(self.entries, name) orelse continue;
+            return if (try self.regularImage(entry)) name else null;
         }
         return null;
     }
@@ -425,7 +441,9 @@ pub const Loader = struct {
 
     const Resource = struct { dir: Io.Dir, entries: []Entry, entry: *Entry };
 
-    fn locate(self: *Loader, path: Bytes) !Resource {
+    const Parent = struct { dir: Io.Dir, entries: []Entry, name: Bytes };
+
+    fn parent(self: *Loader, path: Bytes) !Parent {
         if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[0] == '\\' or
             std.mem.findAny(u8, path, ":\x00") != null) return error.UnsafeShellPath;
 
@@ -448,6 +466,23 @@ pub const Loader = struct {
             entries = part.children.?;
         }
         if (std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".")) return error.UnsafeShellPath;
+        return .{ .dir = dir, .entries = entries, .name = name };
+    }
+
+    /// Enumerate a marker series using exactly the same no-follow directory
+    /// walk, ordinal matching and scan budget as an individual frame.
+    pub fn siblings(self: *Loader, path: Bytes) ![]const Entry {
+        const folder = try self.parent(path);
+        defer if (folder.dir.handle != self.root.handle) folder.dir.close(self.io);
+        return folder.entries;
+    }
+
+    fn locate(self: *Loader, path: Bytes) !Resource {
+        const folder = try self.parent(path);
+        const dir = folder.dir;
+        errdefer if (dir.handle != self.root.handle) dir.close(self.io);
+        const entries = folder.entries;
+        const name = folder.name;
         const entry = try Entry.find(entries, name) orelse blk: {
             if (dir.handle != self.root.handle or !std.ascii.endsWithIgnoreCase(name, ".png")) return error.FileNotFound;
             const id = surfaceId(name) orelse return error.FileNotFound;

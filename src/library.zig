@@ -193,7 +193,7 @@ fn display(a: Allocator, value: Bytes) !Bytes {
 
 const Description = struct { pack: t.Pack, text: Bytes };
 
-fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind, root: Bytes, encoding: charset.Fallback) !Description {
+fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind, root: Bytes, encoding: charset.Fallback, comptime properties: bool) !Description {
     const source: ?GhostFolder = if (kind == .ghost or kind == null) GhostFolder.open(io, scratch, dir) catch |err| blk: {
         if (kind != null or err != error.FileNotFound) return err;
         break :blk null;
@@ -201,11 +201,14 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     defer if (source) |s| s.dir.close(io);
     const is_ghost = source != null;
     const bytes = try descriptor(io, scratch, if (source) |s| s.dir else dir);
+    const is_balloon = kind == .balloon;
+    const balloon = @import("balloon/descriptor.zig");
     const selected = if (is_ghost) try encoding.selected(scratch, bytes) else null;
-    const text = selected orelse charset.text(scratch, bytes) catch |err| switch (err) {
+    const decoded = selected orelse (if (is_balloon) balloon.decode(scratch, bytes) else charset.text(scratch, bytes)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDescriptor,
     };
+    const text = if (is_balloon) try balloon.cleanText(scratch, decoded) else decoded;
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     var name: ?Bytes = null;
     var sakura: ?Bytes = null;
@@ -214,7 +217,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var declared_type: Bytes = "";
     const uuid = @import("ghost_uuid.zig");
     var identity = uuid.Metadata{ .name = "" };
-    var metadata: @import("property_metadata.zig").Descriptor = .{};
+    var metadata: @import("property_metadata.zig").Descriptor = .{ .data = .{ .balloon = is_balloon } };
     while (lines.next()) |line| {
         const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
         const field = std.mem.trim(u8, key, " \t");
@@ -223,13 +226,15 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         if (std.mem.findScalar(u8, value, 0) != null) return error.InvalidDescriptor;
         if (std.ascii.eqlIgnoreCase(field, "name")) name = value;
         metadata.field(field, value);
-        if (is_ghost) {
+        if (is_balloon) try metadata.balloonField(scratch, field, value);
+        if (is_ghost or is_balloon) {
             inline for (.{ "metainfo", "githubrepo", "homeurl", "uuid_base" }) |key_name| {
                 if (std.ascii.eqlIgnoreCase(field, key_name)) @field(identity, key_name) = value;
             }
         }
         if (std.ascii.eqlIgnoreCase(field, "type")) {
             if (kind == .plugin and !std.ascii.eqlIgnoreCase(value, "plugin")) return error.InvalidDescriptor;
+            if (is_balloon and !std.ascii.eqlIgnoreCase(value, "balloon")) return error.InvalidDescriptor;
             declared_type = value;
         }
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "id")) plugin_id = value;
@@ -247,11 +252,18 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         return error.InvalidDescriptor;
     if (plugin_id.len > 63) plugin_id = "";
     if (source) |s| try GhostFolder.checkType(s.relative, declared_type);
-    const title = if (name) |value| try display(a, value) else if (kind == .plugin) path.basename(root) else return error.InvalidDescriptor;
-    if (is_ghost) {
+    const title: Bytes = if (name) |value|
+        if (is_balloon) try a.dupe(u8, value) else try display(a, value)
+    else if (kind == .plugin) path.basename(root) else return error.InvalidDescriptor;
+    if (is_ghost or is_balloon) {
         identity.name = title;
+        // The Ghost guard deliberately skips name-only IDs. SSP Balloon
+        // selectors require one: appending an empty base hashes just the name.
+        if (is_balloon and identity.uuid_base == null) identity.uuid_base = "";
         metadata.data.package_uuid = uuid.compute(identity);
     }
+    // Detailed Explorer rows perform their own combined timestamp/inode probe.
+    if (properties) metadata.data.install_time = @import("package_time.zig").created(dir);
     return .{
         .text = text,
         .pack = .{
@@ -270,7 +282,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
 /// A network update must leave a discoverable package in the private merged
 /// tree. Use exactly the same descriptor and charset rules as enumeration.
 pub fn validatePackage(io: Io, a: Allocator, dir: Io.Dir, kind: n.Kind, encoding: charset.Fallback) !void {
-    const description = try describe(io, a, a, dir, kind, "", encoding);
+    const description = try describe(io, a, a, dir, kind, "", encoding, false);
     if (std.mem.trim(u8, description.text, " \t\r\n").len == 0) return error.InvalidDescriptor;
 }
 
@@ -407,7 +419,7 @@ fn scanPackages(comptime Record: type, io: Io, a: Allocator, temp: Allocator, pa
         defer _ = scratch.reset(.retain_capacity);
         const root = try path.join(a, &.{ parent.root, name });
         const encoding = if (kind == .ghost) parent.encodings.get(root) orelse .automatic else .automatic;
-        const data = describe(io, a, scratch.allocator(), child, kind, root, encoding) catch |err| switch (err) {
+        const data = describe(io, a, scratch.allocator(), child, kind, root, encoding, Record == t.Pack) catch |err| switch (err) {
             error.FileNotFound,
             error.AmbiguousPath,
             error.UnsafePath,
@@ -559,7 +571,7 @@ fn scanInventory(io: Io, a: Allocator, base: Bytes, reload: ?Selection) !t.Inven
 }
 
 /// Shared walk for launch selectors and detailed Explorer rows. The launch
-/// path doesn't stat packages or inspect README files. A null shell owner
+/// path skips Explorer's extra fields and README files. A null shell owner
 /// means the caller already supplied a canonical Ghost root as `base`.
 pub fn discover(comptime Record: type, io: Io, a: Allocator, base: Bytes, kind: n.Kind, owner: ?Bytes) ![]const Record {
     var profile = try profileRoot(io, base) orelse return &.{};
@@ -617,18 +629,55 @@ pub fn samePath(left: Bytes, right: Bytes) bool {
     return std.mem.eql(u8, left, right);
 }
 
-/// Installed-only lookup; unlike resolve, never opens a path from a selector.
-pub fn match(packs: []const t.Pack, selector: Bytes) ?t.Pack {
-    if (selector.len == 0) return null;
-    for (packs) |pack| if (samePath(pack.path, selector)) return pack;
-    if (path.isAbsolute(selector)) return null;
-    inline for (.{ "folder", "name" }) |field| {
-        for (packs) |pack| if (std.mem.eql(u8, @field(pack, field), selector)) return pack;
-    }
-    inline for (.{ "folder", "name" }) |field| {
-        for (packs) |pack| if (std.ascii.eqlIgnoreCase(@field(pack, field), selector)) return pack;
+/// IDs are independent of the offline UUID. UUIDs are a last resort and
+/// may begin with '/', so compare them even when a path lookup missed.
+pub fn balloonUuidIndex(packs: []const t.Pack, selector: Bytes) ?usize {
+    if (selector.len != 24 or !std.mem.endsWith(u8, selector, "==")) return null;
+    for (packs, 0..) |pack, i| {
+        const data = pack.metadata orelse continue;
+        if (!data.balloon) continue;
+        const id = data.package_uuid orelse continue;
+        if (std.mem.eql(u8, &id, selector)) return i;
     }
     return null;
+}
+
+/// Resolve paths, then ordinary folders and titles (exact before folded),
+/// then Balloon IDs and finally UUIDs. Properties reject ambiguous labels;
+/// launch selectors keep their established folder-first catalog order.
+pub fn matchIndex(packs: []const t.Pack, selector: Bytes, comptime policy: enum { first, unique }) ?usize {
+    if (selector.len == 0) return null;
+    for (packs, 0..) |pack, i| if (samePath(pack.path, selector)) return i;
+    if (!path.isAbsolute(selector)) {
+        var found: ?usize = null;
+        inline for (.{ false, true }) |folded| {
+            inline for (.{ "folder", "name" }) |field| {
+                for (packs, 0..) |pack, i| {
+                    const label = @field(pack, field);
+                    const equal = if (folded) std.ascii.eqlIgnoreCase(label, selector) else std.mem.eql(u8, label, selector);
+                    if (!equal) continue;
+                    if (policy == .first) return i;
+                    if (found != null and found.? != i) return null;
+                    found = i;
+                }
+            }
+            if (found) |i| return i;
+        }
+        for (packs, 0..) |pack, i| {
+            const data = pack.metadata orelse continue;
+            if (!data.balloon or !std.ascii.eqlIgnoreCase(data.id orelse continue, selector)) continue;
+            if (policy == .first) return i;
+            if (found != null) return null;
+            found = i;
+        }
+        if (found) |i| return i;
+    }
+    return balloonUuidIndex(packs, selector);
+}
+
+/// Installed-only lookup; unlike resolve, never opens a path from a selector.
+pub fn match(packs: []const t.Pack, selector: Bytes) ?t.Pack {
+    return packs[matchIndex(packs, selector, .first) orelse return null];
 }
 
 /// Only user-supplied selectors may name a directory outside the catalog.
@@ -641,7 +690,9 @@ pub fn resolve(io: Io, a: Allocator, base: ?Bytes, packs: []const t.Pack, select
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const encoding = if (base) |profile| (try personal.encodings(io, scratch.allocator(), profile)).get(root) orelse .automatic else .automatic;
-    return (try describe(io, a, scratch.allocator(), dir, null, root, encoding)).pack;
+    // Explicit --balloon directories have no profile and must not be
+    // reclassified as Ghosts by a nested example package.
+    return (try describe(io, a, scratch.allocator(), dir, if (base == null) .balloon else null, root, encoding, true)).pack;
 }
 
 test {
@@ -894,6 +945,111 @@ test "only a regular executable-side marker activates portable mode; YASSP_HOME 
 fn fixture(dir: Io.Dir, comptime folder: Bytes, text: Bytes) !void {
     try dir.createDirPath(testing.io, folder);
     try dir.writeFile(testing.io, .{ .sub_path = folder ++ "/descript.txt", .data = text });
+}
+
+test "Balloon identity uses the cleaned descriptor for discovery, loose paths and copied inventories" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "balloon/legacy",
+        \\name,\\%Token
+        \\id,Old42
+        \\craftman,Maker
+        \\craftmanw,\![raise,OnBad]
+        \\recommended.ghost,First
+        \\recommended.ghost,%username
+        \\recommended.ghost,\%Second
+        \\recommended.ghost.path,ghost/one
+        \\recommended.ghost.path,ghost/two
+    );
+    try fixture(tmp.dir, "balloon/wrong", "name,Not a Balloon\ntype,shell\ntype,balloon\n");
+    try fixture(tmp.dir, "balloon/unnamed", "type,balloon\nname,\\s[1]\n");
+    const wrong = try tmp.dir.realPathFileAlloc(io, "balloon/wrong", a);
+    try testing.expectError(error.InvalidDescriptor, resolve(io, a, null, &.{}, wrong));
+    const dir = try tmp.dir.openDir(io, "balloon/wrong", .{ .iterate = true });
+    defer dir.close(io);
+    try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .balloon, .automatic));
+
+    const copied = blk: {
+        var original = std.heap.ArenaAllocator.init(testing.allocator);
+        defer original.deinit();
+        const packs = try list(io, original.allocator(), base, .balloon);
+        try testing.expectEqual(1, packs.len);
+        break :blk try copyPack(a, packs[0]);
+    };
+    const loose = try resolve(io, a, null, &.{}, copied.path);
+    try testing.expectEqualStrings("\\%Token", copied.name);
+    try testing.expectEqualStrings(copied.name, loose.name);
+    const data = copied.metadata.?;
+    try testing.expect(data.same(loose.metadata.?.*));
+    try testing.expectEqualStrings("Old42", data.id.?);
+    try testing.expectEqualStrings("Maker", data.craftmanw.?);
+    try testing.expectEqualStrings("First,%Second", data.recommended_ghost.?);
+    try testing.expectEqualStrings("ghost/one,ghost/two", data.recommended_ghost_path.?);
+    try testing.expectEqualStrings("eQBjLAo71CCmLfdb8LlnKQ==", &data.package_uuid.?);
+    var changed = data.*;
+    changed.recommended_ghost_path = "ghost/three";
+    try testing.expect(!data.same(changed));
+}
+
+test "Balloon identity keeps credentials private and resolves UUIDs only after ordinary selectors" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "balloon/a",
+        \\name,Blue
+        \\type,BALLOON
+        \\id,Invalid-ID
+        \\craftman,Invalid Author
+        \\craftmanurl,https://a:b@server/hidden/
+        \\metainfo,https://a:b@server/hidden/
+        \\githubrepo,https://a:b@github.com/a/b
+        \\homeurl,https://a:b@server/home/
+    );
+    try fixture(tmp.dir, "balloon/b", "name,Any24\n");
+    try fixture(tmp.dir, "balloon/c", "name,jLH9ewSA06pHIOzGU+TpOw==\n");
+    const packs = try list(io, a, base, .balloon);
+    const data = packs[0].metadata.?;
+    try testing.expect(data.id == null and data.craftmanw == null);
+    try testing.expect(data.craftmanurl == null and data.homeurl == null and data.metainfo == null and data.githubrepo == null);
+    try testing.expectEqualStrings("jLH9ewSA06pHIOzGU+TpOw==", &data.package_uuid.?);
+    try testing.expectEqualStrings("c", match(packs, "jLH9ewSA06pHIOzGU+TpOw==").?.folder);
+    try testing.expectEqualStrings("b", match(packs, "/AQx5zEOgoYKKIhF39+PEg==").?.folder);
+}
+
+test "Balloon thumbnails prefer PNG then PNR then JPEG, never bypass a blocked candidate" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "balloon/art", "name,Preview\n");
+    inline for (.{ "thumbnail.JPEG", "Thumbnail.jpg", "thumbnail.pnr", "thumbnail.png" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "balloon/art/" ++ name, .data = "not decoded during discovery" });
+        const packs = try list(io, a, base, .balloon);
+        const expected = try tmp.dir.realPathFileAlloc(io, "balloon/art/" ++ name, a);
+        const actual = packs[0].metadata.?.thumbnail.?;
+        try testing.expect(samePath(expected, actual));
+        const dir = Io.Dir.cwd();
+        const stat = try dir.statFile(io, expected, .{ .follow_symlinks = false });
+        try testing.expectEqual(stat.inode, (try dir.statFile(io, actual, .{ .follow_symlinks = false })).inode);
+    }
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.deleteFile(io, "balloon/art/thumbnail.png");
+        try tmp.dir.symLink(io, "thumbnail.pnr", "balloon/art/thumbnail.png", .{});
+        const packs = try list(io, a, base, .balloon);
+        try testing.expect(packs[0].metadata.?.thumbnail == null);
+    }
 }
 
 test "locale menu discovery uses the exact profile and Ghost root for inventory, Explorer and explicit launches" {

@@ -37,7 +37,7 @@
 | --- | --- | --- |
 | [Shell 与 Surface](https://ukatech.shillest.net/ukadoc-spec/descript/shell-surfaces/index.md) | 解析 `descript.txt`、`surfaces*.txt`、PNG/PNA；合成可见层，按实际命中区产生碰触、双击和滚轮事件 | 不播放 APNG；透明孔洞与碰撞区域分别处理 |
 | SERIKO 与换装 | 常驻模式推进动画、显式触发和等待、说话与换装；静态工具可指定 bind 和 `--frame A:P` | 静态工具不运行时钟，实时随机轨道不保证与 SSP 逐帧同步 |
-| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual/balloon.md) | 每个角色有[独立气球](usage.md#独立窗口和移动)，可拖动、跟随、滚动和回退编号；支持选项、锚点、结构化输入、自动补全、[内联图片和版式](balloon.md#常驻对话中的定位与图片) | 图片限本地相对路径或内联 Base64 PNG。静态预览不执行脚本；字体、竖排、抗锯齿和折行可能与 SSP 不同 |
+| [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual_balloon.html) | 独立窗口、逐图布局、横竖排、字体、透明遮罩、滚动、在线动画、SSTP 标记、c0–c5 输入框、缩略图与专属气球询问。见[气球指南](balloon.md) | 静态导出不执行脚本；字体回退、抗锯齿和折行因平台而异。RTF 仅读取文本，合成器可能限制定位 |
 | [移动窗口](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/surface/bang-moveasync.note.md) | 本地 `move` / `moveasync`、跨角色锚点、`point.basepos`、窗口粘连和层次分组；支持气球对齐、偏移和独立拖动 | 只在当前 Ghost 内分组。Wayland 不保证全局坐标或重排，不能定位时取消脚本移动 |
 | [角色贴边](https://ukatech.shillest.net/ukadoc-spec/descript/shell/descript-txt/seriko.alignmenttodesktop.md) | 默认贴工作区底边；可沿四边吸附、解除吸附或按当前外壳限制自由移动 | 不支持 `osuwari` 跟随其他窗口；无定位协议的 Wayland 桌面由合成器摆放 |
 | [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | 实时对话、表面与动画、文字格式、输入、`raise` / `embed` / `notify`、计时器、跨 Ghost 操作和受限系统命令 | 详见[逐项对照](ssp-2025.md#sakurascript)。识别标签不代表可以执行，不转发任意系统消息或执行任意命令 |

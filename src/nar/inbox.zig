@@ -8,7 +8,7 @@ const Bytes = []const u8;
 const testing = std.testing;
 
 const TermsId = @import("../nar.zig").TermsId;
-pub const Request = struct { path: Bytes, preferred: ?Bytes = null, accepted: ?TermsId = null };
+pub const Request = struct { path: Bytes, preferred: ?Bytes = null, accepted: ?TermsId = null, show_readme: bool = false };
 pub const Reply = struct { ok: bool, text: Bytes, terms: bool = false };
 
 const Id = [32]u8;
@@ -17,6 +17,9 @@ const reply_prefix = ".yassp-reply-".*;
 const max_preferred = 4096;
 const max_reply = 1024 * 1024;
 const header_len = @sizeOf(Id) + 4 + 1;
+// The digest has only two lengths (0 or 32). The high bit distinguishes
+// a desktop open from --install; it never implies acceptance of terms.
+const readme_flag: u8 = 0x80;
 
 fn randomId(io: Io) Id {
     var nonce: [16]u8 = undefined;
@@ -43,7 +46,7 @@ fn sessionId(io: Io, file: Io.File) !?Id {
 fn validate(req: Request) !void {
     const path = req.path;
     if (@import("requests.zig").association(path)) {
-        if (req.preferred != null or req.accepted != null or path.len >= Io.Dir.max_path_bytes or std.mem.findAny(u8, path, "\x00\r\n") != null)
+        if (req.preferred != null or req.accepted != null or req.show_readme or path.len >= Io.Dir.max_path_bytes or std.mem.findAny(u8, path, "\x00\r\n") != null)
             return error.InvalidInstallRequest;
         return;
     }
@@ -79,7 +82,8 @@ fn publishRequest(io: Io, dir: Io.Dir, session: Id, id: Id, req: Request) !void 
     var len: [4]u8 = undefined;
     std.mem.writeInt(u32, &len, @intCast(req.path.len), .little);
     const digest: Bytes = if (req.accepted) |*id_bytes| id_bytes else "";
-    publish(io, dir, &name, &.{ &id, &len, &.{@intCast(digest.len)}, digest, req.path, req.preferred orelse "" }) catch |err| switch (err) {
+    const options = @as(u8, @intCast(digest.len)) | (if (req.show_readme) readme_flag else 0);
+    publish(io, dir, &name, &.{ &id, &len, &.{options}, digest, req.path, req.preferred orelse "" }) catch |err| switch (err) {
         error.PathAlreadyExists => return error.InstallBusy,
         else => return err,
     };
@@ -173,7 +177,8 @@ pub const Inbox = struct {
         try packet.read(io, &header, 0);
         const id = header[0..@sizeOf(Id)].*;
         const len = std.mem.readInt(u32, header[@sizeOf(Id)..][0..4], .little);
-        const digest_len = header[header_len - 1];
+        const options = header[header_len - 1];
+        const digest_len = options & ~readme_flag;
         if (digest_len != 0 and digest_len != @sizeOf(TermsId)) return error.InvalidInstallRequest;
         const offset: usize = header_len + digest_len;
         if (!validId(id) or len == 0 or len >= Io.Dir.max_path_bytes or packet.size < offset or
@@ -187,7 +192,7 @@ pub const Inbox = struct {
         const rest: usize = @intCast(packet.size - offset - len);
         const preferred = if (rest == 0) null else try packet.bytes(io, a, offset + len, rest);
         errdefer if (preferred) |p| a.free(p);
-        const req: Request = .{ .path = path, .preferred = preferred, .accepted = if (digest_len != 0) digest else null };
+        const req: Request = .{ .path = path, .preferred = preferred, .show_readme = options & readme_flag != 0, .accepted = if (digest_len != 0) digest else null };
         try validate(req);
         self.pending = id;
         return req;
@@ -269,7 +274,7 @@ test "install inbox distinguishes a normal launch and retriggers activation for 
     try testing.expect(try owner.activated(io));
     try testing.expect(try inbox.receive(io, a) == null);
     for ([_]Reply{ .{ .ok = false, .text = "GhostRunning" }, .{ .ok = true, .text = "Installed 春\n" } }) |expected| {
-        const request: Request = .{ .path = archive, .preferred = "雪の子" };
+        const request: Request = .{ .path = archive, .preferred = "雪の子", .show_readme = expected.ok };
         var job = try io.concurrent(submit, .{ io, a, base, request });
         defer _ = job.cancel(io) catch {};
         try waitForActivation(io, &owner);
@@ -278,6 +283,7 @@ test "install inbox distinguishes a normal launch and retriggers activation for 
         defer a.free(received.preferred.?);
         try testing.expectEqualStrings(archive, received.path);
         try testing.expectEqualStrings("雪の子", received.preferred.?);
+        try testing.expectEqual(request.show_readme, received.show_readme);
         try testing.expect(try inbox.receive(io, a) == null);
         try testing.expectError(error.InstallBusy, submit(io, a, base, request));
         try inbox.respond(io, a, expected);

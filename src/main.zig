@@ -45,11 +45,7 @@ fn run(init: std.process.Init) !u8 {
     if (args.len == 1 or yassp.nar.isArchive(args[1]) or std.ascii.startsWithIgnoreCase(args[1], "x-ukagaka-link:") or (std.mem.startsWith(u8, args[1], "--") and !std.mem.eql(u8, args[1], "--help"))) {
         return yassp.app.launch(io, init.gpa, arena, init.environ_map, try std.process.executablePathAlloc(io, arena), args[1..]);
     }
-    if (std.mem.eql(u8, args[1], "preview") or (std.mem.eql(u8, args[1], "balloon") and
-        for (args[2..]) |arg| {
-            if (std.mem.eql(u8, arg, "--preview")) break true;
-        } else false))
-    {
+    if (std.mem.eql(u8, args[1], "preview") or std.mem.eql(u8, args[1], "balloon")) {
         const exe = try std.process.executablePathAlloc(io, arena);
         // Read-only previews follow the same profile aliases as normal launch.
         // A missing home or profile must not prevent displaying a local image.

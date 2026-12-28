@@ -280,7 +280,7 @@ test "editor button release crossing a same-page replacement is not a click" {
             .buttons = .{ .ok = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } },
         }} };
         const result = try Desktop.update(&ui, .{ .kind = if (i % 2 == 0) .down else .up, .window = window });
-        if (i == 0) try testing.expectEqual(.finger, result.feedback.?.cursor.shape);
+        if (i == 0) try testing.expectEqual(.arrow, result.feedback.?.cursor.shape);
         var job = bridge.next().?.input;
         defer job.memory.deinit();
         if (i % 2 == 1) {
@@ -656,6 +656,7 @@ pub const Desktop = struct {
     pointer: @import("preview/feedback.zig").Tracker = .{},
     hover: ?struct { scope: u32, index: u32, revision: u64, choice_revision: u64 } = null,
     scroll: ?struct { scope: u32, page: u64, first: u32 } = null,
+    editor_scroll: ?struct { serial: u64, first: u32 } = null,
 
     pub fn init(bridge: *relay.Bridge, pack: t.Pack) Desktop {
         return .{ .bridge = bridge, .layout = .{ .bridge = bridge }, .pack = pack, .canvas = .init(bridge.gpa) };
@@ -733,6 +734,9 @@ pub const Desktop = struct {
         _ = self.canvas.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const a = self.canvas.allocator();
         var state = self.current.?.scene;
+        state.display_dpi = self.bridge.display_dpi.load(.monotonic);
+        state.now_ms = relay.time(self.bridge.io);
+        const pressed = self.pressedEditor();
         var scratch: [t.max_scopes]t.Actor = undefined;
         const actors = scratch[0..state.actors.len];
         var adjusted = false;
@@ -742,13 +746,17 @@ pub const Desktop = struct {
                 h.index < source.links.len and h.choice_revision == source.links[h.index].revision else false;
             if (!state.balloon_locked and !hover and self.hover != null and self.hover.?.scope == source.scope) self.hover = null;
             const scroll = if (self.scroll) |s| s.scope == source.scope and s.page == source.scroll_page else false;
-            if (!hover and !scroll and side == null) continue;
+            const holding = pressed != null and source.editor != null and source.editor.?.serial == pressed.?.serial;
+            const editing = if (self.editor_scroll) |s| source.editor != null and source.editor.?.serial == s.serial else false;
+            if (!hover and !scroll and side == null and !holding and !editing) continue;
             if (!adjusted) {
                 @memcpy(actors, state.actors);
                 adjusted = true;
             }
             if (hover) actors[i].selected = self.hover.?.index;
             if (scroll) actors[i].scroll = self.scroll.?.first;
+            if (editing) actors[i].editor.?.scroll = self.editor_scroll.?.first;
+            if (holding) actors[i].editor.?.pressed = pressed.?.button;
             actors[i].balloon_right = side;
         }
         if (adjusted) state.actors = actors;
@@ -765,7 +773,11 @@ pub const Desktop = struct {
         }
         for (self.current.?.scene.actors, 0..) |*actor, i| {
             const right = self.layout.side(actor.scope);
-            self.bridge.balloon_sides[i].store(if (right) |r| if (r) .right else .left else .auto, .monotonic);
+            self.bridge.balloon_views[i].store(.{
+                .side = if (right) |r| if (r) .right else .left else .auto,
+                .extent = @intCast(self.view.balloon_extents[i]),
+                .frame = self.current.?.balloon_frame,
+            }, .monotonic);
         }
         result.frames = self.view.frames;
     }
@@ -787,6 +799,7 @@ pub const Desktop = struct {
 
     fn sync(self: *Desktop, input: t.Input, result: *t.Update) !void {
         const changed = self.layout.configure(input);
+        const dpi_changed = input.display_dpi != 0 and self.bridge.display_dpi.swap(input.display_dpi, .monotonic) != input.display_dpi;
         const new_handles = self.changedHandles(input.handles);
         if (!std.meta.eql(input.cursor, self.cursor)) {
             self.cursor = input.cursor;
@@ -814,6 +827,11 @@ pub const Desktop = struct {
         }
         const data = self.bridge.take() orelse {
             const current = if (self.current) |*s| s else return;
+            const animate = if (self.view.next_online) |due|
+                !self.suppressed and !self.os_history.manual and relay.time(self.bridge.io) >= due
+            else
+                false;
+            if (dpi_changed or animate) return self.redraw(result, false, false);
             const frames = self.view.frames;
             if (changed) {
                 self.layout.sync(frames, current.scene.moves, false, false, relay.time(self.bridge.io));
@@ -830,6 +848,7 @@ pub const Desktop = struct {
             // With auto-scroll disabled the renderer already remembers the
             // clamped row per page. Never carry a wheel request across \c.
             if (old.generation != data.generation or !old.scene.autoscroll or !data.scene.autoscroll) self.scroll = null;
+            if (old.editor_serial != data.editor_serial) self.editor_scroll = null;
             if (old.topmost != data.topmost) result.topmost = data.topmost;
             if (old.show_taskbar != data.show_taskbar) result.show_taskbar = data.show_taskbar;
             old.memory.deinit();
@@ -935,12 +954,54 @@ pub const Desktop = struct {
         return if (was_visible and !self.speech_visible and policy.lower) .back else null;
     }
 
+    const Pressed = struct { serial: u64, button: @import("balloon/model.zig").Pressed };
+
+    fn pressedEditor(self: *const Desktop) ?Pressed {
+        const press = self.press orelse return null;
+        const data = if (self.current) |*current| current else return null;
+        if (press.moved or press.button != 0 or !data.input or data.scene.balloon_locked or
+            data.generation != press.generation or data.editor_serial != press.hit.editor_serial) return null;
+        return .{ .serial = data.editor_serial, .button = switch (press.hit.editor) {
+            .ok => .ok,
+            .cancel => .cancel,
+            .mode => .mode,
+            else => return null,
+        } };
+    }
+
+    fn scrollRows(self: *Desktop, hit: t.Hit, delta: i64, result: *t.Update) !void {
+        if (self.current.?.scene.balloon_locked) return;
+        const scope = hit.scope;
+        for (self.view.sizes) |size| {
+            if (size.scope != scope) continue;
+            if (hit.editor_serial != 0) if (size.editor_page) |editor| {
+                if (editor.lines <= editor.visible) return;
+                const first: u32 = @intCast(std.math.clamp(@as(i64, editor.first) + delta, 0, editor.lines - editor.visible));
+                self.editor_scroll = .{ .serial = hit.editor_serial, .first = first };
+                if (first != editor.first) try self.redraw(result, false, false);
+                return;
+            };
+            if (size.lines <= size.visible) return;
+            const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) + delta, 0, size.lines - size.visible));
+            // Without a skin the draft is part of the dialogue page, but
+            // editing must still release its scroll override to show the caret.
+            if (size.inline_editor != 0)
+                self.editor_scroll = .{ .serial = size.inline_editor, .first = first }
+            else
+                self.scroll = .{ .scope = scope, .page = size.scroll_page, .first = first };
+            if (first != size.first) try self.redraw(result, false, false);
+            return;
+        }
+    }
+
     pub fn update(context: *anyopaque, input: t.Input) !t.Update {
         const self: *Desktop = @ptrCast(@alignCast(context));
         if (input.kind == .minimize or input.kind == .restore) self.os_history.manual = input.kind == .minimize;
         const was_held = self.press != null or self.slider_press != null;
+        const held_button = self.pressedEditor();
         var result = try updateScene(context, input);
         if (result.done) return result;
+        if (!result.repaint and !std.meta.eql(held_button, self.pressedEditor())) try self.redraw(&result, false, false);
         // Hide every Shell and Balloon without taking focus, destroying HWNDs
         // or reviving a script-hidden actor. On return use the latest frame.
         const hidden = self.os_history.hidden();
@@ -1046,6 +1107,7 @@ pub const Desktop = struct {
         // A frozen password field can remain visible after the VM closed
         // it. Neither keyboard events nor text may leave the UI in that gap.
         const editor_input = self.editor_visible and (input.kind == .key or input.kind == .text);
+        if (editor_input and (input.kind == .text or input.vk == 8 or input.vk == 13 or input.vk == 46)) self.editor_scroll = null;
         if (editor_input and data.scene.balloon_locked) return result;
         var hit: t.Hit = switch (input.kind) {
             .down, .up, .move, .double_click, .wheel, .drag_start, .drag_end => self.view.hit(input.window, input.point),
@@ -1119,22 +1181,14 @@ pub const Desktop = struct {
             try bridge.post(.{ .input = input, .hit = hit, .generation = data.generation });
             return result;
         }
-        if (input.kind == .wheel and hit.part == .balloon and !data.scene.balloon_locked) {
-            for (self.view.sizes) |size| {
-                if (size.scope != hit.scope or size.lines <= size.visible) continue;
-                const first: u32 = @intCast(std.math.clamp(@as(i64, size.first) - input.wheel, 0, size.lines - size.visible));
-                self.scroll = .{ .scope = hit.scope, .page = size.scroll_page, .first = first };
-                if (first == size.first) break;
-                try self.redraw(&result, false, false);
-                // Queue one wheel sample for the row actually on screen.
-                hit = self.view.hit(input.window, input.point);
-                break;
-            }
+        if (input.kind == .wheel and hit.part == .balloon) {
+            try self.scrollRows(hit, -@as(i64, input.wheel), &result);
+            if (result.repaint) hit = self.view.hit(input.window, input.point);
         }
         // Never resolve a frozen label against a newer page's callbacks.
         const generation = if (hit.part == .balloon) self.balloon_generation else data.generation;
         // An unpaired release (e.g. after focus loss) cannot accept a draft.
-        var moved = input.kind == .up and hit.editor != .none;
+        var moved = input.kind == .up and (hit.editor != .none or hit.scroll_arrow != null);
         if (input.kind == .down and hit.slider_value == null) {
             self.press_name.clearRetainingCapacity();
             try self.press_name.appendSlice(bridge.gpa, hit.region.name);
@@ -1191,7 +1245,7 @@ pub const Desktop = struct {
                 }
                 if (input.kind == .up and input.button == press.button) {
                     moved = press.moved or hit.part != press.hit.part or hit.scope != press.hit.scope or
-                        hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or
+                        hit.label != press.hit.label or hit.link_revision != press.hit.link_revision or hit.scroll_arrow != press.hit.scroll_arrow or
                         hit.choice_revision != press.hit.choice_revision or
                         hit.editor != press.hit.editor or hit.editor_serial != press.hit.editor_serial or
                         (hit.part == .balloon and press.generation != generation);
@@ -1200,13 +1254,19 @@ pub const Desktop = struct {
                         hit.region = press.hit.region;
                     }
                     hit.region.nocontextmenu = press.hit.region.nocontextmenu;
-                    if (input.button == 0 and !moved and hit.part == .balloon and hit.label == null and hit.editor == .none)
+                    if (input.button == 0 and !moved and hit.part == .balloon and hit.label == null and hit.editor == .none and hit.scroll_arrow == null)
                         self.balloon_click = .{ .generation = generation, .scope = hit.scope };
                     self.press = null;
                 }
             }
         }
-        result.draggable = hit.part != .empty and hit.label == null and hit.editor == .none and !hit.region.nodrag and !data.input and
+        if (hit.scroll_arrow) |arrow| {
+            if (input.kind == .up and input.button == 0 and !moved) {
+                try self.scrollRows(hit, if (arrow == .up) -1 else 1, &result);
+                if (result.repaint) try self.rehit(relay.time(bridge.io), &result);
+            }
+        }
+        result.draggable = hit.part != .empty and hit.label == null and hit.editor == .none and hit.scroll_arrow == null and !hit.region.nodrag and !data.input and
             !(input.touch and hit.part == .shell);
         if (result.draggable) {
             for (self.view.frames) |*frame| if (std.meta.eql(frame.id, input.window)) {
@@ -1476,7 +1536,7 @@ test "frozen balloon tracks hover departures without repaint and protects the di
     const bounds = ui.view.hits[0].targets[0].bounds;
     const point = t.Point{ .x = bounds.left, .y = bounds.top };
     const move: t.Input = .{ .kind = .move, .window = balloon, .point = point };
-    try testing.expect((try Desktop.update(&ui, move)).feedback.?.cursor.shape == .finger);
+    try testing.expect((try Desktop.update(&ui, move)).feedback.?.cursor.shape == .arrow);
     try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(normal), std.mem.sliceAsBytes(ui.view.frames[1].bitmap.?.pixels)));
     const selected = ui.view.frames[1].bitmap_id;
     try playTo(&stage, &ui, 10);

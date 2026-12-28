@@ -145,7 +145,7 @@ pub const Selection = struct {
                         const kind = switch (r.kind) {
                             .status, .build, .version => continue,
                             .check => "CheckBox",
-                            .language => "Choice",
+                            .language, .encoding => "Choice",
                             .note => "StaticText",
                             .slider => "Slider",
                             .button, .pair => "Button",
@@ -197,6 +197,25 @@ test "SSP settings target preserves the last native page without unlocking Devel
     try testing.expectEqual(.network2, second.topic.?);
     try testing.expectEqualStrings("https://ukatech.shillest.net/ukadoc-ssp/config-conn2.html", second.topic.?.url());
     try testing.expectEqualStrings("https://ukatech.shillest.net/ukadoc-ssp/", urlFor("https://untrusted.invalid"));
+}
+
+test "Internationalization help addresses both encoding choices without sharing their values" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const current = (Selection{}).request("international", false);
+    const items = try current.items(a);
+    const labels = model.Labels{ .applying = lang.Code.parse("ja").? };
+    inline for (.{ "balloon_encoding", "readme_encoding" }) |id| {
+        for (items) |item| {
+            if (!std.mem.eql(u8, item.key, "Choice:" ++ id)) continue;
+            const event = try current.event(a, item, labels, "UTF-8");
+            try testing.expectEqualStrings("international", event.refs[0].?);
+            try testing.expectEqualStrings("Choice:" ++ id, event.refs[2].?);
+            try testing.expectEqualStrings(labels.text(@field(lang.Key, id)), event.refs[3].?);
+            break;
+        } else return error.MissingEncodingChoice;
+    }
 }
 
 test "context help preserves stable dialog and item IDs across recipient charsets" {
