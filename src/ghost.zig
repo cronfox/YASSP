@@ -42,6 +42,11 @@ pub const Ghost = struct {
     alpha: ?Bytes,
     paint_black: ?bool = null,
 
+    pub fn descriptorDir(self: *const Ghost) Bytes {
+        const tail = std.mem.cutPrefix(u8, self.master, self.root) orelse return "";
+        return std.mem.trimStart(u8, tail, path.sep_str);
+    }
+
     pub fn acceptsEventLink(self: *const Ghost, name: Bytes) bool {
         return name.len != 0 and (std.mem.eql(u8, name, self.name) or std.mem.eql(u8, name, self.descriptor_sakura));
     }
@@ -522,10 +527,11 @@ pub fn load(io: Io, arena: Allocator, root: Bytes) !Ghost {
 
 pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghost {
     const dir = try absolute(io, arena, root);
-    const master = try child(io, arena, dir, "ghost/master", .directory);
+    const master = try packageFolder(io, arena, dir);
     const encoding = charset.Fallback.parse(saved) orelse .automatic;
     const decoded = try Descriptor.Master.read(io, arena, master, encoding);
     const ghost = Descriptor.parse(decoded.original);
+    try @import("library.zig").GhostFolder.checkType(master, ghost.type);
     const names = if (decoded.display.ptr == decoded.original.ptr) ghost else Descriptor.parse(decoded.display);
     const transport = try ghost.transport();
     const ini = if (transport == .dll) try shiolinkIni(io, arena, master, ghost.shiori) else null;
@@ -567,8 +573,16 @@ pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghos
     return result;
 }
 
+fn packageFolder(io: Io, arena: Allocator, root: Bytes) !Bytes {
+    const dir = try Io.Dir.openDirAbsolute(io, root, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    const folder = try @import("library.zig").GhostFolder.open(io, arena, dir);
+    defer folder.dir.close(io);
+    return path.join(arena, &.{ root, folder.relative });
+}
+
 /// A module command accepts a library file or a module directory. A SHIORI
-/// directory may be the package root or ghost/master, without a shell.
+/// directory may be the package root or its descriptor folder, without a shell.
 pub fn findModule(io: Io, arena: Allocator, kind: Bytes, root: Bytes) !Bytes {
     const dir = try absolute(io, arena, root);
     switch ((try Io.Dir.cwd().statFile(io, dir, .{})).kind) {
@@ -581,11 +595,12 @@ pub fn findModule(io: Io, arena: Allocator, kind: Bytes, root: Bytes) !Bytes {
         else => return error.InvalidFileType,
     }
     if (eql(kind, "shiori")) {
-        const master = child(io, arena, dir, "ghost/master", .directory) catch |err| switch (err) {
+        const master = packageFolder(io, arena, dir) catch |err| switch (err) {
             error.FileNotFound => dir,
             else => return err,
         };
         const desc = try Descriptor.read(io, arena, master);
+        if (master.len != dir.len) try @import("library.zig").GhostFolder.checkType(master, desc.type);
         if (try desc.transport() != .dll or try shiolinkIni(io, arena, master, desc.shiori) != null)
             return error.NotLibraryTransport;
         return shioriPath(io, arena, master, desc.shiori, .dll);
@@ -1010,6 +1025,9 @@ test "ghost: module commands select the protocol-specific key or an explicit fil
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.createDirPath(io, "lib");
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "filename,lib\\addon.dll\ndllname,news.dll\nshiori,custom.so\n" });
+    try tmp.dir.createDirPath(io, "ghost/example");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/example/descript.txt", .data = "type,ghost\nname,Example\nshiori,other.so\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/example/other.so", .data = "" });
     for ([_]Bytes{ "lib/addon.dll", "news.dll", "custom.so" }) |file| {
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "" });
     }

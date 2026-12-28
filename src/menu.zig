@@ -308,6 +308,7 @@ const percentages = blk: {
 pub const Row = struct {
     label: t.Bytes,
     action: t.Control,
+    ghost_dir: t.Bytes = "",
     enabled: bool = true,
     checked: bool = false,
     submenu: ?List = null,
@@ -402,7 +403,7 @@ pub const List = struct {
                 .balloon => library.samePath(entry.path, o.balloon.path),
                 else => false,
             };
-            return .{ .label = entry.label, .action = action, .checked = checked, .enabled = !checked or self.kind != .call_ghost };
+            return .{ .label = entry.label, .action = action, .ghost_dir = entry.key.ghost_dir, .checked = checked, .enabled = !checked or self.kind != .call_ghost };
         }
         if (self.kind == .call_ghost and i == o.ghosts.len) return .{
             .label = lang.text(.menu_call_temporary),
@@ -466,6 +467,7 @@ pub const List = struct {
                 const active = std.mem.eql(u8, pack.path, current.path);
                 return .{
                     .action = action,
+                    .ghost_dir = pack.ghost_dir,
                     .label = if (pack.name.len != 0) pack.name else if (pack.folder.len != 0) pack.folder else pack.path,
                     .checked = active,
                     .enabled = !active or (self.kind != .call_ghost and self.kind != .call_temporary),
@@ -889,7 +891,7 @@ test "recent menu retains MRU paths, distinguishes namesakes and respects indepe
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     for ([_]t.Bytes{ "one", "two", "news", "bubble", "plugin", "disabled" }) |dir| try tmp.dir.createDirPath(io, dir);
     const first = t.Pack{ .name = "A&B", .path = try tmp.dir.realPathFileAlloc(io, "one", a) };
-    const second = t.Pack{ .name = "A&B", .path = try tmp.dir.realPathFileAlloc(io, "two", a) };
+    const second = t.Pack{ .name = "A&B", .path = try tmp.dir.realPathFileAlloc(io, "two", a), .ghost_dir = "Ghost/Other" };
     const news = t.Pack{ .name = "News", .path = try tmp.dir.realPathFileAlloc(io, "news", a) };
     const bubble = t.Pack{ .name = "Bubble", .path = try tmp.dir.realPathFileAlloc(io, "bubble", a) };
     const plugin = t.Pack{ .name = "Tool", .path = try tmp.dir.realPathFileAlloc(io, "plugin", a), .plugin_id = "new" };
@@ -933,6 +935,7 @@ test "recent menu retains MRU paths, distinguishes namesakes and respects indepe
     const switches = byLabel(recent, "Switch").?.submenu.?;
     try std.testing.expectEqual(2, switches.len);
     try std.testing.expectEqualStrings(second.path, switches.at(0).action.value);
+    try std.testing.expectEqualStrings("Ghost/Other", switches.at(0).ghost_dir);
     try std.testing.expectEqual(2, switches.at(0).action.scope);
     try std.testing.expectEqual(0, switches.at(0).action.menu_scope.?);
     try std.testing.expectEqualStrings(first.path, switches.at(1).action.value);

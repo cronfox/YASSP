@@ -121,12 +121,61 @@ pub fn descriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
     return readRegular(io, scratch, dir, try childName(io, scratch, dir, "descript.txt"));
 }
 
+// Never look for individual files in sibling Ghosts. An existing master
+// directory is authoritative, including when its descriptor is broken.
+fn namedFolder(io: Io, a: Allocator, root: Io.Dir, ghost: Io.Dir) !Bytes {
+    // A direct module or other package's own descriptor takes precedence
+    // over any nested example Ghost. The caller can still open it directly.
+    if (childName(io, a, root, "descript.txt")) |_| return error.FileNotFound else |err| {
+        if (err != error.FileNotFound) return err;
+    }
+    var found: ?Bytes = null;
+    var buf: [255]u8 = undefined;
+    var it = ghost.iterate();
+    while (try it.next(io)) |entry| {
+        if ((entry.kind != .directory and entry.kind != .unknown) or !n.component(entry.name)) continue;
+        const sub = try openChild(io, ghost, entry.name) orelse continue;
+        defer sub.close(io);
+        _ = childName(io, a, sub, "descript.txt") catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (found != null) return error.AmbiguousPath;
+        @memcpy(buf[0..entry.name.len], entry.name);
+        found = buf[0..entry.name.len];
+    }
+    // Reject collisions with files, links and folders without a descriptor.
+    return childName(io, a, ghost, found orelse return error.FileNotFound);
+}
+
+pub const GhostFolder = struct {
+    relative: Bytes,
+    dir: Io.Dir,
+
+    pub fn checkType(folder: Bytes, declared: ?Bytes) !void {
+        if (!std.ascii.eqlIgnoreCase(path.basename(folder), "master") and !std.ascii.eqlIgnoreCase(declared orelse "", "ghost"))
+            return error.InvalidDescriptor;
+    }
+
+    pub fn open(io: Io, scratch: Allocator, dir: Io.Dir) !GhostFolder {
+        const parent = try childName(io, scratch, dir, "ghost");
+        const ghost = try dir.openDir(io, parent, dir_options);
+        defer ghost.close(io);
+        const folder = childName(io, scratch, ghost, "master") catch |err| switch (err) {
+            error.FileNotFound => try namedFolder(io, scratch, dir, ghost),
+            else => return err,
+        };
+        return .{
+            .relative = try path.join(scratch, &.{ parent, folder }),
+            .dir = try ghost.openDir(io, folder, dir_options),
+        };
+    }
+};
+
 pub fn ghostDescriptor(io: Io, scratch: Allocator, dir: Io.Dir) !Bytes {
-    const ghost = try dir.openDir(io, try childName(io, scratch, dir, "ghost"), dir_options);
-    defer ghost.close(io);
-    const master = try ghost.openDir(io, try childName(io, scratch, ghost, "master"), dir_options);
-    defer master.close(io);
-    return descriptor(io, scratch, master);
+    const source = try GhostFolder.open(io, scratch, dir);
+    defer source.dir.close(io);
+    return descriptor(io, scratch, source.dir);
 }
 
 // Preserve literal name escapes just as the full Ghost loader does.
@@ -145,12 +194,13 @@ fn display(a: Allocator, value: Bytes) !Bytes {
 const Description = struct { pack: t.Pack, text: Bytes };
 
 fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind, root: Bytes, encoding: charset.Fallback) !Description {
-    var is_ghost = kind == .ghost or kind == null;
-    const bytes = if (is_ghost) ghostDescriptor(io, scratch, dir) catch |err| blk: {
+    const source: ?GhostFolder = if (kind == .ghost or kind == null) GhostFolder.open(io, scratch, dir) catch |err| blk: {
         if (kind != null or err != error.FileNotFound) return err;
-        is_ghost = false;
-        break :blk try descriptor(io, scratch, dir);
-    } else try descriptor(io, scratch, dir);
+        break :blk null;
+    } else null;
+    defer if (source) |s| s.dir.close(io);
+    const is_ghost = source != null;
+    const bytes = try descriptor(io, scratch, if (source) |s| s.dir else dir);
     const selected = if (is_ghost) try encoding.selected(scratch, bytes) else null;
     const text = selected orelse charset.text(scratch, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -161,6 +211,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var sakura: ?Bytes = null;
     var kero: ?Bytes = null;
     var plugin_id: Bytes = "";
+    var declared_type: Bytes = "";
     const uuid = @import("ghost_uuid.zig");
     var identity = uuid.Metadata{ .name = "" };
     var metadata: @import("property_metadata.zig").Descriptor = .{};
@@ -177,8 +228,10 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
                 if (std.ascii.eqlIgnoreCase(field, key_name)) @field(identity, key_name) = value;
             }
         }
-        if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "type") and !std.ascii.eqlIgnoreCase(value, "plugin"))
-            return error.InvalidDescriptor;
+        if (std.ascii.eqlIgnoreCase(field, "type")) {
+            if (kind == .plugin and !std.ascii.eqlIgnoreCase(value, "plugin")) return error.InvalidDescriptor;
+            declared_type = value;
+        }
         if (kind == .plugin and std.ascii.eqlIgnoreCase(field, "id")) plugin_id = value;
         if (is_ghost and std.ascii.eqlIgnoreCase(field, "sakura.name")) sakura = value;
         if (is_ghost and std.ascii.eqlIgnoreCase(field, "kero.name")) kero = value;
@@ -193,6 +246,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     if (kind == .plugin and (std.mem.findScalar(u8, name orelse "", 1) != null or std.mem.findScalar(u8, plugin_id, 1) != null))
         return error.InvalidDescriptor;
     if (plugin_id.len > 63) plugin_id = "";
+    if (source) |s| try GhostFolder.checkType(s.relative, declared_type);
     const title = if (name) |value| try display(a, value) else if (kind == .plugin) path.basename(root) else return error.InvalidDescriptor;
     if (is_ghost) {
         identity.name = title;
@@ -207,7 +261,8 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
             .sakura = if (sakura) |s| try display(a, s) else if (is_ghost) title else "",
             .kero = if (kero) |s| try display(a, s) else "",
             .plugin_id = if (plugin_id.len == 0) "" else try a.dupe(u8, plugin_id),
-            .metadata = try metadata.finish(io, a, scratch, root, is_ghost),
+            .ghost_dir = if (source) |s| try a.dupe(u8, s.relative) else "",
+            .metadata = try metadata.finish(io, a, scratch, root, if (source) |s| s.relative else ""),
         },
     };
 }
@@ -394,7 +449,14 @@ pub fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
     return out;
 }
 
-pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("property_metadata.zig").Metadata {
+// A later rescan can discover a new master under the same package root.
+// Keep the active named descriptor's metadata for that case.
+pub fn borrowsMetadata(catalog: []const t.Pack, g: *const @import("ghost.zig").Ghost) bool {
+    const entry = match(catalog, g.root) orelse return false;
+    return std.ascii.eqlIgnoreCase(path.basename(entry.ghost_dir), "master") and samePath(entry.ghost_dir, g.descriptorDir());
+}
+
+pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, ghost_dir: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("property_metadata.zig").Metadata {
     var meta: @import("property_metadata.zig").Descriptor = .{};
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |line| {
@@ -402,7 +464,7 @@ pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, 
         meta.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
     }
     meta.data.package_uuid = package_uuid;
-    return meta.finish(io, owner, scratch, root, true);
+    return meta.finish(io, owner, scratch, root, ghost_dir);
 }
 
 const InventoryBuilder = struct {
@@ -959,6 +1021,109 @@ test "mixed-case NAR directories and descriptors preserve installed spelling and
     try testing.expectEqual(1, balloons.len);
     try testing.expectEqualStrings(try path.join(a, &.{ base, "BALLOON", "Blue" }), balloons[0].path);
     try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, null, &.{}, balloons[0].path)).name);
+}
+
+test "Ghost art follows the selected descriptor, not a package namesake or another Ghost folder" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const package = "ghost/Pair";
+    const alternate = package ++ "/Ghost/夜";
+    try fixture(tmp.dir, alternate, "type,ghost\nname,Night\nicon,./img\\Face.ico\n");
+    try tmp.dir.createDirPath(io, alternate ++ "/img");
+    try tmp.dir.createDirPath(io, package ++ "/img");
+    try tmp.dir.createDirPath(io, package ++ "/shell/master");
+    for ([_]Bytes{
+        alternate ++ "/img/Face.ico", alternate ++ "/Thumbnail.PNR", alternate ++ "/shiori.dll",
+        package ++ "/img/Face.ico",   package ++ "/thumbnail.png",
+    }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = name });
+
+    const nights = try list(io, a, base, .ghost);
+    try testing.expectEqual(1, nights.len);
+    const night = nights[0];
+    const recent = t.RecentKey.capture(io, night) orelse return error.MissingGhost;
+    const loader = @import("ghost.zig");
+    const g = try loader.load(io, a, night.path);
+    try testing.expectEqualStrings(g.dll, try loader.findModule(io, a, "shiori", night.path));
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, alternate, a), g.master);
+    try testing.expectEqualStrings(g.master, try path.join(a, &.{ night.path, night.ghost_dir }));
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, alternate ++ "/img/Face.ico", a), night.metadata.?.icon.?);
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, alternate ++ "/Thumbnail.PNR", a), night.metadata.?.thumbnail.?);
+    const live = (try ghostMetadata(io, a, a, g.root, g.descriptorDir(), g.balloon_descriptor, g.package_uuid)).?;
+    try testing.expect(live.same(night.metadata.?.*));
+
+    // Don't guess a backend from directory enumeration order.
+    try fixture(tmp.dir, package ++ "/Ghost/Other", "type,ghost\nname,Other\n");
+    try testing.expectEqual(0, (try list(io, a, base, .ghost)).len);
+    try testing.expectError(error.AmbiguousPath, loader.load(io, a, night.path));
+    try fixture(tmp.dir, package ++ "/Ghost/Master", "name,Day\nicon,img/Face.ico\n");
+    const days = try list(io, a, base, .ghost);
+    try testing.expectEqual(1, days.len);
+    const day = days[0];
+    try testing.expectEqualStrings("Day", day.name);
+    try testing.expect(day.metadata.?.icon == null);
+    try testing.expect(!borrowsMetadata(days, &g));
+    var renamed = day;
+    renamed.name = night.name;
+    try testing.expect(!recent.matches(io, renamed));
+    try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, package ++ "/thumbnail.png", a), day.metadata.?.thumbnail.?);
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, "../../thumbnail.png", package ++ "/Ghost/Master/thumbnail.png", .{});
+        const blocked = try resolve(io, a, base, &.{}, day.path);
+        try testing.expect(blocked.metadata == null or blocked.metadata.?.thumbnail == null);
+    }
+}
+
+test "ambiguous named Ghost folders cannot promote an unrelated sibling" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "ghost/Pair/ghost/Day", "type,ghost\nname,Day\n");
+    try tmp.dir.createDirPath(io, "ghost/Pair/ghost/day");
+    try testing.expectEqual(0, (try list(io, a, base, .ghost)).len);
+    try fixture(tmp.dir, "ghost/Pair/ghost/Night", "type,ghost\nname,Night\n");
+    try testing.expectEqual(0, (try list(io, a, base, .ghost)).len);
+}
+
+test "retained descriptor paths cannot follow a replaced Ghost directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ghost");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/face.ico", .data = "outside" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/thumbnail.png", .data = "outside" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.png", .data = "package" });
+    try tmp.dir.symLink(io, "../other", "ghost/master", .{ .is_directory = true });
+    const data = (try ghostMetadata(io, a, a, root, "ghost/master", "craftman,A\nicon,face.ico", null)).?;
+    try testing.expect(data.icon == null and data.thumbnail == null);
+}
+
+test "a non-master descriptor must identify itself as a Ghost" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "ghost/one/ghost/assets", "name,Not a Ghost\n");
+    try fixture(tmp.dir, "ghost/two/ghost/assets", "type,shell\nname,Not a Ghost\n");
+    try testing.expectEqual(0, (try list(io, a, base, .ghost)).len);
 }
 
 test "ordinal lookup rejects links and ambiguous case even with an exact match" {

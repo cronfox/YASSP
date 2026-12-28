@@ -98,10 +98,10 @@ fn subdir(io: Io, root: Io.Dir, name: Bytes) !Io.Dir {
 
 // Read the descriptor, not the Ghost loader: installation must not resolve a
 // SHIORI, interpret command lines or depend on a particular installed shell.
-fn descriptor(io: Io, scratch: Allocator, root: Io.Dir) !Identity {
+fn descriptor(io: Io, scratch: Allocator, root: Io.Dir, folder: Bytes) !Identity {
     const ghost = try subdir(io, root, "ghost");
     defer ghost.close(io);
-    const master = try subdir(io, ghost, "master");
+    const master = try subdir(io, ghost, folder);
     defer master.close(io);
     var buf: Name = undefined;
     const file_name = try child(io, master, "descript.txt", .file, &buf) orelse return error.FileNotFound;
@@ -113,6 +113,7 @@ fn descriptor(io: Io, scratch: Allocator, root: Io.Dir) !Identity {
     if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.EndOfStream;
     var lines = std.mem.tokenizeAny(u8, try charset.text(scratch, bytes), "\r\n");
     var identity: Identity = .{};
+    var declared_type: ?Bytes = null;
     while (lines.next()) |line| {
         const field, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
         const key = std.mem.trim(u8, field, " \t");
@@ -120,12 +121,15 @@ fn descriptor(io: Io, scratch: Allocator, root: Io.Dir) !Identity {
         if (value.len == 0) continue;
         if (std.ascii.eqlIgnoreCase(key, "sakura.name")) identity.sakura = value;
         if (std.ascii.eqlIgnoreCase(key, "install.accept")) identity.aliases = value;
+        if (std.ascii.eqlIgnoreCase(key, "type")) declared_type = value;
     }
+    try library.GhostFolder.checkType(folder, declared_type);
     return identity;
 }
 
 const Owner = struct {
     folder: Bytes,
+    descriptor_folder: Bytes = "master",
     group: Bytes = "",
     installed: bool,
     staged: ?n.Item = null,
@@ -134,7 +138,7 @@ const Owner = struct {
         if (self.staged) |item| {
             const dir = try Io.Dir.openDirAbsolute(io, item.source, open_options);
             defer dir.close(io);
-            if (descriptor(io, scratch, dir)) |data| return data else |err| {
+            if (descriptor(io, scratch, dir, "master")) |data| return data else |err| {
                 if (err != error.FileNotFound) return err;
                 // A merge with no new descriptor keeps the existing identity.
                 if (item.refresh) return null;
@@ -151,7 +155,7 @@ const Owner = struct {
         defer ghosts.close(io);
         const root = try ghosts.openDir(io, self.folder, open_options);
         defer root.close(io);
-        return try descriptor(io, scratch, root);
+        return try descriptor(io, scratch, root, self.descriptor_folder);
     }
 };
 
@@ -164,7 +168,7 @@ fn pair(io: Io, gpa: Allocator, a: Allocator, profile: Io.Dir, base: Bytes, targ
         if (preferred) |path| if (!library.samePath(path, pack.path)) continue;
         const scope = std.fs.path.dirname(std.fs.path.dirname(pack.path).?).?;
         const group = if (library.samePath(scope, base)) "" else std.fs.path.basename(scope);
-        try owners.append(temp, .{ .folder = pack.folder, .group = group, .installed = true });
+        try owners.append(temp, .{ .folder = pack.folder, .descriptor_folder = std.fs.path.basename(pack.ghost_dir), .group = group, .installed = true });
     }
     // A preferred path is an installed-only selector, never a path to open.
     // A different running Ghost must be rerouted explicitly by the caller.
@@ -306,6 +310,8 @@ test "NAR targets accept sakura and aliases but never titles or a different pref
     try fixture(tmp.dir, "ghost/First", "charset,Shift_JIS\nname,Title\nsakura.name,One\nINSTALL.accept,Old, \x82\xa2 , Shared\n");
     try fixture(tmp.dir, "ghost/Second", "name,Other\nsakura.name,Two\ninstall.accept,Shared\n");
     try fixture(tmp.dir, "ghost/Third", "name,Third\nsakura.name,Ten\\%\n");
+    try tmp.dir.createDirPath(io, "ghost/Named/ghost/Other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/Named/ghost/Other/descript.txt", .data = "type,ghost\nname,Variant\nsakura.name,Night\n" });
     try tmp.dir.createDirPath(io, "ghost/First/ShEll/BLUE");
     const result = try resolve(io, testing.allocator, a, base, plan, null);
     try testing.expectEqualStrings("ghost/First/ShEll/BLUE", result[0].dest);
@@ -316,6 +322,9 @@ test "NAR targets accept sakura and aliases but never titles or a different pref
     shell.accept = "Ten%";
     const escaped = try resolve(io, testing.allocator, a, base, .{ .items = &.{shell} }, null);
     try testing.expectEqualStrings("ghost/Third/shell/blue", escaped[0].dest);
+    shell.accept = "Night";
+    const named = try resolve(io, testing.allocator, a, base, .{ .items = &.{shell} }, null);
+    try testing.expectEqualStrings("ghost/Named/shell/blue", named[0].dest);
     shell.accept = "Title";
     try testing.expectError(error.InstallRefused, resolve(io, testing.allocator, a, base, .{ .items = &.{shell} }, null));
     shell.accept = "Shared";

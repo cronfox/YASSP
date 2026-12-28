@@ -8,7 +8,7 @@ const Bitmap = @import("../surface/model.zig").Bitmap;
 
 pub const Source = struct {
     path: []const u8 = "",
-    ghost: bool = false,
+    ghost_dir: []const u8 = "",
     filename: []const u8 = "thumbnail.png",
 };
 
@@ -54,12 +54,15 @@ pub const Provider = struct {
     fn open(self: *Provider, entry: Source) !Bitmap {
         var files = try Assets.open(self.io, entry.path);
         defer files.close();
-        return self.read(&files, entry.filename) catch |err| {
-            if (!entry.ghost or err != error.FileNotFound) return err;
+        if (entry.ghost_dir.len != 0) {
             var buf: [4096]u8 = undefined;
-            const path = try std.fmt.bufPrint(&buf, "ghost/master/{s}", .{entry.filename});
-            return self.read(&files, path);
-        };
+            const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ entry.ghost_dir, entry.filename });
+            return self.read(&files, path) catch |err| switch (err) {
+                error.FileNotFound => self.read(&files, entry.filename),
+                else => err,
+            };
+        }
+        return self.read(&files, entry.filename);
     }
 
     fn read(self: *Provider, files: *Assets, path: []const u8) !Bitmap {
@@ -94,7 +97,7 @@ fn swatch(a: std.mem.Allocator, red: u8) ![]const u8 {
     return png.encode(a, .{ .width = 2, .height = 1, .pixels = &pixels });
 }
 
-test "thumbnail: load Ghost art on demand, preferring package over ghost/master" {
+test "thumbnail: the descriptor folder wins before package fallback, even for a keyed image" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -104,18 +107,29 @@ test "thumbnail: load Ghost art on demand, preferring package over ghost/master"
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var provider = Provider.init(io, testing.allocator);
     defer provider.deinit();
-    const source = provider.bind(&.{ .{ .path = root }, .{ .path = root, .ghost = true } });
+    const source = provider.bind(&.{
+        .{ .path = root },
+        .{ .path = root, .ghost_dir = "Ghost/Master" },
+        .{ .path = root, .ghost_dir = "Ghost/Other" },
+    });
     var image: wx.c.YasspThumbnailImage = undefined;
     try tmp.dir.createDirPath(io, "Ghost/Master");
+    try tmp.dir.createDirPath(io, "Ghost/Other");
     try tmp.dir.writeFile(io, .{ .sub_path = "Ghost/Master/Thumbnail.PNG", .data = try swatch(a, 18) });
     try testing.expectEqual(0, source.load.?(source.context, 0, &image));
+    try testing.expectEqual(0, source.load.?(source.context, 2, &image));
+    try tmp.dir.writeFile(io, .{ .sub_path = "THUMBNAIL.PNG", .data = try swatch(a, 23) });
     try testing.expectEqual(1, source.load.?(source.context, 1, &image));
     try testing.expectEqual(2, image.width);
     try testing.expectEqual(1, image.height);
     try testing.expectEqualSlices(u8, &.{ 18, 2, 3, 127, 4, 5, 6, 255 }, image.rgba[0..8]);
-    try tmp.dir.writeFile(io, .{ .sub_path = "THUMBNAIL.PNG", .data = try swatch(a, 23) });
-    try testing.expectEqual(1, source.load.?(source.context, 1, &image));
+    try testing.expectEqual(1, source.load.?(source.context, 2, &image));
     try testing.expectEqual(23, image.rgba[0]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Ghost/Other/thumbnail.PNR", .data = try swatch(a, 42) });
+    try testing.expectEqual(1, source.load.?(source.context, 2, &image));
+    try testing.expectEqual(0, image.rgba[3]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Ghost/Other/thumbnail.png", .data = "bad" });
+    try testing.expectEqual(0, source.load.?(source.context, 2, &image));
 }
 
 test "thumbnail: a missing PNG can use a keyed PNR, including a named dress image" {

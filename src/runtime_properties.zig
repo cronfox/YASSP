@@ -202,7 +202,12 @@ const Snapshot = struct {
     }
 
     fn current(s: *const Snapshot) t.Pack {
-        return .{ .name = s.info.name, .path = s.info.root, .sakura = s.info.sakura, .kero = s.info.kero, .metadata = s.info.metadata };
+        return .{ .name = s.info.name, .path = s.info.root, .ghost_dir = s.info.ghost_dir, .sakura = s.info.sakura, .kero = s.info.kero, .metadata = s.info.metadata };
+    }
+
+    fn installedGhost(info: t.Identity, path: Bytes, dir: Bytes) ?t.Pack {
+        const pack = atPath(info.installed, path) orelse return null;
+        return if (dir.len == 0 or samePath(pack.ghost_dir, dir)) pack else null;
     }
 
     fn ghost(s: *const Snapshot, key: Bytes) ?Target {
@@ -224,7 +229,7 @@ const Snapshot = struct {
         if (sel.name == null and local) return found;
         for (s.info.active, 1..) |peer, index| {
             if (sel.index != null and sel.index.? != index) continue;
-            var p = atPath(s.info.installed, peer.path) orelse t.Pack{ .name = peer.name, .path = peer.path, .metadata = peer.metadata };
+            var p = installedGhost(s.info, peer.path, peer.ghost_dir) orelse t.Pack{ .name = peer.name, .path = peer.path, .metadata = peer.metadata };
             p.name = peer.name;
             p.sakura = peer.sakura;
             p.kero = peer.kero;
@@ -568,7 +573,7 @@ pub const Properties = struct {
             .weekday = time.weekday,
         };
         snap.info.root = Snapshot.root(info);
-        if (atPath(info.installed, snap.info.root)) |pack| snap.info.metadata = pack.metadata;
+        if (Snapshot.installedGhost(info, snap.info.root, info.ghost_dir)) |pack| snap.info.metadata = pack.metadata;
         if (atPath(info.shells, info.shell.path)) |pack| snap.info.shell = pack;
         if (atPath(info.balloons, info.balloon.path)) |pack| snap.info.balloon = pack;
         return .{
@@ -967,6 +972,28 @@ test "runtime properties match a missing root only to a unique installed identit
     try testing.expectEqual(null, unresolved.refs[1]);
 }
 
+test "pinned Ghost art survives a newly installed master at the same package path" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var p: Properties = .{};
+    defer p.deinit(testing.allocator);
+    var player = Player.init(testing.allocator, 0, null);
+    defer player.deinit();
+    var info = sample;
+    info.root = "/one";
+    info.ghost_dir = "ghost/old";
+    info.metadata = &.{ .icon = "old.ico", .thumbnail = "old.png" };
+    info.installed = &.{
+        .{ .name = "New", .path = "/one", .ghost_dir = "ghost/master", .metadata = &.{ .icon = "new.ico", .thumbnail = "new.png" } },
+        .{ .name = "Other", .path = "/two", .ghost_dir = "ghost/master", .metadata = &.{ .icon = "other.ico" } },
+    };
+    info.active = &.{.{ .name = "Peer", .sakura = "Peer", .path = "/two", .ghost_dir = "ghost/night", .metadata = &.{ .icon = "night.ico" } }};
+    const vars = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player });
+    const result = try @import("translate.zig").expand(a, "%property[currentghost.icon]/%property[ghostlist.current.thumbnail]/%property[activeghostlist.index(1).icon]", vars);
+    try testing.expectEqualStrings("old.ico/old.png/night.ico", result);
+}
+
 test "runtime properties round trip actual package descriptors and keep identical names isolated" {
     const library = @import("library.zig");
     const relay = @import("relay.zig");
@@ -987,6 +1014,8 @@ test "runtime properties round trip actual package descriptors and keep identica
         try tmp.dir.createDirPath(io, pair[0]);
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ pair[0], "descript.txt" }), .data = pair[1] });
     }
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/face.ico", .data = "wrong icon" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/thumbnail.png", .data = "wrong thumbnail" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/ghost/master/face.ico", .data = "icon" });
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/b/ghost/master/Thumbnail.PNG", .data = "thumbnail" });
     const ghosts = try library.list(io, a, root, .ghost);

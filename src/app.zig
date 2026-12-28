@@ -927,12 +927,14 @@ test "live roster delivers installed author edits and public username changes to
 const property_metadata = @import("property_metadata.zig");
 
 fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, pack: t.Pack, g: *const ghost.Ghost) !?*const property_metadata.Metadata {
-    if (App.remembered(catalog, g.root) != null) return null;
-    if (pack.metadata) |data| return try data.copy(owner);
-    if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
+    if (library.borrowsMetadata(catalog, g)) return null;
+    if (library.samePath(pack.ghost_dir, g.descriptorDir())) {
+        if (pack.metadata) |data| return try data.copy(owner);
+        if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
+    }
     // Reloads and switch rollbacks retain only the authorized path. Reuse the
     // loader's already-decoded descriptor rather than reopening the package.
-    return library.ghostMetadata(io, owner, scratch, g.root, g.balloon_descriptor, g.package_uuid);
+    return library.ghostMetadata(io, owner, scratch, g.root, g.descriptorDir(), g.balloon_descriptor, g.package_uuid);
 }
 
 /// A menu may be dismissed and its originating IPC frame released before
@@ -1076,7 +1078,7 @@ const Instance = struct {
         // original descriptor, independently of mutable display names.
         if (owner == null or !std.meta.eql(self.profile_owner, owner)) return false;
         if (backend == null or !std.meta.eql(self.backend_generation, backend)) return false;
-        if (self.g.transport != g.transport or !library.samePath(self.g.dll, g.dll)) return false;
+        if (!library.samePath(self.g.master, g.master) or self.g.transport != g.transport or !library.samePath(self.g.dll, g.dll)) return false;
         if (!is(self.g.load_charset, g.load_charset) or self.g.argv.len != g.argv.len) return false;
         for (self.g.argv, g.argv) |old, current| if (!is(old, current)) return false;
         return true;
@@ -1084,7 +1086,8 @@ const Instance = struct {
 
     fn matchesRecent(self: *const Instance, key: t.RecentKey) bool {
         const bound = self.installed orelse return false;
-        return bound.inode == key.inode and is(self.g.name, key.name) and std.meta.eql(self.g.package_uuid, key.package_uuid);
+        return bound.inode == key.inode and is(self.g.name, key.name) and library.samePath(self.g.descriptorDir(), key.ghost_dir) and
+            std.meta.eql(self.g.package_uuid, key.package_uuid);
     }
 
     // A switch to another Ghost can still be cancelled or parked for later
@@ -1432,7 +1435,15 @@ const App = struct {
         var index: usize = 0;
         for (self.instances[0..self.count]) |peer| {
             if (peer == except) continue;
-            profiles[index] = .{ .path = peer.g.root, .name = peer.g.name, .sakura = peer.g.sakura, .kero = peer.g.kero, .username = peer.publicUsername(), .metadata = peer.metadata };
+            profiles[index] = .{
+                .path = peer.g.root,
+                .ghost_dir = peer.g.descriptorDir(),
+                .name = peer.g.name,
+                .sakura = peer.g.sakura,
+                .kero = peer.g.kero,
+                .username = peer.publicUsername(),
+                .metadata = peer.metadata,
+            };
             index += 1;
         }
         return profiles;
@@ -1582,6 +1593,7 @@ const App = struct {
             if (parked != null) self.purgeCache();
             return err;
         };
+        if (pack.ghost_dir.len != 0 and !library.samePath(pack.ghost_dir, g.descriptorDir())) return error.StaleSelection;
         const owner = user.Owner.current(self.io, &g) catch null;
         const cache_enabled = ghost.cacheEnabled(&g);
         const backend = if (cache_enabled) BackendGeneration.capture(self.io, g.dll) else null;
@@ -1666,6 +1678,7 @@ const App = struct {
         }
         var config = relay.Config{ .activity = self.activity.view(), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
+            .ghost_dir = g.descriptorDir(),
             .selfname2 = g.selfname2,
             .name = g.name,
             .sakura = g.sakura,
@@ -1892,7 +1905,7 @@ const App = struct {
     fn sameGhosts(old: []const t.Pack, new: []const t.Pack) bool {
         if (old.len != new.len) return false;
         for (old, new) |left, right| {
-            inline for (.{ "path", "folder", "name", "sakura", "kero" }) |field| {
+            inline for (.{ "path", "folder", "ghost_dir", "name", "sakura", "kero" }) |field| {
                 if (!is(@field(left, field), @field(right, field))) return false;
             }
             if (!sameMetadata(left.metadata, right.metadata)) return false;
@@ -3029,8 +3042,7 @@ const App = struct {
                         std.log.warn("descriptors: {t}", .{err});
                         break :blk false;
                     };
-                    // Installed Ghosts borrow their metadata from the catalog,
-                    // not the roster. The sender already refreshed its own copy.
+                    // The sender already refreshed its own catalog.
                     if (changed and self.count > 1) {
                         const frame = try relay.encode(a, relay.Notice{ .kind = .refresh, .descriptors = selection, .result = .{ .items = &.{} }, .inventory = &self.inventory });
                         self.sendRefresh(a, frame, inst);
@@ -4996,6 +5008,7 @@ test "recent menu rejects a same-name Ghost with a changed package UUID during c
     const delayed = try relay.decode(t.RecentKey, a, try relay.encode(a, key));
     var live: Instance = undefined;
     live.g.root = pack.path;
+    live.g.master = try std.fs.path.join(a, &.{ pack.path, pack.ghost_dir });
     live.g.name = pack.name;
     live.g.package_uuid = null;
     live.installed = .{ .path = pack.path, .inode = key.inode };
@@ -5029,7 +5042,8 @@ test "recent menu Ghost targets never fall back to a namesake after removal or r
     app.count = 0;
     app.cached = null;
     const path = try tmp.dir.realPathFileAlloc(io, "ghost/b", a);
-    const key = t.RecentKey.capture(io, .{ .name = "Pair", .path = path }).?;
+    const packs = try library.list(io, a, app.base, .ghost);
+    const key = t.RecentKey.capture(io, library.match(packs, path).?).?;
     const original = try app.recentGhost(a, path, key) orelse return error.MissingGhost;
     try std.testing.expectEqualStrings(path, original.path);
     try tmp.dir.rename("ghost/b", tmp.dir, "other", io);

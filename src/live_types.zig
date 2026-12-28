@@ -9,6 +9,8 @@ pub const Pack = struct {
     name: Bytes,
     path: Bytes,
     folder: Bytes = "",
+    // Actual spelling relative to path. The package remains the launch key.
+    ghost_dir: Bytes = "",
     sakura: Bytes = "",
     kero: Bytes = "",
     plugin_id: Bytes = "",
@@ -19,6 +21,7 @@ pub const Pack = struct {
 /// the Sakura name and two surface IDs and cannot identify duplicate names.
 pub const ActiveGhost = struct {
     path: Bytes,
+    ghost_dir: Bytes = "",
     name: Bytes,
     sakura: Bytes,
     kero: Bytes = "",
@@ -26,7 +29,7 @@ pub const ActiveGhost = struct {
     metadata: ?*const @import("property_metadata.zig").Metadata = null,
 
     pub fn same(self: ActiveGhost, other: ActiveGhost) bool {
-        inline for (.{ "path", "name", "sakura", "kero" }) |key| {
+        inline for (.{ "path", "ghost_dir", "name", "sakura", "kero" }) |key| {
             if (!std.mem.eql(u8, @field(self, key), @field(other, key))) return false;
         }
         if ((self.username == null) != (other.username == null)) return false;
@@ -38,6 +41,7 @@ pub const ActiveGhost = struct {
     pub fn copy(self: ActiveGhost, a: Allocator) !ActiveGhost {
         return .{
             .path = try a.dupe(u8, self.path),
+            .ghost_dir = try a.dupe(u8, self.ghost_dir),
             .name = try a.dupe(u8, self.name),
             .sakura = try a.dupe(u8, self.sakura),
             .kero = try a.dupe(u8, self.kero),
@@ -519,6 +523,7 @@ pub const TalkOptions = struct {
 pub const RecentKey = struct {
     name: Bytes,
     id: Bytes,
+    ghost_dir: Bytes = "",
     inode: u64,
     package_uuid: ?[24]u8 = null,
 
@@ -528,6 +533,7 @@ pub const RecentKey = struct {
         return .{
             .name = pack.name,
             .id = pack.plugin_id,
+            .ghost_dir = pack.ghost_dir,
             .inode = @bitCast(stat.inode),
             .package_uuid = if (pack.metadata) |data| data.package_uuid else null,
         };
@@ -535,6 +541,7 @@ pub const RecentKey = struct {
 
     pub fn matches(self: RecentKey, io: std.Io, pack: Pack) bool {
         if (!std.mem.eql(u8, self.name, pack.name) or !std.mem.eql(u8, self.id, pack.plugin_id)) return false;
+        if (!std.mem.eql(u8, self.ghost_dir, pack.ghost_dir)) return false;
         const current = capture(io, pack) orelse return false;
         return self.inode == current.inode and std.meta.eql(self.package_uuid, current.package_uuid);
     }
@@ -544,6 +551,8 @@ pub const RecentKey = struct {
         result.name = try arena.dupe(u8, self.name);
         errdefer arena.free(result.name);
         result.id = try arena.dupe(u8, self.id);
+        errdefer arena.free(result.id);
+        result.ghost_dir = try arena.dupe(u8, self.ghost_dir);
         return result;
     }
 };
@@ -588,6 +597,7 @@ pub const Vanished = struct { name: Bytes, sakura: Bytes, script: Bytes };
 pub const Identity = struct {
     charset: Bytes = "UTF-8",
     root: Bytes = "",
+    ghost_dir: Bytes = "",
     selfname2: Bytes = "",
     name: Bytes,
     sakura: Bytes,

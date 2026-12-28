@@ -271,6 +271,7 @@ pub const Stage = struct {
     pub fn init(bridge: *relay.Bridge, g: *const Ghost) !Stage {
         var info = bridge.config.identity;
         info.charset = g.charset;
+        info.ghost_dir = g.descriptorDir();
         var catalog = Arena.init(bridge.gpa);
         errdefer catalog.deinit();
         if (bridge.config.discover_inventory) {
@@ -461,10 +462,11 @@ pub const Stage = struct {
             info.sakura = updated.sakura;
             info.kero = updated.kero;
             info.selfname2 = updated.selfname2;
-            info.metadata = if (library.match(info.installed, updated.root) == null)
-                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, updated.balloon_descriptor, updated.package_uuid)
+            info.ghost_dir = updated.descriptorDir();
+            info.metadata = if (library.borrowsMetadata(info.installed, updated))
+                null
             else
-                null;
+                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, info.ghost_dir, updated.balloon_descriptor, updated.package_uuid);
             const target = if (fresh) |*outfit| outfit else &self.outfit;
             target.characters = try Characters.init(memory.allocator(), updated.balloon_descriptor, text);
             if (self.appearance_pool) |*old| old.deinit();

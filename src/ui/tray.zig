@@ -48,7 +48,7 @@ pub fn open(io: std.Io, gpa: Allocator, g: *const Ghost) ?Tray {
     const caption = gpa.printSentinel("YASSP/{s}", .{g.name}, 0) catch return null;
     defer gpa.free(caption);
     var self: Tray = .{ .api = api, .view = api.open.?(caption.ptr, label) orelse return null };
-    if (g.icon) |path| self.setIcon(io, gpa, g, .{ .path = path }) catch |err| std.log.warn("Ghost tray icon: {t}", .{err});
+    if (g.icon) |path| self.setIcon(io, gpa, null, g.master, .{ .path = path }) catch |err| std.log.warn("Ghost tray icon: {t}", .{err});
     return self;
 }
 
@@ -57,11 +57,11 @@ pub fn deinit(self: *Tray) void {
     self.notes.clear();
 }
 
-fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, g: *const Ghost, icon: model.Icon) !void {
+fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, script_root: ?[]const u8, master: []const u8, icon: model.Icon) !void {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const images = try model.frames(io, a, g.root, g.master, icon);
+    const images = try model.frames(io, a, script_root, master, icon);
     var files: [model.max_frames]c.YasspWxIcon = undefined;
     for (images, files[0..images.len]) |data, *file| file.* = .{ .data = data.ptr, .length = data.len };
     const tip = if (icon.tip.len == 0) null else (try a.dupeSentinel(u8, icon.tip, 0)).ptr;
@@ -80,7 +80,7 @@ pub fn apply(self: *Tray, io: std.Io, gpa: Allocator, g: *const Ghost, cmd: mode
     if (self.requests == 8) return;
     self.requests += 1;
     switch (cmd) {
-        .icon => |icon| try self.setIcon(io, gpa, g, icon),
+        .icon => |icon| try self.setIcon(io, gpa, g.root, g.master, icon),
         .balloon => |note| {
             if (self.notes.len == self.notes.ready.len) return error.NotificationQueueFull;
             self.capture(now);

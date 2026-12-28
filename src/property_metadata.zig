@@ -56,24 +56,33 @@ pub const Descriptor = struct {
         if (eq(key, "icon")) self.icon = value;
     }
 
-    fn asset(io: Io, temp: Allocator, root: Bytes, name: Bytes) !?Bytes {
-        if (name.len == 0 or std.fs.path.isAbsoluteWindows(name) or name[0] == '/') return null;
-        return ghost.child(io, temp, root, name, .file) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
-            else => null, // Optional art cannot invalidate an installed package.
-        };
+    // Keep the directory precedence of the native preview. Only a missing
+    // candidate permits a fallback; a link or an ambiguous name is a miss.
+    fn asset(io: Io, temp: Allocator, root: Bytes, dirs: []const Bytes, names: []const Bytes) !?Bytes {
+        for (dirs) |dir| {
+            for (names) |name| {
+                if (name.len == 0 or name[0] == '/' or name[0] == '\\') return null;
+                // Recheck the descriptor directory itself after a live reload.
+                var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+                const relative = if (dir.len == 0) name else std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return null;
+                return ghost.child(io, temp, root, relative, .file) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => null,
+                };
+            }
+        }
+        return null;
     }
 
-    pub fn finish(self: Descriptor, io: Io, a: Allocator, temp: Allocator, root: Bytes, is_ghost: bool) !?*const Metadata {
+    pub fn finish(self: Descriptor, io: Io, a: Allocator, temp: Allocator, root: Bytes, ghost_dir: Bytes) !?*const Metadata {
         if (root.len == 0) return null; // Validation of an unpublished update tree.
         var data = self.data;
         data.craftmanw = data.craftmanw orelse self.author;
-        data.thumbnail = try asset(io, temp, root, "thumbnail.png") orelse try asset(io, temp, root, "thumbnail.pnr");
-        if (is_ghost) {
-            if (data.thumbnail == null) data.thumbnail = try asset(io, temp, root, "ghost/master/thumbnail.png") orelse try asset(io, temp, root, "ghost/master/thumbnail.pnr");
-            if (self.icon) |name| {
-                if (name[0] != '/' and name[0] != '\\') data.icon = try asset(io, temp, root, try std.mem.concat(temp, u8, &.{ "ghost/master/", name }));
-            }
+        const dirs: []const Bytes = if (ghost_dir.len == 0) &.{""} else &.{ ghost_dir, "" };
+        data.thumbnail = try asset(io, temp, root, dirs, &.{ "thumbnail.png", "thumbnail.pnr" });
+        if (ghost_dir.len != 0) {
+            if (self.icon) |name| data.icon = try asset(io, temp, root, &.{ghost_dir}, &.{name});
         }
         if (data.package_uuid == null and data.craftmanw == null and data.craftmanurl == null and data.homeurl == null and data.thumbnail == null and data.icon == null and !data.hidden) return null;
         return try data.copy(a);

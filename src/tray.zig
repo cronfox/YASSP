@@ -107,12 +107,16 @@ fn load(io: std.Io, a: Allocator, base: Bytes, icon: Icon) ![]const Bytes {
     return a.dupe(Bytes, &list);
 }
 
-pub fn frames(io: std.Io, a: Allocator, root: Bytes, master: Bytes, icon: Icon) ![]const Bytes {
+/// Only SakuraScript can name an icon relative to the package itself.
+pub fn frames(io: std.Io, a: Allocator, script_root: ?Bytes, master: Bytes, icon: Icon) ![]const Bytes {
     if (icon.path.len <= 4 or !std.ascii.endsWithIgnoreCase(icon.path, ".ico")) return error.UnsafePath;
-    return load(io, a, root, icon) catch |err| {
-        if (err != error.FileNotFound) return err;
-        return load(io, a, master, icon);
-    };
+    if (script_root) |root| {
+        return load(io, a, root, icon) catch |err| switch (err) {
+            error.FileNotFound => load(io, a, master, icon),
+            else => err,
+        };
+    }
+    return load(io, a, master, icon);
 }
 
 pub const Animation = struct {
@@ -218,6 +222,28 @@ pub const Notifications = struct {
         };
     }
 };
+
+test "tray descriptor icons never borrow a script icon from the package root or another Ghost folder" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Bytes{ "img/ico", "ghost/master/img/ico", "ghost/Other/img/ico" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "face.ICO" }), .data = dir });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
+    const other = try tmp.dir.realPathFileAlloc(io, "ghost/Other", a);
+    const icon = Icon{ .path = "./img\\ico/face.ico" };
+    try std.testing.expectEqualStrings("ghost/master/img/ico", (try frames(io, a, null, master, icon))[0]);
+    try std.testing.expectEqualStrings("ghost/Other/img/ico", (try frames(io, a, null, other, icon))[0]);
+    try std.testing.expectEqualStrings("img/ico", (try frames(io, a, root, other, icon))[0]);
+    try tmp.dir.deleteFile(io, "ghost/Other/img/ico/face.ICO");
+    try std.testing.expectError(error.FileNotFound, frames(io, a, null, other, icon));
+}
 
 test "tray numbered icons start at 00, stop at gaps and never cross package directories" {
     const io = std.testing.io;

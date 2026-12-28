@@ -26,7 +26,9 @@ YASSP/
 
 没有安装 Balloon 时使用内置的简易文字气球。未安装 Ghost 时，桌面启动会打开[管理器](#管理器)，不自动联网安装。可执行文件不必放在数据目录中。每个数据目录有独立的实例锁 `.yassp.lock` 和启动记录 `.yassp-state`；锁由系统释放，不要删除锁文件来解决重复启动。重复启动唤起原实例，不重载 Ghost。普通启动优先使用上次成功运行且仍在目录中的 Ghost，找不到或启动失败时再尝试默认 Ghost 和其余已安装包。
 
-启动引擎前会在 `ghost/master` 下准备 `profile/` 存档目录，已有内容不清空。该目录属于这个 Ghost，不是整个 YASSP 的数据根。单行输入框保留同一个气球中的问题和选项，支持脚本以 `\![close,inputbox,ID]` 关闭指定输入框。
+手动解包的 Ghost 默认使用 `ghost/master/descript.txt`。没有 `master` 目录、包根也没有 `descript.txt` 时，若 `ghost/` 下只有一个子目录带有 `descript.txt`，且声明了 `type,ghost`，就使用这个目录。例如 `ghost/night/descript.txt` 中的 `icon,face.ico` 指向 `ghost/night/face.ico`。有多个候选时不自动选取，也不会从另一个目录补找缺失的引擎或图标。制作 NAR 时仍使用标准 `ghost/master` 布局。
+
+启动引擎前会在 Ghost 描述文件所在目录下准备 `profile/` 存档目录，已有内容不清空。该目录属于这个 Ghost，不是整个 YASSP 的数据根。单行输入框保留同一个气球中的问题和选项，支持脚本以 `\![close,inputbox,ID]` 关闭指定输入框。
 
 ```sh
 # 直接指定一个包。--trace 在标准错误显示 SHIORI 方法和事件 ID。
@@ -131,9 +133,9 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 右键菜单的「功能」包含对话、关闭气球和重置位置；「选项 → 总在最前」只切换当前 Ghost 的置顶状态。主菜单中的外壳缩放、气球缩放也只调整当前 Ghost。自定义菜单标题或隐藏项目的 Ghost 可能显示不同的名称和选项。
 
-菜单背景、选中行和左侧栏可分别使用 `menu.background.bitmap.filename`、`menu.foreground.bitmap.filename`、`menu.sidebar.bitmap.filename` 指定的本地 PNG。打开菜单时，SHIORI 返回的资源优先于当前 Shell 的 `descript.txt`，其次是 Ghost 的 `descript.txt`。SHIORI 图片从 `ghost/master` 读取；描述文件指定的图片先查当前 Shell，再查 `ghost/master`。关闭「使用 Ghost 指定的菜单标题和显示方式」可恢复系统菜单。
+菜单背景、选中行和左侧栏可分别使用 `menu.background.bitmap.filename`、`menu.foreground.bitmap.filename`、`menu.sidebar.bitmap.filename` 指定的本地 PNG。打开菜单时，SHIORI 返回的资源优先于当前 Shell 的 `descript.txt`，其次是 Ghost 的 `descript.txt`。SHIORI 图片从 Ghost 描述文件所在目录读取；描述文件指定的菜单图片先查当前 Shell，再查 Ghost 描述文件所在目录。关闭「使用 Ghost 指定的菜单标题和显示方式」可恢复系统菜单。
 
-用鼠标或键盘在切换、呼叫、外壳、气球和换装子菜单中选择条目，或把鼠标停在管理器的资源行上，可以在工作区右下角预览 `thumbnail.png`。Ghost 先查包根目录，再查 `ghost/master`；换装使用部件指定的缩略图。切换到无图条目或关闭菜单会收起预览。没有 layer-shell 的 Wayland 桌面将预览放在所属窗口右下角。
+用鼠标或键盘在切换、呼叫、最近使用、外壳、气球和换装子菜单中选择条目，或把鼠标停在管理器的资源行上，可以在工作区右下角预览缩略图。Ghost 先在该 Ghost 的 `descript.txt` 所在目录找 `thumbnail.png`，再找 `thumbnail.pnr`；两者都没有时才按同样的顺序查包根目录。外壳和气球只查各自的目录，换装使用部件指定的缩略图。切换到无图条目或关闭菜单会收起预览。没有 layer-shell 的 Wayland 桌面将预览放在所属窗口右下角。
 
 **右键主角 → 选项 → Ghost 设置…** 可固定当前 Ghost 的置顶、外壳和气球倍率。在管理器中右击一行 Ghost 也能打开，包括启动前的选择窗口。勾选要单独设置的项，未勾选的项跟随本体默认值；「恢复默认」清除本窗口的覆盖，按「应用」或「确定」才保存。取消不撤销上一次已应用的修改。没有启动的 Ghost 在下次启动时生效。
 
@@ -155,6 +157,8 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 「选项」可按 Ghost 设置说话时前置、更新时除外或不前置，还可在说完后退到后面；不会主动抢键盘焦点。已置顶时优先尊重置顶。Shell 缩放的「其他倍率」接受 25～300 的整数。「恢复默认显示设置」只撤销当前 Ghost 的置顶与缩放覆盖，不撤销资料授权、语言、Wine 前缀和其他 Shell 的选择。
 
 系统提供通知区域时，同一实例可从任务栏或托盘找回。托盘左键激活该 Ghost，右键可打开设置、管理器、日历，或关闭当前实例。没有可用入口时不提供无法还原的最小化。Wayland 上是否展示入口由合成器和面板决定。
+
+`descript.txt` 中的 `icon` 只相对于该文件所在目录。例如 `ghost/master/descript.txt` 中的 `icon,./img/ico/face.ico` 指向 `ghost/master/img/ico/face.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
 
 ### Ghost 私有设置和本地消息
 

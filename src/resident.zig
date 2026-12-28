@@ -406,6 +406,7 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     if (frame.kind != .configure) return error.InvalidWorkerCommand;
     const config = try relay.decode(relay.Config, a, frame.payload);
     const g = try ghost.loadConfigured(io, a, root, config.personal.encoding);
+    if (!@import("library.zig").samePath(config.identity.ghost_dir, g.descriptorDir())) return error.StaleSelection;
     if (!config.headless) @import("ui/wx.zig").configure(exe);
     if (config.language_snapshot) |snapshot|
         try lang.restore(a, exe, snapshot)

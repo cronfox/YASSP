@@ -66,7 +66,8 @@ def fixture(home):
         folder.mkdir()
         (folder / "descript.txt").write_text(f"charset,UTF-8\nname,{folder.name}\n")
     (balloon.parent / "z-damaged/thumbnail.png").write_bytes(b"not a PNG")
-    solid(ghost / "thumbnail.png", PREVIEWS["Loop"])
+    solid(ghost / "thumbnail.png", PREVIEWS["Loop"])  # package-only fallback
+    solid(other.parents[1] / "thumbnail.png", PREVIEWS["Loop"])  # must not shadow Zinnia
     solid(other / "thumbnail.png", PREVIEWS["Zinnia"])
     solid(shell / "thumbnail.png", PREVIEWS["Shell"])
     solid(balloon / "thumbnail.png", PREVIEWS["Balloon"])

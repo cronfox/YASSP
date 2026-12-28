@@ -22,7 +22,10 @@ const Actions = struct {
         if (cmd.value.len != 0) cmd.value = if (dress) |part| part.path else try arena.dupe(u8, cmd.value);
         if (cmd.recent) |key| cmd.recent = try key.copy(arena);
         const source: thumbnail.Source = switch (cmd.kind) {
-            .switch_ghost, .call_ghost, .call_temporary => .{ .path = cmd.value, .ghost = true },
+            .switch_ghost, .call_ghost, .call_temporary => .{
+                .path = cmd.value,
+                .ghost_dir = if (cmd.recent) |key| key.ghost_dir else try arena.dupe(u8, row.ghost_dir),
+            },
             .shell, .balloon => .{ .path = cmd.value },
             .dress => dress orelse .{},
             .portal, .recommend => blk: {
@@ -356,10 +359,11 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(a);
     var path = "/ghost/A".*;
+    var folder = "Ghost/Other".*;
     var plugin_id = "P1".*;
     const items = [_]menu.Row{
         .{ .label = "Active", .action = .{ .kind = .call_ghost }, .enabled = false },
-        .{ .label = "A_B & C", .action = .{ .kind = .switch_ghost, .scope = 2, .value = &path } },
+        .{ .label = "A_B & C", .action = .{ .kind = .switch_ghost, .scope = 2, .value = &path }, .ghost_dir = &folder },
         .{ .label = "Tool", .action = .{ .kind = .recent_plugin, .value = "/plugin", .recent = .{ .name = "Tool", .id = &plugin_id, .inode = 5 } } },
     };
     const group = [_]menu.Row{.{
@@ -369,6 +373,7 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     }};
     try actions.flatten(arena.allocator(), a, &rows, .{ .o = undefined, .rows = &group, .len = group.len }, 0);
     path[7] = 'B';
+    @memset(&folder, 'x');
     plugin_id[1] = '2';
     try std.testing.expectEqualStrings("P1", actions.lookup(rows.items[3].id).?.recent.?.id);
     const cmd = actions.lookup(rows.items[2].id) orelse return error.MissingCommand;
@@ -376,7 +381,7 @@ test "late submenu activation keeps the original scoped payload and ignores disa
     try std.testing.expectEqual(2, cmd.scope);
     try std.testing.expectEqualStrings("/ghost/A", cmd.value);
     const preview = actions.entries.items(.source)[@intCast(rows.items[2].id - 1)];
-    try std.testing.expect(preview.ghost);
+    try std.testing.expectEqualStrings("Ghost/Other", preview.ghost_dir);
     try std.testing.expectEqualStrings("/ghost/A", preview.path);
     try std.testing.expect(actions.lookup(rows.items[1].id) == null);
     try std.testing.expect(actions.lookup(0) == null);

@@ -58,7 +58,10 @@ const Previews = struct {
                 if (shell.len == 0) shell = try a.dupe(u8, path);
                 source.* = .{ .path = shell, .filename = try a.dupe(u8, part.thumbnail) };
             } else {
-                source.* = .{ .path = try a.dupe(u8, path), .ghost = kind == .ghost };
+                source.* = .{
+                    .path = try a.dupe(u8, path),
+                    .ghost_dir = if (kind == .ghost) try a.dupe(u8, row.entry.pack.ghost_dir) else "",
+                };
             }
         }
         if (self.provider == null) self.provider = .init(io, gpa);
