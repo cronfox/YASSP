@@ -11,12 +11,24 @@ const signature = "\x89PNG\r\n\x1a\n";
 pub const Decoded = struct {
     bitmap: model.Bitmap,
     has_alpha: bool,
-    palette_keyed: bool,
 };
 
-const PaletteKey = struct {
-    override_alpha: bool,
-    paint_black: bool,
+pub const Key = enum {
+    none,
+    clear,
+    clear_black,
+    black,
+
+    fn apply(action: Key, pixel: *model.Pixel, matches: bool) void {
+        if (action == .clear or action == .clear_black) pixel.a = if (matches) 0 else 255;
+        if (matches and (action == .black or action == .clear_black))
+            pixel.* = .{ .r = 0, .g = 0, .b = 0, .a = pixel.a };
+    }
+};
+
+const KeyPolicy = struct {
+    with_alpha: Key = .none,
+    without_alpha: Key = .none,
 };
 
 fn word(bytes: *const [4]u8) u32 {
@@ -50,7 +62,7 @@ const Format = struct {
     palette: Bytes = &.{},
     transparency: Bytes = &.{},
     key: [3]u16 = @splat(0),
-    palette_key: ?PaletteKey = null,
+    palette_key: Key = .none,
 
     fn header(data: Bytes) !Format {
         if (data.len != 13 or data[10] != 0 or data[11] != 0 or data[12] > 1) return error.InvalidPng;
@@ -141,12 +153,14 @@ const Format = struct {
                 const index: usize = f.sample(row, x);
                 if (index >= f.palette.len / 3) return error.InvalidPng;
                 const rgb = f.palette[index * 3 ..][0..3];
-                const alpha: u8 = if (f.palette_key) |mode| blk: {
-                    if (index != f.key[0]) break :blk 255;
-                    if (mode.paint_black) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-                    break :blk 0;
-                } else if (index < f.transparency.len) f.transparency[index] else 255;
-                return .{ .r = rgb[0], .g = rgb[1], .b = rgb[2], .a = alpha };
+                var result = model.Pixel{
+                    .r = rgb[0],
+                    .g = rgb[1],
+                    .b = rgb[2],
+                    .a = if (index < f.transparency.len) f.transparency[index] else 255,
+                };
+                if (f.palette_key != .none) f.palette_key.apply(&result, index == f.key[0]);
+                return result;
             },
             .gray, .gray_alpha => {
                 const alpha = f.color == .gray_alpha;
@@ -301,7 +315,7 @@ fn inflate(arena: Allocator, chunks: Bytes, f: *Format, bitmap: model.Bitmap) !v
             try unfilter(current[0], row, previous[1..], (bits + 7) / 8);
             // Pass zero includes (0,0) even with Adam7. Distinct palette
             // entries may have identical RGB, so key before expanding them.
-            if (f.palette_key != null and y == 0 and pass.x == 0) f.key[0] = f.sample(row, 0);
+            if (f.palette_key != .none and y == 0 and pass.x == 0) f.key[0] = f.sample(row, 0);
             const dest = bitmap.pixels[y * f.width + pass.x ..];
             if (pass.dx == 1 and f.color == .rgba and f.depth == 8) {
                 @memcpy(std.mem.sliceAsBytes(dest[0..width]), row);
@@ -341,10 +355,23 @@ pub fn headerSize(bytes: *const Header) !Size {
 }
 
 pub fn decode(arena: Allocator, bytes: Bytes) !Decoded {
-    return decodeWithPaletteKey(arena, bytes, null);
+    return decodeWithPaletteKey(arena, bytes, .{});
 }
 
-pub fn decodeWithPaletteKey(arena: Allocator, bytes: Bytes, key: ?PaletteKey) !Decoded {
+fn keyRgb(bitmap: model.Bitmap, action: Key) void {
+    const key = bitmap.pixels[0];
+    for (bitmap.pixels) |*p| action.apply(p, p.r == key.r and p.g == key.g and p.b == key.b);
+}
+
+/// Balloon thumbnails make every pixel matching the top-left RGB transparent.
+pub fn decodePnr(arena: Allocator, bytes: Bytes) !model.Bitmap {
+    const bitmap = (try decode(arena, bytes)).bitmap;
+    keyRgb(bitmap, .clear_black);
+    return bitmap;
+}
+
+/// Key by the original palette index for indexed PNGs and by RGB otherwise.
+pub fn decodeWithPaletteKey(arena: Allocator, bytes: Bytes, policy: KeyPolicy) !Decoded {
     var pos: usize = undefined;
     var format = try readHeader(bytes, &pos);
     var start: usize = 0;
@@ -375,13 +402,13 @@ pub fn decodeWithPaletteKey(arena: Allocator, bytes: Bytes, key: ?PaletteKey) !D
         }
     }
     const has_alpha = format.color == .gray_alpha or format.color == .rgba or format.transparency.len != 0;
-    if (key) |mode| {
-        if (format.color == .indexed and (mode.override_alpha or !has_alpha)) format.palette_key = mode;
-    }
+    const action = if (has_alpha) policy.with_alpha else policy.without_alpha;
+    if (format.color == .indexed) format.palette_key = action;
     const bitmap = try model.Bitmap.init(arena, format.width, format.height);
     errdefer arena.free(bitmap.pixels);
     try inflate(arena, bytes[start..end], &format, bitmap);
-    return .{ .bitmap = bitmap, .has_alpha = has_alpha, .palette_keyed = format.palette_key != null };
+    if (format.color != .indexed and action != .none) keyRgb(bitmap, action);
+    return .{ .bitmap = bitmap, .has_alpha = has_alpha };
 }
 
 fn beginChunk(w: *Writer, kind: *const [4]u8) !usize {
@@ -461,6 +488,9 @@ test "keyed indexed art keeps an opaque duplicate of the top-left palette color"
         for (keyed.pixels, [_]u8{ 0, 255, 255, 255, 0 }) |p, alpha| try testing.expectEqual(alpha, p.a);
         try testing.expectEqual(0, keyed.pixels[0].r);
         try testing.expectEqual(0xab, keyed.pixels[1].r);
+        // Balloon PNR explicitly keys by color, not palette identity.
+        const thumbnail = try decodePnr(a, bytes);
+        for (thumbnail.pixels, [_]u8{ 0, 0, 255, 255, 0 }) |p, alpha| try testing.expectEqual(alpha, p.a);
     }
     const fallback = try image.prepareWithOptions(a, &indexed, null, .self, false, false);
     try testing.expectEqual(0, fallback.pixels[0].a);
@@ -474,6 +504,18 @@ test "keyed indexed art keeps an opaque duplicate of the top-left palette color"
     try testing.expectEqual(0xab, masked.pixels[0].a);
     try testing.expectEqual(0, masked.pixels[0].r);
     try testing.expectEqual(0xab, masked.pixels[1].r);
+
+    // Painting the key black must neither discard tRNS nor darken a
+    // duplicate RGB entry. A PNA must reveal only the same keyed index.
+    for ([_]model.Alpha{ .self, .full }) |mode| {
+        const painted = try image.prepareWithOptions(a, &transparent, null, mode, false, true);
+        try testing.expectEqual(model.Pixel{ .r = 0, .g = 0, .b = 0, .a = 4 }, painted.pixels[0]);
+        try testing.expectEqual(model.Pixel{ .r = 0xab, .g = 0xcd, .b = 0, .a = 255 }, painted.pixels[1]);
+        try testing.expectEqual(155, painted.pixels[2].a);
+        const revealed = try image.prepareWithOptions(a, &indexed, &indexed, mode, false, true);
+        try testing.expectEqual(model.Pixel{ .r = 0, .g = 0, .b = 0, .a = 0xab }, revealed.pixels[0]);
+        try testing.expectEqual(0xab, revealed.pixels[1].r);
+    }
 }
 
 test "Adam7 resets packed grayscale scanline boundaries and skips empty passes" {

@@ -8,20 +8,21 @@ const Pixel = model.Pixel;
 
 pub const encode = png.encode;
 
-/// Resolve shell transparency in the decoded image before any clipping.
-/// Self/full prefer an embedded alpha channel over a companion PNA.
+/// Resolve transparency before any clipping. Black paint defaults to on
+/// only in legacy key mode, for both Shell and Balloon artwork.
 pub fn prepare(arena: Allocator, data: Bytes, pna: ?Bytes, mode: model.Alpha, asis: bool) !Bitmap {
-    return prepareWithOptions(arena, data, pna, mode, asis, true);
+    return prepareWithOptions(arena, data, pna, mode, asis, mode == .key);
 }
 
-/// A PNA can reveal keyed pixels. The shell chooses whether those pixels
-/// retain their original RGB or are painted black before the mask is applied.
+/// A PNA or embedded alpha can reveal keyed pixels. Decide their color
+/// independently of the alpha source, before palette indices are lost.
 pub fn prepareWithOptions(arena: Allocator, data: Bytes, pna: ?Bytes, mode: model.Alpha, asis: bool, paint_black: bool) !Bitmap {
-    const use_key = !asis and (mode == .key or (mode == .self and pna == null));
-    const decoded = try png.decodeWithPaletteKey(arena, data, if (use_key) .{
-        .override_alpha = mode == .key,
-        .paint_black = paint_black,
-    } else null);
+    const keyed: png.Key = if (paint_black) .clear_black else .clear;
+    const revealed: png.Key = if (paint_black) .black else .none;
+    const decoded = try png.decodeWithPaletteKey(arena, data, if (asis) .{} else .{
+        .with_alpha = if (mode == .key and pna == null) keyed else revealed,
+        .without_alpha = if (pna != null) revealed else if (mode == .full) .none else keyed,
+    });
     const bitmap = decoded.bitmap;
     errdefer arena.free(bitmap.pixels);
     if (asis) {
@@ -30,18 +31,8 @@ pub fn prepareWithOptions(arena: Allocator, data: Bytes, pna: ?Bytes, mode: mode
         };
         return bitmap;
     }
+    // Self/full prefer an embedded alpha channel over a companion PNA.
     if (mode != .key and decoded.has_alpha) return bitmap;
-
-    if (use_key and !decoded.palette_keyed) {
-        const key = bitmap.pixels[0];
-        for (bitmap.pixels) |*p| {
-            if (p.r == key.r and p.g == key.g and p.b == key.b) {
-                if (paint_black) {
-                    p.* = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-                } else p.a = 0;
-            } else p.a = 255;
-        }
-    }
     if (pna) |bytes| {
         const mask = (try png.decode(arena, bytes)).bitmap;
         defer arena.free(mask.pixels);

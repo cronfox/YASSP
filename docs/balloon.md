@@ -55,7 +55,7 @@ python3 tests/fetch_examples.py tooth
 
 **逐图配置跟随实际选中的底图。** 在 PNG 文件主名后加 `s.txt`，如 `balloonk0.png` 对应 `balloonk0s.txt`。上例第二条因此使用搭档的配色。可覆盖的项目按「默认值 → `descript.txt` → 逐图配置」逐项读取；只改 `origin.y` 不会清掉 `origin.x`。不同编号的逐图配置不会互相继承。包信息、`use_self_alpha`、`use_input_alpha` 等全局设置应写在 `descript.txt`。箭头等配件的 `*.filename` 另有查找顺序，优先逐图指定或角色专用名，再找通用资源。
 
-传统色键模式下，索引色 PNG 以左上角的**调色板编号**为透明键。相同 RGB 的另一编号仍可用作不透明背景，气球按钮的文字间隙也可以点击。真彩色 PNG 仍按 RGB 取色键；显式启用的内嵌透明度和 `.pna` 遮罩另行处理。
+传统色键模式下，索引色 PNG 以左上角的**调色板编号**为透明键。相同 RGB 的另一编号仍可用作不透明背景，气球按钮的文字间隙也可以点击。真彩色 PNG 仍按 RGB 取色键；显式启用的内嵌透明度和 `.pna` 遮罩另行处理。`paint_transparent_region_black,1` 只把可见的色键像素涂黑，不覆盖原有透明度。
 
 ## 排文字、选项和状态图
 
