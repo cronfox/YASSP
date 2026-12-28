@@ -19,17 +19,21 @@ pub const Target = struct {
     charset: Bytes = "UTF-8",
     id: ?[32]u8 = null,
     root: ?Bytes = null,
+    permission_mode: @import("permissions.zig").Mode = .ssp,
     context: *anyopaque,
     request: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
     /// A live session handles its own SHIORI scripts, including ValueNotify.
-    live_request: ?*const fn (*anyopaque, Allocator, Bytes, notranslate: bool) anyerror!Bytes = null,
-    /// Only selected, validated external SSTP scripts (UTF-8). The notify
-    /// option restricts playback to the commands permitted in ValueNotify.
-    script: ?*const fn (*anyopaque, Allocator, Bytes, notranslate: bool, notify: bool) anyerror!void = null,
+    live_request: ?*const fn (*anyopaque, Allocator, Bytes, notranslate: bool, local: bool) anyerror!Bytes = null,
+    /// Only selected, validated SSTP scripts (UTF-8). The notify option
+    /// restricts playback to the commands permitted in ValueNotify.
+    script: ?*const fn (*anyopaque, Allocator, @import("relay.zig").ExternalScript, notranslate: bool, notify: bool, local: bool) anyerror!void = null,
 };
 
 const Delivery = struct {
     target: *const Target,
+    sender: Bytes,
+    origin: Bytes,
+    local: bool,
     notranslate: bool = false,
     notify: bool = false,
 };
@@ -87,19 +91,38 @@ const Reply = struct {
     }
 };
 
-/// One complete unwrapped request. The caller owns the per-message arena and
-/// connection, including any NUL terminator required by its transport.
+const Ingress = union(enum) {
+    unknown,
+    loopback,
+    direct: usize,
+    direct_stream: usize,
+
+    fn directIndex(self: Ingress) ?usize {
+        return switch (self) {
+            .direct, .direct_stream => |index| index,
+            .unknown, .loopback => null,
+        };
+    }
+};
+
+/// One complete unwrapped request. Only the Direct transport supplies an
+/// index. Unidentified callers cannot grant local script authority.
 pub fn route(arena: Allocator, targets: []const Target, direct_index: ?usize, raw: Bytes) !Bytes {
-    return routeFrame(arena, targets, direct_index, raw, direct_index == null);
+    return routeFrame(arena, targets, if (direct_index) |index| .{ .direct = index } else .unknown, raw);
+}
+
+/// Only for the loopback listener, after it has enforced HTTP Origin.
+pub fn routeLoopback(arena: Allocator, targets: []const Target, raw: Bytes) !Bytes {
+    return routeFrame(arena, targets, .loopback, raw);
 }
 
 /// Like a message-window address, the socket identifies the recipient. Unlike
 /// WM_COPYDATA, the same connection can carry another complete request.
 pub fn routeDirectStream(arena: Allocator, targets: []const Target, index: usize, raw: Bytes) !Bytes {
-    return routeFrame(arena, targets, index, raw, true);
+    return routeFrame(arena, targets, .{ .direct_stream = index }, raw);
 }
 
-fn routeFrame(arena: Allocator, targets: []const Target, direct_index: ?usize, raw: Bytes, stream: bool) !Bytes {
+fn routeFrame(arena: Allocator, targets: []const Target, ingress: Ingress, raw: Bytes) !Bytes {
     // Bound expansion when parsing densely tagged external SakuraScript.
     if (raw.len > 1024 * 1024) return (Reply{ .status = 413 }).frame(arena, "UTF-8", .implicit);
     const wire = protocol.parse(arena, raw) catch |err| {
@@ -109,7 +132,7 @@ fn routeFrame(arena: Allocator, targets: []const Target, direct_index: ?usize, r
     };
     if (wire.protocol == .saori and wire.method != null) {
         const module: Bytes = wire.get("Module") orelse "";
-        const reason: Bytes = if (direct_index == null)
+        const reason: Bytes = if (ingress.directIndex() == null)
             "direct sstp only"
         else if (module.len == 0)
             "invalid parameter"
@@ -124,7 +147,7 @@ fn routeFrame(arena: Allocator, targets: []const Target, direct_index: ?usize, r
         };
         return std.fmt.allocPrint(arena, "SAORI/1.0 400 Bad Request\r\nCharset: {s}\r\nErrorDescription: {s}\r\n\r\n", .{ encoding, reason });
     }
-    const conn: Connection = if (!stream or wire.protocol != .sstp)
+    const conn: Connection = if (ingress == .direct or wire.protocol != .sstp)
         .implicit
     else if (wire.get("Connection")) |value|
         if (is(std.mem.trim(u8, value, " \t"), "keep-alive")) .keep_alive else .close
@@ -135,7 +158,7 @@ fn routeFrame(arena: Allocator, targets: []const Target, direct_index: ?usize, r
         return (Reply{ .status = 400 }).frame(arena, "UTF-8", conn);
     };
     const encoding = msg.get("Charset") orelse "UTF-8";
-    const reply = dispatch(arena, targets, direct_index, msg) catch |err| switch (err) {
+    const reply = dispatch(arena, targets, ingress, msg) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoTarget => Reply{ .status = 404 },
         error.BadRequest => Reply{ .status = 400 },
@@ -162,7 +185,18 @@ fn decoded(arena: Allocator, wire: protocol.Message, raw: Bytes, default: Bytes)
     return protocol.parse(arena, utf8);
 }
 
-fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg: protocol.Message) !Reply {
+// A sender's ID is not proof of ownership. Require one unambiguous level.
+fn requestedLocal(msg: protocol.Message) bool {
+    var local = false;
+    for (msg.headers) |h| {
+        if (!is(h.name, "SecurityLevel")) continue;
+        if (local or !is(std.mem.trim(u8, h.value, " \t"), "local")) return false;
+        local = true;
+    }
+    return local;
+}
+
+fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: protocol.Message) !Reply {
     if (msg.protocol != .sstp or msg.method == null) return error.BadRequest;
     const payload = messages.interpret(arena, msg) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -172,6 +206,7 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
         inline .sstp_send, .sstp_notify, .sstp_execute, .sstp_give, .sstp_communicate => |p| p.common,
         else => return .{ .status = 501 },
     };
+    const direct_index = ingress.directIndex();
     const selected = try select(arena, targets, direct_index, common);
     if (payload == .sstp_execute) {
         const commands = payload.sstp_execute.commands;
@@ -181,7 +216,12 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
     const target = selected orelse return error.NoTarget;
     const sender = common.sender orelse common.user_agent orelse return error.BadRequest;
     if (sender.len == 0) return error.BadRequest;
-    var delivery: Delivery = .{ .target = &target };
+    var delivery: Delivery = .{
+        .target = &target,
+        .sender = sender,
+        .origin = common.security_origin orelse "null",
+        .local = target.permission_mode == .ssp and ingress != .unknown and common.security_level != null and requestedLocal(msg),
+    };
     // SSTP NOTIFY and SEND are equivalent. Only Option: notify requests
     // SHIORI NOTIFY and limits playback of the caller's own script.
     for (common.options) |opt| {
@@ -224,7 +264,7 @@ fn dispatch(arena: Allocator, targets: []const Target, direct_index: ?usize, msg
     if (event.id.len == 0) return error.BadRequest;
     const request = try event.build(arena, delivery, common, sender);
     const raw = (if (target.live_request) |live|
-        live(target.context, arena, request, delivery.notranslate)
+        live(target.context, arena, request, delivery.notranslate, delivery.local)
     else
         target.request(target.context, arena, request)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -293,12 +333,16 @@ const Event = struct {
     fn build(self: Event, arena: Allocator, delivery: Delivery, common: messages.SstpCommon, sender: Bytes) !Bytes {
         const encoding = delivery.target.charset;
         var out: Buffer = .empty;
-        // ID (Owned SSTP), SecurityLevel and SenderType are never accepted as
-        // authority, even via DirectSSTP. Only well-defined data is relayed.
+        // SenderType describes the sender, independent of script authority.
         try out.print(arena, "{s} SHIORI/3.0\r\nCharset: {s}\r\nSender: {s}\r\nSenderType: external,sstp{s}\r\n" ++
-            "SecurityLevel: external\r\nSecurityOrigin: {s}\r\nID: {s}\r\n", .{
-            if (delivery.notify) "NOTIFY" else "GET",         encoding,                             sender,
-            if (self.speaker != null) ",communicate" else "", common.security_origin orelse "null", self.id,
+            "SecurityLevel: {s}\r\nSecurityOrigin: {s}\r\nID: {s}\r\n", .{
+            if (delivery.notify) "NOTIFY" else "GET",
+            encoding,
+            sender,
+            if (self.speaker != null) ",communicate" else "",
+            if (delivery.local) "local" else "external",
+            common.security_origin orelse "null",
+            self.id,
         });
         if (self.speaker) |name| try out.print(arena, "Reference0: {s}\r\n", .{name});
         if (self.text) |text| try out.print(arena, "Reference{d}: {s}\r\n", .{ @intFromBool(self.speaker != null), text });
@@ -357,7 +401,8 @@ fn scriptReply(arena: Allocator, script: Bytes, external: ?Delivery) !Reply {
     // A SHIORI result already went through the session's request path.
     if (external) |delivery| {
         if (delivery.target.script) |play| {
-            play(delivery.target.context, arena, script, delivery.notranslate, delivery.notify) catch
+            const message = @import("relay.zig").ExternalScript{ .text = script, .sender = delivery.sender, .origin = delivery.origin };
+            play(delivery.target.context, arena, message, delivery.notranslate, delivery.notify, delivery.local) catch
                 return .{ .status = 503 };
         }
     }
@@ -416,6 +461,10 @@ const Capture = struct {
     input: ?Bytes = null,
     reply: anyerror!Bytes = "SHIORI/3.0 204 No Content\r\nCharset: UTF-8\r\n\r\n",
     live_notranslate: ?bool = null,
+    live_local: ?bool = null,
+    script_local: ?bool = null,
+    script_sender: ?Bytes = null,
+    script_origin: ?Bytes = null,
     played: ?Bytes = null,
     plays: usize = 0,
     script_notranslate: bool = false,
@@ -432,16 +481,20 @@ const Capture = struct {
         return .{ .name = name, .sakura = sakura_name, .kero = "Teddy", .context = self, .request = request };
     }
 
-    fn liveRequest(ctx: *anyopaque, arena: Allocator, raw: Bytes, notranslate: bool) !Bytes {
+    fn liveRequest(ctx: *anyopaque, arena: Allocator, raw: Bytes, notranslate: bool, local: bool) !Bytes {
         const self: *Capture = @ptrCast(@alignCast(ctx));
         self.live_notranslate = notranslate;
+        self.live_local = local;
         return request(ctx, arena, raw);
     }
 
-    fn play(ctx: *anyopaque, _: Allocator, script: Bytes, notranslate: bool, notify: bool) !void {
+    fn play(ctx: *anyopaque, _: Allocator, script: @import("relay.zig").ExternalScript, notranslate: bool, notify: bool, local: bool) !void {
         const self: *Capture = @ptrCast(@alignCast(ctx));
+        self.script_local = local;
         self.plays += 1;
-        self.played = script;
+        self.played = script.text;
+        self.script_sender = script.sender;
+        self.script_origin = script.origin;
         self.script_notranslate = notranslate;
         self.script_notify = notify;
         if (self.script_error) |err| return err;
@@ -540,6 +593,70 @@ test "router plays the selected external script once as UTF-8 while preserving t
     try std.testing.expect(ghost.script_notify and !ghost.script_notranslate);
 }
 
+test "router only honors an explicit local level on known local ingress" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    const prefix = "SEND SSTP/1.4\r\nSender: app\r\nEvent: OnTrack\r\nScript: fallback\r\n" ++
+        "SenderType: internal\r\nSecurityOrigin: http://localhost\r\nID: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+    const local = prefix ++ "SecurityLevel: local\r\n\r\n";
+    var ghost: Capture = .{};
+    var target = ghost.liveTarget();
+    target.id = @as([32]u8, @splat('a'));
+    _ = try route(a, &.{target}, null, local);
+    try std.testing.expectEqual(false, ghost.live_local);
+    try std.testing.expectEqual(false, ghost.script_local);
+    try std.testing.expectEqualStrings("external", (try protocol.parse(a, ghost.input.?)).get("SecurityLevel").?);
+
+    _ = try routeLoopback(a, &.{target}, local);
+    try std.testing.expectEqual(true, ghost.live_local);
+    try std.testing.expectEqual(true, ghost.script_local);
+    try std.testing.expectEqualStrings("http://localhost", ghost.script_origin.?);
+    try std.testing.expectEqualStrings("app", ghost.script_sender.?);
+    const event = try protocol.parse(a, ghost.input.?);
+    try std.testing.expectEqualStrings("local", event.get("SecurityLevel").?);
+    try std.testing.expectEqualStrings("external,sstp", event.get("SenderType").?);
+    try std.testing.expectEqualStrings("OnTrack", event.get("ID").?);
+
+    for ([_]Bytes{
+        prefix ++ "\r\n",
+        prefix ++ "SecurityLevel: external\r\n\r\n",
+        prefix ++ "SecurityLevel: unknown\r\n\r\n",
+        prefix ++ "SecurityLevel: local\r\nsecuritylevel: external\r\n\r\n",
+        prefix ++ "SecurityLevel: local\r\nSecurityLevel: local\r\n\r\n",
+    }) |raw| {
+        ghost = .{};
+        _ = try routeDirectStream(a, &.{target}, 0, raw);
+        try std.testing.expectEqual(false, ghost.live_local);
+        try std.testing.expectEqual(false, ghost.script_local);
+        try std.testing.expectEqualStrings("external", (try protocol.parse(a, ghost.input.?)).get("SecurityLevel").?);
+    }
+    _ = try routeDirectStream(a, &.{target}, 0, "SEND SSTP/1.4\r\nSender: app\r\nSecurityLevel: local\r\nScript: hello\r\n\r\n");
+    try std.testing.expectEqual(true, ghost.script_local);
+}
+
+test "router applies the selected target's restricted mode to the event and fallback" {
+    var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem.deinit();
+    const a = mem.allocator();
+    var first: Capture = .{};
+    var second: Capture = .{};
+    var restricted = second.liveTarget();
+    restricted.sakura = "Bob";
+    restricted.permission_mode = .restricted;
+    const targets = [_]Target{ first.liveTarget(), restricted };
+    const raw = "SEND SSTP/1.4\r\nSender: app\r\nReceiverGhostName: Bob\r\nSecurityLevel: local\r\nEvent: OnTrack\r\nScript: fallback\r\n\r\n";
+    _ = try routeLoopback(a, &targets, raw);
+    try std.testing.expect(first.input == null);
+    try std.testing.expectEqual(false, second.live_local);
+    try std.testing.expectEqual(false, second.script_local);
+    try std.testing.expectEqualStrings("external", (try protocol.parse(a, second.input.?)).get("SecurityLevel").?);
+    second = .{};
+    _ = try route(a, &targets, 1, raw);
+    try std.testing.expectEqual(false, second.live_local);
+    try std.testing.expectEqual(false, second.script_local);
+}
+
 test "router live NOTIFY requests a script unless Option notify and never replays a SHIORI result" {
     var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer mem.deinit();
@@ -550,7 +667,8 @@ test "router live NOTIFY requests a script unless Option notify and never replay
     const answer = try protocol.parse(a, try route(a, &targets, 0, req ++ "Option: notranslate\r\n\r\n"));
     const event = try protocol.parse(a, ghost.input orelse return error.MissingRequest);
     try std.testing.expectEqualStrings("GET", event.method orelse "");
-    try std.testing.expectEqualStrings("external", event.get("SecurityLevel") orelse "");
+    try std.testing.expectEqualStrings("local", event.get("SecurityLevel") orelse "");
+    try std.testing.expectEqual(true, ghost.live_local);
     try std.testing.expectEqual(true, ghost.live_notranslate);
     try std.testing.expectEqualStrings("answer\\e", answer.get("Script") orelse "");
     try std.testing.expectEqual(0, ghost.plays);
@@ -562,6 +680,7 @@ test "router live NOTIFY requests a script unless Option notify and never replay
     try std.testing.expectEqualStrings("fallback\\e", forced.get("Script") orelse "");
     try std.testing.expectEqual(1, ghost.plays);
     try std.testing.expectEqualStrings("fallback\\e", ghost.played orelse "");
+    try std.testing.expectEqual(true, ghost.script_local);
     try std.testing.expect(ghost.script_notify and !ghost.script_notranslate);
 }
 

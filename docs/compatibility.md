@@ -48,7 +48,7 @@
 | [Property System](ssp-2025.md#property-system) | 通过 `%property[...]` 和脚本回调查询系统、角色、包、布局、使用历史，支持指定的可写属性 | 无法取得的窗口绝对坐标不伪造。缺失值与已知空值不同；扩展属性只请求当前 Ghost |
 | [本地消息、资料](usage.md#ghost-私有设置和本地消息)和[邮件](usage.md#邮箱和日历提供方) | 向当前实例发送单行消息；按授权提供资料或离线邮件统计 | 不读取系统登录名、不登录邮箱，不自动联系网络消息服务 |
 | [离线语音](usage.md#离线朗读和识别)与音效 | 用户选择朗读或识别单个 WAV；播放包内音效，控制等待、停止和静音 | 需要对应平台提供方，不录麦克风，不打开任意音源 |
-| [时间和系统服务](usage.md#时间比较和系统操作) | 确认后比较 SNTP 时间；根据系统可用信息通知电源、会话、回收站等变化 | 系统信息和操作权限因平台而异，拒绝授权不会被记录为成功 |
+| [时间和系统服务](usage.md#时间比较和系统操作) | 通过指定的 SNTP 服务比较时间；根据系统可用信息通知电源、会话、回收站等变化 | 系统权限因平台而异，校时需另行配置，受限模式逐次询问 |
 | [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、帮助与页面定位、界面语言、播放通知、窗口层次、缩放、文字速度与超时 | 设置、菜单及对话框统一使用 [wxWidgets](usage.md#wxwidgets-桌面依赖)。保留应用、确定和取消，不直接解析 SSP 语言包 |
 | [任务栏与切换器](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 可在「显示」开启每个 Ghost 的主角色任务栏入口。可用时每个实例有托盘图标、快捷菜单和通知 | 实际展示和定位由系统面板、通知服务及合成器决定；没有可用的还原途径时不提供最小化 |
 | [Ghost 设置](https://ukatech.shillest.net/ukadoc-ssp/config/eachghost/) | 按 Ghost 固定倍率、置顶、换装、默认编码、资料授权和 Linux [Wine 前缀](usage.md#linuxwine-前缀)；按 Shell 保存移动与渲染选项 | 个人资料默认不共享；选择默认编码不会覆盖 BOM 或明确声明。Wine 前缀为 YASSP 扩展 |
@@ -59,7 +59,7 @@
 | [缩略图预览](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 切换菜单选中项及管理器悬停行时显示对应包的 PNG 或 PNR 缩略图 | 暂不读取 JPEG；无 layer-shell 时相对于所属窗口定位 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 调用 SHIORI、SAORI、PLUGIN、HEADLINE；管理器可启停插件、发送 `OnMenuExec`、获取 Headline、RSS 和 Atom | 不广播全部插件事件，不提供自动订阅轮询或通过 DirectSSTP 任意调用 SAORI |
 | [日历](https://ukatech.shillest.net/ukadoc-ssp/functions/calendar/) | 日历缓存、手动订阅、五分钟前提醒、日期悬停和[向外部 PIM 投递单条日程](usage.md#邮箱和日历提供方) | 不自建 PIM，不展开周期规则，不运行旧式日历插件。写入本地收件目录不等于日历应用已导入 |
-| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。外部请求按 `external` 转发，不能靠请求头取得本地权限 |
+| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。[本地级别](usage.md#ghost-脚本权限)同时取决于传输来源、显式 `SecurityLevel`、HTTP Origin 与目标策略；不实现 Owned SSTP |
 | Windows DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面自动发布消息窗口；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送 | `parse-fmo` 在各平台只离线解析 Windows 映射 |
 | [Linux DirectSSTP](usage.md#linuxninix-directsstp) | `--direct` 或 `--direct=ninixw` 发布 Ninix 端点；按名称或 UUID 收发，复用现有 SSTP 路由 | 是传输层适配，不是 SSP 的 Unix 规范。`/ninix` 只能有一个发布者，需要匹配的本机 ABI；不实现未评审的项目草案 |
 | [本地安装](usage.md#安装-nar)、链接与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | 本地安装、追加内容、组合包、地址栏、经确认的脚本安装和更新、开发者制包及立绘导出 | 不自动下载安装可执行文件；安装器不支持加密包、LZH、自解压程序或完整 gitignore 语法。脚本在受限数据目录中的解压另见 S258 |

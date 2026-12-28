@@ -124,8 +124,8 @@ const Program = struct {
     byte: usize = 0,
     parent_confidential: bool = false,
     parent_suppress_log: bool = false,
-    // Causal SHIORI depth belongs to the program, not to the last event
-    // that happened to run. A nested replacement is still not a local root.
+    // Causal SHIORI depth and local authority belong to the program, not
+    // to the last event that happened to run.
     event_depth: u8 = 0,
     direct_local: bool = false,
 
@@ -738,6 +738,7 @@ pub const Player = struct {
     no_break: bool = false,
     dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
     online_mode: bool = false,
+    authority: @import("permissions.zig").Source = .ghost,
     choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
     balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
     keep_balloon: bool = false,
@@ -1058,6 +1059,7 @@ pub const Player = struct {
         p.source = program.source;
         p.busy = true;
         p.external = external;
+        p.authority = if (external) .external else .ghost;
         p.biff = false;
         p.suppress_log = false;
         p.confidential = false;

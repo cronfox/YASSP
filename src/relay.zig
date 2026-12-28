@@ -40,6 +40,18 @@ pub const Config = struct {
     direct_enabled: bool = false,
     headless: bool,
     trace: bool,
+
+    pub fn permissions(self: *const Config) @import("permissions.zig").Mode {
+        return .resolve(self.settings.permission_mode, self.personal.permission_mode, self.preferences_unavailable);
+    }
+};
+
+/// The transport level travels separately in ipc.Kind; origin and sender
+/// here are display/translation data, not evidence of local authority.
+pub const ExternalScript = struct {
+    text: Bytes,
+    sender: Bytes,
+    origin: Bytes = "null",
 };
 
 pub const AddressBar = struct {

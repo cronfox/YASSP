@@ -97,6 +97,7 @@ jobs:
           python3 tests/stdio_smoke.py zig-out/bin/yassp
           python3 tests/loop_smoke.py zig-out/bin/yassp
           python3 tests/fetch_examples.py watersurface
+          python3 tests/permission_smoke.py zig-out/bin/yassp
           python3 tests/nar_smoke.py zig-out/bin/yassp
           /usr/bin/python3 tests/media_smoke.py zig-out/bin/yassp
       - name: Balloon artwork, Pango text and Shell composition

@@ -21,6 +21,8 @@ pub const Job = struct {
     scope: u32,
     depth: u8,
     request: requests.Request,
+    // Supervisor-only: retain the initiating gesture's review requirement.
+    review: bool = true,
     path: Bytes,
     done: Io.Event = .unset,
     task: Io.Future(anyerror!void),

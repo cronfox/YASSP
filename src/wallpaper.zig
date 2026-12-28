@@ -1,5 +1,5 @@
 //! Desktop effects never consume a guest path. Decode from one bounded,
-//! no-follow read, then publish a private, metadata-free copy after consent.
+//! no-follow read, then publish a private, metadata-free copy when allowed.
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const t = @import("live_types.zig");
@@ -63,18 +63,28 @@ pub const Request = struct {
     }
 
     pub fn apply(self: Request, io: Io, a: Allocator, host: Host) !bool {
-        const api = wx.wallpaper() orelse return false;
+        return self.applyWith(io, a, host, wx.wallpaper() orelse return false, dialogs.confirmWallpaper);
+    }
+
+    fn applyWith(self: Request, io: Io, a: Allocator, host: Host, api: *const wx.Wallpaper, comptime confirm: anytype) !bool {
         if (!clean(host.root) or api.available() != 1) return false;
         const reset = self.path.len == 0;
         if (reset and self.drop) return false;
+        const prompt = self.drop or switch (host.permission_mode.decide(.wallpaper, .ghost)) {
+            .deny => return false,
+            .allow => false,
+            .confirm => true,
+        };
         const path = if (reset) "" else try host.resolve(a, self);
         if (!clean(path)) return error.UnsafePath;
         const image = if (reset) null else try Image.read(io, a, path, api);
-        const details = if (image) |img|
-            try a.print("{s}\n{d} × {d}  ({s})\n\n{s}", .{ path, img.width, img.height, @tagName(self.mode), host.root })
-        else
-            host.root;
-        if (!try dialogs.confirmWallpaper(details, self.drop, reset)) return false;
+        if (prompt) {
+            const details = if (image) |img|
+                try a.print("{s}\n{d} × {d}  ({s})\n\n{s}", .{ path, img.width, img.height, @tagName(self.mode), host.root })
+            else
+                host.root;
+            if (!try confirm(details, self.drop, reset)) return false;
+        }
 
         var changed = false;
         defer if (!changed) dialogs.alert(lang.text(.wallpaper_failed));
@@ -105,6 +115,7 @@ pub const Host = struct {
     exe: Bytes,
     root: Bytes,
     installed: []const t.Pack,
+    permission_mode: @import("permissions.zig").Mode = .ssp,
 
     fn trusted(self: Host, path: Bytes) bool {
         if (inside(path, self.root)) return true;
@@ -320,6 +331,81 @@ const Snapshot = struct {
         for (names) |name| discard(io, dir, name);
     }
 };
+
+const TestDesktop = struct {
+    const api: wx.Wallpaper = .{ .available = available, .jpeg = jpeg, .apply = apply };
+
+    fn available() callconv(.c) c_int {
+        return 1;
+    }
+
+    fn jpeg(_: [*]const u8, _: usize, _: u32, _: u32, _: [*]u8) callconv(.c) c_int {
+        unreachable; // The fixture uses PNG only.
+    }
+
+    fn apply(path: ?[*:0]const u8, mode: [*:0]const u8, width: u32, height: u32) callconv(.c) c_int {
+        const placement = std.mem.span(mode);
+        if (path) |p| return @intFromBool(width == 1 and height == 1 and std.mem.endsWith(u8, std.mem.span(p), ".bmp") and
+            (std.mem.eql(u8, placement, "tile") or std.mem.eql(u8, placement, "center")));
+        return @intFromBool(width == 0 and height == 0 and std.mem.eql(u8, placement, "center"));
+    }
+
+    fn decline(_: Bytes, _: bool, _: bool) !bool {
+        return false;
+    }
+
+    fn approveImage(_: Bytes, _: bool, reset: bool) !bool {
+        return !reset;
+    }
+
+    fn setup(io: Io, a: Allocator, dir: Io.Dir) !Host {
+        const base = try dir.realPathFileAlloc(io, ".", a);
+        var pixels = [_]Pixel{.{ .r = 17, .g = 18, .b = 19, .a = 255 }};
+        const data = try png.encode(a, .{ .width = 1, .height = 1, .pixels = &pixels });
+        try dir.writeFile(io, .{ .sub_path = "art.png", .data = data });
+        return .{ .base = base, .exe = try std.fs.path.join(a, &.{ base, "yassp" }), .root = base, .installed = &.{} };
+    }
+};
+
+test "wallpaper SSP scripts set and reset without consent but desktop drops still prompt" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const host = try TestDesktop.setup(io, a, tmp.dir);
+    const script = Request.script(&.{ "art.png", "tile" }, 0).?;
+    const reset = Request.script(&.{}, 0).?;
+    try testing.expect(try script.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    const snapshot = try tmp.dir.realPathFileAlloc(io, Snapshot.names[0], a);
+    try testing.expectEqual(17, (try Image.read(io, a, snapshot, null)).pixels[0].r);
+    try testing.expect(try reset.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    try testing.expectError(error.FileNotFound, Image.read(io, a, snapshot, null));
+
+    const drop = Request.dropped(try tmp.dir.realPathFileAlloc(io, "art.png", a), 0).?;
+    try testing.expect(!try drop.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    try testing.expectError(error.FileNotFound, Image.read(io, a, snapshot, null));
+    try testing.expect(try drop.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
+}
+
+test "wallpaper restricted scripts cannot set or reset after cancellation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var host = try TestDesktop.setup(io, a, tmp.dir);
+    host.permission_mode = .restricted;
+    const script = Request.script(&.{ "art.png", "tile" }, 0).?;
+    const reset = Request.script(&.{}, 0).?;
+    try testing.expect(!try script.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    try testing.expect(try script.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
+    const snapshot = try tmp.dir.realPathFileAlloc(io, Snapshot.names[0], a);
+    try testing.expect(!try reset.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    try testing.expectEqual(17, (try Image.read(io, a, snapshot, null)).pixels[0].r);
+}
 
 test "wallpaper confines script paths to installed images, rejects links and snapshots the bytes approved" {
     var tmp = testing.tmpDir(.{});

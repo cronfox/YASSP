@@ -73,7 +73,11 @@ fn references(a: Allocator, msg: protocol.Message, prefix: []const ?Bytes) ![]co
     @memset(rest, null);
     for (msg.headers) |h| {
         const n = try numbered(h.name) orelse continue;
-        if (rest[n] == null) rest[n] = h.value;
+        if (rest[n] != null) {
+            if (msg.method != null) return error.InvalidShioriRequest;
+            continue;
+        }
+        rest[n] = h.value;
     }
     return refs;
 }
@@ -159,16 +163,25 @@ fn encode(a: Allocator, ev: t.Event, encoding: Bytes, version: Bytes, method: wi
     return charset.encode(a, out.items, encoding);
 }
 
+fn sstpSender(source: Bytes) bool {
+    return std.mem.eql(u8, source, "external,sstp") or std.mem.eql(u8, source, "external,sstp,communicate");
+}
+
 const Incoming = struct {
     msg: protocol.Message,
     req: reply.Request,
     sender_type: Bytes,
+    external: bool,
     verbatim: bool,
 
-    fn parse(a: Allocator, raw: Bytes, fallback: Bytes) !Incoming {
+    fn parse(a: Allocator, raw: Bytes, fallback: Bytes, local_sstp: bool) !Incoming {
         const msg = try decoded(a, raw, fallback, null, error.InvalidShioriRequest);
         const method = wire.classify(msg.version, msg.method orelse return error.InvalidShioriRequest) orelse
             return error.InvalidShioriRequest;
+        // These fields feed one event slot each. Entry, Ghost and pass-through
+        // headers may repeat and must survive a status or level rewrite.
+        const singletons = [_]Bytes{ "SecurityOrigin", "Sender", "Status", "BaseID", "Age", "Surface", "Word", "Sentence" };
+        var seen: [singletons.len]bool = @splat(false);
         var level: ?Bytes = null;
         var sender_type: ?Bytes = null;
         var id: ?Bytes = null;
@@ -183,12 +196,20 @@ const Incoming = struct {
                 &id
             else if (is(h.name, "Event"))
                 &event
-            else
+            else {
+                for (singletons, 0..) |key, i| {
+                    if (!is(h.name, key)) continue;
+                    if (seen[i]) return error.InvalidShioriRequest;
+                    seen[i] = true;
+                    break;
+                }
                 continue;
+            };
             if (slot.* != null) return error.InvalidShioriRequest;
             if (slot == &level and (id != null or event != null)) ordered = false;
             slot.* = h.value;
         }
+        if (id != null and event != null) return error.InvalidShioriRequest;
         const name = switch (method) {
             .get, .notify, .string => id orelse return error.InvalidShioriRequest,
             .version => "version",
@@ -204,16 +225,16 @@ const Incoming = struct {
         };
         try checkId(name);
 
-        // Live wire is an external entrypoint. Only the provenance emitted by
-        // the SSTP router may pass through unchanged, never a local claim.
         const source = sender_type orelse "";
-        const known = std.mem.eql(u8, source, "external") or std.mem.eql(u8, source, "external,sstp") or
-            std.mem.eql(u8, source, "external,sstp,communicate");
+        const sstp = sstpSender(source);
+        const known = sstp or std.mem.eql(u8, source, "external");
+        const local = local_sstp and sstp and std.mem.eql(u8, level orelse "", "local");
         return .{
             .msg = msg,
             .req = .{ .method = method, .id = name },
             .sender_type = if (known) source else "external",
-            .verbatim = ordered and std.mem.eql(u8, level orelse "", "external") and
+            .external = !local,
+            .verbatim = ordered and (local or std.mem.eql(u8, level orelse "", "external")) and
                 (known or (wire.legacy(msg.version) and sender_type == null)),
         };
     }
@@ -236,7 +257,7 @@ const Incoming = struct {
         return references(a, msg, &.{});
     }
 
-    fn externalFrame(self: Incoming, a: Allocator, raw: Bytes, status: ?Bytes, encoding: Bytes) !Bytes {
+    fn frame(self: Incoming, a: Allocator, raw: Bytes, status: ?Bytes, encoding: Bytes) !Bytes {
         const msg = self.msg;
         const set_status = status != null and !wire.legacy(msg.version) and
             !std.mem.eql(u8, status.?, msg.get("Status") orelse "");
@@ -245,7 +266,7 @@ const Incoming = struct {
         try out.print(a, "{s} SHIORI/{s}\r\n", .{ msg.method.?, msg.version });
         if (msg.get("Charset")) |label| try header(a, &out, "Charset", label);
         if (!wire.legacy(msg.version)) try header(a, &out, "SenderType", self.sender_type);
-        try header(a, &out, "SecurityLevel", "external");
+        try header(a, &out, "SecurityLevel", if (self.external) "external" else "local");
         if (set_status) try header(a, &out, "Status", status.?);
         for (msg.headers) |h| {
             if (is(h.name, "Charset") or is(h.name, "SenderType") or is(h.name, "SecurityLevel") or
@@ -270,7 +291,7 @@ pub const Client = struct {
     startup_default: ?Bytes = null,
 
     pub fn request(self: *Client, a: Allocator, ev: t.Event) !t.Answer {
-        if (ev.wire) |raw| return self.forward(a, raw, ev.status);
+        if (ev.wire) |raw| return self.forward(a, raw, ev.status, !ev.external and sstpSender(ev.sender_type));
         try checkId(ev.id);
         if (self.legacy) |version| if (!wire.legacy(version)) return error.UnsupportedVersion;
         const kind = methodFor(ev, self.legacy != null);
@@ -298,7 +319,13 @@ pub const Client = struct {
     }
 
     pub fn incoming(self: *Client, a: Allocator, raw: Bytes) !t.Event {
-        const input = try Incoming.parse(a, raw, self.charset);
+        return self.incomingSstp(a, raw, false);
+    }
+
+    /// `local` is the router's independent transport and policy decision,
+    /// never inferred from the SHIORI frame itself.
+    pub fn incomingSstp(self: *Client, a: Allocator, raw: Bytes, local: bool) !t.Event {
+        const input = try Incoming.parse(a, raw, self.charset, local);
         const msg = input.msg;
         return .{
             .id = input.req.id,
@@ -310,7 +337,7 @@ pub const Client = struct {
             .base = msg.get("BaseID"),
             .sender = msg.get("Sender") orelse "YASSP",
             .sender_type = input.sender_type,
-            .external = true,
+            .external = input.external,
             .security_origin = msg.get("SecurityOrigin"),
             .status = msg.get("Status") orelse "",
             .age = try age(msg),
@@ -320,14 +347,14 @@ pub const Client = struct {
     }
 
     pub fn sendRaw(self: *Client, a: Allocator, raw: Bytes) !t.Answer {
-        return self.forward(a, raw, null);
+        return self.forward(a, raw, null, false);
     }
 
-    fn forward(self: *Client, a: Allocator, raw: Bytes, status: ?Bytes) !t.Answer {
-        const input = try Incoming.parse(a, raw, self.charset);
+    fn forward(self: *Client, a: Allocator, raw: Bytes, status: ?Bytes, local_sstp: bool) !t.Answer {
+        const input = try Incoming.parse(a, raw, self.charset, local_sstp);
         const encoding = input.msg.get("Charset") orelse self.charset;
-        const frame = try input.externalFrame(a, raw, status, encoding);
-        return self.exchange(a, frame, input.msg.method.?, input.req, encoding, true, false);
+        const frame = try input.frame(a, raw, status, encoding);
+        return self.exchange(a, frame, input.msg.method.?, input.req, encoding, input.external, false);
     }
 
     fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool, optional_reply: bool) !t.Answer {
@@ -517,6 +544,92 @@ test "event client never promotes incoming requests or a second security header"
     try testing.expect(security < id);
     peer.response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nsecuritylevel: external\r\nValue: talk\r\n\r\n";
     try testing.expect((try client.request(a, .{ .id = "OnBoot" })).external);
+}
+
+test "authenticated SSTP preserves local wire provenance, live status and reply downgrades" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\nValue: hi\r\n\r\n" };
+    var client = peer.client();
+    const raw = "GET SHIORI/3.0\r\nCharset: UTF-8\r\nSender: Bob\r\nSenderType: external,sstp\r\n" ++
+        "ID: OnTalk\r\nSecurityLevel: local\r\nSecurityOrigin: sstp://localhost\r\n" ++
+        "Status: old\r\nEntry: one\r\nEntry: two\r\nX-SSTP-PassThru-Test: yes\r\n\r\n";
+    var ev = try client.incomingSstp(a, raw, true);
+    try testing.expect(!ev.external);
+    try expectText("sstp://localhost", ev.security_origin);
+    ev.status = "talking";
+    const answer = try client.request(a, ev);
+    try expectText("hi", answer.script);
+    try testing.expect(!answer.external);
+    try expectText("GET SHIORI/3.0\r\nCharset: UTF-8\r\nSenderType: external,sstp\r\nSecurityLevel: local\r\n" ++
+        "Status: talking\r\nSender: Bob\r\nID: OnTalk\r\nSecurityOrigin: sstp://localhost\r\n" ++
+        "Entry: one\r\nEntry: two\r\nX-SSTP-PassThru-Test: yes\r\n\r\n", peer.sent);
+
+    peer.response = "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: restricted\r\n\r\n";
+    try testing.expect((try client.request(a, ev)).external);
+    ev.external = true;
+    _ = try client.request(a, ev);
+    try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
+}
+
+test "SSTP local claims need both authenticated transport and exact router headers" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{ .response = "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: hi\r\n\r\n" };
+    var client = peer.client();
+    const start = "GET SHIORI/3.0\r\n";
+    const sender = "SenderType: external,sstp\r\n";
+    const level = "SecurityLevel: local\r\n";
+    const end = "ID: OnTalk\r\n\r\n";
+    const raw = start ++ sender ++ level ++ end;
+    for ([_]t.Event{
+        try client.incoming(a, raw),
+        try client.incomingSstp(a, raw, false),
+        .{ .id = "OnTalk", .wire = raw },
+        try client.incomingSstp(a, start ++ sender ++ end, true),
+        try client.incomingSstp(a, start ++ sender ++ "SecurityLevel: external\r\n" ++ end, true),
+        try client.incomingSstp(a, start ++ sender ++ "SecurityLevel: local,external\r\n" ++ end, true),
+        try client.incomingSstp(a, start ++ level ++ end, true),
+        try client.incomingSstp(a, start ++ "SenderType: external\r\n" ++ level ++ end, true),
+        try client.incomingSstp(a, start ++ "SenderType: external,sstp,raise\r\n" ++ level ++ end, true),
+    }) |ev| {
+        try testing.expect((try client.request(a, ev)).external);
+        try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
+    }
+    try testing.expect((try client.sendRaw(a, raw)).external);
+    try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
+    for ([_]Bytes{
+        start ++ sender ++ level ++ "securitylevel: local\r\n" ++ end,
+        start ++ sender ++ level ++ "sendertype: internal\r\n" ++ end,
+        start ++ sender ++ level ++ "SecurityOrigin: null\r\nsecurityorigin: other\r\n" ++ end,
+        start ++ sender ++ level ++ "Sender: Bob\r\nsender: Alice\r\n" ++ end,
+        start ++ sender ++ level ++ "Status: talking\r\nstatus: passive\r\n" ++ end,
+        start ++ sender ++ level ++ "Event: OnBoot\r\n" ++ end,
+        start ++ sender ++ level ++ "Reference0: one\r\nReference00: two\r\n" ++ end,
+    }) |bad| try testing.expectError(error.InvalidShioriRequest, client.incomingSstp(a, bad, true));
+}
+
+test "SSTP communication retains local security on native and translated legacy wire" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer: Peer = .{};
+    var client = peer.client();
+    const raw = "GET SHIORI/3.0\r\nSenderType: external,sstp,communicate\r\nSecurityLevel: local\r\n" ++
+        "ID: OnCommunicate\r\nReference0: Bob\r\nReference1: hello\r\n\r\n";
+    try testing.expect(!(try client.request(a, try client.incomingSstp(a, raw, true))).external);
+    try expectText(raw, peer.sent);
+
+    client.legacy = "2.5";
+    peer.response = "SHIORI/2.5 200 OK\r\nSentence: reply\r\n\r\n";
+    const answer = try client.request(a, try client.incomingSstp(a, raw, true));
+    try expectText("GET Sentence SHIORI/2.5\r\nCharset: UTF-8\r\nSender: Bob\r\nSecurityLevel: local\r\nSentence: hello\r\n\r\n", peer.sent);
+    try expectText("reply", answer.script);
+    try testing.expect(!answer.external);
+    try testing.expect((try client.request(a, try client.incomingSstp(a, raw, false))).external);
+    try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
 }
 
 test "event client rejects injected, ambiguous and malformed frames before dispatch" {

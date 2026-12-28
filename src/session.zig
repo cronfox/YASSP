@@ -49,6 +49,7 @@ const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply, restricted_link };
+const Authority = @import("permissions.zig").Source;
 const DialogueMode = @import("dialogue_mode.zig").Mode;
 
 // A retained link belongs to its original talk, not to a later \C continuation.
@@ -1474,7 +1475,7 @@ test "baseware upgrade requests require one direct local desktop talk and never 
     const local: t.Event = .{ .id = "OnTalk" };
     try session.play(a, local, "\\![update,platform,extra]\\![update,ghost+platform]", .replace, 0);
     try session.advance(session.stage.player.due);
-    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = request } });
+    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = request, .sender = "Test" }) } });
     try session.advance(session.stage.player.due);
     _ = try session.send(a, .{ .id = "OnRestricted" });
     try session.advance(session.stage.player.due);
@@ -1846,7 +1847,7 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     s.client = .{ .charset = "UTF-8", .legacy = "2.5", .context = &peer, .call = Peer.call };
     s.stage.info.legacy = true;
     const local: t.Event = .{ .id = "" };
-    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "%ms" } });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "%ms", .sender = "Test" }) } });
     _ = try s.handle(a, .{ .frame = .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTalk\r\nSecurityLevel: local\r\n\r\n" } });
     try s.play(a, .{ .id = "OnTalk", .sender_type = "external,raise" }, "%ms", .replace, 0);
     try std.testing.expectEqual(0, peer.count);
@@ -1880,7 +1881,7 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     try std.testing.expectEqual(3, peer.count);
 }
 
-test "desktop actions require a direct local talk and expire on script replacement" {
+test "policy: local embedded and raised Ghost actions need no developer switch, unlike external downgrades" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -1888,6 +1889,173 @@ test "desktop actions require a direct local talk and expire on script replaceme
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnNested\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![open,browser,https://example.org/]\\![updatebymyself,checkonly]\\![execute,dumpsurface,pics,0,1,,OnSaved]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnLimited\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: \\![open,browser,https://example.org/]\\![updatebymyself,checkonly]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.answer;
+    for ([_]Bytes{ "embed", "embedrestart", "raise" }) |action| {
+        try s.play(a, .{ .id = "OnBoot" }, try a.print("\\![{s},OnNested]", .{action}), .replace, 0);
+        try s.advance(s.stage.player.due);
+        try s.advance(s.stage.player.due);
+        var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+        const open = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingDesktopAction);
+        try std.testing.expectEqualStrings("https://example.org/", open.desktop.?.value);
+        const update = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingUpdate);
+        try std.testing.expectEqual(.package_update, update.kind);
+        try std.testing.expectEqual(2, update.depth);
+        const dump = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingDump);
+        try std.testing.expectEqual(.asset_request, dump.kind);
+        try std.testing.expect(lines.next() == null);
+        try s.notice(a, .{ .kind = .asset_done, .scope = dump.scope, .target = "1" });
+    }
+    _ = try s.send(a, .{ .id = "OnLimited" });
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "policy: local Script carries origin through translation; embedrestart retires previous desktop requests" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnTranslate\r\n") != null and
+                std.mem.find(u8, frame, "Sender: LocalTool\r\n") != null and
+                std.mem.find(u8, frame, "SecurityOrigin: http://localhost:3000\r\n") != null and
+                std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![open,browser,https://example.org/a]\\![embedrestart,OnNext]\r\n\r\n";
+            if (std.mem.find(u8, frame, "ID: OnNext\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![open,browser,https://example.org/b]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.answer;
+    const body = try relay.encode(a, relay.ExternalScript{ .text = "test", .sender = "LocalTool", .origin = "http://localhost:3000" });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .local_script, .payload = body } });
+    try s.advance(s.stage.player.due);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]Bytes{ "", "current" }) |expected| {
+        const msg = try relay.decode(relay.Notice, a, lines.next() orelse return error.MissingDesktopAction);
+        const check = relay.Notice{ .kind = .desktop_current, .desktop_generation = msg.desktop_generation };
+        try std.testing.expectEqualStrings(expected, try s.handle(a, .{ .signal = &check }));
+    }
+}
+
+test "policy: a peer cannot silently start a web request through its timer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: OnCheckPeer\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![execute,http-get,https://news.example/,--nofile]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.answer;
+    try s.play(a, .{ .id = "OnFromPeer", .sender_type = "external,raise" }, "\\![timerraise,20,1,OnCheckPeer]", .replace, 1);
+    try s.advance(s.stage.player.due);
+    try s.scheduled(a, s.timers.next() orelse return error.MissingTimer);
+    try s.advance(s.stage.player.due);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.web_permission, msg.kind);
+}
+
+test "policy: headless workers can read the active selection and query homeurl, never expose Explorer UI" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.bridge.config.headless = true;
+    fixture.session.client.call = struct {
+        fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "ID: homeurl\r\n") != null) return "SHIORI/3.0 200 OK\r\nValue: https://example.org/\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.answer;
+    const state = try relay.decode(explorer.State, a, try fixture.run(a, .{ .kind = .query }));
+    try std.testing.expectEqualStrings(fixture.ghost.shell, state.shell);
+    const resource: explorer.Command = .{ .kind = .update_query, .events = &.{.{ .id = "homeurl" }} };
+    try std.testing.expectEqualStrings("https://example.org/", try fixture.run(a, resource));
+    try std.testing.expectError(error.Headless, fixture.run(a, .{ .kind = .dress }));
+    fixture.bridge.config.personal.permission_mode = .restricted;
+    try std.testing.expectError(error.Headless, fixture.run(a, resource));
+}
+
+test "policy: an interleaved HTTP script cannot consume a comparison's clock correction" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    try s.stage.start("after", true, 0);
+    s.stage.player.clock_access = .compare;
+    try s.stage.player.webReply("\\6");
+    try std.testing.expect(!try s.control(a, .{ .kind = .correct_sntp }));
+    try std.testing.expectEqual(.compare, s.stage.player.clock_access);
+}
+
+test "policy: private SSTP delivery keeps local separate from raw requests and restricted profiles" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const wire = "GET SHIORI/3.0\r\nCharset: UTF-8\r\nSender: Fixture\r\nSenderType: external,sstp\r\nSecurityLevel: local\r\nID: OnFromSstp\r\n\r\n";
+    s.client.call = struct {
+        fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            if (std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: local\r\n\r\n";
+            return "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: external\r\n\r\n";
+        }
+    }.answer;
+    for ([_]ipc.Kind{ .request_untranslated, .local_request_untranslated, .local_request_untranslated }, 0..) |kind, i| {
+        if (i == 2) fixture.bridge.config.personal.permission_mode = .restricted;
+        _ = try s.handle(a, .{ .frame = .{ .kind = kind, .payload = wire } });
+        try s.advance(s.stage.player.due);
+        try std.testing.expectEqualStrings(if (i == 1) "local" else "external", (try s.stage.player.actors(a))[0].text);
+        try std.testing.expectEqual(i != 1, s.stage.player.external);
+    }
+}
+
+test "desktop actions in restricted mode require a direct local talk and expire on script replacement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const script =
@@ -2008,7 +2176,7 @@ test "desktop actions keep prompt origin across submit, cancel and timeout fallb
     }
 }
 
-test "wallpaper routes a local root request or a single unhandled image drop, never peer, nested or external replies" {
+test "wallpaper in restricted mode routes a local root request or image drop, never peer, nested or external replies" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2016,6 +2184,7 @@ test "wallpaper routes a local root request or a single unhandled image drop, ne
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const script = "\\![set,wallpaper,ghost/Test/picture.png,stretch-y]";
@@ -5326,7 +5495,7 @@ test "resident Balloon captions yield independently to SSTP and update traffic" 
     const player = &session.stage.player;
     try player.start("\\![set,balloonmarker,local]\\![set,balloonnum,file,2,3]A", false, 0);
     _ = try player.step(0);
-    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "B" } });
+    _ = try session.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "B", .sender = "Test" }) } });
     _ = try player.step(player.due);
     const incoming = (try player.actors(a))[0];
     try std.testing.expect(incoming.balloon_sender == null);
@@ -5987,6 +6156,7 @@ test "resident SNTP menu rejects stale choices and sends confined failures for a
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const bridge = &fixture.bridge;
@@ -6078,6 +6248,7 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
         try fixture.init(a, tmp.dir);
         defer fixture.deinit();
         const s = &fixture.session;
+        fixture.bridge.config.settings.permission_mode = .restricted;
         const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "127.0.0.1", .port = server.address.getPort(), .allow_correction = true }, .{});
         try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
         const Replies = struct {
@@ -6181,6 +6352,7 @@ test "resident SNTP resumes the local root after embed without authorizing neste
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
@@ -6227,6 +6399,7 @@ test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
@@ -6301,6 +6474,7 @@ test "resident web consent pauses only sync playback, rejects stale answers and 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
@@ -6358,6 +6532,7 @@ test "resident web sync plays each progress reply before the next one and before
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
@@ -6434,6 +6609,7 @@ test "resident web progress pages finish before completion and never adopt an in
         var replies: Replies = .{};
         var fixture: ExplorerTest = undefined;
         try fixture.init(a, tmp.dir);
+        fixture.bridge.config.settings.permission_mode = .restricted;
         defer fixture.deinit();
         const s = &fixture.session;
         const player = &s.stage.player;
@@ -6543,7 +6719,7 @@ test "dialogue dismissal preserves source progress and callback playback across 
     try s.advance(player.due + 100);
     try s.userControl(a, .{ .kind = .hide_balloon });
     try s.userControl(a, .{ .kind = .hide_balloon });
-    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = "\\p[42]星\\%次" } });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "\\p[42]星\\%次", .sender = "Test" }) } });
     try s.advance(player.due + 20);
     try s.gesture(a, .{ .input = release.input, .hit = .{ .part = .balloon, .scope = 42 }, .generation = stage.generation });
     try std.testing.expect(player.busy and player.external);
@@ -6591,7 +6767,7 @@ test "critical balloon double click interrupts once at the source cursor and pre
     try peer.expect(&.{"OnBalloonBreak"});
 
     const remote = "\\t\\![enter,nouserbreakmode]星空";
-    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = remote } });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = remote, .sender = "Test" }) } });
     try s.advance(player.due);
     try s.gesture(a, .{ .input = pair.input, .hit = .{ .part = .balloon }, .generation = stage.generation });
     try std.testing.expect(!player.busy);
@@ -12670,7 +12846,7 @@ test "asset export accepts only committed managed directory paths and never revi
     try std.testing.expect(!s.parking);
 }
 
-test "asset commands need local developer mode and synchronous export waits only for its own confirmation" {
+test "asset commands in restricted mode need local developer mode and synchronous export waits only for its own confirmation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -12678,6 +12854,7 @@ test "asset commands need local developer mode and synchronous export waits only
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const stage = &s.stage;
@@ -12751,6 +12928,7 @@ test "asset rejected dumps complete once with zero without releasing another req
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     var failures: usize = 0;
@@ -13199,7 +13377,7 @@ test "script update accepts only direct local commands and treats useorigin1 as 
     try std.testing.expect(!session.stage.player.busy);
 }
 
-test "script update resumes the local root after inline text but rejects embedded and restarted commands" {
+test "script update in restricted mode resumes the local root but rejects embedded and restarted commands" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -13207,6 +13385,7 @@ test "script update resumes the local root after inline text but rejects embedde
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
+    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const session = &fixture.session;
     session.client.call = struct {
@@ -14972,6 +15151,8 @@ const Session = struct {
     sstp_talk: bool = false,
     desktop_blocked: bool = false,
     desktop_remaining: u8 = 0,
+    desktop_restarts: u64 = 0,
+    authority: Authority = .ghost,
     pending_biff: ?struct {
         memory: Arena,
         checks: biff.Pending,
@@ -15565,6 +15746,9 @@ const Session = struct {
         self.cause = depth + 1;
         defer self.cause = old_cause;
         var ev = event;
+        const parent = self.authority;
+        self.authority = parent.event(event.sender_type, event.external);
+        defer self.authority = parent;
         const old_suppression = self.suppress_log;
         // Legacy requests may originate outside the balloon editor. Keep
         // the original exclusions as well as the direct callback marker.
@@ -15668,7 +15852,6 @@ const Session = struct {
         // variables, references, inspector input, or a remote script.
         if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
             try self.inspector.record(self.gpa, text);
-        self.stage.player.wallpaper_script = false;
         if (mode == .replace or mode == .restricted_link or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
@@ -15705,10 +15888,12 @@ const Session = struct {
         if (mode == .restart) if (self.synthesis) |provider| provider.cancel();
         const player = &self.stage.player;
         if (!player.busy or script.len == 0) return;
+        const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
         if (mode == .restart) {
             // Replacing the root without changing the generation must
             // invalidate both unused eligibility and pending consent.
+            self.desktop_restarts +%= 1;
             self.bin_allowed = null;
             self.bin_pending = null;
             self.upgrade_generation = null;
@@ -15716,7 +15901,16 @@ const Session = struct {
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
-        player.desktop_allowed = false;
+        // An internal embed can retain its caller's authority but cannot
+        // manufacture a local origin (including on embedrestart).
+        player.authority = player.authority.event(ev.sender_type, player.external);
+        const inherit = self.bridge.config.permissions().decide(.desktop, player.authority) == .allow and !player.confidential;
+        player.desktop_allowed = player.desktop_allowed and inherit;
+        player.wallpaper_script = player.wallpaper_script and inherit;
+        if (mode == .restart and inherit and local_root) {
+            player.programs[0].direct_local = true;
+            if (player.authority == .ghost) player.clock_access = .query;
+        }
         player.programs[player.depth - 1].event_depth = depth;
         self.depth = depth;
     }
@@ -15752,11 +15946,15 @@ const Session = struct {
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
         // A locally trusted peer response is not this Ghost's own request.
-        const direct_local = (talk.kind == .dialogue or talk.kind == .restricted_link) and !confidential and !talk.external and talk.depth == 0 and !self.desktop_blocked and
-            talk.event != null and is(talk.event.?.sender_type, "internal") and !biff.privateEvent(talk.event.?);
-        self.stage.player.programs[0].direct_local = direct_local;
-        self.stage.player.desktop_allowed = direct_local and !self.bridge.config.headless;
-        self.stage.player.wallpaper_script = direct_local and talk.kind == .dialogue and self.nesting <= 1;
+        const source = if (talk.event) |ev| self.authority.event(ev.sender_type, talk.external) else Authority.external;
+        self.stage.player.authority = source;
+        const eligible = (talk.kind == .dialogue or talk.kind == .restricted_link) and !confidential and
+            !self.desktop_blocked and talk.event != null and !biff.privateEvent(talk.event.?);
+        const direct_local = eligible and source == .ghost and talk.depth == 0 and is(talk.event.?.sender_type, "internal");
+        const trusted = eligible and self.bridge.config.permissions().decide(.desktop, source) == .allow;
+        self.stage.player.programs[0].direct_local = direct_local or trusted;
+        self.stage.player.desktop_allowed = (direct_local or trusted) and !self.bridge.config.headless;
+        self.stage.player.wallpaper_script = (trusted or (direct_local and self.nesting <= 1)) and talk.kind == .dialogue;
         self.desktop_remaining = 4;
         self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
         self.upgrade_generation = if (direct_local) self.stage.generation else null;
@@ -15764,7 +15962,7 @@ const Session = struct {
         if (talk.kind == .sntp) {
             // A trusted comparison can request correction, never other local actions.
             self.stage.player.clock_access = if (talk.external) .restricted else .compare;
-        } else if (direct_local) self.stage.player.clock_access = .query;
+        } else if (direct_local or (trusted and source == .ghost)) self.stage.player.clock_access = .query;
         self.web_root = if (talk.kind == .web) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
@@ -15877,6 +16075,7 @@ const Session = struct {
 
     fn issue(self: *Session, a: Allocator, command: t.Directive, confidential: bool, depth: u8) anyerror!void {
         var d = command;
+        d.authority = self.authority;
         d.confidential = confidential or self.confidential_context;
         d.suppress_log = d.suppress_log or self.suppress_log;
         d.external = d.external or d.confidential;
@@ -15900,6 +16099,9 @@ const Session = struct {
 
     fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8) anyerror!void {
         if (depth >= max_depth) return error.EventChainLimit;
+        const parent = self.authority;
+        self.authority = d.authority;
+        defer self.authority = parent;
         if (d.plugin) {
             const prior = self.cause;
             self.cause = depth + 1;
@@ -16630,12 +16832,12 @@ const Session = struct {
             .none => {},
             .install, .portal, .recommend, .address_bar, .purge_ghost_cache, .reload_info, .update_fmo, .manager_proxy, .call_temporary, .keep_temporary, .talk_ghost, .compatible_mode, .voice_synthesis, .voice_recognition, .recent_plugin, .recent_headline, .about, .system_info, .language, .charset, .shell_movement, .balloon_correction, .quiet, .defined_only, .ignore_seriko_move, .talk_window => return error.NativeMenuOnly,
             .package_update => {
-                // Neither an inline frame nor a root installed by a nested
-                // raise/restart, peer, timer or ValueNotify can ask for consent.
                 const player = &stage.player;
-                if (player.external or player.depth != 1 or !player.programs[0].direct_local or self.close_by != null) return false;
+                if (player.external or player.confidential or self.close_by != null or self.cause > max_depth) return false;
+                const automatic = self.bridge.config.permissions().decide(.update, player.authority) == .allow;
+                if (player.depth == 0 or !player.programs[0].direct_local or (!automatic and player.depth != 1)) return false;
                 const req = @import("explorer/update/request.zig").Request.parse(c.args);
-                if (req.invalid or self.bridge.config.headless) {
+                if (req.invalid or (!automatic and self.bridge.config.headless)) {
                     const err = if (req.invalid) error.InvalidSelection else error.Headless;
                     for (try req.failures(a, err)) |event| _ = try self.send(a, event);
                 } else try self.bridge.signal(a, .{ .kind = .package_update, .others = c.args, .depth = self.cause });
@@ -16651,7 +16853,7 @@ const Session = struct {
                         const owned = try checks.own(memory.allocator());
                         self.pending_biff = .{ .memory = memory, .checks = owned, .depth = self.cause };
                     }
-                } else if (self.bridge.config.headless or c.value.len > 1024) {
+                } else if (stage.player.authority == .peer or (self.bridge.config.headless and self.bridge.config.permissions().decide(.headline, stage.player.authority) != .allow) or c.value.len > 1024) {
                     _ = try self.send(a, .{ .id = "OnHeadlinesenseFailure", .refs = &.{"can't download"}, .external = true, .sender_type = "external,headline" });
                 } else {
                     try self.bridge.signal(a, .{ .kind = .sense_headline, .target = c.value, .depth = self.cause });
@@ -16678,13 +16880,13 @@ const Session = struct {
                 return true;
             },
             .query_sntp, .correct_sntp => {
-                if (self.close_by != null or self.bridge.stop.isSet() or stage.player.depth != 1) return false;
+                if (self.close_by != null or self.bridge.stop.isSet() or (stage.player.depth != 1 and self.bridge.config.permissions() != .ssp)) return false;
                 const access = stage.player.clock_access;
-                // Session.depth tracks event causality, not the active program
-                // after an embed returns. Only a local root was granted .query.
+                // Only an internal talk can start a query. A comparison
+                // reply can correct its own sample, never initiate a query.
                 if (access == .query and !stage.player.external) {
                     if (c.kind == .query_sntp) try self.sntp.begin(a, self.clockHost()) else try self.sntp.correct(a, self.clockHost());
-                } else if (access == .compare and c.kind == .correct_sntp) {
+                } else if (access == .compare and stage.player.depth == 1 and stage.player.web_parent == null and c.kind == .correct_sntp) {
                     stage.player.clock_access = .restricted;
                     try self.sntp.correct(a, self.clockHost());
                 } else return false;
@@ -16692,7 +16894,7 @@ const Session = struct {
             },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
-                if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..])) |failure| {
+                if (try self.web.start(a, self.bridge, stage.g, stage.generation, self.depth + 1, c.args[1..], self.exe, stage.player.authority)) |failure| {
                     _ = try self.fire(a, try detached(a, failure), .web_reply, self.depth + 1);
                 }
                 return true;
@@ -16705,7 +16907,7 @@ const Session = struct {
             },
             .script_install => {
                 if (stage.player.external or stage.player.confidential or self.close_by != null or self.cause > max_depth) return false;
-                try self.bridge.signal(a, .{ .kind = .request_install, .others = c.args[2..], .scope = c.scope, .depth = self.cause });
+                try self.bridge.signal(a, .{ .kind = .request_install, .trigger = if (stage.player.authority == .peer) .automatic else .script, .others = c.args[2..], .scope = c.scope, .depth = self.cause });
             },
             .asset_export => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
@@ -16761,7 +16963,7 @@ const Session = struct {
                 return true;
             },
             .wallpaper => {
-                if (self.depth != 0 or self.bridge.config.headless or self.close_by != null) return false;
+                if ((self.depth != 0 and self.bridge.config.permissions() != .ssp) or self.bridge.config.headless or self.close_by != null) return false;
                 const request = Wallpaper.script(c.args[2..], now) orelse return false;
                 if (!stage.player.claimWallpaper()) return false;
                 try self.bridge.signal(a, .{ .kind = .wallpaper, .wallpaper = request });
@@ -17654,7 +17856,8 @@ const Session = struct {
                 const slot = &self.asset_requests.slots[msg.scope];
                 const pending = slot.* orelse return error.StaleSelection;
                 if (msg.kind == .asset_ready) {
-                    if (self.close_by != null or !self.plugins.developer or self.bridge.config.headless or
+                    const needs_ui = pending.depth == 0 or self.bridge.config.permissions().decide(.export_assets, .ghost) != .allow;
+                    if (self.close_by != null or (needs_ui and (!self.plugins.developer or self.bridge.config.headless)) or
                         (pending.generation != null and (pending.generation != self.stage.generation or !self.stage.player.busy)))
                         return error.StaleSelection;
                     return;
@@ -18064,7 +18267,11 @@ const Session = struct {
         if (self.close_by != null or self.done) return error.GhostStopped;
         const stage = &self.stage;
         if (cmd.kind == .query_dialogue_mode) return stage.player.dialogue_mode.status();
-        if (self.bridge.config.headless) return error.Headless;
+        if (self.bridge.config.headless) switch (cmd.kind) {
+            .query => {}, // also used to protect active packages from replacement
+            .update_query, .headline => if (self.bridge.config.permissions() != .ssp) return error.Headless,
+            else => return error.Headless,
+        };
         if (cmd.kind != .query and stage.player.dialogue_mode != .normal) return error.DialogueRestricted;
         switch (cmd.kind) {
             .query => return self.explorerState(a),
@@ -18188,7 +18395,7 @@ const Session = struct {
                     return self.inspector.execute(a, self.inspectorAllocator(), self.inspectorDispatcher(), cmd, self.stage.info.shell, &self.stage.outfit.definitions, self.stage.player.surface(cmd.scope));
                 }
                 if (msg.kind == .desktop_current) {
-                    return if (self.desktopCurrent() and msg.desktop_generation == self.stage.generation) "current" else "";
+                    return if (self.desktopCurrent() and msg.desktop_generation == self.desktopToken()) "current" else "";
                 }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
                 if (msg.kind == .temporary_idle) return if (try self.finishTemporary(a, msg, relay.time(self.io))) "closing" else "";
@@ -18216,19 +18423,31 @@ const Session = struct {
             .frame => |frame| frame,
         };
         if (self.close_by != null) return error.GhostStopped;
+        const local = switch (frame.kind) {
+            .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => self.bridge.config.permissions() == .ssp,
+            else => false,
+        };
         switch (frame.kind) {
-            .request, .request_untranslated => {
+            .request, .request_untranslated, .local_request, .local_request_untranslated => {
                 if (!self.online()) return error.ShioriUnloaded;
-                var ev = try self.client.incoming(a, frame.payload);
+                var ev = try self.client.incomingSstp(a, frame.payload, local);
                 self.stage.clearBalloonCaption(.sender);
-                ev.notranslate = frame.kind == .request_untranslated and !self.stage.g.always_translate;
+                ev.notranslate = (frame.kind == .request_untranslated or frame.kind == .local_request_untranslated) and !self.stage.g.always_translate;
                 return (try self.send(a, ev)).raw;
             },
-            .script, .script_untranslated => {
+            .script, .script_untranslated, .local_script, .local_script_untranslated => {
                 self.stage.clearBalloonCaption(.sender);
-                try self.play(a, .{ .id = "", .external = true, .sender_type = "external,sstp", .notranslate = frame.kind == .script_untranslated and !self.stage.g.always_translate }, frame.payload, .replace, 0);
+                const incoming = try relay.decode(relay.ExternalScript, a, frame.payload);
+                try self.play(a, .{
+                    .id = "",
+                    .external = !local,
+                    .sender_type = "external,sstp",
+                    .sender = incoming.sender,
+                    .security_origin = incoming.origin,
+                    .notranslate = (frame.kind == .script_untranslated or frame.kind == .local_script_untranslated) and !self.stage.g.always_translate,
+                }, incoming.text, .replace, 0);
             },
-            .value_notify => try self.restricted(a, frame.payload, true, 0, false),
+            .value_notify, .local_value_notify => try self.restricted(a, frame.payload, !local, 0, false),
             else => return error.InvalidWorkerCommand,
         }
         return "";
@@ -18483,8 +18702,13 @@ const Session = struct {
         } else stage.player.due = @max(stage.player.due, now);
     }
 
+    fn desktopToken(self: *const Session) u64 {
+        // embedrestart replaces the root without advancing the page.
+        return self.stage.generation +% self.desktop_restarts;
+    }
+
     fn desktopCurrent(self: *Session) bool {
-        return self.stage.player.desktop_allowed and self.depth == 0 and !self.stage.player.confidential and
+        return self.stage.player.desktop_allowed and (self.depth == 0 or self.bridge.config.permissions() == .ssp) and !self.stage.player.confidential and
             !self.stage.player.external and !self.done and self.close_by == null and !self.bridge.stop.isSet();
     }
 
@@ -18521,6 +18745,9 @@ const Session = struct {
             if (stage.player.busy) self.depth = stage.player.programs[stage.player.depth - 1].event_depth;
             const resumed = callback and stage.player.web_parent == null and stage.player.busy;
             if (resumed) stage.player.confidential = self.web_caller_confidential;
+            const prior_authority = self.authority;
+            self.authority = stage.player.authority;
+            defer self.authority = prior_authority;
             const prior_private = self.confidential_context;
             self.confidential_context = stage.player.confidential;
             defer self.confidential_context = prior_private;
@@ -18582,9 +18809,12 @@ const Session = struct {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
                 },
                 .desktop_action => |request| {
-                    if (self.desktop_remaining == 0 or !self.desktopCurrent()) continue;
-                    self.desktop_remaining -= 1;
-                    try self.bridge.signal(a, .{ .kind = .desktop_action, .desktop = request, .desktop_generation = stage.generation });
+                    if (!self.desktopCurrent()) continue;
+                    if (self.bridge.config.permissions() == .restricted) {
+                        if (self.desktop_remaining == 0) continue;
+                        self.desktop_remaining -= 1;
+                    }
+                    try self.bridge.signal(a, .{ .kind = .desktop_action, .desktop = request, .desktop_generation = self.desktopToken() });
                 },
                 .script_archive => |request| {
                     if (stage.player.external or self.close_by != null) continue;

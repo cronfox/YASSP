@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
+const permissions = @import("permissions.zig");
 const Io = std.Io;
 const Address = Io.net.IpAddress;
 const Allocator = std.mem.Allocator;
@@ -213,6 +214,12 @@ const Ticket = struct {
     expires: u64,
     phase: enum { connecting, querying, compared, correcting },
     sample: Sample = undefined,
+
+    fn correctionTime(self: *const Ticket, now: u64, wall: i64) ?i64 {
+        if (!self.provider.correction or @abs(self.sample.delta) > std.time.ms_per_day or
+            !self.sample.fresh(now, wall)) return null;
+        return wall + self.sample.delta;
+    }
 };
 
 /// One active operation per resident. The worker owns only a numeric address;
@@ -266,13 +273,12 @@ pub const Manager = struct {
             return failure(a, host.dispatcher, "");
         };
         _ = try send(a, host.dispatcher, "OnSNTPBegin", &.{provider.server()}, true);
-        if (host.bridge.config.headless) return failure(a, host.dispatcher, provider.server());
-        try self.ask(a, host, .{
+        try self.authorize(a, host, .{
             .provider = provider,
             .generation = host.generation.*,
             .expires = relay.time(host.bridge.io) +| 120_000,
             .phase = .connecting,
-        });
+        }, host.bridge.config.permissions().decide(.sntp_query, .ghost));
     }
 
     pub fn correct(self: *Manager, a: Allocator, host: Host) !void {
@@ -283,26 +289,35 @@ pub const Manager = struct {
         };
         if (ticket.phase != .compared or ticket.generation != host.generation.*) return failure(a, host.dispatcher, "");
         self.active = null;
-        const io = host.bridge.io;
-        if (!ticket.provider.correction or host.bridge.config.headless or !ticket.provider.current(a, host) or
-            @abs(ticket.sample.delta) > std.time.ms_per_day or !ticket.sample.fresh(relay.time(io), Io.Clock.real.now(io).toMilliseconds()))
-            return failure(a, host.dispatcher, ticket.provider.server());
         ticket.phase = .correcting;
-        try self.ask(a, host, ticket);
+        try self.authorize(a, host, ticket, host.bridge.config.permissions().decide(.sntp_correct, .ghost));
     }
 
     pub fn decide(self: *Manager, a: Allocator, host: Host, serial: u32, allowed: bool) !void {
-        var ticket = self.active orelse return;
+        const ticket = self.active orelse return;
         if (serial != self.serial or (ticket.phase != .connecting and ticket.phase != .correcting)) return;
         self.active = null;
-        if (ticket.generation != host.generation.* or host.bridge.stop.isSet()) return;
+        try self.authorize(a, host, ticket, if (allowed and !host.bridge.config.headless) .allow else .deny);
+    }
+
+    fn authorize(self: *Manager, a: Allocator, host: Host, pending: Ticket, decision: permissions.Decision) !void {
+        if (pending.generation != host.generation.* or host.bridge.stop.isSet()) return;
         const io = host.bridge.io;
-        const server = ticket.provider.server();
-        if (!allowed or host.bridge.config.headless or !ticket.provider.current(a, host) or relay.time(io) >= ticket.expires)
+        const server = pending.provider.server();
+        if (decision == .deny or (decision == .confirm and host.bridge.config.headless))
             return failure(a, host.dispatcher, server);
+        if (decision == .confirm and pending.phase == .connecting) return self.ask(a, host, pending);
+
+        // Both automatic and interactive grants must still match the provider
+        // after OnSNTPBegin or a dialog, and before changing the clock.
+        if (!pending.provider.current(a, host) or relay.time(io) >= pending.expires)
+            return failure(a, host.dispatcher, server);
+        var ticket = pending;
         if (ticket.phase == .correcting) {
             const wall = Io.Clock.real.now(io).toMilliseconds();
-            if (!ticket.sample.fresh(relay.time(io), wall) or !setClock(wall + ticket.sample.delta)) return failure(a, host.dispatcher, server);
+            const target = ticket.correctionTime(relay.time(io), wall) orelse return failure(a, host.dispatcher, server);
+            if (decision == .confirm) return self.ask(a, host, ticket);
+            if (!setClock(target)) return failure(a, host.dispatcher, server);
             ticket.sample.local = wall;
             _ = try ticket.sample.report(a, host.dispatcher, server, true);
             return;
@@ -341,6 +356,120 @@ pub const Manager = struct {
         }
     }
 };
+
+test "SSP SNTP compares and handles opted-in correction without dialogs even when headless" {
+    try exerciseQuery(.ssp, false);
+    try exerciseQuery(.ssp, true);
+}
+
+test "restricted SNTP requires separate query and correction consent and fails closed when headless" {
+    try exerciseQuery(.restricted, false);
+    try exerciseQuery(.restricted, true);
+}
+
+fn exerciseQuery(mode: permissions.Mode, headless: bool) !void {
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn receive(ctx: *anyopaque, _: Allocator, ev: t.Event) !t.Answer {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try testing.expect(ev.external and ev.confine_reply);
+            try testing.expectEqualStrings(if (self.calls == 0) "OnSNTPBegin" else "OnSNTPFailure", ev.id);
+            try testing.expectEqualStrings("::1", ev.refs[0].?);
+            self.calls += 1;
+            return .{};
+        }
+
+        // Exercise worker startup without opening a socket or sending a packet.
+        fn offline(_: ?*anyopaque, _: *const Address, _: Address.BindOptions) Address.BindError!Io.net.Socket {
+            return error.NetworkDown;
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.netBindIp = Probe.offline;
+    io.vtable = &vtable;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = path, .server = "::1", .allow_correction = true }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = testing.allocator,
+        .jobs = .empty,
+        .config = .{
+            .base = path,
+            .settings = .{ .permission_mode = mode },
+            .identity = .{ .name = "Test", .sakura = "A", .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
+            .headless = headless,
+            .trace = false,
+        },
+    };
+    defer bridge.deinit();
+    var probe: Probe = .{};
+    const generation: u64 = 1;
+    const host: Host = .{ .bridge = &bridge, .ghost = path, .generation = &generation, .dispatcher = .{ .context = &probe, .call = Probe.receive } };
+    var manager: Manager = .{};
+    defer manager.cancel(io);
+    try manager.begin(a, host);
+    if (mode == .ssp) {
+        try testing.expectEqual(1, probe.calls);
+        try testing.expect(manager.future != null);
+        try manager.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+        try manager.poll(a, host, relay.time(io));
+    } else if (!headless) {
+        try testing.expectEqual(1, probe.calls);
+        try testing.expect(manager.future == null);
+        const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
+        try testing.expectEqual(.sntp_query, prompt.kind);
+        try manager.decide(a, host, prompt.scope, false);
+    }
+    try testing.expectEqual(2, probe.calls);
+    try testing.expectEqualStrings("", try bridge.poll(a));
+
+    // Supply the comparison that the offline worker cannot obtain. setClock
+    // always refuses in tests, so automatic correction must report failure.
+    const provider = try Provider.load(a, host);
+    const now = relay.time(io);
+    manager.active = .{
+        .provider = provider,
+        .generation = generation,
+        .phase = .compared,
+        .expires = now + freshness_ms,
+        .sample = .{ .at = now, .local = Io.Clock.real.now(io).toMilliseconds(), .delta = 125 },
+    };
+    try manager.correct(a, host);
+    if (mode == .restricted and !headless) {
+        try testing.expectEqual(2, probe.calls);
+        const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
+        try testing.expectEqual(.sntp_correct, prompt.kind);
+        try tmp.dir.deleteFile(io, ".yassp-sntp.json");
+        try manager.decide(a, host, prompt.scope, true);
+    }
+    try testing.expectEqual(3, probe.calls);
+    try testing.expectEqualStrings("", try bridge.poll(a));
+}
+
+test "SNTP correction requires opt-in, a fresh stable clock and a bounded offset" {
+    var ticket: Ticket = .{
+        .provider = .{ .address = .{ .ip4 = .loopback(123) }, .correction = false, .len = 0 },
+        .generation = 1,
+        .expires = 30_010,
+        .phase = .correcting,
+        .sample = .{ .at = 10, .local = 1000, .delta = -125 },
+    };
+    try testing.expect(ticket.correctionTime(110, 1100) == null);
+    ticket.provider.correction = true;
+    try testing.expectEqual(975, ticket.correctionTime(110, 1100).?);
+    try testing.expect(ticket.correctionTime(30_010, 31_000) == null);
+    try testing.expect(ticket.correctionTime(110, 1200) == null);
+    ticket.sample.delta = -86_400_001;
+    try testing.expect(ticket.correctionTime(110, 1100) == null);
+}
 
 test "SNTP measures four timestamps across the 2036 wrap and rejects mismatches, KoD and unsynchronized clocks" {
     var response: [48]u8 = @splat(0);

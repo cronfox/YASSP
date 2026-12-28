@@ -1,5 +1,5 @@
 //! The resident recognizes the request; only the supervisor resolves a target,
-//! obtains one-shot consent and hands it to a registered desktop handler.
+//! applies the Ghost's policy and hands it to a registered desktop handler.
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const t = @import("live_types.zig");
@@ -170,6 +170,7 @@ pub const Context = struct {
     root: Bytes,
     master: Bytes,
     name: Bytes,
+    permission_mode: @import("permissions.zig").Mode = .ssp,
 
     fn resource(self: Context, a: Allocator, req: Request) !Target {
         var value = req.value;
@@ -246,13 +247,19 @@ pub const Context = struct {
     pub fn run(self: Context, a: Allocator, req: Request, host: anytype) !bool {
         if (!visible(self.name) or !visible(self.root)) return error.UnsafePath;
         const target = try self.resolve(a, req);
-        const details = try a.print("{s}\n\nGhost: {s}\n{s}", .{ target.value, self.name, self.root });
-        if (!try host.confirm(target.heading(), details)) return false;
-        // No path, package lookup or user grant survives a modal dialog.
-        if (target.mode != .browser and target.mode != .mailer) {
-            const fresh = self.resolve(a, req) catch return error.StaleSelection;
-            if (fresh.mode != target.mode or !is(fresh.value, target.value) or fresh.inode != target.inode or
-                fresh.size != target.size or fresh.modified != target.modified) return error.StaleSelection;
+        switch (self.permission_mode.decide(.desktop, .ghost)) {
+            .deny => return false,
+            .allow => {},
+            .confirm => {
+                const details = try a.print("{s}\n\nGhost: {s}\n{s}", .{ target.value, self.name, self.root });
+                if (!try host.confirm(target.heading(), details)) return false;
+                // No path, package lookup or user grant survives a modal dialog.
+                if (target.mode != .browser and target.mode != .mailer) {
+                    const fresh = self.resolve(a, req) catch return error.StaleSelection;
+                    if (fresh.mode != target.mode or !is(fresh.value, target.value) or fresh.inode != target.inode or
+                        fresh.size != target.size or fresh.modified != target.modified) return error.StaleSelection;
+                }
+            },
         }
         try host.launch(a, target);
         return true;
@@ -355,27 +362,55 @@ test "desktop actions constrain documents to the active package and reveal only 
     try testing.expectError(error.UnsafePath, f.context.resolve(a, Request.jump("file:///%2e%2e/%2E%2E/secret.txt").?));
 }
 
-test "desktop actions discard refused, stale and replaced targets instead of caching approval" {
+const TestHost = struct {
+    dir: Io.Dir,
+    choice: enum { refuse, replace, accept } = .refuse,
+    launched: ?Target = null,
+
+    pub fn confirm(self: *@This(), _: lang.Key, details: Bytes) !bool {
+        try testing.expect(std.mem.find(u8, details, "Emily/Phase4") != null);
+        if (self.choice == .replace) try self.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/descript.txt", .data = "name,New\n" });
+        return self.choice != .refuse;
+    }
+
+    pub fn launch(self: *@This(), _: Allocator, target: Target) !void {
+        self.launched = target;
+    }
+};
+
+test "desktop actions launch supported SSP targets without prompting and still reject disguised executables" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    const Host = struct {
-        dir: Io.Dir,
-        choice: enum { refuse, replace, accept } = .refuse,
-        launched: ?Target = null,
+    var host: TestHost = .{ .dir = f.tmp.dir };
+    for ([_]Request{
+        Request.jump("https://example.org/").?,
+        Request.jump("mailto:news@example.org").?,
+        Request.jump("file:///docs/a%20b.txt").?,
+        Request.parse(&.{ "open", "editor", "descript.txt" }).?,
+        Request.parse(&.{ "open", "file", "shell/day/surface0.png" }).?,
+        Request.parse(&.{ "open", "explorer", "docs" }).?,
+        Request.parse(&.{ "create", "shortcut" }).?,
+    }, [_]Mode{ .browser, .mailer, .text, .text, .png, .folder, .shortcut }) |request, mode| {
+        host.launched = null;
+        try testing.expect(try f.context.run(a, request, &host));
+        try testing.expectEqual(mode, host.launched.?.mode);
+    }
+    host.launched = null;
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/fake.txt", .data = "MZ" });
+    try testing.expectError(error.UnsafePath, f.context.run(a, Request.jump("file:///fake.txt").?, &host));
+    try testing.expect(host.launched == null);
+}
 
-        pub fn confirm(self: *@This(), _: lang.Key, details: Bytes) !bool {
-            try testing.expect(std.mem.find(u8, details, "Emily/Phase4") != null);
-            if (self.choice == .replace) try self.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/descript.txt", .data = "name,New\n" });
-            return self.choice != .refuse;
-        }
-
-        pub fn launch(self: *@This(), _: Allocator, target: Target) !void {
-            self.launched = target;
-        }
-    };
-    var host: Host = .{ .dir = f.tmp.dir };
+test "desktop actions in restricted mode discard refused, stale and replaced targets instead of caching approval" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.context.permission_mode = .restricted;
+    const a = f.arena.allocator();
+    var host: TestHost = .{ .dir = f.tmp.dir };
+    try testing.expect(!try f.context.run(a, Request.jump("https://example.org/").?, &host));
     const shortcut = Request.parse(&.{ "create", "shortcut" }).?;
     try testing.expect(!try f.context.run(a, shortcut, &host));
     try testing.expect(host.launched == null);

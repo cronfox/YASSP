@@ -136,8 +136,8 @@ const Server = struct {
                 else => "SSTP/1.4 500 Internal Server Error\r\nConnection: close\r\n\r\n",
             };
             if (reply.len > max_frame) return;
-            if (frame.head.request) |request| {
-                respondHttp(s.io, stream, request, frame.origin(), reply) catch return;
+            if (frame.head.request != null) {
+                respondHttp(s.io, stream, frame, reply) catch return;
                 if (!frame.head.keep) return;
             } else {
                 // A roster change can cancel idle Direct readers, but an
@@ -168,7 +168,7 @@ const Server = struct {
 
 // Native SSTP and HTTP share one deadline-aware stream, including on Windows.
 // The frame reader has already consumed the body; std.http owns the response.
-fn respondHttp(io: Io, stream: Stream, head: std.http.Server.Request.Head, origin: Bytes, reply: Bytes) !void {
+fn respondHttp(io: Io, stream: Stream, frame: Frame, reply: Bytes) !void {
     const Output = struct {
         writer: Io.Writer,
         io: Io,
@@ -197,13 +197,13 @@ fn respondHttp(io: Io, stream: Stream, head: std.http.Server.Request.Head, origi
         .deadline = .fromNow(io, timeout),
     };
     var server = std.http.Server.init(.ending, &out.writer);
-    var request: std.http.Server.Request = .{ .server = &server, .head = head, .head_buffer = "" };
+    var request: std.http.Server.Request = .{ .server = &server, .head = frame.head.request.?, .head_buffer = "" };
     const headers = [_]std.http.Header{
         .{ .name = "Content-Type", .value = "text/plain" },
         .{ .name = "Vary", .value = "Origin" },
-        .{ .name = "Access-Control-Allow-Origin", .value = origin },
+        .{ .name = "Access-Control-Allow-Origin", .value = frame.origin() },
     };
-    try request.respond(reply, .{ .extra_headers = headers[0..if (localOrigin(origin)) @as(usize, 3) else 2] });
+    try request.respond(reply, .{ .extra_headers = headers[0..if (frame.head.local_origin) @as(usize, 3) else 2] });
 }
 
 // Only canonical browser origins. No credentials, paths, subdomains, opaque
@@ -228,26 +228,34 @@ fn localOrigin(origin: Bytes) bool {
 }
 
 /// The HTTP envelope, not any headers inside it, defines origin and persistence.
-/// No transport grants local authority to HTTP requests, even via loopback.
+/// A local Origin only permits the sender to request local delivery.
 fn unwrap(arena: Allocator, frame: Frame) !Bytes {
     const body = frame.body();
     try validateRequest(body);
     const origin = frame.origin();
     var out = try std.ArrayList(u8).initCapacity(arena, body.len + origin.len + 48);
     var lines = mem.splitSequence(u8, body, "\r\n");
+    var level: ?Bytes = null;
     out.appendSliceAssumeCapacity(lines.first());
     out.appendSliceAssumeCapacity("\r\n");
     while (lines.next()) |line| {
         if (line.len == 0) break;
         const name = line[0..mem.findScalar(u8, line, ':').?];
-        if (eql(name, "Connection") or eql(name, "Keep-Alive") or eql(name, "SecurityOrigin") or
-            eql(name, "SecurityLevel") or eql(name, "ID")) continue;
+        if (eql(name, "SecurityLevel")) {
+            // Do not collapse duplicate claims into one valid local request.
+            level = if (level == null) mem.trim(u8, line[name.len + 1 ..], " \t") else "";
+            continue;
+        }
+        if (eql(name, "Connection") or eql(name, "Keep-Alive") or eql(name, "SecurityOrigin") or eql(name, "ID")) continue;
         out.appendSliceAssumeCapacity(line);
         out.appendSliceAssumeCapacity("\r\n");
     }
     out.appendSliceAssumeCapacity("SecurityOrigin: ");
     out.appendSliceAssumeCapacity(origin);
-    out.appendSliceAssumeCapacity("\r\nSecurityLevel: external\r\n\r\n");
+    out.appendSliceAssumeCapacity(if (frame.head.local_origin and eql(level orelse "", "local"))
+        "\r\nSecurityLevel: local\r\n\r\n"
+    else
+        "\r\nSecurityLevel: external\r\n\r\n");
     return out.items;
 }
 
@@ -317,6 +325,7 @@ const Head = struct {
     keep: bool = false,
     length: ?usize = null,
     origin: ?[2]usize = null,
+    local_origin: bool = false,
     expect_continue: bool = false,
 
     fn parse(bytes: Bytes, kind: Kind) !Head {
@@ -425,6 +434,7 @@ const Head = struct {
                     for (value) |b| if (b <= ' ' or b >= 127) return error.BadRequest;
                     const start = @intFromPtr(value.ptr) - @intFromPtr(bytes.ptr);
                     head.origin = .{ start, start + value.len };
+                    head.local_origin = localOrigin(value);
                 } else if (eql(name, "Expect")) {
                     if (!eql(value, "100-continue")) return error.ExpectationFailed;
                     head.expect_continue = true;
@@ -627,7 +637,13 @@ const PosixStream = struct {
 
     fn accept(s: PosixStream, io: Io) !PosixStream {
         var listener: Io.net.Server = .{ .socket = s.socket, .options = {} };
-        return .{ .socket = (try listener.accept(io)).socket };
+        const peer = try listener.accept(io);
+        // Check the source too: the listener's bind address is a destination.
+        if (peer.socket.address != .ip4 or peer.socket.address.ip4.bytes[0] != 127) {
+            peer.close(io);
+            return error.ConnectionAborted;
+        }
+        return .{ .socket = peer.socket };
     }
 
     fn port(s: PosixStream) !u16 {
@@ -770,13 +786,16 @@ const WinTcp = struct {
     fn accept(s: WinTcp, io: Io) !WinTcp {
         while (true) {
             try s.wait(io, readable, null);
-            const fd = api.accept(s.fd, null, null);
+            var peer: Addr = undefined;
+            var size: c_int = @sizeOf(Addr);
+            const fd = api.accept(s.fd, &peer, &size);
             if (fd == invalid) switch (api.WSAGetLastError()) {
                 would_block => continue,
                 10053, 10054 => return error.ConnectionAborted,
                 else => return error.AcceptFailed,
             };
             errdefer _ = api.closesocket(fd);
+            if (mem.bigToNative(u32, peer.addr) >> 24 != 127) return error.ConnectionAborted;
             if (api.SetHandleInformation(fd, 1, 0) == 0) return error.HandleSetupFailed;
             return .{ .fd = fd, .startup = false };
         }
@@ -1170,13 +1189,13 @@ test "HTTP: a large POST retains its origin and streams a reply beyond the heade
     try server.await(io);
 }
 
-test "loopback: browsers can read local HTTP responses without granting local SSTP authority" {
+test "loopback: only canonical local HTTP origins may forward explicit local SSTP" {
     const io = testing.io;
     const Web = struct {
         fn handle(_: *anyopaque, a: Allocator, bytes: Bytes) !Bytes {
             const request = try wire.parse(a, bytes);
-            if (!mem.eql(u8, "external", request.get("SecurityLevel") orelse "")) return error.ElevatedRequest;
-            return Fixture.response;
+            if (request.get("ID") != null) return error.UnexpectedOwner;
+            return std.fmt.allocPrint(a, "{s} {s}", .{ request.get("SecurityOrigin").?, request.get("SecurityLevel").? });
         }
     };
     var listener = try Stream.listen(io, 0);
@@ -1190,10 +1209,11 @@ test "loopback: browsers can read local HTTP responses without granting local SS
     var server = try io.concurrent(serveOn, .{ io, testing.allocator, &listener, allowed.len + denied.len, .{ .context = &arena, .handle = Web.handle }, null });
     defer server.cancel(io) catch {};
     for (allowed ++ denied, 0..) |origin, i| {
-        const body = "SEND SSTP/1.4\r\nSecurityLevel: local\r\nScript: hello\r\n\r\n";
+        const body = "SEND SSTP/1.4\r\nSecurityLevel: local\r\nSecurityOrigin: http://localhost\r\nID: owned\r\nScript: hello\r\n\r\n";
         const post = try std.fmt.allocPrint(a, Fixture.post ++ "Origin: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ origin, body.len, body });
         const response = try exchange(io, a, port, post);
-        try testing.expect(mem.endsWith(u8, response, Fixture.response));
+        const expected = try std.fmt.allocPrint(a, "{s} {s}", .{ origin, if (i < allowed.len) "local" else "external" });
+        try testing.expectEqualStrings(expected, (mem.cut(u8, response, "\r\n\r\n") orelse return error.BadRequest)[1]);
         if (i < allowed.len) {
             const header = try std.fmt.allocPrint(a, "\r\nAccess-Control-Allow-Origin: {s}\r\n", .{origin});
             try testing.expect(mem.find(u8, response, header) != null);
@@ -1201,6 +1221,29 @@ test "loopback: browsers can read local HTTP responses without granting local SS
         } else try testing.expect(mem.find(u8, response, "Access-Control-Allow-Origin:") == null);
     }
     try server.await(io);
+}
+
+test "HTTP: missing origin or ambiguous, absent or lower SSTP levels stay external" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const local = "Origin: http://localhost\r\n";
+    for ([_]struct { Bytes, Bytes }{
+        .{ "", "SecurityLevel: local\r\n" },
+        .{ local, "" },
+        .{ local, "SecurityLevel: external\r\n" },
+        .{ local, "SecurityLevel: local\r\nsecuritylevel: external\r\n" },
+        .{ local, "SecurityLevel: local\r\nSecurityLevel: local\r\n" },
+    }) |case| {
+        const body = try std.fmt.allocPrint(a, "SEND SSTP/1.4\r\nSender: app\r\nSecurityOrigin: http://localhost\r\nID: owned\r\n{s}Script: hello\r\n\r\n", .{case[1]});
+        const post = try std.fmt.allocPrint(a, Fixture.post ++ "{s}Content-Length: {d}\r\n\r\n{s}", .{ case[0], body.len, body });
+        const n = post.len - body.len;
+        const request = try wire.parse(a, try unwrap(a, .{ .head = try Head.parse(post[0..n], .request), .bytes = post, .header_size = n }));
+        try testing.expectEqualStrings("external", request.get("SecurityLevel").?);
+        try testing.expectEqualStrings(if (case[0].len == 0) "null" else "http://localhost", request.get("SecurityOrigin").?);
+        try testing.expect(request.get("ID") == null);
+    }
+    try testing.expectError(error.BadRequest, Head.parse(Fixture.post ++ local ++ "Origin: https://remote.example\r\nContent-Length: 0\r\n\r\n", .request));
 }
 
 test "reject ambiguous lengths and transfer encodings, require byte lengths, honor HTTP 1.0 persistence" {

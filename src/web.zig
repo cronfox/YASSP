@@ -210,6 +210,16 @@ const Job = struct {
         }
     }
 
+    fn launch(self: *Job, exe: Bytes) void {
+        const io = self.bridge.io;
+        self.started = relay.time(io);
+        self.last.store(self.started, .release);
+        self.future = io.concurrent(Job.run, .{ self, exe }) catch {
+            self.reason = "network";
+            return;
+        };
+    }
+
     fn run(self: *Job, exe: Bytes) anyerror!t.Event {
         defer {
             self.done.set(self.bridge.io);
@@ -277,7 +287,7 @@ pub const Manager = struct {
         return due;
     }
 
-    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, depth: u8, args: []const Bytes) !?t.Event {
+    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, depth: u8, args: []const Bytes, exe: Bytes, source: @import("permissions.zig").Source) !?t.Event {
         const slot = for (&self.jobs) |*slot| {
             if (slot.* == null) break slot;
         } else null;
@@ -285,14 +295,15 @@ pub const Manager = struct {
         var moved = false;
         defer if (!moved) memory.deinit();
         const owner = memory.allocator();
-        const command = try relay.encode(owner, args);
-        const owned = try relay.decode([]const Bytes, owner, command);
-        const req = request.parse(owner, owned) catch {
+        const decision = bridge.config.permissions().decide(.http, source);
+        const mode: @import("permissions.zig").Mode = if (decision == .allow) .ssp else .restricted;
+        const command = try relay.encode(owner, transport.Command{ .mode = mode, .args = args });
+        const req = transport.decode(owner, command) catch {
             var invalid = request.basic(args);
-            if (request.target(a, invalid.url)) |_| {} else |_| invalid.url = "";
+            if (request.commandTarget(a, invalid.url, mode)) |_| {} else |_| invalid.url = "";
             return try httpEvent(a, invalid, .failure, "paramerror", "", "");
         };
-        if (bridge.config.headless or slot == null) {
+        if (decision == .deny or (decision == .confirm and bridge.config.headless) or slot == null) {
             var denied = request.basic(args);
             denied.url = try a.dupe(u8, req.url);
             return try httpEvent(a, denied, .failure, if (slot == null) "executing" else "artificial", "", "");
@@ -314,9 +325,11 @@ pub const Manager = struct {
             .master = ghost.master,
             .encoding = ghost.charset,
         };
-        // Do not start the network deadline while the native dialog is open.
-        job.last.store(relay.time(bridge.io) +| 300_000, .release);
-        try bridge.signal(a, .{ .kind = .web_permission, .target = try req.describe(a, ghost.name), .scope = job.id });
+        if (decision == .confirm) {
+            // Do not start the network deadline while the native dialog is open.
+            job.last.store(relay.time(bridge.io) +| 300_000, .release);
+            try bridge.signal(a, .{ .kind = .web_permission, .target = try req.describe(a, ghost.name), .scope = job.id });
+        } else job.launch(exe);
         moved = true;
         slot.?.* = job;
         return null;
@@ -330,13 +343,7 @@ pub const Manager = struct {
                 job.reason = "artificial";
                 return;
             }
-            job.started = relay.time(io);
-            job.last.store(job.started, .release);
-            job.future = io.concurrent(Job.run, .{ job, exe }) catch {
-                job.reason = "network";
-                return;
-            };
-            return;
+            return job.launch(exe);
         };
     }
 
@@ -399,7 +406,7 @@ test "web HTTP and RSS deliver safe complete failure progress and SSL references
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    var job: Job = .{ .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnRead", "--nofile", "--progress-notify" }) };
+    var job: Job = .{ .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnRead", "--nofile", "--progress-notify" }, .ssp) };
     defer job.memory.deinit();
     job.response = .{ .status = 200, .headers = "X-Info: ok\x01Content-Type: text/plain", .version = "TLSv1.3", .cipher = "AES_256_GCM_SHA384" };
     const body = "line\r\nID: OnClose\rnext\nlast";
@@ -417,7 +424,7 @@ test "web HTTP and RSS deliver safe complete failure progress and SSL references
     try testing.expectEqualStrings("404", ssl.refs[2].?);
     try testing.expectEqualStrings("TLSv1.3", ssl.refs[3].?);
     try testing.expectEqualStrings("OnReadFailure", (try job.complete(a, "not found", "UTF-8")).id);
-    job.request = try request.parse(a, &.{ "rss-get", "https://news.example/feed" });
+    job.request = try request.parse(a, &.{ "rss-get", "https://news.example/feed" }, .ssp);
     try testing.expectEqualStrings("OnExecuteRSS_SSLInfo", (try job.ssl(a)).id);
     job.response.status = 200;
     const feed_event = try job.complete(a, "<feed><entry><title>A</title><link href='/1'/><updated>2025-04-05T06:07:08Z</updated><author><name>Me</name></author><summary>Hi</summary></entry></feed>", "UTF-8");
@@ -444,7 +451,7 @@ test "web cancellation while an interpreter progress callback borrows a partial 
     var manager: Manager = .{};
     defer manager.deinit();
     const job = try testing.allocator.create(Job);
-    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--progress-notify", "--nofile" }) };
+    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--progress-notify", "--nofile" }, .ssp) };
     manager.jobs[0] = job;
     job.future = try io.concurrent(Download.run, .{job});
     try job.pending.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
@@ -477,7 +484,7 @@ test "web idle timeout cancels the stalled job and reports elapsed seconds befor
     var manager: Manager = .{};
     defer manager.deinit();
     const job = try testing.allocator.create(Job);
-    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnSlow", "--timeout=2" }), .started = 10 };
+    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnSlow", "--timeout=2" }, .ssp), .started = 10 };
     manager.jobs[0] = job;
     job.future = try io.concurrent(Stall.run, .{ io, &gate });
     job.last.store(1010, .release);
@@ -496,6 +503,60 @@ test "web idle timeout cancels the stalled job and reports elapsed seconds befor
     try testing.expect(!manager.waiting(0));
 }
 
+const test_ghost: Ghost = .{
+    .root = "",
+    .master = "",
+    .name = "First",
+    .sakura = "A",
+    .kero = "",
+    .dll = "",
+    .shell = "",
+    .default_surface = 0,
+    .charset = "UTF-8",
+    .alpha = null,
+};
+
+test "web SSP starts HTTP and RSS without publishing request details even when headless" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    // A missing executable exercises real launch failure without contacting any server.
+    const exe = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "missing.exe" });
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
+    defer bridge.deinit();
+    var manager: Manager = .{};
+    defer manager.deinit();
+    for ([_]Bytes{ "http-get", "rss-get" }, [_]bool{ false, true }) |method, headless| {
+        bridge.config.headless = headless;
+        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile" }, exe, .ghost) == null);
+        try testing.expectEqualStrings("", bridge.outbox.items);
+        try testing.expect(manager.waiting(1));
+        try manager.jobs[0].?.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+        const result = (try manager.poll(a, relay.time(io), 1, false)).?;
+        defer result.finish();
+        try testing.expectEqualStrings("OnReadFailure", result.event.id);
+        try testing.expectEqualStrings("network", result.event.refs[4].?);
+        try testing.expect(result.event.external and result.event.confidential);
+    }
+}
+
+test "web restricted refuses headless requests without a ticket or worker" {
+    var pool = Arena.init(testing.allocator);
+    defer pool.deinit();
+    var bridge: relay.Bridge = .{ .io = testing.io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = true, .trace = false, .settings = .{ .permission_mode = .restricted } } };
+    defer bridge.deinit();
+    var manager: Manager = .{};
+    defer manager.deinit();
+    const result = (try manager.start(pool.allocator(), &bridge, &test_ghost, 1, 1, &.{ "rss-get", "https://news.example/feed", "--sync=OnFeed" }, "", .ghost)).?;
+    try testing.expectEqualStrings("OnFeedFailure", result.id);
+    try testing.expectEqualStrings("artificial", result.refs[4].?);
+    try testing.expect(!manager.waiting(1));
+    try testing.expectEqualStrings("", bridge.outbox.items);
+}
+
 test "web output stays in the requesting package after descriptor replacement" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -505,24 +566,17 @@ test "web output stays in the requesting package after descriptor replacement" {
     const a = pool.allocator();
     try tmp.dir.createDirPath(io, "first/ghost/master");
     try tmp.dir.createDirPath(io, "other/ghost/master");
-    var ghost = Ghost{
-        .root = try tmp.dir.realPathFileAlloc(io, "first", a),
-        .master = try tmp.dir.realPathFileAlloc(io, "first/ghost/master", a),
-        .name = "First",
-        .sakura = "A",
-        .kero = "",
-        .dll = "",
-        .shell = "",
-        .default_surface = 0,
-        .charset = "UTF-8",
-        .alpha = null,
-    };
-    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
+    var ghost = test_ghost;
+    ghost.root = try tmp.dir.realPathFileAlloc(io, "first", a);
+    ghost.master = try tmp.dir.realPathFileAlloc(io, "first/ghost/master", a);
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false, .settings = .{ .permission_mode = .restricted } } };
     defer bridge.deinit();
     var manager: Manager = .{};
     defer manager.deinit();
-    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }) == null);
+    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }, "", .ghost) == null);
     const job = manager.jobs[0].?;
+    const prompt = try relay.decode(relay.Notice, a, bridge.outbox.items);
+    try testing.expect(prompt.kind == .web_permission and prompt.scope == job.id and job.future == null);
     // Reusing the descriptor's storage must not redirect an in-flight save.
     ghost.root = try tmp.dir.realPathFileAlloc(io, "other", a);
     ghost.master = try tmp.dir.realPathFileAlloc(io, "other/ghost/master", a);

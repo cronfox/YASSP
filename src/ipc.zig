@@ -26,9 +26,19 @@ pub const Kind = enum(u8) {
     value_notify = 13,
     module_unload = 14,
     module_load = 15,
+    // Only the supervisor can attest a local SSTP transport. No wire
+    // header can change the kind of a frame sent to a resident.
+    local_request = 16,
+    local_request_untranslated = 17,
+    local_script = 18,
+    local_script_untranslated = 19,
+    local_value_notify = 20,
 
     fn requestsShiori(kind: Kind) bool {
-        return kind == .request or kind == .request_untranslated;
+        return switch (kind) {
+            .request, .request_untranslated, .local_request, .local_request_untranslated => true,
+            else => false,
+        };
     }
 };
 
@@ -144,7 +154,7 @@ pub const Client = struct {
         switch (kind) {
             .request, .render, .script => {},
             .module_unload, .module_load => if (self.ghost or input.len != 0) return error.InvalidFrame,
-            .configure, .poll, .signal, .request_untranslated, .script_untranslated, .value_notify => if (!self.ghost) return error.InvalidFrame,
+            .configure, .poll, .signal, .request_untranslated, .script_untranslated, .value_notify, .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => if (!self.ghost) return error.InvalidFrame,
             else => return error.InvalidFrame,
         }
         if (input.len > max_payload) return error.FrameTooLarge;

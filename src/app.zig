@@ -20,6 +20,7 @@ const mail = @import("nar/inbox.zig");
 const requests = @import("nar/requests.zig");
 const Download = @import("nar/download.zig").Job;
 const Settings = @import("settings.zig");
+const PermissionMode = @import("permissions.zig").Mode;
 const personal = @import("settings/personal.zig");
 const user = @import("settings/user_info.zig");
 const GhostOptions = @import("settings/ghost.zig");
@@ -1000,9 +1001,11 @@ test "user profile launch distinguishes missing preferences from unreadable auth
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const fresh = launchPreferences(io, a, base, "ghost", .{});
     try std.testing.expect(!fresh.unavailable and fresh.choices.user_info == null);
+    try std.testing.expectEqual(.ssp, PermissionMode.resolve(.ssp, fresh.choices.permission_mode, fresh.unavailable));
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-ghosts.json", .data = "[{\"root\":\"ghost\",\"choices\":" });
     const failed = launchPreferences(io, a, base, "ghost", .{});
     try std.testing.expect(failed.unavailable and failed.choices.user_info == null);
+    try std.testing.expectEqual(.restricted, PermissionMode.resolve(.ssp, failed.choices.permission_mode, failed.unavailable));
 }
 
 // A descriptor can select the same filename after a binary replacement.
@@ -1029,6 +1032,7 @@ const Instance = struct {
     // predating a profile edit). Empty means a public engine had no name.
     username: ?Bytes = null,
     profile_owner: ?user.Owner = null,
+    permission_mode: PermissionMode = .ssp,
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     caller: ?model.Id = null,
@@ -1210,17 +1214,23 @@ const Instance = struct {
     }
 
     fn request(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
-        return incoming(ctx, a, raw, false);
+        return incoming(ctx, a, raw, false, false);
     }
 
-    fn incoming(ctx: *anyopaque, a: Allocator, raw: Bytes, notranslate: bool) !Bytes {
+    fn incoming(ctx: *anyopaque, a: Allocator, raw: Bytes, notranslate: bool, local: bool) !Bytes {
         const self: *Instance = @ptrCast(@alignCast(ctx));
-        return self.call(a, if (notranslate) .request_untranslated else .request, raw);
+        const kind: ipc.Kind = if (local)
+            (if (notranslate) .local_request_untranslated else .local_request)
+        else if (notranslate) .request_untranslated else .request;
+        return self.call(a, kind, raw);
     }
 
-    fn play(ctx: *anyopaque, a: Allocator, text: Bytes, notranslate: bool, notify: bool) !void {
+    fn play(ctx: *anyopaque, a: Allocator, message: relay.ExternalScript, notranslate: bool, notify: bool, local: bool) !void {
         const self: *Instance = @ptrCast(@alignCast(ctx));
-        _ = try self.call(a, if (notify) .value_notify else if (notranslate) .script_untranslated else .script, text);
+        const kind: ipc.Kind = if (local)
+            (if (notify) .local_value_notify else if (notranslate) .local_script_untranslated else .local_script)
+        else if (notify) .value_notify else if (notranslate) .script_untranslated else .script;
+        _ = try self.call(a, kind, if (notify) message.text else try relay.encode(a, message));
     }
 
     fn target(self: *Instance) router.Target {
@@ -1232,6 +1242,7 @@ const Instance = struct {
             .charset = self.g.charset,
             .id = self.id,
             .root = self.g.root,
+            .permission_mode = self.permission_mode,
             .request = request,
             .live_request = incoming,
             .script = play,
@@ -1587,6 +1598,7 @@ const App = struct {
         const parked = if (self.cached) |old| (if (library.samePath(pack.path, old.g.root)) old else null) else null;
         const prefs = launchPreferences(self.io, a, self.base, pack.path, self.settings.display_revision);
         var choices = prefs.choices;
+        const policy = PermissionMode.resolve(self.settings.permission_mode, choices.permission_mode, prefs.unavailable);
         var memory = Arena.init(self.gpa);
         defer memory.deinit();
         const g = ghost.loadConfigured(self.io, memory.allocator(), pack.path, choices.encoding) catch |err| {
@@ -1598,7 +1610,7 @@ const App = struct {
         const cache_enabled = ghost.cacheEnabled(&g);
         const backend = if (cache_enabled) BackendGeneration.capture(self.io, g.dll) else null;
         if (parked) |cached| {
-            if (options.vanished == null and cached.matchesLaunch(&g, owner, backend)) {
+            if (options.vanished == null and cached.permission_mode == policy and cached.matchesLaunch(&g, owner, backend)) {
                 if (try self.restore(a, cached, options)) return;
             } else self.purgeCache();
         }
@@ -1609,6 +1621,7 @@ const App = struct {
         errdefer inst.arena.deinit();
         inst.io = self.io;
         inst.g = g;
+        inst.permission_mode = policy;
         inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
@@ -1991,6 +2004,7 @@ const App = struct {
     const Origin = struct {
         interactive: bool = false,
         request_depth: ?u8 = null,
+        review: bool = false,
         homeurl: bool = false,
     };
 
@@ -2034,7 +2048,7 @@ const App = struct {
         }
         var start = InstallStart{ .receiver = receiver, .depth = depth };
         // A modal terms prompt must not submit the modeless settings draft.
-        const dialog = if (SettingsWindow != void and from_drop) self.beginResidentPrompt(receiver) else null;
+        const dialog = if (SettingsWindow != void and from_drop and !self.opts.headless) self.beginResidentPrompt(receiver) else null;
         defer if (dialog) |guard| guard.end();
         const result = nar.install(self.io, self.gpa, a, self.base, req.path, .{
             .begin = .{ .context = &start, .notify = InstallStart.notify },
@@ -2043,8 +2057,8 @@ const App = struct {
             .reroute = from_drop,
             .recipients = running[0..active],
             .accepted = req.accepted,
-            .confirm = if (from_drop) confirmTerms else null,
-            .review = if (origin.request_depth != null) reviewInstall else null,
+            .confirm = if (from_drop and !self.opts.headless) confirmTerms else null,
+            .review = if (origin.review) reviewInstall else null,
             .homeurl = origin.homeurl,
         }, feedback) catch |err| {
             if (!from_drop and (err == error.TermsRequired or err == error.TermsChanged)) return err;
@@ -2127,9 +2141,9 @@ const App = struct {
         try requestFailure(a, inst, depth, err);
     }
 
-    fn publishRequested(self: *App, a: Allocator, inst: *Instance, depth: u8, path: Bytes, kind: requests.Kind) !void {
+    fn publishRequested(self: *App, a: Allocator, inst: *Instance, depth: u8, path: Bytes, kind: requests.Kind, review: bool) !void {
         var feedback: nar.Feedback = .{};
-        const result = self.installOne(a, inst, .{ .path = path }, .{ .interactive = true, .request_depth = depth, .homeurl = kind == .homeurl }, &feedback) catch |err| {
+        const result = self.installOne(a, inst, .{ .path = path }, .{ .interactive = true, .request_depth = depth, .review = review, .homeurl = kind == .homeurl }, &feedback) catch |err| {
             // installOne reports every transaction failure. A reservation is
             // rejected earlier, without entering the installer.
             if (err == error.PackageBusy) try requestFailure(a, inst, depth, err);
@@ -2145,19 +2159,24 @@ const App = struct {
         const req = requests.parse(msg.others) catch |err| return requestFailure(a, inst, msg.depth, err);
         if (self.download != null or self.manager.job != null or self.reserved_packages.len != 0)
             return transferFailure(a, inst, msg.depth, msg.scope, req, error.PackageBusy);
+        // Browser drops and the address bar are not a local script. Keep
+        // their approval through the download, including final inspection.
+        const decision = if (msg.trigger == .script) inst.permission_mode.decide(.install, .ghost) else .confirm;
         const approved = blk: {
-            if (ui == void or self.opts.headless or !requests.displayable(inst.g.name)) break :blk false;
+            if (decision == .allow) break :blk true;
+            if (decision == .deny or ui == void or self.opts.headless or !requests.displayable(inst.g.name)) break :blk false;
             const details = try a.print("{s}\n\n{s}: {s}", .{ inst.g.name, @tagName(req.kind), req.value });
             const guard = self.beginResidentPrompt(inst);
             defer guard.end();
             break :blk ui.dialogs.installQuestion(if (req.kind == .path) .install_inspect else .install_download, details) catch false;
         };
         if (!approved) return transferFailure(a, inst, msg.depth, msg.scope, req, error.Canceled);
-        if (req.kind == .path) return self.publishRequested(a, inst, msg.depth, req.value, req.kind);
+        if (req.kind == .path) return self.publishRequested(a, inst, msg.depth, req.value, req.kind, decision == .confirm);
         if (try req.event(a, msg.scope, .starting)) |event|
             try inst.send(a, .{ .kind = .install_url, .depth = msg.depth, .event = event });
         self.download = Download.start(self.io, self.gpa, self.base, inst.id, msg.scope, msg.depth, req) catch |err|
             return transferFailure(a, inst, msg.depth, msg.scope, req, err);
+        self.download.?.review = decision == .confirm;
     }
 
     fn reportDownload(a: Allocator, inst: *Instance, job: *Download) !bool {
@@ -2186,7 +2205,7 @@ const App = struct {
             self.download = job;
             return;
         };
-        if (received) try self.publishRequested(a, inst, job.depth, job.path, job.request.kind);
+        if (received) try self.publishRequested(a, inst, job.depth, job.path, job.request.kind, job.review);
     }
 
     fn activated(self: *App, a: Allocator) !void {
@@ -2726,11 +2745,15 @@ const App = struct {
         if (inst.closing or inst.disconnected or self.quitting or self.opts.headless) return;
         const start = relay.time(self.io);
         var result = self.bin.begin(self.io, start);
-        if (windows and ui != void and !builtin.is_test and self.opts.bin_gate.take(self.opts.headless, result.before)) {
+        // Windows always owns the final confirmation. The optional
+        // restricted policy also needs a one-shot YASSP grant.
+        if (windows and ui != void and !builtin.is_test and result.before != null and result.before.?.count != 0 and
+            (inst.permission_mode == .ssp or self.opts.bin_gate.take(self.opts.headless, result.before)))
+        {
             const offered = result.before.?;
             const guard = self.beginResidentPrompt(inst);
             defer guard.end();
-            const allowed = ui.dialogs.confirmRecycleBin(a, inst.g.sakura, offered) catch false;
+            const allowed = inst.permission_mode == .ssp or (ui.dialogs.confirmRecycleBin(a, inst.g.sakura, offered) catch false);
             // Re-check the originating talk after the modal, not a name or
             // a replacement resident. A disconnected owner grants nothing.
             const current = if (allowed) inst.call(a, .signal, try relay.encode(a, relay.Notice{
@@ -2759,6 +2782,7 @@ const App = struct {
         const generation = msg.desktop_generation orelse return;
         const context: desktop_action.Context = .{
             .io = self.io,
+            .permission_mode = inst.permission_mode,
             .base = self.base,
             .root = inst.g.root,
             .master = inst.g.master,
@@ -2861,14 +2885,18 @@ const App = struct {
             .wallpaper => if (ui != void and !self.opts.headless and !inst.closing and !inst.disconnected and !self.quitting) {
                 const request = msg.wallpaper orelse return false;
                 const now = relay.time(self.io);
-                if (request.at < self.wallpaper_after or request.at > now or now - request.at > 10_000) return false;
+                const interactive = request.drop or inst.permission_mode.decide(.wallpaper, .ghost) == .confirm;
+                if ((interactive and request.at < self.wallpaper_after) or request.at > now or now - request.at > 10_000) return false;
                 var pool = Arena.init(self.gpa);
                 defer pool.deinit();
                 const guard = self.beginResidentPrompt(inst);
                 defer guard.end();
                 // Discard requests accumulated during the modal loop as well.
-                defer self.wallpaper_after = relay.time(self.io) +| 5_000;
+                defer if (interactive) {
+                    self.wallpaper_after = relay.time(self.io) +| 5_000;
+                };
                 const changed = request.apply(self.io, pool.allocator(), .{
+                    .permission_mode = inst.permission_mode,
                     .base = self.base,
                     .exe = self.exe,
                     .root = inst.g.root,
@@ -2902,7 +2930,7 @@ const App = struct {
             },
             .asset_request => if (!inst.closing and !self.quitting) {
                 // Queue only: message() may be running inside a wx modal pulse.
-                if (self.opts.headless or !self.settings.developer) {
+                if (inst.permission_mode.decide(.export_assets, .ghost) != .allow and (self.opts.headless or !self.settings.developer)) {
                     try inst.send(a, .{ .kind = .asset_done, .scope = msg.scope });
                 } else try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
             },
@@ -3008,13 +3036,15 @@ const App = struct {
                 }
             },
             .calendar => self.manager.schedules.acknowledge(inst.id, msg.calendar_cancelled orelse false),
-            .package_update => if (!inst.closing and !self.opts.headless and !self.quitting and msg.depth == 1) {
+            .package_update => if (!inst.closing and !self.quitting and msg.depth > 0 and msg.depth <= 64 and
+                (inst.permission_mode.decide(.update, .ghost) == .allow or (!self.opts.headless and msg.depth == 1)))
+            {
                 const request = package_update.Request.parse(msg.others);
                 if (request.invalid or self.pending_update != null or self.pending_headline != null or self.manager.job != null) {
                     try rejectUpdate(a, inst, &request, if (request.invalid) error.InvalidSelection else error.PackageBusy);
                 } else self.pending_update = try package_update.Pending.init(self.gpa, inst.id, request);
             },
-            .sense_headline => if (!inst.closing and !self.opts.headless and !self.quitting) {
+            .sense_headline => if (!inst.closing and !self.quitting and (!self.opts.headless or inst.permission_mode.decide(.headline, .ghost) == .allow)) {
                 if (self.pending_headline == null and self.pending_update == null and self.manager.job == null) {
                     self.pending_headline = sensing.Pending.init(inst.id, msg.depth, msg.target);
                 } else {
@@ -3694,17 +3724,17 @@ const App = struct {
         const guard = self.explorerGuard(owner.id);
         const plan = try package_update.prepare(self.io, self.gpa, a, self.base, self.exe, owner, &pending.request, guard);
         errdefer plan.job.destroy();
-        const borrowed = self.manager.view != null;
-        var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
-        defer if (!borrowed) view.deinit();
-        var modal = Modal{ .app = self, .net = net, .owner = owner.id };
-        view.pulse = .{ .context = &modal, .stop = Modal.stop };
-        {
+        if (inst.permission_mode.decide(.update, .ghost) == .confirm) {
+            const borrowed = self.manager.view != null;
+            var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
+            defer if (!borrowed) view.deinit();
+            var modal = Modal{ .app = self, .net = net, .owner = owner.id };
+            view.pulse = .{ .context = &modal, .stop = Modal.stop };
             const dialog = self.beginResidentPrompt(inst);
             defer dialog.end();
             try plan.confirm(a, view);
+            if (modal.failure) |err| return err;
         }
-        if (modal.failure) |err| return err;
         if (self.quitting or self.residentIndex(owner.id) == null) return error.GhostStopped;
         if (self.manager.job != null) return error.PackageBusy;
         // Consent pins the selection, not an assumption that the paths are
@@ -3735,19 +3765,18 @@ const App = struct {
         const sensor = try sensing.snapshot(job, self.instances[index].wine_prefix);
         pending.rss = sensor.rss;
 
-        // The Explorer dialog needs a wx parent but the list need not be open.
-        const borrowed = self.manager.view != null;
-        var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
-        defer if (!borrowed) view.deinit();
-        var modal = Modal{ .app = self, .net = net, .owner = pending.owner };
-        view.pulse = .{ .context = &modal, .stop = Modal.stop };
-        const accepted = blk: {
+        if (self.instances[index].permission_mode.decide(.headline, .ghost) == .confirm) {
+            const borrowed = self.manager.view != null;
+            var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
+            defer if (!borrowed) view.deinit();
+            var modal = Modal{ .app = self, .net = net, .owner = pending.owner };
+            view.pulse = .{ .context = &modal, .stop = Modal.stop };
             const dialog = self.beginResidentPrompt(self.instances[index]);
             defer dialog.end();
-            break :blk try sensing.authorize(sensor, a, view);
-        };
-        if (modal.failure) |err| return err;
-        if (!accepted or self.quitting) return error.TermsDeclined;
+            const accepted = try sensing.authorize(sensor, a, view);
+            if (modal.failure) |err| return err;
+            if (!accepted or self.quitting) return error.TermsDeclined;
+        }
         // The modal pump may have stopped or replaced the requesting resident.
         const inst = self.instances[self.residentIndex(pending.owner) orelse return error.GhostStopped];
         _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.begin(a, sensor) });
@@ -3766,7 +3795,7 @@ const App = struct {
 
     fn creating(ctx: *anyopaque, a: Allocator, job: *const jobs.Job) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
-        if (!self.settings.developer or self.opts.headless or self.quitting) return error.AccessDenied;
+        if (self.quitting or (job.asset_slot == null and (!self.settings.developer or self.opts.headless))) return error.AccessDenied;
         try self.publication(a, job, false);
     }
 
@@ -3784,19 +3813,20 @@ const App = struct {
             const id = inst.id;
             var started = false;
             defer if (!started) self.assetDone(a, id, item.slot, "");
-            if (!self.settings.developer) return;
+            const confirm = item.depth == 0 or inst.permission_mode.decide(.export_assets, .ghost) != .allow;
+            if (confirm and (!self.settings.developer or self.opts.headless)) return;
             var modal = Modal{ .app = self, .net = net, .owner = id };
             const candidate = blk: {
-                const dialog = self.beginResidentPrompt(inst);
-                defer dialog.end();
-                break :blk try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop });
+                const dialog = if (self.opts.headless) null else self.beginResidentPrompt(inst);
+                defer if (dialog) |guard| guard.end();
+                break :blk try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop }, confirm);
             };
             defer if (!started) {
                 if (candidate) |job| job.destroy();
             };
             if (modal.failure) |err| return err;
             const job = candidate orelse return;
-            if (self.quitting or !self.settings.developer) return;
+            if (self.quitting or (confirm and !self.settings.developer)) return;
             const current = self.instances[self.residentIndex(id) orelse return];
             try current.send(a, .{ .kind = .asset_ready, .scope = item.slot });
             try creating(self, a, job);
@@ -4300,9 +4330,10 @@ const App = struct {
         if (!self.quitting and self.count != 0 and !self.opts.headless) {
             if (self.settings.developer) self.pumpInspectors(a);
             self.pumpStatistics(a);
-            self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
         }
-        if (!self.quitting and self.count != 0 and !self.opts.headless)
+        if (!self.quitting and self.count != 0 and (!self.opts.headless or self.manager.job != null or self.pending_update != null or self.pending_headline != null or self.manager.rescan))
+            self.pumpExplorer(net, a) catch |err| self.explorerError(a, err);
+        if (!self.quitting and self.count != 0)
             self.pumpAssets(net, a) catch |err| self.explorerError(a, err);
         if (!self.quitting and self.count != 0 and !self.opts.headless)
             self.pumpAddressBar(net, a, @import("ui/files.zig").addressBar) catch |err| switch (err) {
@@ -5432,7 +5463,7 @@ test "local messenger busy and closing residents leave unread headlines out of t
     try std.testing.expectEqualSlices(u8, &next, try tmp.dir.readFile(io, ".yassp-rss", &buf));
 }
 
-test "script update queues only a direct request and never authorizes a successor in the same slot" {
+test "script update restricted mode queues only a direct request and never authorizes a successor in the same slot" {
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -5445,6 +5476,7 @@ test "script update queues only a direct request and never authorizes a successo
     app.manager.job = null;
     var net: Network = undefined;
     var inst: Instance = undefined;
+    inst.permission_mode = .restricted;
     inst.id = @splat('a');
     inst.closing = false;
     inst.disconnected = false;
@@ -6136,7 +6168,7 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
 pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
     const saved = if (base.len == 0) Settings{} else Settings.load(io, a, base) catch |err| blk: {
         if (err != error.FileNotFound) std.log.warn("cannot read settings: {t}", .{err});
-        break :blk Settings{};
+        break :blk Settings{ .permission_mode = if (err == error.FileNotFound) .ssp else .restricted };
     };
     try lang.init(io, a, exe, base, saved.language, &.{});
     return saved;

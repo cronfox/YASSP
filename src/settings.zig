@@ -5,12 +5,14 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Settings = @This();
 const lang = @import("i18n.zig");
+const Mode = @import("permissions.zig").Mode;
 const filename = ".yassp-settings.json";
 const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
 
 music: bool = false,
 video: bool = false,
 audio_cd: bool = false,
+permission_mode: Mode = .ssp,
 ghost_menu: bool = true,
 choose_ghost: bool = false,
 language: lang.Code = .{},
@@ -61,6 +63,7 @@ const Stored = struct {
     music: bool = defaults.music,
     video: bool = defaults.video,
     audio_cd: bool = defaults.audio_cd,
+    permission_mode: Mode = defaults.permission_mode,
     ghost_menu: bool = defaults.ghost_menu,
     choose_ghost: bool = defaults.choose_ghost,
     language: []const u8 = "",
@@ -87,6 +90,8 @@ pub const Change = union(enum) {
         return switch (self) {
             .apply => |draft| blk: {
                 var next = draft;
+                // The dialog has no permission mode control.
+                next.permission_mode = current.permission_mode;
                 next.display_revision = current.display_revision;
                 inline for (comptime std.meta.fieldNames(DisplayRevision)) |field| {
                     if (@field(current, field) != @field(next, field)) @field(next.display_revision, field) +%= 1;
@@ -102,6 +107,56 @@ pub const Change = union(enum) {
         };
     }
 };
+
+test "permission mode defaults to SSP only for new or legacy profiles and survives unrelated Apply" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    try std.testing.expectEqual(.ssp, (try load(io, a, base)).permission_mode);
+
+    for ([_][]const u8{
+        "{\"language\":\"ja\"}",
+        "{\"permission_mode\":\"ssp\"}",
+        "{\"permission_mode\":\"restricted\"}",
+    }, [_]Mode{ .ssp, .ssp, .restricted }) |json, expected| {
+        try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = json, .flags = .{ .permissions = permissions } });
+        var saved = try load(io, a, base);
+        try std.testing.expectEqual(expected, saved.permission_mode);
+        const live = saved.forLaunch(true);
+        const change: Change = .{ .apply = .{ .topmost = true } };
+        saved.update(live, change.resolve(live));
+        try saved.save(io, a, base);
+        const reopened = try load(io, a, base);
+        try std.testing.expect(reopened.topmost);
+        try std.testing.expectEqual(expected, reopened.permission_mode);
+    }
+}
+
+test "invalid permission modes and ambiguous profile settings fail closed" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    for ([_][]const u8{
+        "{\"permission_mode\":\"unknown\"}",
+        "{\"permission_mode\":0}",
+        "{\"permission_mode\":\"0\"}",
+        "{\"permission_mode\":null}",
+        "{\"permission_mode\":\"ssp\",\"permission_mode\":\"restricted\"}",
+        "{\"permission_mode\":\"restricted\"",
+    }) |json| {
+        try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = json, .flags = .{ .permissions = permissions } });
+        const saved = try load(io, a, base);
+        try std.testing.expectEqual(.restricted, saved.permission_mode);
+        try saved.save(io, a, base);
+        try std.testing.expectEqual(.restricted, (try load(io, a, base)).permission_mode);
+    }
+}
 
 test "invalid presentation parameters do not erase privacy choices or valid zero timeouts" {
     const io = std.testing.io;
@@ -274,7 +329,9 @@ test "one profile's video opt-in survives a restart without saving temporary mus
         const stat = try tmp.dir.statFile(io, filename, .{});
         try std.testing.expectEqual(0, stat.permissions.toMode() & 0o077);
         try tmp.dir.setFilePermissions(io, filename, .fromMode(0o660), .{});
-        try std.testing.expect(!(try load(io, a, base)).video);
+        const untrusted = try load(io, a, base);
+        try std.testing.expect(!untrusted.video);
+        try std.testing.expectEqual(.restricted, untrusted.permission_mode);
         try tmp.dir.setFilePermissions(io, filename, .fromMode(0o600), .{});
     }
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "{\"music\": true," });
@@ -345,7 +402,9 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
         error.FileNotFound => return .{},
         else => return err,
     };
-    if (stat.kind != .file or stat.size > 4096) return .{};
+    // Only a missing file or a valid legacy profile can imply SSP.
+    const invalid: Settings = .{ .permission_mode = .restricted };
+    if (stat.kind != .file or stat.size > 4096) return invalid;
     const file = try dir.openFile(io, filename, .{ .follow_symlinks = false });
     defer file.close(io);
     if (@import("builtin").os.tag == .linux) {
@@ -353,17 +412,21 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
         var info: linux.Statx = undefined;
         const result = linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &info);
         if (linux.errno(result) != .SUCCESS or !info.mask.UID or !info.mask.MODE or
-            info.uid != linux.geteuid() or info.mode & 0o022 != 0) return .{};
+            info.uid != linux.geteuid() or info.mode & 0o022 != 0) return invalid;
     }
     var buffer: [4096]u8 = undefined;
     const len = try file.readPositionalAll(io, &buffer, 0);
     const parsed = std.json.parseFromSlice(Stored, a, buffer[0..len], .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return .{},
+        else => return invalid,
     };
     defer parsed.deinit();
     const record = parsed.value;
-    var result: Settings = .{ .language = lang.Code.parse(record.language) orelse .{}, .display_revision = record.display_revision };
+    var result: Settings = .{
+        .permission_mode = record.permission_mode,
+        .language = lang.Code.parse(record.language) orelse .{},
+        .display_revision = record.display_revision,
+    };
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
         if (@FieldType(Stored, field) == bool) @field(result, field) = @field(record, field);
     }
@@ -383,7 +446,7 @@ pub fn save(self: Settings, io: Io, a: Allocator, base: []const u8) !void {
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
         switch (@FieldType(Stored, field)) {
             []const u8 => {},
-            bool, DisplayRevision => @field(data, field) = @field(self, field),
+            bool, Mode, DisplayRevision => @field(data, field) = @field(self, field),
             std.json.Value => @field(data, field) = .{ .integer = @field(self, field) },
             else => unreachable,
         }

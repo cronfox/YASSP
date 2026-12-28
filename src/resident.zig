@@ -58,7 +58,7 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
             }
             return .{ .payload = try bridge.submit(arena, .{ .signal = &msg }) };
         },
-        .request, .request_untranslated, .script, .script_untranslated, .value_notify => {
+        .request, .request_untranslated, .script, .script_untranslated, .value_notify, .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => {
             _ = try bridge.deferForMessenger(null, frame.payload);
             return .{ .payload = try bridge.submit(arena, .{ .frame = frame }) };
         },

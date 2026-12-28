@@ -100,6 +100,7 @@ pub const Personal = struct {
     baseware_version: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
+    permission_mode: ?@import("../permissions.zig").Mode = null,
     encoding: Bytes = "",
 
     pub fn movementFor(self: *const Personal, shell: Bytes) t.Movement {
@@ -180,6 +181,65 @@ const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_
 const limit = 4 * 1024 * 1024;
 const Record = struct { root: Bytes, choices: Personal };
 const Revision = Settings.DisplayRevision;
+
+test "permission mode overrides are isolated by Ghost root and survive unrelated edits and moves" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = file_name,
+        .data =
+        \\[{"root":"/ghost/one","choices":{"permission_mode":"restricted","topmost":true}},
+        \\ {"root":"/other/ghost/one","choices":{"permission_mode":"ssp"}},
+        \\ {"root":"/ghost/two","choices":{"quiet":true}},
+        \\ {"root":"/ghost/three","choices":{"permission_mode":null}}]
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    try configure(io, a, base, "/ghost/one", .{}, null);
+    try recordBaseware(io, a, base, "/other/ghost/one", "1.0");
+    try remember(io, a, base, "/ghost/two", .{ .shell_scale = 125 }, .{});
+    const restricted = try load(io, a, base, "/ghost/one", .{});
+    try testing.expectEqual(null, restricted.topmost);
+    try testing.expectEqual(.restricted, restricted.permission_mode.?);
+    try testing.expectEqual(.ssp, (try load(io, a, base, "/other/ghost/one", .{})).permission_mode.?);
+    for ([_]Bytes{ "/ghost/two", "/ghost/three", "/ghost/one/sub", "one", "" }) |root|
+        try testing.expectEqual(null, (try load(io, a, base, root, .{})).permission_mode);
+    try moved(io, a, base, "/ghost/one", "/other/ghost/one", true);
+    try testing.expectEqual(.restricted, (try load(io, a, base, "/other/ghost/one", .{})).permission_mode.?);
+    try testing.expectEqual(null, (try load(io, a, base, "/ghost/one", .{})).permission_mode);
+}
+
+test "invalid Ghost permission modes never become explicit or inherited SSP" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = file_name,
+        .data =
+        \\[{"root":"unknown","choices":{"permission_mode":"unknown"}},
+        \\ {"root":"number","choices":{"permission_mode":0}},
+        \\ {"root":"ordinal","choices":{"permission_mode":"0"}},
+        \\ {"root":"object","choices":{"permission_mode":{"name":"ssp"}}},
+        \\ {"root":"duplicate","choices":{"permission_mode":"ssp"}},
+        \\ {"root":"duplicate","choices":{"permission_mode":"restricted"}}]
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    try remember(io, a, base, "unknown", .{ .quiet = true }, .{});
+    for ([_]Bytes{ "unknown", "number", "ordinal", "object" }) |root|
+        try testing.expectEqual(.restricted, (try load(io, a, base, root, .{})).permission_mode.?);
+    try testing.expectError(error.InvalidGhostPreferences, load(io, a, base, "duplicate", .{}));
+    try testing.expectError(error.InvalidGhostPreferences, recordBaseware(io, a, base, "duplicate", "1.0"));
+}
 
 test "user profile grants stay bound to the selected Ghost and revocation erases the saved fields" {
     const io = testing.io;
@@ -538,11 +598,15 @@ fn save(io: Io, a: Allocator, base: Bytes, data: []const Record) !void {
     try file.replace(io);
 }
 
-fn find(data: []const Record, root: Bytes) ?usize {
+fn find(data: []const Record, root: Bytes) !?usize {
+    var index: ?usize = null;
     for (data, 0..) |record, i| {
-        if (std.mem.eql(u8, record.root, root)) return i;
+        if (!std.mem.eql(u8, record.root, root)) continue;
+        // Record order must never decide which permission mode wins.
+        if (index != null) return error.InvalidGhostPreferences;
+        index = i;
     }
-    return null;
+    return index;
 }
 
 /// Borrow one profile snapshot for an entire catalog walk, including groups.
@@ -567,7 +631,7 @@ pub fn encodings(io: Io, scratch: Allocator, base: Bytes) !Encodings {
 pub fn load(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Revision) !Personal {
     if (root.len == 0) return .{};
     const data = try records(io, a, base);
-    var result = data[find(data, root) orelse return .{}].choices;
+    var result = data[try find(data, root) orelse return .{}].choices;
     try validatePrefix(result.wine_prefix);
     inline for (comptime std.meta.fieldNames(Revision)) |field| {
         if (!@field(result.pinned, field) and @field(result.revision, field) != @field(revision, field)) @field(result, field) = null;
@@ -653,7 +717,7 @@ fn store(io: Io, a: Allocator, base: Bytes, data: []Record, index: ?usize, recor
 pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes, change: Change, revision: Revision) !void {
     if (root.len == 0) return error.InvalidGhostPreferences;
     const data = try records(io, a, base);
-    const index = find(data, root);
+    const index = try find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
     choices.filterDisplay();
     try update(a, &choices, change);
@@ -669,7 +733,7 @@ pub fn remember(io: Io, a: Allocator, base: Bytes, root: Bytes, change: Change, 
 pub fn recordBaseware(io: Io, a: Allocator, base: Bytes, root: Bytes, version: Bytes) !void {
     if (root.len == 0) return error.InvalidGhostPreferences;
     const data = try records(io, a, base);
-    const index = find(data, root);
+    const index = try find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
     choices.baseware_version = version;
     try store(io, a, base, data, index, .{ .root = root, .choices = choices });
@@ -686,7 +750,7 @@ pub fn applyOptions(io: Io, a: Allocator, base: Bytes, root: Bytes, display: ?Di
     if (display == null and prefix == null and grant == null) return false;
     if ((display != null or grant != null) and root.len == 0) return error.InvalidGhostPreferences;
     const data = try records(io, a, base);
-    const index = find(data, root);
+    const index = try find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
     const changed = if (grant) |draft| draft.changed(choices.user_info) else false;
     if (changed) {
@@ -711,12 +775,12 @@ pub fn applyOptions(io: Io, a: Allocator, base: Bytes, root: Bytes, display: ?Di
 /// override must inherit the chosen default without affecting other Ghosts.
 pub fn chooseGlobal(io: Io, a: Allocator, base: Bytes, root: Bytes, path: Bytes) !void {
     var data = std.ArrayList(Record).fromOwnedSlice(try records(io, a, base));
-    if (find(data.items, root)) |i| {
+    if (try find(data.items, root)) |i| {
         const choices = &data.items[i].choices;
         choices.wine_prefix = "";
         if (choices.empty()) _ = data.orderedRemove(i);
     }
-    try store(io, a, base, data.items, find(data.items, ""), .{ .root = "", .choices = .{ .wine_prefix = path } });
+    try store(io, a, base, data.items, try find(data.items, ""), .{ .root = "", .choices = .{ .wine_prefix = path } });
 }
 
 /// A group move changes the installed identity but not the user's choices.

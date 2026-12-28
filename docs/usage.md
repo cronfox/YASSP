@@ -226,6 +226,14 @@ playback=媒体通知
 - 朗读只在授权的会话内生效。再次选择或按 `Ctrl+Shift+M` 停止。Ghost 可用 `\__v[alternate,读音]` 指定不同读音，或用 `\__v[disable]` 跳过不想朗读的部分；不改变屏幕文字。
 - 识别一次只处理用户指定的本地 WAV 绝对路径（16 kHz、单声道、16 位有符号 PCM，最长 10 秒），不使用麦克风。识别文字送给发起方 Ghost。再次选择同一命令可取消；未识别到文字不会虚构识别结果。
 
+### Ghost 脚本权限
+
+新配置默认 `ssp`。**只运行你信任的 Ghost。** 本地 Ghost 以当前用户身份运行，脚本可以直接请求 HTTP/RSS、检查和安装更新、安装包、打开受支持的文件或网页、设置壁纸、导出立绘和生成更新清单。无界面也能执行不需要窗口的操作。包内条款、保存位置选择、文件格式与路径校验、已禁用的插件和个人资料分享设置仍有效。
+
+退出 YASSP 后可在数据根的 `.yassp-settings.json` 里设置 `"permission_mode":"restricted"`，下次启动生效。受限模式保留逐次询问、开发者开关和嵌套调用限制；需要确认时，无界面模式拒绝执行。在 `.yassp-ghosts.json` 对应安装路径的 `choices` 中可单独设 `"permission_mode":"ssp"` 或 `"permission_mode":"restricted"`，不填或 `null` 则继承全局设置。不要覆盖同一记录的其他字段。无法读取权限配置时采取受限策略。
+
+这只控制本体代办的操作，**不是原生引擎沙箱**。SHIORI、SAORI 和插件本身仍能使用当前用户的权限。任何模式都不自动提权。
+
 ### 时间比较和系统操作
 
 要允许一个 Ghost 请求比时，在数据根创建 `.yassp-sntp.json`，用实际的包根路径和**可信的时间服务器 IP** 替换示例值。示例地址仅作说明。
@@ -234,9 +242,9 @@ playback=媒体通知
 {"ghost":"/home/me/.local/share/YASSP/ghost/demo","server":"192.0.2.123","port":123,"allow_correction":false}
 ```
 
-SNTP 不验证服务器身份。每次联网都要确认；默认只比较，不改系统时间。校时另需 `allow_correction:true`、30 秒内的有效结果、时差不超过一天、用户单独确认和已有系统权限。不要为了此功能以管理员或 root 身份启动 YASSP。
+SNTP 不验证服务器身份。默认只比较，不改系统时间。校时另需 `allow_correction:true`、30 秒内的有效结果、时差不超过一天和已有系统权限。受限模式还会分别确认联网和校时。不要为了此功能以管理员或 root 身份启动 YASSP。
 
-Ghost 请求打开网站、起草邮件、安装包、设置壁纸或检查更新时，请核对本体对话框显示的实际对象。检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 清空回收站还要求本次启动显式传入 `--allow-empty-recycle-bin-once`，并通过本体及系统确认；普通启动不允许清空。
+检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 清空回收站保留系统确认；受限模式还要求本次启动显式传入 `--allow-empty-recycle-bin-once`，并通过本体确认。Linux 只读取统计。
 
 ## 安装 NAR
 
@@ -491,6 +499,8 @@ packet | curl --noproxy '*' -H 'Content-Type: text/plain' --data-binary @- http:
 
 上例的 `curl` 只是发送请求的外部客户端。YASSP 自身的 HTTP 服务和网络下载无需安装 `curl`。
 
+按 [UKADOC 的来源规则](https://ukatech.shillest.net/ukadoc-spec/spec_sstp.html)，`ssp` 模式仅在 DirectSSTP 或已确认的回环连接上接受单一明确的 `SecurityLevel: local`。HTTP 还须具备本机 `Origin`，内层 `SecurityOrigin` 不能代替它。未声明、重复、来自其他网页或目标为 `restricted` 的请求按 `external` 处理。`SenderType` 仍是 `external,sstp`，不因 `local` 变成内部事件。回复可以降级，不能提升权限。
+
 ### Linux：Ninix DirectSSTP
 
 Linux 不默认占用 `/ninix`。要让本地应用直接找到 Ghost，桌面启动时加 `--direct`（等同 `--direct=ninix-kagari`）或 `--direct=ninixw`。桌面端可同时使用 TCP，也可用 `--sstp-listen none` 只开 Direct。无界面模式加 `--direct` 后只开 Direct，不能再传 `--sstp-listen`。
@@ -514,7 +524,7 @@ printf 'EXECUTE SSTP/1.4\r\nCharset: UTF-8\r\nSender: demo\r\nCommand: GetGhostN
 
 同一共享内存命名空间只能有一个发布者；两种布局不能同时发布。已有 `/ninix`（包括异常退出留下的对象）不会被覆盖或强制删除。发布失败时桌面继续运行并警告，无界面 Direct 模式报错退出。共享内存要求同一用户、权限 `0600` 和兼容的本机信号量 ABI；不承诺跨位数互通。正常退出撤销本实例的登记和套接字。
 
-`/ninix` 只用来找到套接字。在目录下的 `ninix` 上发送 `GetFMO\r\n`，读取四字节小端记录长度（不含长度字段和末尾 NUL），再读取 UTF-8 的 `UUID.key`、字节 `01`、值、CRLF 记录。使用同目录的 UUID 套接字发送普通 SSTP，响应沿原连接返回。指定的套接字决定收件人，报文里的 `ReceiverGhostName` 不能改投。`--limit` 按已交给路由器的请求计数，不计发现或空连接。外来事件仍按 `external` 处理。这里的 `GetFMO` 是发现指令，不是 `EXECUTE` 的扩展命令，也不实现 Ninix 的 `CallGhost`。本项目自己的 Unix DirectSSTP 提案尚未同行评审，不作为本版的互操作约定。
+`/ninix` 只用来找到套接字。在目录下的 `ninix` 上发送 `GetFMO\r\n`，读取四字节小端记录长度（不含长度字段和末尾 NUL），再读取 UTF-8 的 `UUID.key`、字节 `01`、值、CRLF 记录。使用同目录的 UUID 套接字发送普通 SSTP，响应沿原连接返回。指定的套接字决定收件人，报文里的 `ReceiverGhostName` 不能改投。`--limit` 按已交给路由器的请求计数，不计发现或空连接。未声明级别的事件仍按 `external` 处理。这里的 `GetFMO` 是发现指令，不是 `EXECUTE` 的扩展命令，也不实现 Ninix 的 `CallGhost`。本项目自己的 Unix DirectSSTP 提案尚未同行评审，不作为本版的互操作约定。
 
 ### Windows：DirectSSTP 和 FMO
 

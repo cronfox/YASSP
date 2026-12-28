@@ -1,5 +1,5 @@
-//! Only a validated, fully described text request can reach the permission
-//! dialog. Neither scripts nor the HTTP process can grant permission.
+//! Validate the same command in the interpreter and the disposable worker.
+//! The launch policy is supplied separately from the script's options.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -7,6 +7,7 @@ const Bytes = []const u8;
 const testing = std.testing;
 const charset = @import("charset.zig");
 const http = @import("explorer/http.zig");
+const Mode = @import("permissions.zig").Mode;
 const component = @import("nar/types.zig").component;
 const eql = std.ascii.eqlIgnoreCase;
 const form_type = "application/x-www-form-urlencoded";
@@ -30,6 +31,8 @@ pub const Request = struct {
     sync: bool = true,
     timeout: u32 = 30,
     progress: bool = false,
+    nodescript: bool = false,
+    loopback_port: ?u16 = null,
     filename: ?Bytes = null,
     encoding: Bytes = "UTF-8",
     body: []u8 = &.{},
@@ -78,16 +81,31 @@ pub fn sensitive(a: Allocator, value: Bytes) !bool {
     return false;
 }
 
+// Desktop links retain the public-only policy, independent of Ghost HTTP.
 pub fn target(a: Allocator, url: Bytes) !std.Uri {
+    return (try commandTarget(a, url, .restricted)).uri;
+}
+
+const Destination = struct { uri: std.Uri, loopback_port: ?u16 = null };
+
+pub fn commandTarget(a: Allocator, url: Bytes, policy: Mode) !Destination {
     const uri = try http.parse(url);
     const host = uri.host.?.percent_encoded;
-    if (!printable(url) or uri.fragment != null or (uri.port != null and uri.port.? != @as(u16, if (eql(uri.scheme, "https")) 443 else 80)) or
+    if (!printable(url) or uri.fragment != null) return error.InvalidUrl;
+    if (uri.query) |query| if (try sensitive(a, query.percent_encoded)) return error.InvalidUrl;
+    if (policy == .ssp and eql(uri.scheme, "http") and oneOf(host, &.{ "localhost", "127.0.0.1" })) {
+        const port = uri.port orelse return error.InvalidUrl;
+        // Uri.parse accepts Zig integer syntax; only admit explicit decimal ports.
+        const digits = mem.sliceTo(url["http://".len + host.len + 1 ..], '/');
+        for (mem.sliceTo(digits, '?')) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
+        return .{ .uri = uri, .loopback_port = port };
+    }
+    if ((uri.port != null and uri.port.? != @as(u16, if (eql(uri.scheme, "https")) 443 else 80)) or
         mem.findScalar(u8, host, '.') == null or host[host.len - 1] == '.' or !std.ascii.isAlphabetic(host[host.len - 1])) return error.InvalidUrl;
     for ([_]Bytes{ ".localhost", ".local", ".internal", ".localdomain", ".lan", ".home.arpa", ".onion" }) |suffix| {
         if (std.ascii.endsWithIgnoreCase(host, suffix)) return error.InvalidUrl;
     }
-    if (uri.query) |query| if (try sensitive(a, query.percent_encoded)) return error.InvalidUrl;
-    return uri;
+    return .{ .uri = uri };
 }
 
 pub fn basic(args: []const Bytes) Request {
@@ -122,9 +140,11 @@ fn encodeForm(a: Allocator, out: *std.ArrayList(u8), value: Bytes) !void {
     }
 }
 
-pub fn parse(a: Allocator, args: []const Bytes) !Request {
+pub fn parse(a: Allocator, args: []const Bytes, policy: Mode) !Request {
     var req = basic(args);
-    const uri = try target(a, req.url);
+    const destination = try commandTarget(a, req.url, policy);
+    const uri = destination.uri;
+    req.loopback_port = destination.loopback_port;
     var headers: std.ArrayList(std.http.Header) = .empty;
     var params: std.ArrayList(Bytes) = .empty;
     var encoding: Bytes = "UTF-8";
@@ -149,7 +169,7 @@ pub fn parse(a: Allocator, args: []const Bytes) !Request {
         } else if (eql(name, "progress-notify") and pair == null) {
             req.progress = true;
         } else if (eql(name, "nodescript") and pair == null) {
-            // YASSP has no unsolicited download overlay to suppress.
+            req.nodescript = true;
         } else if (eql(name, "file")) {
             if (!safeName(value) or req.filename != null or nofile or req.rss or req.method == .HEAD) return error.InvalidOption;
             req.filename = value;
@@ -199,7 +219,7 @@ pub fn parse(a: Allocator, args: []const Bytes) !Request {
     }
     if (req.method == .GET) {
         req.url = try mem.concat(a, u8, &.{ req.url, if (uri.query == null) "?" else "&", data.items });
-        _ = try target(a, req.url);
+        _ = try commandTarget(a, req.url, policy);
     } else req.body = data.items;
     return req;
 }
@@ -208,16 +228,41 @@ test "web requests show exactly what will leave the Ghost and preserve parameter
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    const get = try parse(a, &.{ "http-get", "https://news.example/list?p=3", "--param=q=hello 日", "--param=x=2", "--sync=OnNews", "--nofile" });
+    const get = try parse(a, &.{ "http-get", "https://news.example/list?p=3", "--param=q=hello 日", "--param=x=2", "--sync=OnNews", "--nofile" }, .restricted);
     try testing.expectEqualStrings("https://news.example/list?p=3&q=hello%20%E6%97%A5&x=2", get.url);
-    const post = try parse(a, &.{ "rss-post", "https://news.example/feed", "--param=q=red", "--param=q=blue", "--async=channel", "--header=Accept: application/xml" });
+    const post = try parse(a, &.{ "rss-post", "https://news.example/feed", "--param=q=red", "--param=q=blue", "--async=channel", "--header=Accept: application/xml" }, .restricted);
     try testing.expectEqualStrings("q=red&q=blue", post.body);
     const text = try post.describe(a, "Reader");
     for ([_]Bytes{ "POST https://news.example/feed", "Reader", "Accept: application/xml", "q=red&q=blue" }) |part| try testing.expect(mem.find(u8, text, part) != null);
-    const put = try parse(a, &.{ "http-put", "https://news.example/post", "--content-type=text/plain", "--param=foo", "--param=bar" });
+    const put = try parse(a, &.{ "http-put", "https://news.example/post", "--content-type=text/plain", "--param=foo", "--param=bar" }, .restricted);
     try testing.expectEqualStrings("foo\r\nbar", put.body);
-    const form = try parse(a, &.{ "http-post", "https://news.example/post", "--content-type=multipart/form-data", "--param=msg=hello" });
+    const form = try parse(a, &.{ "http-post", "https://news.example/post", "--content-type=multipart/form-data", "--param=msg=hello" }, .restricted);
     try testing.expect(mem.find(u8, form.body, "name=\"msg\"\r\n\r\nhello\r\n") != null);
+}
+
+test "web SSP permits explicit localhost HTTP ports without relaxing option or URL validation" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const get = try parse(a, &.{ "http-get", "http://127.0.0.1:18080/test", "--param=q=hello world", "--nodescript", "--nofile" }, .ssp);
+    try testing.expectEqualStrings("http://127.0.0.1:18080/test?q=hello%20world", get.url);
+    try testing.expect(get.nodescript);
+    const rss = try parse(a, &.{ "rss-get", "http://LOCALHOST:8080/feed" }, .ssp);
+    try testing.expectEqual(@as(?u16, 8080), rss.loopback_port);
+    try testing.expect(!rss.nodescript);
+    for ([_]Bytes{ "http://localhost/", "http://localhost:0/", "http://localhost:8_080/", "http://localhost:+8080/", "http://127.0.0.2:8080/", "http://x.localhost:8080/", "http://news.example:8080/", "https://localhost:8080/", "http://user@localhost:8080/", "http://localhost:8080/#frag", "http://localhost:8080/?access_token=x" }) |url| {
+        try testing.expectError(error.InvalidUrl, parse(a, &.{ "http-get", url }, .ssp));
+    }
+    for ([_]Bytes{ "--file=../other.txt", "--header=Authorization: no", "--param=password=x", "--nodescript=yes" }) |opt| {
+        try testing.expectError(error.InvalidOption, parse(a, &.{ "http-post", "http://localhost:8080/", opt }, .ssp));
+    }
+}
+
+test "web restricted and desktop targets never admit localhost development URLs" {
+    for ([_]Bytes{ "http://localhost:8080/", "http://127.0.0.1:8080/" }) |url| {
+        try testing.expectError(error.InvalidUrl, parse(testing.allocator, &.{ "rss-get", url }, .restricted));
+        try testing.expectError(error.InvalidUrl, target(testing.allocator, url));
+    }
 }
 
 test "web permission rejects credential, upload, hidden service, header and path options before consent" {
@@ -225,9 +270,9 @@ test "web permission rejects credential, upload, hidden service, header and path
     defer pool.deinit();
     const a = pool.allocator();
     for ([_]Bytes{ "--file=../outside", "--file=AUX", "--file=evil.dll", "--header=Host: other", "--header=Accept: x\r\nother: y", "--header=Authorization: no", "--cookie=x", "--param-input-file=local", "--authorization=x", "--log=log", "--header=Cookie: no", "--async=OnBad\nName", "--param=password=secret" }) |arg| {
-        try testing.expectError(error.InvalidOption, parse(a, &.{ "http-post", "https://news.example/a", arg }));
+        try testing.expectError(error.InvalidOption, parse(a, &.{ "http-post", "https://news.example/a", arg }, .restricted));
     }
     for ([_]Bytes{ "http://localhost/x", "http://127.0.0.1/", "https://service.local/", "https://secret@news.example/", "https://news.example:4433/", "file:///home", "https://a.example/path?access_token=secret" }) |url| {
-        try testing.expectError(error.InvalidUrl, parse(a, &.{ "http-get", url }));
+        try testing.expectError(error.InvalidUrl, parse(a, &.{ "http-get", url }, .restricted));
     }
 }

@@ -126,7 +126,7 @@ pub const Network = struct {
             if (roster.readers == 0) self.drained.signal(self.io);
             self.mutex.unlock(self.io);
         }
-        return router.route(a, roster.targets[0..roster.count], null, raw);
+        return router.routeLoopback(a, roster.targets[0..roster.count], raw);
     }
 
     fn serve(self: *Network, port: u16) void {
@@ -276,10 +276,18 @@ test "roster changes retain the TCP endpoint and cumulative connection limit" {
     var reserved = try address.listen(io, .{});
     const port = reserved.socket.address.getPort();
     reserved.deinit(io);
-    var net = Network.init(io, testing.allocator, port, true, .off, 3);
+    var net = Network.init(io, testing.allocator, port, true, .off, 4);
     defer net.shutdown();
     var ghost: TestGhost = .{};
-    try net.publish(&.{ghost.target("First")});
+    const Probe = struct {
+        fn request(_: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const event = try @import("protocol.zig").parse(a, raw);
+            return std.fmt.allocPrint(a, "SHIORI/3.0 204 No Content\r\nX-SSTP-PassThru-Level: {s}\r\n\r\n", .{event.get("SecurityLevel").?});
+        }
+    };
+    var first = ghost.target("First");
+    first.request = Probe.request;
+    try net.publish(&.{first});
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -294,6 +302,9 @@ test "roster changes retain the TCP endpoint and cumulative connection limit" {
         };
     } else return error.ListenerNotReady;
     try testing.expect(std.mem.endsWith(u8, initial, "\r\nFirst\r\n\r\n"));
+    const event = "SEND SSTP/1.4\r\nSender: Test\r\nEvent: OnProbe\r\nSecurityLevel: local\r\n\r\n";
+    const probe = try socket.exchange(io, a, port, event);
+    try testing.expect(std.mem.find(u8, probe, "\r\nX-SSTP-PassThru-Level: local\r\n") != null);
     try testing.expectError(error.DirectDisabled, net.republish(@splat('a')));
     try net.publish(&.{});
     try testing.expect(std.mem.startsWith(u8, try socket.exchange(io, a, port, get_name), "SSTP/1.4 404 "));

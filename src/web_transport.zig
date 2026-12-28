@@ -11,6 +11,17 @@ const request = @import("web_request.zig");
 const http = @import("explorer/http.zig");
 const Ip = Io.net.IpAddress;
 
+pub const Command = struct {
+    mode: @import("permissions.zig").Mode,
+    args: []const Bytes,
+};
+
+pub fn decode(a: Allocator, payload: Bytes) !request.Request {
+    const cmd = try std.json.parseFromSliceLeaky(Command, a, payload, .{});
+    if (cmd.args.len < 2 or !request.handles(cmd.args[0])) return error.InvalidFrame;
+    return request.parse(a, cmd.args, cmd.mode);
+}
+
 pub const Response = struct {
     status: u16 = 0,
     headers: Bytes = "",
@@ -49,11 +60,25 @@ fn public(address: Ip) bool {
     }
 }
 
+fn permitted(address: Ip, loopback_port: ?u16) bool {
+    const port = loopback_port orelse return public(address);
+    return switch (address) {
+        .ip4 => |ip| ip.eql(.loopback(port)),
+        .ip6 => |ip| ip.eql(.loopback(port)),
+    };
+}
+
+const Network = struct {
+    threaded: Io.Threaded,
+    loopback_port: ?u16,
+};
+
 // Check the very address about to be connected, not a previous DNS answer.
-// The rest of the Threaded vtable (including TLS root loading) is unchanged.
+// A localhost request cannot fall back to public addresses or other ports.
 fn checkedConnect(ctx: ?*anyopaque, ip: *const Ip, options: Ip.ConnectOptions) Ip.ConnectError!Io.net.Socket {
-    if (!public(ip.*)) return error.AccessDenied;
     const threaded: *Io.Threaded = @ptrCast(@alignCast(ctx.?));
+    const network: *Network = @alignCast(@fieldParentPtr("threaded", threaded));
+    if (!permitted(ip.*, network.loopback_port)) return error.AccessDenied;
     return threaded.io().vtable.netConnectIp(ctx, ip, options);
 }
 
@@ -105,7 +130,7 @@ fn exchange(io: Io, a: Allocator, req: request.Request, sink: anytype) !void {
     meta.status = @backingInt(h.status);
     meta.headers = try responseHeaders(a, h);
     try sink.head(meta);
-    // A redirect target is not covered by this request's one-shot consent.
+    // Only the original target was validated; never follow a redirect.
     if (req.method == .HEAD or meta.status == 204 or meta.status == 304 or (meta.status >= 300 and meta.status < 400)) return;
     if (h.content_length) |size| if (size > req.limit()) return error.StreamTooLong;
     var transfer: [64]u8 = undefined;
@@ -146,12 +171,10 @@ const Pipe = struct {
 pub fn worker(io: Io, a: Allocator) !void {
     const input = try ipc.receive(io, a, .stdin()) orelse return;
     if (input.kind != .request) return error.InvalidFrame;
-    const args = try std.json.parseFromSliceLeaky([]const Bytes, a, input.payload, .{});
-    if (args.len < 2 or !request.handles(args[0])) return error.InvalidFrame;
-    const req = try request.parse(a, args);
-    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    var network = threaded.io();
+    const req = try decode(a, input.payload);
+    var context: Network = .{ .threaded = Io.Threaded.init(std.heap.smp_allocator, .{}), .loopback_port = req.loopback_port };
+    defer context.threaded.deinit();
+    var network = context.threaded.io();
     var table = network.vtable.*;
     table.netConnectIp = checkedConnect;
     network.vtable = &table;
@@ -202,6 +225,24 @@ test "web egress validates each actual socket destination including mapped addre
         try testing.expect(public(try Ip.parse(ip, 443)));
 }
 
+test "web worker confines a development request to its explicit loopback port" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const args = &[_]Bytes{ "http-get", "http://localhost:18080/test" };
+    const local = try decode(a, try std.json.Stringify.valueAlloc(a, Command{ .args = args, .mode = .ssp }, .{}));
+    try testing.expectError(error.InvalidUrl, decode(a, try std.json.Stringify.valueAlloc(a, Command{ .args = args, .mode = .restricted }, .{})));
+    for ([_]Bytes{ "127.0.0.1", "::1" }) |host| {
+        try testing.expect(permitted(try Ip.parse(host, 18080), local.loopback_port));
+        try testing.expect(!permitted(try Ip.parse(host, 18081), local.loopback_port));
+    }
+    for ([_]Bytes{ "127.0.0.2", "10.0.0.1", "93.184.216.34", "::ffff:127.0.0.1" }) |host| {
+        try testing.expect(!permitted(try Ip.parse(host, 18080), local.loopback_port));
+    }
+    const remote = try request.parse(a, &.{ "http-get", "http://news.example/" }, .ssp);
+    try testing.expect(!permitted(try Ip.parse("127.0.0.1", 80), remote.loopback_port));
+}
+
 test "web HTTP loopback preserves status, strips sensitive headers, never follows redirects and bounds nofile data" {
     const Fixture = struct {
         fn serve(io: Io, server: *Io.net.Server) !void {
@@ -239,8 +280,8 @@ test "web HTTP loopback preserves status, strips sensitive headers, never follow
     defer server.deinit(io);
     var task = try io.concurrent(Fixture.serve, .{ io, &server });
     errdefer _ = task.cancel(io) catch {};
-    var req = try request.parse(a, &.{ "http-post", "http://news.example/test", "a=b", "--nofile" });
-    req.url = try a.print("http://127.0.0.1:{d}/test", .{server.socket.address.getPort()});
+    const url = try a.print("http://127.0.0.1:{d}/test", .{server.socket.address.getPort()});
+    const req = try request.parse(a, &.{ "http-post", url, "a=b", "--nofile" }, .ssp);
     var sink: Fixture.Capture = .{ .a = a };
     try exchange(io, a, req, &sink);
     try testing.expectEqualStrings("hi", sink.body.items);

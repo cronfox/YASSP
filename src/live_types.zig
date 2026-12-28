@@ -128,6 +128,7 @@ pub const Dispatcher = struct {
     }
 };
 pub const Directive = struct {
+    authority: @import("permissions.zig").Source = .ghost,
     kind: enum { raise, notify, embed, embedrestart },
     id: Bytes,
     refs: []const Bytes = &.{},
