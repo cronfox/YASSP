@@ -170,7 +170,7 @@ fn dimensions(w: u32, h: u32) !png.Size {
 
 // Check the actual frame size before allowing the native JPEG decoder to
 // allocate. Reject unsupported coding modes rather than skipping their SOF.
-fn jpegSize(bytes: Bytes) !png.Size {
+pub fn jpegSize(bytes: Bytes) !png.Size {
     if (!std.mem.startsWith(u8, bytes, "\xff\xd8") or !std.mem.endsWith(u8, bytes, "\xff\xd9")) return error.InvalidImage;
     var rest = bytes[2..];
     while (rest.len >= 4 and rest[0] == 0xff) {

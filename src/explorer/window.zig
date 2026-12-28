@@ -61,6 +61,7 @@ const Previews = struct {
                 source.* = .{
                     .path = try a.dupe(u8, path),
                     .ghost_dir = if (kind == .ghost) try a.dupe(u8, row.entry.pack.ghost_dir) else "",
+                    .balloon = kind == .balloon,
                 };
             }
         }

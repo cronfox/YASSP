@@ -103,10 +103,46 @@ pub fn read(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     return self.readValidated(a, path);
 }
 
-/// SSP thumbnails can also be PNGs renamed to .pnr for color keying.
-pub fn readThumbnail(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
-    try validate(path, true);
+pub const Thumbnail = struct {
+    bytes: Bytes,
+    format: enum { png, pnr, jpeg },
+};
+
+fn readThumbnailFile(self: *Assets, a: std.mem.Allocator, folder: Bytes, name: Bytes) !Bytes {
+    if (folder.len == 0) return self.readValidated(a, name);
+    var buf: [4096]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ folder, name });
+    try validateRelative(path);
     return self.readValidated(a, path);
+}
+
+/// Only the standard Balloon preview can use JPEG. Ghosts and Shells,
+/// like named dress images and banners, use PNG and keyed PNR only.
+pub fn readThumbnail(self: *Assets, a: std.mem.Allocator, folder: Bytes, filename: ?Bytes, balloon: bool) !Thumbnail {
+    if (!balloon or filename != null) {
+        const name = filename orelse "thumbnail.png";
+        try validate(name, true);
+        const keyed = std.ascii.endsWithIgnoreCase(name, ".pnr");
+        const bytes = self.readThumbnailFile(a, folder, name) catch |err| {
+            if (err != error.FileNotFound or keyed) return err;
+            var buf: [4096]u8 = undefined;
+            const pnr = try std.fmt.bufPrint(&buf, "{s}.pnr", .{name[0 .. name.len - 4]});
+            return .{ .bytes = try self.readThumbnailFile(a, folder, pnr), .format = .pnr };
+        };
+        return .{ .bytes = bytes, .format = if (keyed) .pnr else .png };
+    }
+
+    for ([_]Bytes{ "thumbnail.png", "thumbnail.pnr", "thumbnail.jpg", "thumbnail.jpeg" }) |name| {
+        const bytes = self.readThumbnailFile(a, folder, name) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (std.mem.eql(u8, name, "thumbnail.pnr")) return .{ .bytes = bytes, .format = .pnr };
+        // UKADOC allows JPEG data under the standard thumbnail.png name.
+        const jpeg = !std.mem.eql(u8, name, "thumbnail.png") or std.mem.startsWith(u8, bytes, "\xff\xd8");
+        return .{ .bytes = bytes, .format = if (jpeg) .jpeg else .png };
+    }
+    return error.FileNotFound;
 }
 
 pub fn readIcon(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {

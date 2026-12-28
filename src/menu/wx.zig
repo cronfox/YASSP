@@ -26,7 +26,8 @@ const Actions = struct {
                 .path = cmd.value,
                 .ghost_dir = if (cmd.recent) |key| key.ghost_dir else try arena.dupe(u8, row.ghost_dir),
             },
-            .shell, .balloon => .{ .path = cmd.value },
+            .shell => .{ .path = cmd.value },
+            .balloon => .{ .path = cmd.value, .balloon = true },
             .dress => dress orelse .{},
             .portal, .recommend => blk: {
                 const root = master orelse break :blk .{};
@@ -328,7 +329,7 @@ test "site menus retain the selected record and local banner after frame replace
     try std.testing.expectEqualStrings("One\x01https://one.example/\x01art/one.png\x01\\0Hello", first.value);
     const previews = actions.entries.items(.source);
     try std.testing.expectEqualStrings("/ghost/master", previews[0].path);
-    try std.testing.expectEqualStrings("art/one.png", previews[0].filename);
+    try std.testing.expectEqualStrings("art/one.png", previews[0].filename.?);
     try std.testing.expectEqualStrings("", previews[1].path);
     const next = actions.lookup(rows.items[2].id).?;
     try std.testing.expectEqual(1, next.number);

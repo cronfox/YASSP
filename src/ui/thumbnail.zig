@@ -9,7 +9,9 @@ const Bitmap = @import("../surface/model.zig").Bitmap;
 pub const Source = struct {
     path: []const u8 = "",
     ghost_dir: []const u8 = "",
-    filename: []const u8 = "thumbnail.png",
+    balloon: bool = false,
+    /// Explicit dress and banner names always use PNG/PNR rules.
+    filename: ?[]const u8 = null,
 };
 
 pub const Provider = struct {
@@ -38,7 +40,7 @@ pub const Provider = struct {
         out.* = .{ .rgba = null, .width = 0, .height = 0 };
         if (index >= self.entries.len) return 0;
         const entry = self.entries[index];
-        if (entry.path.len == 0 or entry.filename.len == 0) return 0;
+        if (entry.path.len == 0) return 0;
         const bitmap = self.open(entry) catch {
             _ = self.scratch.reset(.free_all);
             return 0;
@@ -54,36 +56,33 @@ pub const Provider = struct {
     fn open(self: *Provider, entry: Source) !Bitmap {
         var files = try Assets.open(self.io, entry.path);
         defer files.close();
-        if (entry.ghost_dir.len != 0) {
-            var buf: [4096]u8 = undefined;
-            const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ entry.ghost_dir, entry.filename });
-            return self.read(&files, path) catch |err| switch (err) {
-                error.FileNotFound => self.read(&files, entry.filename),
-                else => err,
-            };
-        }
-        return self.read(&files, entry.filename);
-    }
-
-    fn read(self: *Provider, files: *Assets, path: []const u8) !Bitmap {
-        // Return compressed bytes immediately; only the decoded pixels need
-        // to survive across the native callback boundary.
+        // Only the decoded pixels must survive the native callback boundary.
         const gpa = self.scratch.child_allocator;
-        var keyed = std.ascii.endsWithIgnoreCase(path, ".pnr");
-        const bytes = files.readThumbnail(gpa, path) catch |err| blk: {
-            if (err != error.FileNotFound or keyed) return err;
-            // Only a validated .png can reach this fallback.
-            var buf: [4096]u8 = undefined;
-            const alternative = try std.fmt.bufPrint(&buf, "{s}.pnr", .{path[0 .. path.len - 4]});
-            keyed = true;
-            break :blk try files.readThumbnail(gpa, alternative);
+        const input = files.readThumbnail(gpa, entry.ghost_dir, entry.filename, entry.balloon) catch |err| blk: {
+            if (err != error.FileNotFound or entry.ghost_dir.len == 0) return err;
+            break :blk try files.readThumbnail(gpa, "", entry.filename, entry.balloon);
         };
+        const bytes = input.bytes;
         defer gpa.free(bytes);
-        if (bytes.len < @sizeOf(png.Header)) return error.InvalidPng;
-        const size = try png.headerSize(bytes[0..@sizeOf(png.Header)]);
+        const size = if (input.format == .jpeg)
+            try @import("../wallpaper.zig").jpegSize(bytes)
+        else if (bytes.len >= @sizeOf(png.Header))
+            try png.headerSize(bytes[0..@sizeOf(png.Header)])
+        else
+            return error.InvalidPng;
         if (size.width > 4096 or size.height > 4096 or size.width * size.height > 4 << 20)
             return error.ImageBudgetExceeded;
-        return image_io.prepare(self.scratch.allocator(), bytes, null, if (keyed) .key else .full, false);
+        const a = self.scratch.allocator();
+        if (input.format == .jpeg) {
+            // Reuse the bridge's in-memory wxJPEGHandler, not its desktop actions.
+            const native = wx.wallpaper() orelse return error.DecoderUnavailable;
+            const bitmap = try Bitmap.init(a, size.width, size.height);
+            if (native.jpeg(bytes.ptr, bytes.len, size.width, size.height, std.mem.sliceAsBytes(bitmap.pixels).ptr) != 1)
+                return error.InvalidImage;
+            return bitmap;
+        }
+        if (entry.balloon and input.format == .pnr) return png.decodePnr(a, bytes);
+        return image_io.prepare(a, bytes, null, if (input.format == .pnr) .key else .full, false);
     }
 };
 
@@ -119,6 +118,10 @@ test "thumbnail: the descriptor folder wins before package fallback, even for a 
     try testing.expectEqual(0, source.load.?(source.context, 0, &image));
     try testing.expectEqual(0, source.load.?(source.context, 2, &image));
     try tmp.dir.writeFile(io, .{ .sub_path = "THUMBNAIL.PNG", .data = try swatch(a, 23) });
+    // Unrelated JPEGs in the descriptor directory must not mask the
+    // package PNG, even when decoding JPEG is supported by the desktop.
+    try tmp.dir.writeFile(io, .{ .sub_path = "Ghost/Other/thumbnail.jpg", .data = "\xff\xd8\xff\xd9" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Ghost/Other/thumbnail.jpeg", .data = "\xff\xd8\xff\xd9" });
     try testing.expectEqual(1, source.load.?(source.context, 1, &image));
     try testing.expectEqual(2, image.width);
     try testing.expectEqual(1, image.height);
@@ -189,6 +192,61 @@ test "thumbnail: invalid rows, corrupt art and escapes clear a previous dress pr
         try testing.expectEqual(0, source.load.?(source.context, index, &image));
         try testing.expect(image.rgba == null and image.width == 0 and image.height == 0);
     }
+}
+
+test "thumbnail: JPEG selection respects package precedence, named rows and frame limits without wx" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var provider = Provider.init(io, testing.allocator);
+    defer provider.deinit();
+    const package = Source{ .path = root, .balloon = true };
+
+    // Single-component SOF headers only: the size gate must run before a
+    // native decoder or output allocation is needed, even in a headless test.
+    const frame = "\xff\xd8\xff\xc0\x00\x0b\x08";
+    const tail = "\x01\x01\x11\x00\xff\xd9";
+    try tmp.dir.writeFile(io, .{ .sub_path = "Thumbnail.JPEG", .data = frame ++ "\x08\x00\x08\x01" ++ tail });
+    try testing.expectError(error.ImageBudgetExceeded, provider.open(package));
+    try testing.expectError(error.FileNotFound, provider.open(.{ .path = root }));
+    try testing.expectError(error.FileNotFound, provider.open(.{ .path = root, .balloon = true, .filename = "thumbnail.png" }));
+    try testing.expectError(error.UnsafePath, provider.open(.{ .path = root, .filename = "Thumbnail.JPEG" }));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.jpg", .data = "\xff\xd8\xff\xe0\xff\xff\xff\xd9" });
+    try testing.expectError(error.InvalidImage, provider.open(package));
+    try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.jpg", .data = frame ++ "\x00\x01\x00\x01" ++ tail });
+    try testing.expectError(error.DecoderUnavailable, provider.open(package));
+    try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.pnr", .data = try swatch(a, 71) });
+    const keyed = try provider.open(package);
+    try testing.expectEqual(0, keyed.pixels[0].a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.png", .data = frame ++ "\x00\x01\x10\x01" ++ tail });
+    try testing.expectError(error.ImageBudgetExceeded, provider.open(package));
+    try testing.expectError(error.InvalidPng, provider.open(.{ .path = root, .filename = "thumbnail.png" }));
+    try testing.expectError(error.InvalidPng, provider.open(.{ .path = root }));
+
+    const source = provider.bind(&.{package});
+    var image: wx.c.YasspThumbnailImage = undefined;
+    try testing.expectEqual(0, source.load.?(source.context, 0, &image));
+    try testing.expect(image.rgba == null and image.width == 0 and image.height == 0);
+}
+
+test "thumbnail: a linked JPEG is not a missing candidate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "balloon");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.jpg", .data = "\xff\xd8" });
+    try tmp.dir.symLink(io, "../outside.jpg", "balloon/thumbnail.jpg", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, "balloon", testing.allocator);
+    defer testing.allocator.free(root);
+    var provider = Provider.init(io, testing.allocator);
+    defer provider.deinit();
+    try testing.expectError(error.UnsafePath, provider.open(.{ .path = root, .balloon = true }));
 }
 
 test "thumbnail: PNR fallback cannot follow a linked file or directory" {

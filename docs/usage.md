@@ -135,7 +135,7 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 菜单背景、选中行和左侧栏可分别使用 `menu.background.bitmap.filename`、`menu.foreground.bitmap.filename`、`menu.sidebar.bitmap.filename` 指定的本地 PNG。打开菜单时，SHIORI 返回的资源优先于当前 Shell 的 `descript.txt`，其次是 Ghost 的 `descript.txt`。SHIORI 图片从 Ghost 描述文件所在目录读取；描述文件指定的菜单图片先查当前 Shell，再查 Ghost 描述文件所在目录。关闭「使用 Ghost 指定的菜单标题和显示方式」可恢复系统菜单。
 
-用鼠标或键盘在切换、呼叫、最近使用、外壳、气球和换装子菜单中选择条目，或把鼠标停在管理器的资源行上，可以在工作区右下角预览缩略图。Ghost 先在该 Ghost 的 `descript.txt` 所在目录找 `thumbnail.png`，再找 `thumbnail.pnr`；两者都没有时才按同样的顺序查包根目录。外壳和气球只查各自的目录，换装使用部件指定的缩略图。切换到无图条目或关闭菜单会收起预览。没有 layer-shell 的 Wayland 桌面将预览放在所属窗口右下角。
+用鼠标或键盘在切换、呼叫、最近使用、外壳、气球和换装子菜单中选择条目，或把鼠标停在管理器的资源行上，可以在工作区右下角预览缩略图。Ghost 先在该 Ghost 的 `descript.txt` 所在目录找 `thumbnail.png`，再找 `thumbnail.pnr`；两者都没有时才按同样的顺序查包根目录。外壳和气球只查各自的目录，气球还支持 `thumbnail.jpg`、`thumbnail.jpeg` 以及名为 `thumbnail.png` 的 JPEG。气球的 PNR 缩略图按左上角像素的 RGB 取透明色。换装使用部件指定的缩略图。切换到无图条目或关闭菜单会收起预览。没有 layer-shell 的 Wayland 桌面将预览放在所属窗口右下角。
 
 **右键主角 → 选项 → Ghost 设置…** 可固定当前 Ghost 的置顶、外壳和气球倍率。在管理器中右击一行 Ghost 也能打开，包括启动前的选择窗口。勾选要单独设置的项，未勾选的项跟随本体默认值；「恢复默认」清除本窗口的覆盖，按「应用」或「确定」才保存。取消不撤销上一次已应用的修改。没有启动的 Ghost 在下次启动时生效。
 

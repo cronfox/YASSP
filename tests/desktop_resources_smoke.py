@@ -24,7 +24,7 @@ PREVIEWS = {
     "Loop": bytes.fromhex("d337ec"),
     "Zinnia": bytes.fromhex("98fa0d"),
     "Shell": bytes.fromhex("fba414"),
-    "Balloon": bytes.fromhex("01c5fb"),
+    "Balloon": bytes.fromhex("ff00fe"),  # solid colour survives JPEG YCbCr rounding
     "Ears": bytes.fromhex("fa254d"),
 }
 
@@ -42,6 +42,7 @@ def fixture(home):
         "callghostrootbutton.caption": "Call (&4)",
         "dressuprootbutton.caption": "Dress (&5)",
         "OnKeyPress": {"Reference0": {
+            "f3": r"\![open,balloonexplorer]\e",
             "f4": r"\_q\![set,balloontimeout,0]\1\s[10]Partner\0Primary\e",
         }},
     })
@@ -65,12 +66,24 @@ def fixture(home):
     for folder in (shell.parent / "z-missing", balloon.parent / "z-damaged"):
         folder.mkdir()
         (folder / "descript.txt").write_text(f"charset,UTF-8\nname,{folder.name}\n")
-    (balloon.parent / "z-damaged/thumbnail.png").write_bytes(b"not a PNG")
+    # Valid 1x1 JPEG frame header, but no scan. A failed native decode
+    # must dismiss the previous preview without interrupting the menu.
+    (balloon.parent / "z-damaged/thumbnail.jpg").write_bytes(
+        bytes.fromhex("ffd8 ffc0 000b 08 0001 0001 01 01 1100 ffd9"))
     solid(ghost / "thumbnail.png", PREVIEWS["Loop"])  # package-only fallback
+    # Only Balloons accept JPEG. Ghost descriptor JPEGs must not obscure
+    # the package-root PNG when previewing Loop.
+    run(MAGICK or "convert", "-size", "64x48", "xc:red", "JPEG:" + str(master / "thumbnail.jpg"))
     solid(other.parents[1] / "thumbnail.png", PREVIEWS["Loop"])  # must not shadow Zinnia
     solid(other / "thumbnail.png", PREVIEWS["Zinnia"])
     solid(shell / "thumbnail.png", PREVIEWS["Shell"])
-    solid(balloon / "thumbnail.png", PREVIEWS["Balloon"])
+    # SSP accepts JPEG bytes in thumbnail.png. Later the same package is
+    # previewed via the JPEG fallback in the Balloon Explorer.
+    for file in balloon.iterdir():
+        if file.name.lower() in {"thumbnail.png", "thumbnail.pnr", "thumbnail.jpg", "thumbnail.jpeg"}:
+            file.unlink()
+    run(MAGICK or "convert", "-size", "64x48", "xc:#" + PREVIEWS["Balloon"].hex(),
+        "-quality", "100", "JPEG:" + str(balloon / "thumbnail.png"))
     solid(shell / "ears.png", PREVIEWS["Ears"])
     return master
 
@@ -154,17 +167,17 @@ def preview(proc, name):
     wait(proc, f"bottom-right preview: {name or 'hidden'}", visible)
 
 
-def explorer(proc, shell):
+def explorer(proc, shell, shortcut, query, expected):
     focus(shell)
-    keys("ctrl+e")
+    keys(shortcut)
     manager = window(proc, "Explorer - Loop")
     focus(manager)
-    search("Zinnia")  # now displayed first, but still the second package
+    search(query)
     keys("ctrl+a")
     # Use the actual selected row, not an assumed title/menu/header height.
     x, y = wait(proc, "filtered Explorer row", lambda: strip(capture("x11"), SELECTED))
     run("xdotool", "mousemove", str(x + 16), str(y + 6))
-    preview(proc, "Zinnia")
+    preview(proc, expected)
     run("xdotool", "mousemove", "0", "0")
     preview(proc, None)
     keys("Escape")
@@ -218,7 +231,12 @@ def exercise(exe, tmp):
             if xpopup(pid, b"POPUP_MENU"):
                 xclick(0, 0, width, height)  # GTK may have closed only the child menu
             wait(proc, "popup dismissed", lambda: not xpopup(pid, b"POPUP_MENU"))
-        explorer(proc, shell)
+        explorer(proc, shell, "ctrl+e", "Zinnia", "Zinnia")  # filtered first row, second package
+        balloon = home / "balloon/watersurface"
+        (balloon / "thumbnail.png").rename(balloon / "Thumbnail.JpEg")
+        explorer(proc, shell, "F3", "watersurface", "Balloon")
+        (balloon / "Thumbnail.JpEg").rename(balloon / "thumbnail.jpg")
+        explorer(proc, shell, "F3", "watersurface", "Balloon")
         taskbar(proc, shell, False)
         keys("ctrl+q")
         if proc.wait(timeout=10):
