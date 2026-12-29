@@ -33,6 +33,8 @@ pub const Kind = enum(u8) {
     local_script = 18,
     local_script_untranslated = 19,
     local_value_notify = 20,
+    saori_request = 21,
+    saori_response = 22,
 
     fn requestsShiori(kind: Kind) bool {
         return switch (kind) {
@@ -71,19 +73,36 @@ fn readExact(io: Io, file: Io.File, dest: []u8) !bool {
     return true;
 }
 
-/// Returns null only for EOF between frames. The caller owns `payload`.
-pub fn receive(io: Io, allocator: Allocator, file: Io.File) !?Frame {
+const Header = struct { kind: Kind, len: u32 };
+
+fn readHeader(io: Io, file: Io.File) !?Header {
     var header: [9]u8 = undefined;
     if (!try readExact(io, file, &header)) return null;
     if (!std.mem.eql(u8, header[0..4], "YSP1")) return error.InvalidFrame;
     const kind = std.enums.fromInt(Kind, header[4]) orelse return error.InvalidFrame;
     const len = std.mem.readInt(u32, header[5..9], .little);
     if (len > max_payload) return error.FrameTooLarge;
-    const payload = try allocator.alloc(u8, len);
+    return .{ .kind = kind, .len = len };
+}
+
+fn readBody(io: Io, allocator: Allocator, file: Io.File, header: Header) !Frame {
+    const payload = try allocator.alloc(u8, header.len);
     errdefer allocator.free(payload);
     if (!try readExact(io, file, payload)) return error.TruncatedFrame;
-    return .{ .kind = kind, .payload = payload };
+    return .{ .kind = header.kind, .payload = payload };
 }
+
+/// Returns null only for EOF between frames. The caller owns `payload`.
+pub fn receive(io: Io, allocator: Allocator, file: Io.File) !?Frame {
+    return try readBody(io, allocator, file, try readHeader(io, file) orelse return null);
+}
+
+/// A synchronous callback on the wrapper's sole exchange task. Context
+/// outlives shutdown; both the request and the reply can borrow the scratch.
+pub const Reverse = struct {
+    context: *anyopaque,
+    dispatch: *const fn (*anyopaque, Io, Allocator, Bytes) anyerror!Bytes,
+};
 
 pub const Client = struct {
     child: std.process.Child,
@@ -91,6 +110,7 @@ pub const Client = struct {
     /// Exact startup payload, valid until close.
     ready: Bytes,
     ghost: bool,
+    reverse: ?Reverse = null,
     job: ?windows.HANDLE = null,
 
     mutex: Io.Mutex = .init,
@@ -108,26 +128,32 @@ pub const Client = struct {
     const unload_seconds = 3;
 
     pub fn spawn(io: Io, allocator: Allocator, argv: []const Bytes) !Client {
-        return start(io, allocator, argv, false, null);
+        return start(io, allocator, argv, false, null, null);
     }
 
     /// Start a Linux wrapper with one child-local environment assignment.
     pub fn spawnWithEnv(io: Io, allocator: Allocator, argv: []const Bytes, key: Bytes, value: Bytes) !Client {
         if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
-        return start(io, allocator, argv, false, .{ .key = key, .value = value });
+        return start(io, allocator, argv, false, .{ .key = key, .value = value }, null);
+    }
+
+    pub fn spawnWithReverse(io: Io, allocator: Allocator, argv: []const Bytes, key: Bytes, value: Bytes, reverse: Reverse) !Client {
+        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+        return start(io, allocator, argv, false, .{ .key = key, .value = value }, reverse);
     }
 
     /// Start an isolated process tree with ordered, pipelined Ghost calls.
     pub fn spawnGhost(io: Io, allocator: Allocator, argv: []const Bytes) !Client {
-        return start(io, allocator, argv, true, null);
+        return start(io, allocator, argv, true, null, null);
     }
 
-    fn start(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool, env_override: ?EnvOverride) !Client {
+    fn start(io: Io, allocator: Allocator, argv: []const Bytes, ghost: bool, env_override: ?EnvOverride, reverse: ?Reverse) !Client {
         var client: Client = .{
             .child = try startChild(io, allocator, argv, ghost, env_override),
             .allocator = allocator,
             .ready = "",
             .ghost = ghost,
+            .reverse = reverse,
         };
         if (builtin.os.tag == .windows and ghost) {
             client.job = Job.attach(client.child) catch |err| {
@@ -141,6 +167,7 @@ pub const Client = struct {
         if (hello.kind == .failure) {
             const role: Bytes = if (ghost) "Ghost" else "wrapper";
             std.debug.print("yassp: {s} startup failed: {s}\n", .{ role, hello.payload[0..@min(hello.payload.len, 256)] });
+            client.reverse = null; // Initialization failed before the shutdown loop.
             client.close(io);
             return error.ChildInitializationFailed;
         }
@@ -274,21 +301,37 @@ pub const Client = struct {
 
     fn exchange(self: *Client, io: Io, arena: Allocator, outgoing: ?Frame, ticket: u64, done: *Io.Event) !?Frame {
         defer done.set(io);
-        if (outgoing) |frame| {
-            try send(io, self.child.stdin.?, frame.kind, frame.payload);
-            if (frame.kind == .shutdown) {
-                self.child.stdin.?.close(io);
-                self.child.stdin = null;
-                try waitForExit(self.child.id.?);
-                return null;
+        if (outgoing) |frame| try send(io, self.child.stdin.?, frame.kind, frame.payload);
+        const stopping = outgoing != null and outgoing.?.kind == .shutdown;
+        if (!stopping or self.reverse != null) {
+            try self.awaitReplyTurn(io, ticket);
+            const input = self.child.stdout.?;
+            while (true) {
+                const header = try readHeader(io, input) orelse return error.ChildDisconnected;
+                if (header.kind == .saori_request) {
+                    const reverse = self.reverse orelse return error.InvalidFrame;
+                    // Never take another ticket or extend this transaction's deadline.
+                    // Neither caller allocator is necessarily shorter-lived than the Ghost.
+                    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                    defer scratch.deinit();
+                    const request = try readBody(io, scratch.allocator(), input, header);
+                    const response = try reverse.dispatch(reverse.context, io, scratch.allocator(), request.payload);
+                    try send(io, self.child.stdin.?, .saori_response, response);
+                    continue;
+                }
+                if (stopping) {
+                    if (header.kind != .response or header.len != 0) return error.InvalidFrame;
+                    break;
+                }
+                const expected: Kind = if (outgoing == null) .ready else .response;
+                if (header.kind != expected and header.kind != .failure) return error.InvalidFrame;
+                return try readBody(io, arena, input, header);
             }
         }
-        try self.awaitReplyTurn(io, ticket);
-        const reply = try receive(io, arena, self.child.stdout.?) orelse return error.ChildDisconnected;
-        errdefer arena.free(reply.payload);
-        const expected: Kind = if (outgoing == null) .ready else .response;
-        if (reply.kind != expected and reply.kind != .failure) return error.InvalidFrame;
-        return reply;
+        self.child.stdin.?.close(io);
+        self.child.stdin = null;
+        try waitForExit(self.child.id.?);
+        return null;
     }
 
     // Never consume the exit status here: a timeout racing a POSIX wait
@@ -630,6 +673,117 @@ test "client preserves ready and per-request failure, then sends shutdown before
     try testing.expectEqualStrings("boot", client.ready);
     client.close(io);
     try testing.expectEqualSlices(u8, "YSP1\x05\x00\x00\x00\x00", try tmp.dir.readFile(io, "stop", &buf));
+}
+
+const ReversePeer = struct {
+    count: usize = 0,
+
+    fn spawn(self: *ReversePeer, script: Bytes) !Client {
+        return Client.spawnWithReverse(testing.io, testing.allocator, &.{ "/bin/sh", "-c", script }, "ROLE", "wrapper", .{
+            .context = self,
+            .dispatch = dispatch,
+        });
+    }
+
+    fn dispatch(ctx: *anyopaque, _: Io, arena: Allocator, bytes: Bytes) !Bytes {
+        const self: *ReversePeer = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        if (std.mem.eql(u8, bytes, "bad")) return "SAORI/1.0 400 Bad Request\r\n\r\n";
+        try testing.expectEqualStrings("a\x00\xff\r\n\r\n", bytes);
+        return arena.dupe(u8, "b\xff\x00\r\n\r\n");
+    }
+
+    const ready = "printf 'YSP1\\001\\000\\000\\000\\000'; ";
+    const query = "printf 'YSP1\\025\\007\\000\\000\\000a\\000\\377\\r\\n\\r\\n'; ";
+    const read_stop = "dd bs=1 count=9 >/dev/null; ";
+};
+
+test "reverse calls preserve opaque bytes through startup, multiple requests and unload" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var peer: ReversePeer = .{};
+    var client = try peer.spawn(
+        \\set -e
+        \\test "$ROLE" = wrapper
+        \\query() {
+        \\  printf 'YSP1\025\007\000\000\000a\000\377\r\n\r\n'
+        \\  test "$(dd bs=1 count=16 | od -An -tx1 | tr -d ' \n')" = 59535031160700000062ff000d0a0d0a
+        \\}
+        \\query
+        \\printf 'YSP1\001\004\000\000\000boot'
+        \\dd bs=1 count=10 >/dev/null
+        \\printf 'YSP1\025\003\000\000\000bad'
+        \\test "$(dd bs=1 count=38 | tail -c 29 | tr -d '\r\n')" = 'SAORI/1.0 400 Bad Request'
+        \\query
+        \\printf 'YSP1\004\003\000\000\000bad'
+        \\dd bs=1 count=10 >/dev/null
+        \\query
+        \\printf 'YSP1\003\002\000\000\000ok'
+        \\dd bs=1 count=9 >/dev/null
+        \\query
+        \\printf 'YSP1\003\000\000\000\000'
+    );
+    errdefer client.close(io);
+    try testing.expectEqualStrings("boot", client.ready);
+    try testing.expectEqual(1, peer.count);
+    for ([_]Kind{ .saori_request, .saori_response }) |kind|
+        try testing.expectError(error.InvalidFrame, client.call(io, testing.allocator, kind, ""));
+    const failure = try client.call(io, testing.allocator, .request, "1");
+    defer testing.allocator.free(failure.payload);
+    try testing.expectEqual(Kind.failure, failure.kind);
+    try testing.expectEqualStrings("bad", failure.payload);
+    const reply = try client.call(io, testing.allocator, .request, "2");
+    defer testing.allocator.free(reply.payload);
+    try testing.expectEqualStrings("ok", reply.payload);
+    try testing.expectEqual(4, peer.count);
+    try client.shutdown(io);
+    try testing.expectEqual(5, peer.count);
+    try testing.expect(client.child.id == null);
+}
+
+test "reverse frames require a bound wrapper, the correct direction and an empty shutdown acknowledgement" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const argv = &[_]Bytes{ "/bin/sh", "-c", ReversePeer.query };
+    try testing.expectError(error.InvalidFrame, Client.spawn(io, testing.allocator, argv));
+    try testing.expectError(error.InvalidFrame, Client.spawnGhost(io, testing.allocator, argv));
+    var peer: ReversePeer = .{};
+    try testing.expectError(error.InvalidFrame, peer.spawn("printf 'YSP1\\026\\000\\000\\000\\000'"));
+    try testing.expectError(error.ChildInitializationFailed, peer.spawn("printf 'YSP1\\004\\003\\000\\000\\000bad'; cat >/dev/null"));
+    const stop = ReversePeer.ready ++ ReversePeer.read_stop;
+    for ([_]struct { Bytes, anyerror }{
+        .{ stop ++ "exit 0", error.ChildDisconnected },
+        .{ stop ++ "printf 'YSP1\\004\\000\\000\\000\\000'", error.InvalidFrame },
+        .{ stop ++ "printf 'YSP1\\003\\001\\000\\000\\000x'", error.InvalidFrame },
+        .{ stop ++ "printf 'YSP1\\003\\000\\000\\000\\000'; exit 1", error.ChildExitFailed },
+    }) |case| {
+        var client = try peer.spawn(case[0]);
+        try testing.expectError(case[1], client.shutdown(io));
+        try testing.expect(client.child.id == null);
+    }
+}
+
+test "reverse exchange shares the outer deadline and reaps a disconnected or stalled wrapper" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const start = ReversePeer.ready ++ "IFS= read -r line; ";
+    const after = start ++ ReversePeer.query ++ "dd bs=1 count=16 >/dev/null; ";
+    for ([_]struct { Bytes, anyerror }{
+        .{ start ++ "printf 'YSP1\\025\\001\\000\\000\\000'", error.ChildDisconnected },
+        .{ start ++ "printf 'YSP1\\025\\001\\000\\000\\001'", error.FrameTooLarge },
+        .{ after ++ "exit 0", error.ChildDisconnected },
+        .{ after ++ ReversePeer.ready, error.InvalidFrame },
+        .{ after ++ "exec /bin/sleep 5", error.Timeout },
+    }) |case| {
+        var peer: ReversePeer = .{};
+        var client = try peer.spawn(case[0]);
+        defer client.close(io);
+        const request: Frame = .{ .kind = .request, .payload = "event\n" };
+        try testing.expectError(case[1], client.transact(io, testing.allocator, request, .fromMilliseconds(250)));
+        if (case[1] == error.Timeout) try testing.expectEqual(1, peer.count);
+        try testing.expect(client.child.id == null);
+        try testing.expectError(error.ChildDisconnected, client.call(io, testing.allocator, .request, "next"));
+    }
 }
 
 test "vanish checked IPC shutdown distinguishes clean exit from a failed wrapper or resident" {
