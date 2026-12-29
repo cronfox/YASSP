@@ -467,7 +467,7 @@ const Pump = struct {
     lifecycle: @import("../platform/os_linux.zig").Source = .{},
     // Only this pointer array changes order. Signal data stays at a fixed
     // address until the corresponding GtkWindow is destroyed.
-    slots: [2 * t.max_scopes]?Window = @splat(null),
+    slots: []?Window = &.{},
     order: [2 * t.max_scopes]*Window = undefined,
     stack: groups.Stack = .{},
     count: usize = 0,
@@ -499,8 +499,11 @@ const Pump = struct {
         const backend = std.mem.span(api.g_type_name_from_instance(display));
         const x11 = std.mem.eql(u8, backend, "GdkX11Display");
         if (!x11 and !std.mem.eql(u8, backend, "GdkWaylandDisplay")) return error.UnsupportedVideoDriver;
+        const slots = try gpa.alloc(?Window, if (mode == .desktop) 2 * t.max_scopes else 1);
+        @memset(slots, null);
         return .{
             .gpa = gpa,
+            .slots = slots,
             .mode = mode,
             .api = api,
             .display = display,
@@ -526,6 +529,7 @@ const Pump = struct {
             i -= 1;
             if (self.slots[i]) |*w| w.deinit();
         }
+        self.gpa.free(self.slots);
         for (self.outputs.items) |output| output.deinit();
         self.outputs.deinit(self.gpa);
         for (self.cursors.values) |cursor| if (cursor) |handle| gtk.api.g_object_unref(handle);
@@ -608,14 +612,14 @@ const Pump = struct {
     }
 
     fn find(self: *Pump, id: t.WindowId) ?*Window {
-        for (&self.slots) |*slot| {
+        for (self.slots) |*slot| {
             if (slot.*) |*w| if (std.meta.eql(w.id, id)) return w;
         }
         return null;
     }
 
     fn create(self: *Pump, id: t.WindowId, title: [*:0]const u8, parent: ?*Window) !*Window {
-        for (&self.slots) |*slot| {
+        for (self.slots) |*slot| {
             if (slot.* != null) continue;
             const popup = parent != null and !self.x11 and self.layer == null;
             slot.* = .{
@@ -714,7 +718,7 @@ const Pump = struct {
                 if (!w.visible) continue;
                 if (!w.subsurface() and std.meta.eql(w.at, frame.position) and
                     (w.placement == null or w.placement.?.reference == frame.reference)) continue;
-                try w.apply(frame.*, if (w.id.part == .balloon) self.order[i - 1] else null, false, false);
+                try w.apply(frame, if (w.id.part == .balloon) self.order[i - 1] else null, false, false);
             }
             return;
         }
@@ -726,8 +730,8 @@ const Pump = struct {
             const index = if (mapping) |order| order.mappingIndex(frames, pair) else pair;
             const shell = self.order[index];
             const balloon = self.order[index + 1];
-            const body = frames[index];
-            const speech = frames[index + 1];
+            const body = &frames[index];
+            const speech = &frames[index + 1];
             // Unmap children first, but never show a subsurface before its
             // parent is mapped. A focused layer disappearing after a choice
             // would also lose the Ghost's keyboard: keep its existing focus
@@ -1400,7 +1404,7 @@ const Window = struct {
         self.placement = pos;
     }
 
-    fn apply(self: *Window, frame: t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
+    fn apply(self: *Window, frame: *const t.Frame, parent: ?*Window, keep_mapped: bool, repaint: bool) !void {
         self.selecting = frame.select_epoch != null;
         const moved = !self.visible or !std.meta.eql(self.at, frame.position);
         self.at = frame.position;
@@ -1440,7 +1444,8 @@ const Window = struct {
     fn present(self: *Window, view: View, input: ?model.Bitmap) !void {
         const api = self.api;
         const size = view.size;
-        if (!std.meta.eql(size, self.size)) {
+        const previous = self.size;
+        if (!std.meta.eql(size, previous)) {
             const w: c_int = @intCast(size.w);
             const h: c_int = @intCast(size.h);
             if (self.surface) |old| api.cairo_surface_destroy(old);
@@ -1454,8 +1459,18 @@ const Window = struct {
         api.cairo_surface_flush(surface);
         // ARGB32 rows have no padding beyond their four-byte pixels.
         const pixels: [*]u32 = @ptrCast(@alignCast(api.cairo_image_surface_get_data(surface)));
-        try render(view, self.pump.gpa, pixels[0 .. size.w * size.h], &self.rects);
+        const buffer = pixels[0 .. size.w * size.h];
+        const same_shape = self.region != null and self.input_region == null and input == null and view.sameShape(previous, buffer);
+        if (same_shape) {
+            _ = view.paint(buffer);
+        } else try render(view, self.pump.gpa, buffer, &self.rects);
         api.cairo_surface_mark_dirty(surface);
+        if (!same_shape) try self.updateShape(input);
+        api.gtk_widget_queue_draw(self.widget);
+    }
+
+    fn updateShape(self: *Window, input: ?model.Bitmap) !void {
+        const api = self.api;
         if (self.region) |old| api.cairo_region_destroy(old);
         self.region = api.cairo_region_create_rectangles(self.rects.items.ptr, @intCast(self.rects.items.len));
         if (api.cairo_region_status(self.region.?) != 0) return error.ImageRegionFailed;
@@ -1469,7 +1484,6 @@ const Window = struct {
         // Do not wait for draw: an empty X11 bounding region can prevent
         // the next expose entirely, even if the next frame is opaque.
         self.applyShape();
-        api.gtk_widget_queue_draw(self.widget);
     }
 
     fn applyShape(self: *Window) void {

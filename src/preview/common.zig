@@ -253,6 +253,17 @@ pub fn View(comptime sampling: enum { fixed16, exact }) type {
             return self.image.at(@intCast(p.x), @intCast(p.y)).a != 0;
         }
 
+        // Compare against the last native backing store before overwriting it.
+        // The region depends only on zero vs nonzero alpha, not color or opacity.
+        // Scaled previews and separate diagnostic masks rebuild their own runs.
+        pub fn sameShape(self: Self, previous: Size, pixels: []const u32) bool {
+            if (!std.meta.eql(previous, self.size) or !std.meta.eql(self.size, Size.from(self.image))) return false;
+            for (pixels, self.image.pixels) |old, new| {
+                if ((old >> 24 == 0) != (new.a == 0)) return false;
+            }
+            return true;
+        }
+
         pub fn paint(self: Self, pixels: []u32) Runs {
             const image = self.image;
             const w = self.size.w;
@@ -322,6 +333,22 @@ test "layered DIB is top-down premultiplied BGRA with zero RGB in transparent ho
     _ = view.paint(&dib);
     try std.testing.expectEqualSlices(u32, &.{ 0x80804010, 0, 0xff000102, 0xffff0000 }, &dib);
     try std.testing.expectEqual(255, pixels[0].r);
+}
+
+test "native shapes ignore color changes but not faint holes, resizes or zoom" {
+    var pixels: [4]model.Pixel = @splat(.{ .r = 255, .g = 0, .b = 0, .a = 1 });
+    pixels[2].a = 0;
+    const view: View(.exact) = .{ .image = .{ .width = 2, .height = 2, .pixels = &pixels }, .size = .{ .w = 2, .h = 2 } };
+    const previous = [_]u32{ 0xff00ff00, 0xff0000ff, 0, 0x01000000 };
+    try std.testing.expect(view.sameShape(view.size, &previous));
+    try std.testing.expect(!view.sameShape(.{ .w = 1, .h = 4 }, &previous));
+    const scaled: View(.fixed16) = .{ .image = view.image, .size = .{ .w = 4, .h = 1 } };
+    try std.testing.expect(!scaled.sameShape(scaled.size, &previous));
+    pixels[2].a = 1;
+    try std.testing.expect(!view.sameShape(view.size, &previous));
+    pixels[2].a = 0;
+    pixels[3].a = 0;
+    try std.testing.expect(!view.sameShape(view.size, &previous));
 }
 
 test "zoomed input excludes transparent holes and includes faint pixels at both edges" {

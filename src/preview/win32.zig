@@ -249,11 +249,11 @@ fn present(hwnd: usize, image: model.Bitmap, size: Size) !void {
     defer layer.deinit();
     const view = View{ .image = image, .size = size };
     _ = view.paint(try layer.buffer(size));
-    try layer.upload(hwnd, info.work.area().place(rect.area().center(), size));
+    try layer.upload(hwnd, info.work.area().place(rect.area().center(), size), false);
 }
 
-// Keep one selected DIB across typewriter and animation frames. Only the
-// backing allocation is reusable: the alpha region can change on every draw.
+// Keep one selected DIB across typewriter and animation frames. The old
+// pixels remain available for an exact region comparison until paint.
 const Layer = struct {
     dc: win.HDC,
     stock: ?win.HANDLE = null,
@@ -290,14 +290,17 @@ const Layer = struct {
         return self.pixels[0 .. size.w * size.h];
     }
 
-    fn upload(self: *Layer, hwnd: usize, position: Point) !void {
+    fn upload(self: *Layer, hwnd: usize, position: ?Point, same_shape: bool) !void {
         const size = self.size;
-        var runs: common.Runs = .{ .pixels = self.pixels[0 .. size.w * size.h], .width = size.w };
-        try shape(hwnd, &runs);
+        if (!same_shape) {
+            var runs: common.Runs = .{ .pixels = self.pixels[0 .. size.w * size.h], .width = size.w };
+            try shape(hwnd, &runs);
+        }
         const native = NativeSize{ .width = @intCast(size.w), .height = @intCast(size.h) };
         const origin = Point{ .x = 0, .y = 0 };
         const blend = [4]u8{ 0, 0, 255, 1 }; // AC_SRC_OVER, full opacity, AC_SRC_ALPHA
-        if (UpdateLayeredWindow(hwnd, null, &position, &native, self.dc, &origin, 0, &blend, 2) == 0)
+        const target = if (position) |*point| point else null;
+        if (UpdateLayeredWindow(hwnd, null, target, &native, self.dc, &origin, 0, &blend, 2) == 0)
             return error.LayeredWindowUpdateFailed;
     }
 };
@@ -794,7 +797,7 @@ const Part = struct {
         // Iconic popups have synthetic coordinates. Restore from the newest
         // frame, not the one that happened to be visible at minimize time.
         if (self.signals.minimized or self.app.minimized()) return;
-        const frame = self.frame;
+        const frame = &self.frame;
         const image = frame.bitmap orelse {
             self.clearInk();
             // A hidden frame has no native position. In particular, moving a
@@ -815,13 +818,16 @@ const Part = struct {
             return;
         }
         const size = Size.from(image);
-        if (showing or !std.meta.eql(target, self.signals.position) or !std.meta.eql(self.layer.size, size))
-            self.signals.observed = null;
+        const moved = showing or self.signals.display_changed or !std.meta.eql(target, self.signals.position);
+        if (moved or !std.meta.eql(self.layer.size, size)) self.signals.observed = null;
         self.signals.applying = true;
         defer self.signals.applying = false;
         self.signals.display_changed = false;
+        const previous = self.layer.size;
         const pixels = try self.layer.buffer(size);
         const view = View{ .image = image, .size = size };
+        // A diagnostic spill is split after painting and needs two regions.
+        const same_shape = frame.input_bitmap == null and self.collision_ink == null and view.sameShape(previous, pixels);
         _ = view.paint(pixels);
         if (firstSpill(pixels, frame.input_bitmap)) |start| {
             if (self.collision_ink == null) self.collision_ink = try CollisionInk.init(self);
@@ -830,7 +836,7 @@ const Part = struct {
         } else self.clearInk();
 
         const position: Point = .{ .x = target.x, .y = target.y };
-        try self.layer.upload(self.hwnd, position);
+        try self.layer.upload(self.hwnd, if (moved) position else null, same_shape);
         self.uploaded = frame.bitmap_id;
         self.signals.position = target;
         if (showing) {
@@ -841,7 +847,7 @@ const Part = struct {
             try self.syncTopmost();
         }
         if (self.collision_ink) |*ink| {
-            try ink.layer.upload(ink.hwnd, position);
+            try ink.layer.upload(ink.hwnd, position, false);
             ink.position = target;
             if (IsWindowVisible(ink.hwnd) == 0) _ = ShowWindow(ink.hwnd, 8); // SW_SHOWNA
         }
@@ -1547,9 +1553,10 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     defer _ = UnregisterClassW(class.name, class.instance);
     const ole_ready = ole.OleInitialize(null) >= 0;
     defer if (ole_ready) ole.OleUninitialize();
-    var parts: [2 * t.max_scopes]Part = undefined;
+    const parts = try gpa.create([2 * t.max_scopes]Part);
+    defer gpa.destroy(parts);
     var state = Live{
-        .handles = .init(&parts),
+        .handles = .init(parts),
         .ole_ready = ole_ready,
         .gpa = gpa,
         .driver = driver,
@@ -1665,7 +1672,7 @@ extern "gdi32" fn CombineRgn(*anyopaque, *anyopaque, *anyopaque, i32) callconv(.
 extern "user32" fn MonitorFromWindow(usize, u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn GetMonitorInfoW(win.HANDLE, *MonitorInfo) callconv(.winapi) i32;
 extern "user32" fn TranslateMessage(*const user.Message) callconv(.winapi) i32;
-extern "user32" fn UpdateLayeredWindow(usize, ?win.HDC, *const Point, *const NativeSize, win.HDC, *const Point, u32, *const [4]u8, u32) callconv(.winapi) i32;
+extern "user32" fn UpdateLayeredWindow(usize, ?win.HDC, ?*const Point, *const NativeSize, win.HDC, *const Point, u32, *const [4]u8, u32) callconv(.winapi) i32;
 extern "gdi32" fn CreateCompatibleDC(?win.HDC) callconv(.winapi) ?win.HDC;
 extern "gdi32" fn DeleteDC(win.HDC) callconv(.winapi) i32;
 extern "gdi32" fn CreateDIBSection(win.HDC, *const BitmapInfoHeader, u32, *[*]u32, ?win.HANDLE, u32) callconv(.winapi) ?win.HANDLE;
