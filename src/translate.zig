@@ -12,8 +12,17 @@ fn decimal(buf: *[32]u8, number: u64) Bytes {
     return std.fmt.bufPrint(buf, "{d}", .{number}) catch unreachable;
 }
 
-fn valueOf(a: Allocator, token: sakura.Token, ctx: t.Variables, buf: *[32]u8) !?Bytes {
-    const name = token.name;
+const Variable = struct {
+    offset: usize,
+    end: usize,
+    name: Bytes,
+    property: ?Bytes,
+    word: ?Word,
+    before: enum { other, bare_command, separate, variable },
+};
+
+fn valueOf(a: Allocator, variable: Variable, ctx: t.Variables, buf: *[32]u8) !?Bytes {
+    const name = variable.name;
     inline for (.{ "username", "selfname", "selfname2", "keroname", "lastghostname", "lastobjectname" }) |key| {
         if (eql(u8, name, key)) return @field(ctx, key);
     }
@@ -27,8 +36,8 @@ fn valueOf(a: Allocator, token: sakura.Token, ctx: t.Variables, buf: *[32]u8) !?
     if (eql(u8, name, "wronghour")) return decimal(buf, (ctx.hour + 1) % 24);
     if (eql(u8, name, "et")) return std.fmt.bufPrint(buf, "{d}時間", .{ctx.elapsed_ms / std.time.ms_per_hour + 1}) catch unreachable;
 
-    if (!eql(u8, name, "property") or token.args.len != 1) return null;
-    return @import("runtime_properties.zig").expandValue(a, ctx, token.args[0], buf);
+    const key = variable.property orelse return null;
+    return @import("runtime_properties.zig").expandValue(a, ctx, key, buf);
 }
 
 fn append(a: Allocator, out: *std.ArrayList(u8), bytes: Bytes) !void {
@@ -86,46 +95,65 @@ pub fn expand(a: Allocator, script: Bytes, ctx: t.Variables) !Bytes {
 
 pub fn expandWithWords(a: Allocator, script: Bytes, ctx: t.Variables, words: ?WordLookup) !Bytes {
     if (std.mem.findScalar(u8, script, '%') == null) return script;
-    const tokens = try sakura.parse(a, script);
+    // Validate the entire script before invoking Word or property callbacks.
+    // Only substitutions and their left boundaries need to survive this pass.
+    var iter: sakura.Iterator = .{ .source = script, .arena = a };
+    var variables: std.ArrayList(Variable) = .empty;
+    var before: @FieldType(Variable, "before") = .other;
+    var lookup = words != null;
+    while (try iter.next()) |token| {
+        if (lookup and token.kind == .command) {
+            if (eql(u8, token.name, "e") or eql(u8, token.name, "z")) {
+                while (try iter.next() != null) {}
+                break;
+            }
+            // A Word reply may have downgraded the script. The player then
+            // ignores close, so keep expanding ordinary variables.
+            if (eql(u8, token.name, "-")) lookup = false;
+        }
+        if (token.kind == .variable) {
+            try variables.append(a, .{
+                .offset = token.offset,
+                .end = token.offset + token.raw.len,
+                .name = token.name,
+                .property = if (token.args.len == 1 and eql(u8, token.name, "property")) token.args[0] else null,
+                .word = if (lookup) std.meta.stringToEnum(Word, token.name) else null,
+                .before = before,
+            });
+        }
+        before = switch (token.kind) {
+            .command => if (token.args.len == 0) .bare_command else .other,
+            .unknown => if (token.args.len == 0) .separate else .other,
+            .text => if (barePercent(token.raw)) .separate else .other,
+            .variable => .variable,
+        };
+    }
     var out: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     var buf: [32]u8 = undefined;
     var after_command = false;
     var word_start: usize = 0;
-    var lookup = words;
-    for (tokens, 0..) |token, i| {
-        if (token.kind != .variable) {
-            if (lookup != null and token.kind == .command) {
-                if (eql(u8, token.name, "e") or eql(u8, token.name, "z")) break;
-                // A Word reply may have downgraded the script. The player
-                // then ignores close, so keep expanding ordinary variables.
-                if (eql(u8, token.name, "-")) lookup = null;
-            }
-            after_command = token.kind == .command and token.args.len == 0;
-            continue;
-        }
-        const marker = eql(u8, token.name, "*");
-        const word = if (lookup != null) std.meta.stringToEnum(Word, token.name) else null;
+    for (variables.items) |variable| {
+        if (variable.before != .variable) after_command = variable.before == .bare_command;
+        const marker = eql(u8, variable.name, "*");
+        const word = variable.word;
         const value = if (word) |kind|
-            try lookup.?.call(lookup.?.context, a, kind)
+            try words.?.call(words.?.context, a, kind)
         else if (marker)
             "\\![*]"
         else
-            try valueOf(a, token, ctx, &buf) orelse {
+            try valueOf(a, variable, ctx, &buf) orelse {
                 after_command = false;
                 continue;
             };
-        try append(a, &out, script[start..token.offset]);
-        start = token.offset + token.raw.len;
+        if (start == 0 and script.len <= @import("ipc.zig").max_payload)
+            try out.ensureTotalCapacityPrecise(a, script.len);
+        try append(a, &out, script[start..variable.offset]);
+        start = variable.end;
         // Unknown commands (even \?) can consume a following identifier.
         // Also protect optional arguments and bare '%' from new syntax.
-        const separate = i != 0 and switch (tokens[i - 1].kind) {
-            .unknown => tokens[i - 1].args.len == 0,
-            .text => barePercent(tokens[i - 1].raw),
-            else => false,
-        };
         const next = if (value.len == 0) script[start..] else value;
-        if (separate or (word != null and wordBoundary(out.items[word_start..])) or
+        if (variable.before == .separate or (word != null and wordBoundary(out.items[word_start..])) or
             (after_command and std.mem.startsWith(u8, next, "[")))
             try append(a, &out, "\\_?\\_?");
         if (value.len != 0) after_command = false;
@@ -233,6 +261,44 @@ test "expand preserves literal regions, raw command arguments and escaped percen
         .selfname2 = "陽",
         .keroname = "蛙",
     }));
+}
+
+test "sparse variables in dense scripts retain command arguments and literal text through OnTranslate" {
+    const run = "\\p[5]\\i[5876]\\_l[12,38]\\f[color,23,42,0]█";
+    const end = "\\_?%username\\_?\\![raise,OnValue,%username]";
+    const suffix = "%username" ++ end;
+    const body_len = run.len * 256;
+    var script: [body_len + suffix.len]u8 = undefined;
+    for (0..256) |i| @memcpy(script[i * run.len ..][0..run.len], run);
+    @memcpy(script[body_len..], suffix);
+    var space: [script.len * 2]u8 = undefined;
+    var pool = std.heap.FixedBufferAllocator.init(&space);
+    var capture: Capture = .{};
+    const result = try translate(pool.allocator(), capture.dispatcher(), .{ .id = "OnTalk" }, &script, .{ .username = "陽" });
+    const event = try capture.recorded(1, 4);
+    try testing.expectEqualStrings(script[0..body_len], event.refs[0].?[0..body_len]);
+    try testing.expectEqualStrings("陽" ++ end, event.refs[0].?[body_len..]);
+    try testing.expectEqualStrings(event.refs[0].?, result);
+}
+
+test "word expansion validates ignored tails before any lookup and honors close boundaries" {
+    const Lookup = struct {
+        fn call(context: *anyopaque, _: Allocator, _: Word) !Bytes {
+            const count: *usize = @ptrCast(@alignCast(context));
+            count.* += 1;
+            return "result";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var count: usize = 0;
+    const words: WordLookup = .{ .context = &count, .call = Lookup.call };
+    try testing.expectError(error.UnclosedArguments, expandWithWords(a, "%ms\\e\\i[", .{}, words));
+    try testing.expectEqual(0, count);
+    const expanded = try expandWithWords(a, "%ms\\-%ms\\e%hour", .{ .hour = 4 }, words);
+    try testing.expectEqualStrings("result\\-%ms\\e4", expanded);
+    try testing.expectEqual(1, count);
 }
 
 test "expanded names and property data cannot become commands, variables or links" {

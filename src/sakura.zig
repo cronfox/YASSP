@@ -11,6 +11,15 @@ pub const Token = struct {
     args: []const Bytes = &.{},
     text: Bytes = "",
     legacy_choice: bool = false,
+    // Fits in Token's existing alignment padding on 64-bit platforms.
+    animation_id: u32 = 0,
+    has_animation_id: bool = false,
+
+    /// Only a single, unquoted decimal \i argument is eligible. A miss must
+    /// still use the ordinary command path (names, options, escaped fields).
+    pub fn numericAnimation(self: *const Token) ?u32 {
+        return if (self.has_animation_id) self.animation_id else null;
+    }
 
     /// Options remain in args in source order. Repeated names are significant.
     pub fn options(self: *const Token) Options {
@@ -76,24 +85,29 @@ pub const Options = struct {
 /// Tokenize only; even script: values and text following \e remain inert data.
 /// The source and arena must both outlive the result. Offsets count bytes.
 pub fn parse(arena: Allocator, source: Bytes) ![]const Token {
-    var parser: Parser = .{ .source = source, .arena = arena };
+    var parser: Iterator = .{ .source = source, .arena = arena };
     var tokens: std.ArrayList(Token) = .empty;
-    while (parser.pos < source.len) {
-        const offset = parser.pos;
-        if (parser.at('\\') and !parser.escaped(.text)) {
-            const token = try parser.command();
-            try tokens.append(arena, token);
-            if (is(token.name, "_!") or is(token.name, "_?")) {
-                try parser.literal(&tokens, token.raw);
-            }
-        } else if (parser.variableStart()) {
-            try tokens.append(arena, try parser.variable());
-        } else {
-            const text = try parser.value(.text, null);
-            try tokens.append(arena, .{ .kind = .text, .offset = offset, .raw = source[offset..parser.pos], .text = text });
-        }
+    while (try parser.advance()) |token| {
+        try tokens.append(arena, token);
+        // Wait for actual tokens before reserving: a large literal or an
+        // escaped block can contain many markers and still be one record.
+        if (tokens.items.len == 32 and source.len - parser.pos >= 2048)
+            try tokens.ensureTotalCapacityPrecise(arena, tokens.items.len + tokenHint(source[parser.pos..]));
     }
     return tokens.items;
+}
+
+// A capacity estimate only. Count possible records and the text runs after
+// bracketed arguments, without looking into the grammar or splitting fields.
+fn tokenHint(source: Bytes) usize {
+    var markers: usize = 0;
+    var text: usize = 0;
+    for (source[0 .. source.len - 1], source[1..]) |c, next| {
+        const plain = next != '\\' and next != '%';
+        markers += @intFromBool((c == '\\' and plain) or (c == '%' and variableInitial(next)));
+        text += @intFromBool(c == ']' and plain);
+    }
+    return markers + @min(markers, text) + 8;
 }
 
 fn is(a: Bytes, b: Bytes) bool {
@@ -103,6 +117,10 @@ fn is(a: Bytes, b: Bytes) bool {
 fn oneOf(value: Bytes, choices: []const Bytes) bool {
     for (choices) |choice| if (is(value, choice)) return true;
     return false;
+}
+
+fn variableInitial(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '*' or c == '_';
 }
 
 fn identifier(c: u8) bool {
@@ -128,24 +146,113 @@ fn form(name: Bytes) Form {
     return if (catalog.classify(name, &.{}) != null) .bare else .unknown;
 }
 
-const Parser = struct {
+/// Tokenize on demand. A token's args are valid only until the next call;
+/// source and arena must both outlive the iterator. Use parse for retention.
+pub const Iterator = struct {
     source: Bytes,
     arena: Allocator,
     pos: usize = 0,
     // Unquoted extension content up to this offset already failed to close.
     failed_until: usize = 0,
 
-    fn at(self: *const Parser, c: u8) bool {
+    literal_marker: ?Bytes = null,
+    scratch: [4]Bytes = undefined,
+    spare: []Bytes = &.{},
+
+    pub fn next(self: *Iterator) !?Token {
+        self.spare = &self.scratch;
+        return self.advance();
+    }
+
+    inline fn advance(self: *Iterator) !?Token {
+        if (self.literal_marker) |marker| return try self.literal(marker);
+        const offset = self.pos;
+        if (offset == self.source.len) return null;
+        if (self.at('\\') and !self.escaped(.text)) {
+            if (try self.drawingCommand()) |token| return token;
+            const token = try self.command();
+            if (is(token.name, "_!") or is(token.name, "_?")) self.literal_marker = token.raw;
+            return token;
+        }
+        if (self.variableStart()) return try self.variable();
+        const text = try self.value(.text, null);
+        return .{ .kind = .text, .offset = offset, .raw = self.source[offset..self.pos], .text = text };
+    }
+
+    // parse consumes stable chunks; next reuses scratch instead. The chunks
+    // never move, even when decoded fields allocate in the same arena.
+    inline fn smallArgs(self: *Iterator, fields: []const Bytes) ![]const Bytes {
+        if (self.spare.len < fields.len) {
+            const hint = @min(1024, self.pos / 4, (self.source.len - self.pos) / 8);
+            self.spare = try self.arena.alloc(Bytes, @max(fields.len, hint));
+        }
+        const result = self.spare[0..fields.len];
+        @memcpy(result, fields);
+        self.spare = self.spare[fields.len..];
+        return result;
+    }
+
+    // Recognize complete, ordinary drawing commands only. No state changes
+    // until the closing bracket: every other spelling goes through command.
+    inline fn drawingCommand(self: *Iterator) !?Token {
+        const tail = self.source[self.pos..];
+        if (tail.len < 5) return null;
+        const offset = self.pos;
+        if ((tail[1] == 'i' or tail[1] == 'p') and tail[2] == '[') {
+            var end: usize = 3;
+            var id: u64 = 0;
+            while (end < tail.len and end < 13 and std.ascii.isDigit(tail[end])) : (end += 1)
+                id = id * 10 + (tail[end] - '0');
+            if (end == 3 or end == tail.len or tail[end] != ']' or id > std.math.maxInt(u32)) return null;
+            self.pos += end + 1;
+            return .{
+                .kind = .command,
+                .offset = offset,
+                .raw = tail[0 .. end + 1],
+                .name = tail[1..2],
+                .args = try self.smallArgs(&.{tail[3..end]}),
+                .animation_id = if (tail[1] == 'i') @intCast(id) else 0,
+                .has_animation_id = tail[1] == 'i',
+            };
+        }
+        const font = std.mem.startsWith(u8, tail, "\\f[color,");
+        if (!font and !std.mem.startsWith(u8, tail, "\\_l[")) return null;
+        var fields: [4]Bytes = undefined;
+        var start: usize = if (font) "\\f[color,".len else "\\_l[".len;
+        if (font) fields[0] = tail[3..8];
+        const count: usize = if (font) 4 else 2;
+        const first: usize = if (font) 1 else 0;
+        for (first..count) |i| {
+            var end = start;
+            while (end < tail.len) : (end += 1) switch (tail[end]) {
+                ',', ']' => break,
+                '\\', '"' => return null,
+                else => {},
+            };
+            if (end == tail.len or (tail[end] == ']') != (i + 1 == count)) return null;
+            fields[i] = tail[start..end];
+            start = end + 1;
+        }
+        self.pos += start;
+        return .{
+            .kind = .command,
+            .offset = offset,
+            .raw = tail[0..start],
+            .name = if (font) tail[1..2] else tail[1..3],
+            .args = try self.smallArgs(fields[0..count]),
+        };
+    }
+
+    fn at(self: *const Iterator, c: u8) bool {
         return self.pos < self.source.len and self.source[self.pos] == c;
     }
 
-    fn variableStart(self: *const Parser) bool {
+    fn variableStart(self: *const Iterator) bool {
         if (!self.at('%') or self.pos + 1 == self.source.len) return false;
-        const c = self.source[self.pos + 1];
-        return std.ascii.isAlphabetic(c) or c == '*' or c == '_';
+        return variableInitial(self.source[self.pos + 1]);
     }
 
-    fn variable(self: *Parser) !Token {
+    fn variable(self: *Iterator) !Token {
         const offset = self.pos;
         self.pos += 1;
         const start = self.pos;
@@ -167,7 +274,7 @@ const Parser = struct {
         return .{ .kind = .variable, .offset = offset, .raw = self.source[offset..self.pos], .name = name, .args = args };
     }
 
-    fn command(self: *Parser) !Token {
+    fn command(self: *Iterator) !Token {
         const offset = self.pos;
         self.pos += 1;
         if (self.pos == self.source.len) return error.DanglingEscape;
@@ -185,7 +292,7 @@ const Parser = struct {
         var legacy_choice = false;
         if (syntax == .short and self.pos < self.source.len and std.ascii.isDigit(self.source[self.pos])) {
             if (is(prefix, "w") and self.at('0')) return error.InvalidWait;
-            args = try self.arena.dupe(Bytes, &.{self.source[self.pos..][0..1]});
+            args = try self.smallArgs(&.{self.source[self.pos..][0..1]});
             self.pos += 1;
         } else {
             if (syntax == .choice) {
@@ -226,7 +333,7 @@ const Parser = struct {
         };
     }
 
-    fn extension(self: *Parser, offset: usize, name: Bytes) !Token {
+    fn extension(self: *Iterator, offset: usize, name: Bytes) !Token {
         var args: []const Bytes = &.{};
         if (self.at('[')) {
             self.pos += 1;
@@ -255,7 +362,7 @@ const Parser = struct {
     // Remember a synchronization point as we scan, never replay a broken quote
     // as top-level script. A subsequent probe inside the same failed span stops
     // at its first unquoted record instead of probing the entire suffix again.
-    fn extensionCount(self: *Parser) !?usize {
+    fn extensionCount(self: *Iterator) !?usize {
         var probe: Probe = .{};
         var count: usize = 0;
         while (true) {
@@ -293,19 +400,19 @@ const Parser = struct {
         }
     }
 
-    fn arguments(self: *Parser, name: Bytes, syntax: Form, numbered: bool, legacy_choice: ?*bool) ![]const Bytes {
+    fn arguments(self: *Iterator, name: Bytes, syntax: Form, numbered: bool, legacy_choice: ?*bool) ![]const Bytes {
         self.pos += 1; // [
         const first = try self.field(false, null);
         if (self.at(']')) {
             self.pos += 1;
-            if (syntax != .choice) return self.arena.dupe(Bytes, &.{first});
+            if (syntax != .choice) return self.smallArgs(&.{first});
             // The legacy form has [ID][title], not [title,ID].
             if (!self.at('[')) return error.MissingArguments;
             self.pos += 1;
             const title = try self.field(true, null);
             self.pos += 1;
             legacy_choice.?.* = true;
-            return self.arena.dupe(Bytes, &.{ first, title });
+            return self.smallArgs(&.{ first, title });
         }
         if (numbered) return error.InvalidChoice;
         var args: std.ArrayList(Bytes) = .empty;
@@ -335,7 +442,7 @@ const Parser = struct {
         return args.items;
     }
 
-    fn field(self: *Parser, title: bool, probe: ?*Probe) !Bytes {
+    fn field(self: *Iterator, title: bool, probe: ?*Probe) !Bytes {
         const quoted = self.at('"');
         if (quoted) self.pos += 1;
         const item = try self.value(if (quoted) .quoted else if (title) .title else .argument, probe);
@@ -350,18 +457,18 @@ const Parser = struct {
 
     const Mode = enum { text, argument, quoted, title };
 
-    fn escaped(self: *const Parser, mode: Mode) bool {
+    fn escaped(self: *const Iterator, mode: Mode) bool {
         if (self.pos + 1 >= self.source.len) return false;
-        const next = self.source[self.pos + 1];
+        const following = self.source[self.pos + 1];
         return switch (self.source[self.pos]) {
-            '\\' => next == '\\' or next == '%' or (mode != .text and next == ']'),
-            '"' => mode == .quoted and next == '"',
+            '\\' => following == '\\' or following == '%' or (mode != .text and following == ']'),
+            '"' => mode == .quoted and following == '"',
             else => false,
         };
     }
 
     // Leave plain values borrowed; copy only when removing an escape.
-    fn value(self: *Parser, mode: Mode, probe: ?*Probe) !Bytes {
+    fn value(self: *Iterator, mode: Mode, probe: ?*Probe) !Bytes {
         const start = self.pos;
         var part = start;
         var decoded: std.ArrayList(u8) = .empty;
@@ -401,18 +508,19 @@ const Parser = struct {
         return decoded.items;
     }
 
-    fn literal(self: *Parser, tokens: *std.ArrayList(Token), marker: Bytes) !void {
+    fn literal(self: *Iterator, marker: Bytes) !Token {
         const start = self.pos;
         while (std.mem.findScalarPos(u8, self.source, self.pos, '\\')) |i| {
             if (std.mem.startsWith(u8, self.source[i..], marker)) {
                 const body = self.source[start..i];
                 if (body.len != 0) {
-                    try tokens.append(self.arena, .{ .kind = .text, .offset = start, .raw = body, .text = body });
+                    self.pos = i;
+                    return .{ .kind = .text, .offset = start, .raw = body, .text = body };
                 }
+                self.literal_marker = null;
                 self.pos = i + marker.len;
                 const close = self.source[i..self.pos];
-                try tokens.append(self.arena, .{ .kind = .command, .offset = i, .raw = close, .name = close[1..] });
-                return;
+                return .{ .kind = .command, .offset = i, .raw = close, .name = close[1..] };
             }
             self.pos = i + 1;
             if (self.at('\\')) self.pos += 1;
@@ -447,6 +555,59 @@ test "escape pairs stay literal; offsets and raw are byte ranges even after deco
         pos += token.raw.len;
     }
     try testing.expectEqual(source.len, pos);
+}
+
+test "dense commands retain their arguments, byte ranges and adjacent text on a bounded arena" {
+    const run = "\\p[24]\\i[60342]\\_l[12,38]\\f[color,23,42,0]█";
+    const count = 192;
+    var source: [run.len * count]u8 = undefined;
+    for (0..count) |i| @memcpy(source[i * run.len ..][0..run.len], run);
+    var space: [count * (5 * @sizeOf(Token) + 8 * @sizeOf(Bytes)) * 3 / 2]u8 = undefined;
+    var pool = std.heap.FixedBufferAllocator.init(&space);
+    const tokens = try parse(pool.allocator(), &source);
+    try testing.expectEqual(count * 5, tokens.len);
+    for (0..count) |i| {
+        const group = tokens[i * 5 ..][0..5];
+        try testing.expectEqual(i * run.len, group[0].offset);
+        try testing.expectEqualStrings("24", group[0].args[0]);
+        try testing.expectEqualStrings("60342", group[1].args[0]);
+        try testing.expectEqualStrings("38", group[2].args[1]);
+        try testing.expectEqualStrings("42", group[3].args[2]);
+        try testing.expectEqualStrings("█", group[4].text);
+    }
+}
+
+test "numeric animations require a single plain decimal field without changing the original argument" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tokens = try parse(arena.allocator(),
+        \\\i[00023]\i[4294967295]\i[4294967296]\i[1_0]\i[5,wait]\i["4"]\i[3\]0]\p[5]\i[]\invent[8]
+    );
+    try testing.expectEqual(10, tokens.len);
+    try testing.expectEqualStrings("00023", tokens[0].args[0]);
+    try testing.expectEqual(23, tokens[0].numericAnimation().?);
+    try testing.expectEqual(4294967295, tokens[1].numericAnimation().?);
+    for (tokens[2..]) |*token| try testing.expectEqual(null, token.numericAnimation());
+    try testing.expectEqualStrings("1_0", tokens[3].args[0]);
+    try testing.expectEqualStrings("wait", tokens[4].args[1]);
+    try testing.expectEqualStrings("4", tokens[5].args[0]);
+    try testing.expectEqualStrings("3]0", tokens[6].args[0]);
+    try testing.expectEqual(.unknown, tokens[9].kind);
+}
+
+test "drawing commands fall back on quotes, escaped delimiters, extra fields and extensions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const tokens = try parse(arena.allocator(),
+        \\\_l["@-2px",centerx]\f[color,1\]2,3,4]\f[color,1,2,3,4]\f[colored,1,2,3]\_long[1,2]\\i[12]
+    );
+    try testing.expectEqual(6, tokens.len);
+    try testing.expectEqualStrings("@-2px", tokens[0].args[0]);
+    try testing.expectEqualStrings("1]2", tokens[1].args[1]);
+    try testing.expectEqualStrings("4", tokens[2].args[4]);
+    try testing.expectEqual(.unknown, tokens[3].kind);
+    try testing.expectEqual(.unknown, tokens[4].kind);
+    try testing.expectEqualStrings("\\i[12]", tokens[5].text);
 }
 
 test "one-digit shorthands leave adjacent numerals and brackets in the text" {
