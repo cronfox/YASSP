@@ -6,20 +6,29 @@ const t = @import("../live_types.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = m.Bytes;
 
+// Leading separates rows or columns; it is not part of the inline advance.
+const leading = 2;
+
+fn emSize(step: anytype) @TypeOf(step) {
+    return @max(1, step -| leading);
+}
+
 /// Paint and hit testing share the complete vertical cell, including the
 /// right-hand underline outside a narrow, centered glyph's ink bounds.
 pub fn labelCell(run: m.Run, vertical: bool) m.Rect {
     var cell = run.bounds;
-    if (vertical and run.picture == null and cell.width() < cell.height()) {
-        const step = cell.height();
-        cell.left -= @divFloor(step - cell.width(), 2);
-        cell.right = cell.left + step;
+    if (vertical and run.picture == null) {
+        const step = cell.height() + leading;
+        if (cell.width() < step) {
+            cell.left -= @divFloor(step - cell.width(), 2);
+            cell.right = cell.left + step;
+        }
     }
     return cell;
 }
 
 pub fn lineStep(height: u16) u32 {
-    return @as(u32, height) + 2;
+    return @as(u32, height) + leading;
 }
 
 /// The first page starts at origin. A scrolled page fills the entire
@@ -197,21 +206,23 @@ fn appendRun(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, text: 
     if (width > 1 << 20) return error.InvalidFontMetrics;
     const w: i32 = @intCast(width);
     const left = if (vertical) x + @divFloor(step - w, 2) else x;
-    if (w == 0 or left >= clip.right or left + w <= clip.left or y >= clip.bottom or y + step <= clip.top) return;
+    const height = if (vertical) emSize(step) else step;
+    if (w == 0 or left >= clip.right or left + w <= clip.left or y >= clip.bottom or y + height <= clip.top) return;
     try runs.append(arena, .{
         .text = text,
         .label = label,
         .span = span,
-        .bounds = .{ .left = left, .right = left + w, .top = y, .bottom = y + step },
+        .bounds = .{ .left = left, .right = left + w, .top = y, .bottom = y + height },
     });
 }
 
 fn appendColumn(arena: Allocator, runs: *std.ArrayList(m.Run), clip: m.Rect, style: anytype, text: Bytes, label: ?u32, span: ?u32, left: i32, top: i32, step: i32) !i32 {
     var pen = top;
     var index: usize = 0;
-    while (pen < clip.bottom) : (pen += step) {
+    const advance = emSize(step);
+    while (pen < clip.bottom) : (pen += advance) {
         const glyph = clusters.next(text, &index) orelse break;
-        if (pen + step <= clip.top) continue;
+        if (pen + advance <= clip.top) continue;
         try appendRun(arena, runs, clip, glyph, label, span, left, pen, step, try style.measure(glyph), true);
     }
     return pen;
@@ -304,7 +315,7 @@ const Rich = struct {
         var result = self.pen;
         inline for (.{ "x", "y" }) |key| {
             if (@field(at, key)) |axis| {
-                const em: f64 = @floatFromInt(@max(1, step - 2));
+                const em: f64 = @floatFromInt(emSize(step));
                 const from: f64 = @floatFromInt(@field(if (axis.relative) self.pen else base, key));
                 @field(result, key) = switch (axis.unit) {
                     .center => @divFloor(@field(self.opt.canvas, key) - @field(image, key), 2),
@@ -340,7 +351,7 @@ const Rich = struct {
                     const piece = bytes[cursor.offset..part.end];
                     const height: i32 = @intCast(part.step);
                     const width = br.width orelse if (self.window.vertical)
-                        @as(u32, @intCast(clusters.count(piece))) * part.step
+                        @as(u32, @intCast(clusters.count(piece))) * emSize(part.step)
                     else
                         try (try selectFace(face, part.span)).measure(piece);
                     if (width > 1 << 20) return error.InvalidFontMetrics;
@@ -583,7 +594,7 @@ const Window = struct {
         if (limit < 0 and mode == .occupied) return .{ .end = 0, .next = 0 };
         var cursor = start;
         var remaining: u32 = @intCast(@max(0, limit));
-        const margin = if (mode == .nowrap or limit < 0 or self.vertical) 0 else self.margin;
+        const margin = if (mode == .nowrap or limit < 0) 0 else self.margin;
         var width: ?u32 = null;
         var protected: usize = 0;
         while (cursor.offset < end) {
@@ -591,10 +602,11 @@ const Window = struct {
             const piece = text[cursor.offset..part.end];
             const compact = mode != .nowrap and part.span != null and self.spans[part.span.?].compact_choice;
             const available = remaining + margin;
+            const point = if (compact) available else remaining;
             const fit = if (self.vertical)
-                columnFit(piece, part.step, remaining)
+                columnFit(piece, emSize(part.step), point, available)
             else
-                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), if (compact) available else remaining, .{ .wrap = if (compact) 0 else margin });
+                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), point, .{ .wrap = available - point });
             const advance = fit.width.?;
             const occupied = mode == .occupied or cursor.offset != start.offset;
             if (compact) {
@@ -677,12 +689,13 @@ const Window = struct {
 
 const Fit = struct { end: usize, width: ?u32 = null };
 
-fn columnFit(text: Bytes, step: u32, limit: u32) Fit {
+fn columnFit(text: Bytes, em: u32, point: u32, available: u32) Fit {
     var end: usize = 0;
     var advance: u32 = 0;
-    for (0..@max(1, limit / step)) |_| {
+    const cells = @min(point / em + 1, available / em);
+    for (0..@max(1, cells)) |_| {
         _ = clusters.next(text, &end) orelse break;
-        advance += step;
+        advance += em;
     }
     return .{ .end = end, .width = advance };
 }
@@ -1194,7 +1207,7 @@ test "inline vertical links keep their indices through marker, wrap, and scroll"
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 23;
-    geo.wrap = 25;
+    geo.wrap = 18;
     const page = try layout(arena.allocator(), geo, .{
         .text = "A甲乙丙Z",
         .spans = &.{.{ .start = 1, .end = 10, .label = 0 }},
@@ -1207,7 +1220,7 @@ test "inline vertical links keep their indices through marker, wrap, and scroll"
         try std.testing.expectEqualStrings(text, run.text);
         try std.testing.expectEqual(label, run.label);
     }
-    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 15 }, page.runs[0].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 13 }, page.runs[0].bounds);
     try std.testing.expectEqual(23, page.runs[2].bounds.left);
 }
 
@@ -1265,6 +1278,35 @@ test "mixed hard line breaks preserve blank lines and clamp scrolling to the las
     try std.testing.expectEqual(5, end.runs[0].bounds.top);
 }
 
+test "vertical wordwrappoint uses em advances along the column and leading only between columns" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var face: TestFace = .{ .line_height = 14 };
+    var geo = testGeometry();
+    geo.vertical = true;
+    geo.origin.x = 43;
+    geo.wrap = 29; // 24px from the origin: a third 12px cell starts here.
+    const text = "甲乙丙丁";
+    for ([_][]const t.Span{ &.{}, &.{
+        .{ .start = 0, .end = 0, .layout = .{ .alignment = .{ .horizontal = .left } } },
+        .{ .start = 6, .end = text.len, .label = 0 },
+    } }) |spans| {
+        const page = try layout(pool.allocator(), geo, .{
+            .text = text,
+            .spans = spans,
+            .labels = if (spans.len == 0) &.{} else &.{.{ .text = "丙丁" }},
+        }, &face, 0);
+        try std.testing.expectEqual(2, page.lines);
+        try std.testing.expectEqual(4, page.runs.len);
+        for (page.runs, [_]i32{ 5, 17, 29, 5 }, [_]i32{ 43, 43, 43, 29 }) |run, top, right| {
+            try std.testing.expectEqual(m.Rect{ .left = right - 14, .right = right, .top = top, .bottom = top + 12 }, labelCell(run, true));
+        }
+    }
+    geo.valid.bottom = 40;
+    const clipped = try layout(pool.allocator(), geo, .{ .text = text }, &face, 0);
+    try std.testing.expectEqual(5, clipped.runs[2].bounds.top);
+}
+
 test "vertical clusters wrap in one-cell columns without separating marks or variation selectors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1272,7 +1314,7 @@ test "vertical clusters wrap in one-cell columns without separating marks or var
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 43;
-    geo.wrap = 15;
+    geo.wrap = 12;
     const page = try layout(arena.allocator(), geo, .{ .text = "は\u{3099}葛\u{e0100}e\u{301}Z" }, &face, 0);
     try std.testing.expectEqual(4, page.lines);
     try std.testing.expectEqual(4, page.runs.len);
@@ -1303,7 +1345,7 @@ test "rich vertical clusters align and advance a joined emoji link as one cell" 
     }, &face, 0);
     try std.testing.expectEqual(1, page.lines);
     try std.testing.expectEqual(3, page.runs.len);
-    for (page.runs, [_]Bytes{ kana, link, "X" }, [_]i32{ 15, 25, 35 }, [_]?u32{ null, 0, null }) |run, glyph, top, label| {
+    for (page.runs, [_]Bytes{ kana, link, "X" }, [_]i32{ 21, 29, 37 }, [_]?u32{ null, 0, null }) |run, glyph, top, label| {
         try std.testing.expectEqualStrings(glyph, run.text);
         try std.testing.expectEqual(top, run.bounds.top);
         try std.testing.expectEqual(label, run.label);
@@ -1317,14 +1359,14 @@ test "vertical clusters survive word-break backtracking and separator skipping" 
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 43;
-    geo.wrap = 25;
+    geo.wrap = 20;
     const page = try layout(arena.allocator(), geo, .{ .text = "-\u{301}ab" }, &face, 0);
     try std.testing.expectEqual(3, page.runs.len);
     try std.testing.expectEqualStrings("-\u{301}", page.runs[0].text);
     try std.testing.expectEqualStrings("a", page.runs[1].text);
     try std.testing.expectEqual(5, page.runs[1].bounds.top);
 
-    geo.wrap = 15;
+    geo.wrap = 12;
     const spaces = try layout(arena.allocator(), geo, .{ .text = "a \u{301}b" }, &face, 0);
     try std.testing.expectEqual(3, spaces.runs.len);
     try std.testing.expectEqualStrings(" \u{301}", spaces.runs[1].text);
@@ -1337,14 +1379,14 @@ test "vertical text scrolls by right-to-left column and centers each upright gly
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 23;
-    geo.wrap = 25;
+    geo.wrap = 20;
     const page = try layout(arena.allocator(), geo, .{ .text = "あい字A\n𠮷", .scroll = 1 }, &face, 0);
     try std.testing.expectEqual(3, page.lines);
     try std.testing.expectEqual(2, page.visible);
     try std.testing.expectEqual(3, page.runs.len);
     try std.testing.expectEqualStrings("字", page.runs[0].text);
-    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 15 }, page.runs[0].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 36, .top = 15, .right = 40, .bottom = 25 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 33, .top = 5, .right = 43, .bottom = 13 }, page.runs[0].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 36, .top = 13, .right = 40, .bottom = 21 }, page.runs[1].bounds);
     try std.testing.expectEqualStrings("𠮷", page.runs[2].text);
     try std.testing.expectEqual(23, page.runs[2].bounds.left);
 }
@@ -1462,16 +1504,16 @@ test "vertical marker offsets only the first column and does not eat labels" {
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 23;
-    geo.wrap = 25;
+    geo.wrap = 18;
     const options: m.Options = .{ .labels = &.{.{ .text = "甲乙丙" }} };
     const page = try layout(arena.allocator(), geo, options, &face, 6);
     try std.testing.expectEqual(2, page.lines);
     try std.testing.expectEqual(11, page.runs[0].bounds.top);
     try std.testing.expectEqual(3, page.runs[1].bounds.left);
     try std.testing.expectEqual(5, page.runs[1].bounds.top);
-    try std.testing.expectEqual(15, page.runs[2].bounds.top);
+    try std.testing.expectEqual(13, page.runs[2].bounds.top);
 
-    const full = try layout(arena.allocator(), geo, options, &face, 11);
+    const full = try layout(arena.allocator(), geo, options, &face, 14);
     try std.testing.expectEqual(3, full.lines);
     try std.testing.expectEqual(2, full.runs.len);
     try std.testing.expectEqualStrings("甲", full.runs[0].text);
@@ -1669,7 +1711,7 @@ test "rich vertical text moves left by a line, advances by image height, then wr
     var geo = testGeometry();
     geo.vertical = true;
     geo.origin.x = 33;
-    geo.wrap = 29;
+    geo.wrap = 24;
     const page = try layout(a, geo, .{
         .text = "甲\u{fffc}\u{fffc}A乙",
         .spans = &.{
@@ -1682,8 +1724,8 @@ test "rich vertical text moves left by a line, advances by image height, then wr
     }, &face, 0);
     try std.testing.expectEqual(4, page.runs.len);
     try std.testing.expectEqual(m.Rect{ .left = 15, .top = 5, .right = 21, .bottom = 17 }, page.runs[1].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 16, .top = 17, .right = 20, .bottom = 27 }, page.runs[2].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 5, .right = 13, .bottom = 15 }, page.runs[3].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 16, .top = 17, .right = 20, .bottom = 25 }, page.runs[2].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 5, .right = 13, .bottom = 13 }, page.runs[3].bounds);
     try std.testing.expectEqual(@as(?u32, 0), page.runs[3].label);
 }
 

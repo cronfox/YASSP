@@ -1967,8 +1967,8 @@ test "script link palette vertical hit targets cover wide glyphs and narrow mark
     page.geometry.vertical = true;
     // The same 10px column contains advances wider and narrower than one cell.
     var runs = [_]balloon.model.Run{
-        .{ .label = 0, .text = "W", .bounds = .{ .left = 18, .right = 32, .top = 20, .bottom = 30 } },
-        .{ .label = 1, .text = "i", .bounds = .{ .left = 23, .right = 27, .top = 30, .bottom = 40 } },
+        .{ .label = 0, .text = "W", .bounds = .{ .left = 18, .right = 32, .top = 20, .bottom = 28 } },
+        .{ .label = 1, .text = "i", .bounds = .{ .left = 23, .right = 27, .top = 28, .bottom = 36 } },
     };
     page.page.runs = &runs;
     const dst = page.canvas.bitmap;

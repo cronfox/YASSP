@@ -4703,7 +4703,7 @@ test "choice wrapping moves scaled vertical targets and sends the whole title th
         \\origin.x,70
         \\origin.y,8
         \\font.height,16
-        \\wordwrappoint.y,44
+        \\validrect.bottom,44
     });
     const paper = try @import("surface/model.zig").Bitmap.init(a, 100, 80);
     @memset(paper.pixels, .{ .r = 255, .g = 255, .b = 255, .a = 255 });
@@ -4720,14 +4720,14 @@ test "choice wrapping moves scaled vertical targets and sends the whole title th
     const view = try renderer.draw(io, gpa, a, snapshot.scene);
     const id = t.WindowId{ .part = .balloon };
     // The anchor occupies the top cell of column one. The choice must
-    // leave its second cell empty and fill [51,78) x [12,66) at 150%.
+    // leave its second cell empty and fill [51,78) x [12,60) at 150%.
     const anchor = view.hit(id, .{ .x = 90, .y = 12 });
     try std.testing.expectEqual(0, anchor.label);
     try std.testing.expectEqual(null, view.hit(id, .{ .x = 78, .y = 42 }).label);
     try std.testing.expectEqual(null, view.hit(id, .{ .x = 50, .y = 12 }).label);
     try std.testing.expectEqual(1, view.hit(id, .{ .x = 51, .y = 12 }).label);
-    try std.testing.expectEqual(null, view.hit(id, .{ .x = 77, .y = 66 }).label);
-    const choice = view.hit(id, .{ .x = 77, .y = 65 });
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 77, .y = 60 }).label);
+    const choice = view.hit(id, .{ .x = 77, .y = 59 });
     try std.testing.expectEqual(1, choice.label);
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = snapshot.generation });
     try std.testing.expect(s.stage.player.link(0, 0).?.visited);
