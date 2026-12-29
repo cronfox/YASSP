@@ -312,7 +312,9 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 
 ### Linux 预编译包
 
-**官方 Linux 压缩包**将 wxGTK 3.4.0 和 C++ 运行库静态链接进 `libyassp-wx.so`，不需要系统 wxWidgets 或随包的 `libwx*.so`。主程序仍按需加载该桥接库，不是单文件程序。两种链接方式都使用系统 GTK 3.24、PangoCairo 和桌面字体，Wayland 的可选组件需求不变。
+**官方 Linux 压缩包**将 wxGTK 3.4 系列和 C++ 运行库静态链接进 `libyassp-wx.so`，不需要系统 wxWidgets 或随包的 `libwx*.so`。主程序仍按需加载该桥接库，不是单文件程序。两种链接方式都使用系统 GTK 3.24、PangoCairo 和桌面字体，Wayland 的可选组件需求不变。
+
+`vendor/wxWidgets` 锁定到具体提交。`.github/dependabot.yml` 配置为每周检查上游 `3.4` 维护分支，通过独立 PR 提议更新。合并后才切换版本，不在编译时追踪分支最新提交。
 
 官方包的目标为 glibc 2.35 及以上，不适用于纯 musl 环境。应在 Ubuntu 22.04 或等效的目标架构构建环境中编译整个包：只给 Zig 指定较低的 glibc 版本，不能降低 C++ 编译器和系统头文件引入的 ABI 要求。以下命令使用原生 x86-64 或 ARM64 的 GCC，无需安装 `libwxgtk*-dev`。
 

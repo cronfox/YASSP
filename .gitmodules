@@ -10,5 +10,6 @@
 [submodule "vendor/wxWidgets"]
 	path = vendor/wxWidgets
 	url = https://github.com/wxWidgets/wxWidgets.git
+	branch = 3.4
 	shallow = true
 	update = none
