@@ -1,0 +1,8 @@
+--- GHOST.INgit
++++ GHOST.INgit
+@@ -2,0 +3,3 @@
++	// YAYA starts in the master directory. Count one '/..' for each level above it.
++	_master = REPLACE(GETSETTING('coreinfo.path'), '\shiori\..\', '\')
++	_rootLength = 1 + 3 * (ARRAYSIZE(SPLIT(_master, '\')) - 2)
+@@ -7,0 +11 @@
++		if STRLEN(_dir) > _rootLength { return 0 }

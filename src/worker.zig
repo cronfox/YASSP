@@ -170,7 +170,7 @@ pub const Backend = union(enum) {
             .dll => {
                 // Only package launches get a compatibility view. Direct
                 // module probes, native engines and plugins use the real path.
-                var view: ?patches.View = if (linux) try patches.prepare(io, arena, g) else null;
+                var view: ?patches.View = if (linux) try patches.prepare(io, arena, self_exe, g) else null;
                 errdefer if (view) |*v| v.close(io);
                 const dll = if (view) |v| v.dll else g.dll;
                 var client = try wrapper.spawn(io, arena, arena, self_exe, "shiori", dll, .{ .prefix = wine_prefix });

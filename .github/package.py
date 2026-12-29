@@ -56,6 +56,7 @@ def package(target, prefix, output):
         shutil.copytree(binary / 'i18n', root / 'i18n')
         shutil.copy2(binary / 'yassp-wrapper-i386.exe', root)
         if system == 'linux':
+            shutil.copytree(binary / 'data', root / 'data')
             for filename in ('yassp', 'libyassp-wx.so'):
                 shutil.copy2(binary / filename, root)
                 check_linux_binary(root / filename)

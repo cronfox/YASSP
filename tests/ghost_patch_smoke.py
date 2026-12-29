@@ -4,6 +4,7 @@ Supply the known private Taromati2 file.dic and a disposable Wine prefix.
 """
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -30,12 +31,10 @@ def exercise(args, root):
     shutil.copytree(EXAMPLES / "kitsune/shell", package / "shell")
     shutil.copyfile(args.fixture_i386, package / master / "fixture.dll")
     original = args.dic.read_bytes()
-    env = dict(os.environ, YASSP_HOME=str(root / "profile"))
-    env.pop("WAYLAND_DISPLAY", None)
-    env.pop("YASSP_DISABLE_GHOST_PATCHES", None)
 
     def boot(label, patched, *, name="Taromati2", sakura="Alice", meta=META, uuid_base=None,
-             data=original, extra=None, disabled=False, module="fixture.dll"):
+             data=original, extra=None, disabled=False, module="fixture.dll",
+             index=None, marker=PATCH):
         desc = (f"charset,UTF-8\ntype,ghost\nname,{name}\nsakura.name,{sakura}\n"
                 f"kero.name,Partner\nshiori,{module}\n")
         if meta:
@@ -48,13 +47,20 @@ def exercise(args, root):
             files[package / dic.with_name("other.dic")] = extra
         for path, content in files.items():
             path.write_bytes(content)
-        child_env = dict(env, YASSP_DISABLE_GHOST_PATCHES="1") if disabled else env
+        child_env = dict(os.environ, YASSP_HOME=str(root / "profile"))
+        child_env.pop("WAYLAND_DISPLAY", None)
+        child_env.pop("YASSP_DISABLE_GHOST_PATCHES", None)
+        child_env.pop("YASSP_GHOST_PATCH_FILE", None)
+        if index is not None:
+            child_env["YASSP_GHOST_PATCH_FILE"] = str(index)
+        if disabled:
+            child_env["YASSP_DISABLE_GHOST_PATCHES"] = "1"
         # Keep child diagnostics and private dictionary bytes out of failure reports.
         with tempfile.TemporaryFile(dir=root) as log:
             result = subprocess.run([args.exe, "boot", package], env=child_env, timeout=TIMEOUT,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
             log.seek(0)
-            marked = PATCH in log.read()
+            marked = marker in log.read()
         expect(f"{label}: exit", result.returncode, 0)
         expect(f"{label}: fixture boot", result.stdout == BOOT, True)
         expect(f"{label}: patch", marked, patched)
@@ -80,6 +86,36 @@ def exercise(args, root):
     twice = original + b"\n" + original.removeprefix(b"\xef\xbb\xbf")
     boot("duplicate within one file", False, data=twice)
     boot("duplicate within one file plus single", False, data=twice, extra=original)
+
+    paragraph = b"Demo.Walk{\n\treturn 0\n}"
+    dictionary = b"\xef\xbb\xbf// unrelated\n" + paragraph + b"\n// end\n"
+    demo = dict(name="Demo", meta=None, data=dictionary.replace(b"\n", b"\r\n"),
+                marker=b"Wine Ghost patch: Demo.Walk")
+    boot("unlisted Ghost", False, **demo)
+
+    before, after = root / "before.dic", root / "after.dic"
+    before.write_bytes(paragraph + b"\n")
+    after.write_bytes(b"Demo.Walk{\n\treturn 1\n}\n")
+    diff = subprocess.run(["diff", "-u", before, after], env=dict(os.environ, LC_ALL="C"),
+                          stdout=subprocess.PIPE, timeout=TIMEOUT)
+    expect("GNU diff found changes", diff.returncode, 1)
+    patch = root / "demo.diff"
+    patch.write_bytes(diff.stdout)
+    index = root / "ghost_patch.txt"
+    digest = hashlib.sha256(paragraph).hexdigest()
+    index.write_text("// External patches\r\n"
+                     f"Demo\t\tDemo.Walk\t{digest}\t{patch.name}\tChange return value\r\n",
+                     encoding="utf-8-sig")
+    boot("external rule", True, index=index, **demo)
+    boot("external opt out", False, index=index, disabled=True, **demo)
+    boot("unrelated index replaces default", False, index=index)
+
+    # Change only the closing brace's context indentation, not the dictionary or hash.
+    patch.write_bytes(diff.stdout.replace(b"\n }\n", b"\n \t}\n"))
+    boot("stale diff context", False, index=index, **demo)
+    index.write_text("Taromati2\tmissing columns\n", encoding="utf-8")
+    boot("malformed index does not restore default", False, index=index)
+
     (package / master / "fixture.dll").unlink()
     shutil.copyfile(args.fixture_native, package / master / "fixture.so")
     boot("native SHIORI", False, module="fixture.so")
@@ -102,7 +138,7 @@ def main():
         expect("native fixture", image.read(4), b"\x7fELF")
     with tempfile.TemporaryDirectory(prefix="yassp-patch-", dir="/tmp") as tmp:
         exercise(args, Path(tmp))
-    print("Wine Ghost patch smoke passed: identity, block matching, isolation and cleanup")
+    print("Wine Ghost patch smoke passed: identity, unified diffs, block matching, isolation and cleanup")
 
 
 if __name__ == "__main__":

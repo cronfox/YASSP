@@ -154,6 +154,14 @@ pub fn build(b: *Build) void {
         core.addAnonymousImport(name, .{ .root_source_file = b.path(source) });
         host.dependOn(&b.addInstallBinFile(b.path(source), source).step);
     }
+    if (target.result.os.tag == .linux) {
+        host.dependOn(&b.addInstallDirectory(.{
+            .source_dir = b.path("src/ghost-special-patch/data"),
+            .install_dir = .bin,
+            .install_subdir = "data",
+            .include_extensions = &.{ ".txt", ".diff" },
+        }).step);
+    }
     // The public-domain LZMA SDK from 7-Zip. Keep ZIP metadata, output
     // paths, size limits and publication under the installer's control.
     const sdk = b.addTranslateC(.{

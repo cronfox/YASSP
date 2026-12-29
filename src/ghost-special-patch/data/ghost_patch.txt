@@ -1,0 +1,11 @@
+// Wine fixes for Ghost dictionaries
+//
+// Use one row per function. Separate columns with a single tab. The last column is optional.
+// Use the exact Ghost name from descript.txt. Separate accepted package UUIDs with commas.
+// Leave the UUID column empty only for a Ghost that has no independent package UUID.
+// Hash the original function from its opening line through the closing brace. Use LF line
+// endings and leave out the final newline. Save the GNU unified diff next to this file.
+// YASSP applies all rows for a Ghost together. If any check fails, it changes nothing.
+//
+// Ghost name	Package UUIDs	Function	SHA-256 of the original function	Patch file	Why this is needed
+Taromati2	R5dVNluBvKjtQqjP0dAuoA==,wmsqJe9zhfqNux4euCyXSg==	GHOST.INgit	33798f42ca2758dce16cfc31d7da254884cba47f3d590de5527c549525284dfe	taromati2-git-root.diff	Stop at the drive root so Wine does not keep checking the same directory for a Git repository.

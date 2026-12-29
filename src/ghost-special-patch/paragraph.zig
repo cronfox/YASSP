@@ -3,11 +3,12 @@ const mem = std.mem;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Error = error{ AmbiguousParagraph, ChangedParagraph };
+pub const Span = struct { start: usize, end: usize };
 
 /// Only return null for an absent heading. A modified definition rules out
 /// applying an older matching definition found in another dictionary.
-pub fn find(text: []const u8, heading: []const u8, sha256: *const [64]u8) Error!?usize {
-    if (mem.find(u8, text, heading) == null) return null;
+pub fn find(text: []const u8, name: []const u8, sha256: []const u8) Error!?Span {
+    if (mem.find(u8, text, name) == null) return null;
 
     var scan: Scanner = .{};
     var start: ?usize = null;
@@ -16,7 +17,9 @@ pub fn find(text: []const u8, heading: []const u8, sha256: *const [64]u8) Error!
     var lines = mem.splitScalar(u8, text[offset..], '\n');
     while (lines.next()) |raw| {
         const line = if (offset + raw.len == text.len) raw else mem.cutSuffix(u8, raw, "\r") orelse raw;
-        if (scan.depth == 0 and scan.until == null and mem.eql(u8, line, heading)) {
+        if (scan.depth == 0 and scan.until == null and line.len == name.len + 1 and
+            line[name.len] == '{' and mem.startsWith(u8, line, name))
+        {
             if (start != null) return error.AmbiguousParagraph;
             start = offset;
         }
@@ -37,7 +40,7 @@ pub fn find(text: []const u8, heading: []const u8, sha256: *const [64]u8) Error!
     }
     const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
     if (!mem.eql(u8, &digest, sha256)) return error.ChangedParagraph;
-    return begin;
+    return .{ .start = begin, .end = begin + block.len };
 }
 
 const Scanner = struct {
@@ -85,7 +88,8 @@ const example = "Example{\n\treturn 0\n}";
 fn findExample(text: []const u8) Error!?usize {
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(example, &digest, .{});
-    return find(text, "Example{", &std.fmt.bytesToHex(digest, .lower));
+    const span = try find(text, "Example", &std.fmt.bytesToHex(digest, .lower)) orelse return null;
+    return span.start;
 }
 
 test "inactive headings cannot select a paragraph or hide the active one" {
