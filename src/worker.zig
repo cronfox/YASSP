@@ -12,6 +12,7 @@ const Request = @import("shiori/reply.zig").Request;
 const wrapper = @import("wrapper.zig");
 const karikeiyaku = @import("karikeiyaku/root.zig");
 const linux = @import("builtin").os.tag == .linux;
+const proof: ?type = if (linux and @import("release").saori_proof) @import("saori_proof.zig") else null;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Io = std.Io;
@@ -168,6 +169,18 @@ pub const Backend = union(enum) {
         try prepareProfile(io, arena, master);
         switch (g.transport) {
             .dll => {
+                if (proof) |experiment| {
+                    if (try experiment.prepare(io, arena, self_exe, g)) |prepared| {
+                        // Unlike a dictionary patch, this view must survive a late LoadLibrary.
+                        var view = prepared.view;
+                        errdefer view.close(io);
+                        const client = try wrapper.spawn(io, arena, arena, self_exe, wrapper.proof_kind, view.dll, .{
+                            .prefix = wine_prefix,
+                            .reverse = prepared.reverse,
+                        });
+                        return .{ .dll = .{ .client = client, .view = view } };
+                    }
+                }
                 // Only package launches get a compatibility view. Direct
                 // module probes, native engines and plugins use the real path.
                 var view: ?karikeiyaku.View = if (linux) try karikeiyaku.prepare(io, arena, self_exe, g) else null;
@@ -218,6 +231,9 @@ pub const Backend = union(enum) {
                     if (module.view) |*v| v.close(io);
                 };
                 try module.client.shutdown(io);
+                if (proof) |experiment| {
+                    if (module.client.reverse != null) experiment.closed();
+                }
             },
             .direct => |*client| {
                 if (client.child.id == null) return error.ChildDisconnected;

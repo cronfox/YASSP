@@ -107,7 +107,8 @@ pub fn command(io: Io, arena: Allocator, self_exe: Bytes, kind: Bytes, dll_path:
     return arena.dupe(Bytes, &.{ exe, "__wrapper", kind, path });
 }
 
-pub const Wine = struct { prefix: ?Bytes = null, profile: ?Bytes = null };
+pub const proof_kind = "shiori-cpuid-proof";
+pub const Wine = struct { prefix: ?Bytes = null, profile: ?Bytes = null, reverse: ?ipc.Reverse = null };
 
 /// DLL dispatch is shared by desktop Ghosts, diagnostic probes and plugins.
 /// A desktop caller may already have resolved the session's Wine prefix.
@@ -125,7 +126,11 @@ pub fn spawn(io: Io, gpa: Allocator, arena: Allocator, exe: Bytes, kind: Bytes, 
         if (selection.profile) |base| break :blk try wine.forModule(io, arena, base, selection.prefix, &env);
         break :blk try wine.select(io, arena, .{ .executable = exe }, &env, false);
     };
-    return ipc.Client.spawnWithEnv(io, gpa, argv, "WINEPREFIX", prefix) catch |err| switch (err) {
+    const client = if (selection.reverse != null and std.mem.eql(u8, kind, proof_kind))
+        ipc.Client.spawnWithReverse(io, gpa, argv, "WINEPREFIX", prefix, selection.reverse.?)
+    else
+        ipc.Client.spawnWithEnv(io, gpa, argv, "WINEPREFIX", prefix);
+    return client catch |err| switch (err) {
         error.FileNotFound => return error.WineNotFound,
         else => return err,
     };

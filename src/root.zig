@@ -103,6 +103,7 @@ test {
     _ = @import("settings/wx.zig");
     if (@import("builtin").os.tag == .linux) {
         _ = @import("wine.zig");
+        if (@import("release").saori_proof) _ = @import("saori_proof.zig");
         _ = @import("platform/gtk.zig");
     }
 }

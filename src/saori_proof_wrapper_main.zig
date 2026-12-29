@@ -36,7 +36,7 @@ export fn yassp_cpuid_request(input: [*]const u8, len: *c_long) callconv(.c) ?[*
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4 or !std.mem.eql(u8, args[1], "__wrapper")) return error.ExpectedWrapperInvocation;
-    if (!std.mem.eql(u8, args[2], "shiori-cpuid-proof")) return wrapper.run(init.io, init.gpa, args[2], args[3]);
+    if (!std.mem.eql(u8, args[2], wrapper.proof_kind)) return wrapper.run(init.io, init.gpa, args[2], args[3]);
 
     const output = wrapper.protocolOutput(init.io) catch |err| return ipc.send(init.io, .stdout(), .failure, @errorName(err));
     defer output.close(init.io);
