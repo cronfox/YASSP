@@ -66,7 +66,7 @@ fn parent(m: *sys.Machine) void {
     if (GetProcAddress(module, "wine_get_version") == null) return;
     m.parent_type = "Wine";
     const proc = GetProcAddress(module, "wine_get_host_version") orelse return;
-    const host: *const fn (*?[*:0]const u8, *?[*:0]const u8) callconv(.c) void = @ptrCast(proc);
+    const host: *const fn (*?[*:0]const u8, *?[*:0]const u8) callconv(.c) void = @ptrCast(@alignCast(proc));
     var name: ?[*:0]const u8 = null;
     var version: ?[*:0]const u8 = null;
     host(&name, &version);
