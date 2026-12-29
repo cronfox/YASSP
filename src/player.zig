@@ -11,8 +11,13 @@ const Settings = @import("settings.zig");
 const Shell = @import("surface/model.zig").Shell;
 const BalloonCaptions = @import("balloon/captions.zig");
 
-const max_input = 256 * 1024;
-const max_text = 64 * 1024;
+const balloon = @import("balloon.zig");
+const max_metadata = 256 * 1024;
+const max_text = balloon.max_text;
+
+pub fn scriptLimit(external: bool) usize {
+    return if (external) 256 * 1024 else 2 * 1024 * 1024;
+}
 
 const Timing = struct {
     glyph_ms: u16,
@@ -131,9 +136,13 @@ const Program = struct {
     // to the last event that happened to run.
     event_depth: u8 = 0,
     direct_local: bool = false,
+    // The owner's profile forbids publication, but did not supply the
+    // script or a private argument to the internal event.
+    profile_only: bool = false,
+    timed: bool = false,
 
-    fn init(gpa: Allocator, source: Bytes) !Program {
-        if (source.len > max_input) return error.ScriptLimit;
+    fn init(gpa: Allocator, source: Bytes, external: bool) !Program {
+        if (source.len > scriptLimit(external)) return error.ScriptLimit;
         if (!std.unicode.utf8ValidateSlice(source)) return error.InvalidUtf8;
         const owned = try gpa.dupe(u8, source);
         errdefer gpa.free(owned);
@@ -348,7 +357,7 @@ const Scope = struct {
         fresh = .init(gpa);
         s.style = style;
         s.markers = .{ .current = palette, .changed = true };
-        try s.alignText(gpa, alignment);
+        try s.alignText(gpa, alignment, false);
     }
 
     fn shifted(pos: usize, from: usize, to: usize) usize {
@@ -410,6 +419,13 @@ const Scope = struct {
         const remove = units.range(count, offset) orelse return false;
         var from = remove.start;
         const to = remove.end;
+        // A partial line edit must not leave an oversized ordinary page
+        // which the renderer cannot accept. Character edits retain pen marks.
+        if (units.lines and text.len - (to - from) > max_text) {
+            for (s.spans.items) |*span| {
+                if (layoutTag(span.layout) == .position and (span.start < from or span.start >= to)) break;
+            } else return error.ScriptLimit;
+        }
         // A character deletion leaves cursor moves and positioned art intact.
         var n: usize = 0;
         var removed_mark: ?RemovedMark = null;
@@ -454,9 +470,13 @@ const Scope = struct {
         return s.balloon >= 0;
     }
 
+    fn spanLimit(positioned: bool) usize {
+        return if (positioned) balloon.max_spans else 8192;
+    }
+
     // A zero-byte boundary can move text even with no following glyph (e.g.
     // before a wait). Never put it in the UTF-8 buffer or a link caption.
-    fn alignText(s: *Scope, gpa: Allocator, next: t.TextAlignment) !void {
+    fn alignText(s: *Scope, gpa: Allocator, next: t.TextAlignment, local: bool) !void {
         if (std.meta.eql(next, s.alignment)) return;
         const at = s.text.items.len;
         if (s.spans.getLastOrNull()) |last| {
@@ -466,7 +486,7 @@ const Scope = struct {
                 return;
             }
         }
-        if (s.spans.items.len >= 8192) return error.ScriptLimit;
+        if (s.spans.items.len >= spanLimit(local and s.position_bytes != 0)) return error.ScriptLimit;
         try s.spans.append(gpa, .{ .start = at, .end = at, .layout = .{ .alignment = next } });
         s.alignment = next;
     }
@@ -482,7 +502,7 @@ const Scope = struct {
             } else {
                 next.vertical = std.meta.stringToEnum(@TypeOf(next.vertical.?), value) orelse return;
             }
-            try s.alignText(gpa, next);
+            try s.alignText(gpa, next, !external);
         } else if (is(key, "default") or is(key, "disable")) {
             s.markers = .{};
             s.style = .{ .no_wrap = s.style.no_wrap };
@@ -491,7 +511,7 @@ const Scope = struct {
                 s.style.color = .disable;
                 s.style.effects = .disabled;
             }
-            try s.alignText(gpa, .{});
+            try s.alignText(gpa, .{}, !external);
         } else if (std.mem.startsWith(u8, key, "cursor") or std.mem.startsWith(u8, key, "anchor")) {
             s.markers.set(key, args[1..]);
         } else if (is(key, "name")) {
@@ -500,7 +520,7 @@ const Scope = struct {
             if (is(value, "default") or disabled or value.len == 0) {
                 s.style.name = null;
             } else {
-                if (s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+                if (s.metadata.queryCapacity() > max_metadata) return error.ScriptLimit;
                 const name = if (args.len == 2 and is(s.style.name orelse "", value))
                     s.style.name.?
                 else
@@ -562,7 +582,7 @@ const Scope = struct {
 
     fn beginLink(s: *Scope, gpa: Allocator, target: t.Link) !void {
         s.endLink();
-        if (s.links.items.len >= 4096 or s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+        if (s.links.items.len >= 4096 or s.metadata.queryCapacity() > max_metadata) return error.ScriptLimit;
         try s.links.ensureUnusedCapacity(gpa, 1);
         try s.captions.ensureUnusedCapacity(gpa, 1);
         const arena = s.metadata.allocator();
@@ -640,19 +660,21 @@ const Scope = struct {
         }
     }
 
-    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline, compact_choice: bool, owner: t.Speech) !void {
-        if (bytes.len > max_text - s.text.items.len) return error.ScriptLimit;
+    fn append(s: *Scope, gpa: Allocator, bytes: Bytes, layout: ?t.Inline, compact_choice: bool, owner: t.Speech, local: bool) !void {
+        const tag = layoutTag(layout);
+        const positioned = local and (tag == .position or s.position_bytes != 0);
+        const limit: usize = if (positioned) balloon.max_positioned_text else max_text;
+        if (bytes.len > limit -| s.text.items.len) return error.ScriptLimit;
         const start = s.text.items.len;
         const end = start + bytes.len;
-        const tag = layoutTag(layout);
         const label = if (tag == .position or is(bytes, "\n") or is(bytes, "\r")) null else s.active;
-        const palette = if (label != null) try s.markers.snapshot(&s.metadata, max_input) else null;
+        const palette = if (label != null) try s.markers.snapshot(&s.metadata, max_metadata) else null;
         const rich = layout != null or label != null or !std.meta.eql(s.style, t.Style{});
         const last = s.spans.getLastOrNull();
         const merge = rich and layout == null and last != null and last.?.layout == null and
             last.?.end == start and last.?.label == label and last.?.link_palette == palette and std.meta.eql(last.?.style, s.style);
         if (rich and !merge) {
-            if (s.spans.items.len >= 8192) return error.ScriptLimit;
+            if (s.spans.items.len >= spanLimit(positioned)) return error.ScriptLimit;
             try s.spans.ensureUnusedCapacity(gpa, 1);
         }
         if (label) |index| {
@@ -666,7 +688,7 @@ const Scope = struct {
         }
         var owned = layout;
         if (tag == .picture) {
-            if (s.metadata.queryCapacity() > max_input) return error.ScriptLimit;
+            if (s.metadata.queryCapacity() > max_metadata) return error.ScriptLimit;
             const img = &owned.?.picture;
             img.path = try s.metadata.allocator().dupe(u8, img.path);
             img.scaling = try s.metadata.allocator().dupe(u8, img.scaling);
@@ -1100,7 +1122,7 @@ pub const Player = struct {
 
     pub fn start(p: *Player, script: Bytes, external: bool, now: u64) !void {
         // The replacement may itself be a script: target in the old balloon.
-        const program = try Program.init(p.gpa, script);
+        const program = try Program.init(p.gpa, script, external);
         p.stop();
         p.clearHeader();
         p.gpa.free(p.source);
@@ -1167,12 +1189,12 @@ pub const Player = struct {
         if (!p.busy or script.len == 0) return;
         if (!restart) {
             if (p.depth == p.programs.len) return error.ScriptLimit;
-            var remaining: usize = max_input;
-            for (p.programs[0..p.depth]) |program| remaining -= program.source.len;
+            var remaining = scriptLimit(p.external);
+            for (p.programs[0..p.depth]) |program| remaining -|= program.source.len;
             if (script.len > remaining) return error.ScriptLimit;
         }
-        const program = try Program.init(p.gpa, script);
         const restricted = p.external or external;
+        const program = try Program.init(p.gpa, script, restricted);
         if (restart) {
             p.sync_wait.cancel();
             p.releaseScriptLocks();
@@ -1220,7 +1242,7 @@ pub const Player = struct {
                 link_item.desktop_allowed = link_item.desktop_allowed and p.desktop_allowed;
                 link_item.wallpaper_script = link_item.wallpaper_script and p.wallpaper_script;
             }
-            try s.append(p.gpa, bytes, layout, false, p.speech);
+            try s.append(p.gpa, bytes, layout, false, p.speech, !p.external and p.sync == 0);
             if (layoutTag(layout) != .position) try p.markSpeaker(s);
             if (layout == null and !is(bytes, "\n")) s.noteSpeech(bytes, p.seriko_talk);
             if (s.visible()) p.revision +%= 1;
@@ -1274,7 +1296,7 @@ pub const Player = struct {
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
-                    try s.append(p.gpa, label, null, !token.legacy_choice, p.speech);
+                    try s.append(p.gpa, label, null, !token.legacy_choice, p.speech, !p.external and p.sync == 0);
                     try p.markSpeaker(s);
                     s.noteSpeech(label, p.seriko_talk);
                     if (s.visible()) p.revision +%= 1;
@@ -1336,6 +1358,7 @@ pub const Player = struct {
         } else if (is(name, "w") or is(name, "_w")) {
             const ms = std.fmt.parseInt(u64, first, 10) catch return null;
             p.due +|= if (is(name, "w")) ms *| 50 else ms;
+            if (ms > 0) p.programs[p.depth - 1].timed = true;
         } else if (is(name, "__w")) {
             if (is(first, "animation") and !p.external) {
                 return animation(s.id, args, arg(args, 1));
@@ -1343,7 +1366,9 @@ pub const Player = struct {
                 p.epoch = p.due;
             } else {
                 const ms = std.fmt.parseInt(u64, first, 10) catch return null;
-                p.due = @max(p.due, p.epoch +| ms);
+                const at = p.epoch +| ms;
+                if (at > p.due) p.programs[p.depth - 1].timed = true;
+                p.due = @max(p.due, at);
             }
         } else if (is(name, "x")) {
             p.waiting = true;
@@ -1502,11 +1527,20 @@ pub const Player = struct {
     /// Run until an effect, a clock barrier or a page wait. A large script
     /// without any waits still yields periodically to the resident event loop.
     pub fn step(p: *Player, now: u64) !?t.Effect {
-        return p.stepWithSurfaces(now, null);
+        return p.stepWithSurfaces(now, null, null);
     }
 
+    const Frame = struct {
+        motion: *@import("motion.zig").Motion,
+        dirty: *bool,
+        speech_revision: u64,
+        motion_now: u64,
+        drew: *bool,
+        restarted: bool,
+    };
+
     // Borrow only for this step: a yielded effect may replace the Shell.
-    pub fn stepWithSurfaces(p: *Player, now: u64, defined_only: ?*const Shell) !?t.Effect {
+    pub fn stepWithSurfaces(p: *Player, now: u64, defined_only: ?*const Shell, frame: ?Frame) !?t.Effect {
         errdefer p.stop();
         switch (p.sync_wait.poll()) {
             .inactive => {},
@@ -1514,7 +1548,8 @@ pub const Player = struct {
             .signaled, .timed_out, .failed => p.due = now,
         }
         var budget: usize = 2048;
-        while (p.busy and !p.waiting and p.due <= now and budget > 0) : (budget -= 1) {
+        var instant: usize = 192 * 1024;
+        while (p.busy and !p.waiting and p.due <= now and budget > 0 and instant > 0) : (instant -= 1) {
             const program = &p.programs[p.depth - 1];
             if (program.pc == program.tokens.len) {
                 if (p.depth > 1) {
@@ -1531,6 +1566,31 @@ pub const Player = struct {
                 return .finished;
             }
             const token = &program.tokens[program.pc];
+            // Never consume an overdue chain of timed replacements in one
+            // turn. A control may already have flushed this pass's speech.
+            if (frame) |live| {
+                if (program.timed and p.depth == 1 and is(token.name, "!") and is(arg(token.args, 0), "embedrestart") and
+                    (live.restarted or live.drew.* or live.speech_revision != p.revision)) break;
+            }
+            // Pure animation triggers need no callback, new event arena or
+            // intermediate snapshot. Keep the entire burst on one clock.
+            // Speech can start or stop tracks. Yield its first following
+            // trigger through the ordinary control path to preserve order.
+            if (frame) |live| if (!p.external and live.speech_revision == p.revision) {
+                if (token.numericAnimation()) |id| {
+                    if (try live.motion.triggerVisual(p.scopes[p.current].id, id, live.motion_now)) {
+                        live.dirty.* = true;
+                        live.drew.* = true;
+                        program.pc += 1;
+                        continue;
+                    }
+                }
+            };
+            // Only cheap positioned text and its styling can extend the
+            // normal quantum. All other commands retain the regular bound.
+            if (frame == null or p.external or !p.quick or p.sync != 0 or
+                !(token.kind == .text or is(token.name, "_l") or (is(token.name, "f") and is(arg(token.args, 0), "color"))))
+                budget -= 1;
             var buf: [4]u8 = undefined;
             const visible = characters.text(token, &buf);
             if (visible) |text| {
@@ -1549,7 +1609,13 @@ pub const Player = struct {
             }
             program.pc += 1;
             if (visible == null and token.kind == .command) {
+                const before = p.due;
                 if (try p.command(token, defined_only)) |effect| return effect;
+                // A late absolute wait still separates visual frames. Publish
+                // before asking SHIORI for the next one, not after parsing it.
+                if (frame) |live| {
+                    if (p.due > before and is(token.name, "__w") and (live.drew.* or live.speech_revision != p.revision)) break;
+                }
             }
         }
         return null;
@@ -2559,6 +2625,54 @@ test "player embedrestart preserves state and never upgrades an external result 
     try testing.expect((try present(p.link(0, 0))).external);
 }
 
+test "player synchronizes sparse characters beyond the first sixteen without touching adjacent slots" {
+    var p = Player.init(testing.allocator, 0, 10);
+    defer p.deinit();
+    for (2..58) |i| try p.ensureScope(@intCast(i));
+    try p.ensureScope(40000);
+    try p.start("\\_q\\_s[1,57,40000]abc\\_s\\p[56]def\\e", false, 0);
+    try expectStep(&p, 0, .finished);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    for (try p.actors(pool.allocator())) |item| {
+        const want: Bytes = switch (item.scope) {
+            1, 57, 40000 => "abc",
+            56 => "def",
+            else => "",
+        };
+        try testing.expectEqualStrings(want, item.text);
+    }
+}
+
+test "player accepts large local positioned pages and clears them without relaxing the external budget" {
+    const a = testing.allocator;
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(a);
+    try script.appendSlice(a, "\\_q");
+    for (0..12000) |_| try script.appendSlice(a, "\\_l[12,4]\\f[color,7,10,25]█");
+    try script.appendSlice(a, "\\f[align,right]\\_w[1]\\cOK\\e");
+    var p = Player.init(a, 0, null);
+    defer p.deinit();
+    try testing.expectError(error.ScriptLimit, p.start(script.items, true, 0));
+    try p.start(script.items, false, 0);
+    while (p.due == 0) try testing.expect(try p.step(0) == null);
+    try testing.expectEqual(.right, p.scopes[0].alignment.horizontal);
+    try testing.expectEqual(24001, p.scopes[0].spans.items.len);
+    try testing.expectEqual(72000, p.scopes[0].text.items.len);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqualStrings("OK", p.scopes[0].text.items);
+}
+
+test "player retains a renderable page when line erasure would remove the only position from oversized text" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    const line: [max_text + 1]u8 = @splat('a');
+    try p.start("\\_q\\_l[0,0]\\n" ++ line ++ "\\c[line,1,0]\\e", false, 0);
+    try testing.expectError(error.ScriptLimit, p.step(0));
+    try testing.expectEqualStrings("\u{fffc}\n" ++ line, p.scopes[0].text.items);
+    try testing.expectEqual(3, p.scopes[0].position_bytes);
+}
+
 test "player bounds depth and input, but clearing restarts can run without exhausting either" {
     var p = Player.init(testing.allocator, 0, null);
     defer p.deinit();
@@ -2579,7 +2693,7 @@ test "player bounds depth and input, but clearing restarts can run without exhau
             break;
         };
     } else return error.UnboundedDepth;
-    const huge = try testing.allocator.alloc(u8, 1024 * 1024);
+    const huge = try testing.allocator.alloc(u8, scriptLimit(false) + 1);
     defer testing.allocator.free(huge);
     @memset(huge, 'a');
     try testing.expectError(error.ScriptLimit, p.start(huge, false, 0));

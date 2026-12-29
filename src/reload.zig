@@ -152,7 +152,7 @@ pub const Translators = struct {
                 error.OutOfMemory => return err,
                 else => continue,
             };
-            if (script.len > 256 * 1024) return error.ScriptLimit;
+            if (script.len > @import("player.zig").scriptLimit(false)) return error.ScriptLimit;
         }
         return script;
     }

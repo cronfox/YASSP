@@ -160,7 +160,7 @@ fn heldChoice(script: t.Bytes, index: u32, moved: []const bool) !void {
     for (0..moved.len + 1) |step| {
         const now = step * 2000;
         _ = try stage.player.step(now);
-        stage.updateSpeech(now, !stage.player.busy);
+        try stage.updateSpeech(now, !stage.player.busy);
         try stage.publish(&.{}, null, 0, &.{});
         _ = try Desktop.update(&ui, tick);
         if (point == null) {
@@ -377,7 +377,7 @@ test "held choice survives partner erasure but not replacement in its own balloo
     const window: t.WindowId = .{ .part = .balloon };
     try stage.start("\\q[Choose,OnA]\\1\\q[Other,OnB]\\w1\\c\\w1\\0\\c\\q[Choose,OnNew]", false, 0);
     _ = try stage.player.step(0);
-    stage.updateSpeech(0, false);
+    try stage.updateSpeech(0, false);
     try stage.publish(&.{}, null, 0, &.{});
     _ = try Desktop.update(&ui, tick);
     const point: t.Point = found: {
@@ -391,7 +391,7 @@ test "held choice survives partner erasure but not replacement in its own balloo
     for ([_]u64{ 50, 100 }) |now| {
         _ = try Desktop.update(&ui, .{ .kind = .down, .window = window, .point = point });
         const effect = try stage.player.step(now);
-        stage.updateSpeech(now, effect != null and effect.? == .finished);
+        try stage.updateSpeech(now, effect != null and effect.? == .finished);
         try stage.publish(&.{}, null, 0, &.{});
         _ = try Desktop.update(&ui, tick);
         // The replacement is under the pointer but does not inherit the press.
@@ -1296,7 +1296,7 @@ fn playTo(stage: *Stage, ui: *Desktop, now: u64) !void {
     if (try stage.outfit.motion.tick(testing.allocator, now)) stage.dirty = true;
     while (stage.player.busy) {
         const result = try stage.player.step(now);
-        stage.updateSpeech(now, if (result) |e| e == .finished else false);
+        try stage.updateSpeech(now, if (result) |e| e == .finished else false);
         switch (result orelse break) {
             .finished => break,
             .control => |c| switch (c.kind) {

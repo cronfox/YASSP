@@ -442,6 +442,12 @@ python3 tests/engine_smoke.py "$Y" --engine satori --native /path/to/libsatori.s
 python3 tests/engine_smoke.py "$Y" --engine kawari --native /path/to/libshiori.so --with-dll
 ```
 
+### 连续绘制与脚本限制
+
+本地 Ghost 的脚本可用 `\__w[28]\![embedrestart,OnFrame]` 等到第 28 毫秒再取下一帧。`embedrestart` 替换当前脚本，不重置计时起点；后续帧要递增绝对时间，或使用 `\_w[28]` 做相对等待。等待必须让计时向前推进。无等待的递归和嵌套 `embed` 仍有深度限制。帧过期时本体会先交付已经画好的内容，给输入和定时器一次处理机会。
+
+单条本地脚本上限 2 MiB；外部脚本和 `ValueNotify` 仍为 256 KiB。普通气球正文上限 64 KiB。使用 `\_l` 显式定位的本地单角色页面最多容纳 384 KiB 正文（含定位标记）和 131,072 个排版片段。`\c` 清空当前气球后可继续绘制。个人资料仍不对其他 Ghost 广播，纯本地的逐帧回调不会仅因启用了个人资料就被当作外部脚本。
+
 ### 用一个事件试通资源、脚本和属性
 
 以下内容是本地测试 Ghost 的回复，不是要粘进 `parse-script` 的命令。让 `username` 资源返回纯文本 `访客`，然后在 `OnBoot` 的 `Value` 中返回：

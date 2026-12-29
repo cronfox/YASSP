@@ -392,6 +392,8 @@ pub const Snapshot = struct {
             const Palette = @import("sakura/link_style.zig").Palette;
             var previous: ?*const Palette = null;
             var frozen: ?*const Palette = null;
+            var previous_name: Bytes = "";
+            var frozen_name: Bytes = "";
             for (spans) |*span| {
                 if (span.link_palette) |palette| {
                     if (previous != palette) {
@@ -402,7 +404,15 @@ pub const Snapshot = struct {
                     }
                     span.link_palette = frozen;
                 }
-                if (span.style.name) |name| span.style.name = try a.dupe(u8, name);
+                // A single font selection may style every run in a dense
+                // page. The VM retains the same slice until the next change.
+                if (span.style.name) |name| {
+                    if (previous_name.ptr != name.ptr or previous_name.len != name.len) {
+                        frozen_name = try a.dupe(u8, name);
+                        previous_name = name;
+                    }
+                    span.style.name = frozen_name;
+                }
                 if (span.layout) |*layout| {
                     if (layout.* != .picture) continue;
                     layout.picture.path = try a.dupe(u8, layout.picture.path);
@@ -417,6 +427,31 @@ pub const Snapshot = struct {
         }
     }
 };
+
+test "freezing positioned text owns a long shared font without expanding it per glyph" {
+    var name: [4096]u8 = @splat('N');
+    const spans = try std.testing.allocator.alloc(t.Span, 1024);
+    defer std.testing.allocator.free(spans);
+    for (spans, 0..) |*span, i| span.* = .{ .start = i, .end = i + 1, .style = .{ .name = &name } };
+    const text: [1024]u8 = @splat('X');
+    var actors = [_]t.Actor{.{ .text = &text, .spans = spans }};
+    const storage = try std.testing.allocator.alloc(u8, 3 * std.mem.sliceAsBytes(spans).len + 16384);
+    defer std.testing.allocator.free(storage);
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    const pack = t.Pack{ .name = "example", .path = "" };
+    var snapshot = Snapshot{
+        .memory = .init(fixed.allocator()),
+        .generation = 0,
+        .shell = pack,
+        .balloon = pack,
+        .scene = .{ .actors = &actors, .shell = "", .balloon = "" },
+    };
+    defer snapshot.memory.deinit();
+    try snapshot.freeze(&actors);
+    @memset(&name, 0);
+    const expected: [4096]u8 = @splat('N');
+    try std.testing.expectEqualStrings(&expected, actors[0].spans[1023].style.name.?);
+}
 
 test "a frozen picture outlives the script that supplied its filename and scaling" {
     var path = "badge.png".*;

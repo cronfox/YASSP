@@ -773,7 +773,7 @@ pub const Stage = struct {
     pub fn applyBinds(self: *Stage, a: Allocator, scope: u32, now: u64) !void {
         var actor: t.Actor = .{ .scope = scope };
         try self.outfit.wardrobe.apply(a, &actor);
-        self.outfit.motion.setBinds(scope, actor.binds, now);
+        try self.outfit.motion.setBinds(scope, actor.binds, now);
         self.dirty = true;
     }
 
@@ -825,9 +825,9 @@ pub const Stage = struct {
         if (c.args.len >= 3 and std.mem.eql(u8, c.args[0], "anim")) {
             const action = c.args[1];
             if (std.mem.eql(u8, action, "pause")) {
-                motion.pause(c.scope, c.value, now);
+                try motion.pause(c.scope, c.value, now);
             } else if (std.mem.eql(u8, action, "resume")) {
-                motion.unpause(c.scope, c.value, now);
+                try motion.unpause(c.scope, c.value, now);
             } else if (std.mem.eql(u8, action, "offset")) {
                 if (c.args.len < 5) return;
                 const id = motion.resolveId(c.scope, c.value) orelse return;
@@ -893,18 +893,18 @@ pub const Stage = struct {
         self.outfit.motion.interruptTalk();
     }
 
-    pub fn updateSpeech(self: *Stage, now: u64, finished: bool) void {
+    pub fn updateSpeech(self: *Stage, now: u64, finished: bool) !void {
         if (self.player.revision == self.revision and !finished) return;
         self.revision = self.player.revision;
         self.dirty = true;
         for (self.player.scopes[0..self.player.count]) |*scope| {
             if (scope.spoken) |count| {
-                self.outfit.motion.talk(scope.id, count, now);
+                try self.outfit.motion.talk(scope.id, count, now);
                 scope.spoken = null;
             }
-            if (finished) self.outfit.motion.endTalk(scope.id, now);
+            if (finished) try self.outfit.motion.endTalk(scope.id, now);
         }
-        if (finished) self.outfit.motion.yenE(now);
+        if (finished) try self.outfit.motion.yenE(now);
     }
 
     pub fn mailProvider(self: *const Stage, encoding: Bytes) biff.Provider {

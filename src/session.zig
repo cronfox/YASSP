@@ -2499,6 +2499,187 @@ test "system dialogs deliver private path, custom On ID, RGB and close callbacks
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "numeric animation bursts respect the same starttalk control order as named triggers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation1.interval,starttalk
+        \\animation1.pattern0,stop,7
+        \\animation7.interval,never
+        \\animation7.name,gesture
+        \\animation7.pattern0,overlay,4,0
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    for ([_]Bytes{ "gesture", "7" }) |name| {
+        try s.stage.activate(a, 0);
+        try s.stage.start(try a.print("\\_qA\\i[{s}]\\_w[100]", .{name}), false, 0);
+        try s.advance(0);
+        const visible = try s.stage.outfit.motion.frames(a, 0);
+        try std.testing.expectEqual(1, visible.len);
+        try std.testing.expectEqual(7, visible[0].animation);
+    }
+}
+
+test "late timed restarts paint a full replacement before publishing expired animations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation1.interval,never
+        \\animation1.pattern0,overlay,200,0
+        \\animation1.pattern1,overlay,-1,57
+        \\animation2.interval,never
+        \\animation2.pattern0,overlay,201,0
+        \\animation2.pattern1,overlay,-1,57
+        \\}
+    });
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnFrame\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\i[2]\\__w[56]\\![embedrestart,OnFrame]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try s.stage.activate(a, 0);
+    try s.stage.start("\\i[1]\\__w[28]\\![embedrestart,OnFrame]", false, 0);
+    try s.advance(0);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var first = fixture.bridge.take().?;
+    defer first.memory.deinit();
+    try std.testing.expectEqual(1, first.scene.actors[0].frames[0].animation);
+    try s.advance(100);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var second = fixture.bridge.take() orelse return error.MissingFrame;
+    defer second.memory.deinit();
+    try std.testing.expectEqual(1, second.scene.actors[0].frames.len);
+    try std.testing.expectEqual(2, second.scene.actors[0].frames[0].animation);
+}
+
+test "timed local embedrestart keeps the frame clock beyond the nesting limit without freeing immediate recursion" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const Frames = struct {
+        frames: usize = 0,
+        timed: bool = true,
+
+        fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnTranslate\r\n") != null) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            self.frames += 1;
+            const wait = if (self.timed) try arena.print("\\__w[{d}]", .{(self.frames + 1) * 25}) else "";
+            return arena.print("SHIORI/3.0 200 OK\r\nValue: \\c{d}{s}\\![embedrestart,OnFrame]\r\n\r\n", .{ self.frames, wait });
+        }
+    };
+    var frames: Frames = .{};
+    s.client.context = &frames;
+    s.client.call = Frames.exchange;
+    try s.stage.start("\\_q\\__w[25]\\![embedrestart,OnFrame]", false, 0);
+    for (0..100) |i| {
+        s.exchanges_left = 128;
+        try s.advance(i * 25);
+        try std.testing.expectEqual(i, frames.frames);
+        try std.testing.expectEqual((i + 1) * 25, s.stage.player.due);
+    }
+    try std.testing.expectEqualStrings("99", s.stage.player.scopes[0].text.items);
+
+    // A yielded control between speech and a late wait must not hide A.
+    try s.stage.start("\\_qA\\i[7]\\__w[10]\\![embedrestart,OnFrame]", false, 0);
+    try s.advance(100);
+    try std.testing.expectEqualStrings("A", s.stage.player.scopes[0].text.items);
+    try std.testing.expectEqual(99, frames.frames);
+
+    frames.timed = false;
+    try s.stage.start("\\_q\\![embedrestart,OnFrame]", false, 0);
+    s.exchanges_left = 128;
+    try s.advance(0);
+    s.exchanges_left = 128;
+    try std.testing.expectError(error.EventChainLimit, s.advance(0));
+}
+
+test "profile-only privacy keeps timed local restarts private without downgrading their origin" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.private_username = true;
+    s.stage.info.others = &.{"Peer\x010\x011"};
+    const loop = "\\_w[1]\\![embedrestart,OnFrame]";
+    var probe: CallProbe = .{ .answer = "SHIORI/3.0 200 OK\r\nValue: " ++ loop ++ "\r\n\r\n" };
+    probe.attach(s);
+    try s.play(a, .{ .id = "OnBoot" }, loop, .replace, 0);
+    const p = &s.stage.player;
+    for (0..3) |_| {
+        try s.advance(p.due + 1);
+        try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: local\r\n") != null);
+        try std.testing.expect(p.confidential and !p.external and p.authority == .ghost);
+        try std.testing.expect(s.talk == null and !p.desktop_allowed);
+    }
+    try s.play(a, .{ .id = "OnSecret", .confidential = true }, loop, .replace, 0);
+    try s.advance(p.due + 1);
+    try std.testing.expect(p.confidential and p.external);
+    try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: external\r\n") != null);
+}
+
+test "overdue relative tail waits return to the resident loop between SHIORI requests" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(pool.allocator(), tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnFrame\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\_w[1]\\![embedrestart,OnFrame]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try s.stage.start("\\_w[1]\\![embedrestart,OnFrame]", false, 0);
+    try s.advance(100);
+    try std.testing.expectEqual(2, s.stage.player.due);
+    try s.advance(100);
+    try std.testing.expectEqual(3, s.stage.player.due);
+}
+
 test "system dialogs stop recursive cancellation chains at the originating event limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16065,7 +16246,8 @@ const Session = struct {
         self.update_context = prior_update or ev.update_started or ev.update_talk;
         defer self.update_context = prior_update;
         const prior_private = self.confidential_context;
-        const private_input = ev.confidential or prior_private or privateReferences(ev.refs);
+        const private_args = privateReferences(ev.refs);
+        const private_input = ev.confidential or prior_private or private_args;
         ev.confidential = private_input or ev.confine_reply;
         self.confidential_context = ev.confidential;
         defer self.confidential_context = prior_private;
@@ -16076,7 +16258,10 @@ const Session = struct {
         // become a nested request, a timer or a peer communication.
         if (ev.confidential and (is(ev.id, "OnNotifyUserInfo") or is(ev.id, "username"))) return answer;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
-        ev.external = ev.external or answer.external or private_input;
+        // A profile-only continuation still cannot publish to peers. Actual
+        // private input and the SHIORI's own downgrade always win.
+        const local_continuation = mode == .restart and !private_args and self.profileContinuation();
+        ev.external = ev.external or answer.external or (private_input and !local_continuation);
         // Provider grants name one Ghost, never a communication target
         // or a second script submitted through ValueNotify.
         const confined = biff.privateEvent(ev) or mode == .sntp_reply;
@@ -16123,26 +16308,32 @@ const Session = struct {
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             var request = event;
-            request.confidential = self.confidential;
+            request.confidential = self.confidential or self.owner.private_username;
             const response = try self.owner.client.request(a, request);
             self.external = self.external or response.external;
-            for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, self.confidential);
+            for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, request.confidential);
             return response;
         }
     };
 
+    fn profileContinuation(self: *const Session) bool {
+        const p = &self.stage.player;
+        return self.private_username and self.authority == .ghost and p.depth == 1 and
+            p.programs[0].profile_only and !p.external;
+    }
+
     fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len == 0) return;
-        if (text.len > 256 * 1024) return error.ScriptLimit;
+        if (text.len > @import("player.zig").scriptLimit(ev.external)) return error.ScriptLimit;
         const old_suppression = self.suppress_log;
         self.suppress_log = old_suppression or ev.suppress_log;
         defer self.suppress_log = old_suppression;
         const prior_private = self.confidential_context;
-        self.confidential_context = prior_private or ev.confidential or ev.confine_reply or privateScript(text) or privateReferences(ev.refs);
+        const sensitive = privateScript(text) or privateReferences(ev.refs);
+        self.confidential_context = prior_private or ev.confidential or ev.confine_reply or sensitive;
         defer self.confidential_context = prior_private;
-        // A Ghost can interpolate saved fields itself. Once entrusted with a
-        // profile, its talks must not go into passive peer broadcasts.
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = self.confidential_context or self.private_username };
+        const inherited = mode == .restart and !ev.external and self.profileContinuation();
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = if (inherited) sensitive else self.confidential_context };
         const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
         var script = if (self.stage.info.legacy or !self.online())
             try translate.expandWithWords(a, text, vars, if (self.online() and !ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
@@ -16151,9 +16342,13 @@ const Session = struct {
                 null)
         else
             try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
-        if (self.translators.active() and !state.external and !state.confidential and !privateScript(script) and !ev.notranslate)
+        if (self.translators.active() and !state.external and !state.confidential and !self.private_username and !privateScript(script) and !ev.notranslate)
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
-        const private = state.confidential or privateScript(script);
+        // Profile owners can interpolate a saved name even in plain text.
+        // Keep that broadcast restriction distinct from untrusted input.
+        const sensitive_reply = state.confidential or privateScript(script);
+        const private = self.private_username or sensitive_reply;
+        const profile_only = self.private_username and !sensitive_reply and !state.external;
         // Retain only the original local reply, not the expansion of user
         // variables, references, inspector input, or a remote script.
         if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
@@ -16173,6 +16368,7 @@ const Session = struct {
                 .event = event,
                 .script = script,
                 .external = state.external,
+                .profile_only = profile_only,
                 .depth = depth,
                 .voice_generation = self.voice_origin,
                 .kind = switch (mode) {
@@ -16197,6 +16393,7 @@ const Session = struct {
         if (!player.busy or script.len == 0) return;
         const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
+        if (mode == .restart) player.programs[0].profile_only = profile_only;
         if (ev.marker) |marker| try player.attribute(null, marker);
         if (mode == .restart) {
             // Replacing the root without changing the generation must
@@ -16227,6 +16424,7 @@ const Session = struct {
         event: ?t.Event = null,
         script: Bytes,
         external: bool,
+        profile_only: bool = false,
         depth: u8 = 0,
         voice_generation: ?u64 = null,
         kind: enum { dialogue, restricted_link, web, sntp } = .dialogue,
@@ -16249,6 +16447,7 @@ const Session = struct {
         if (talk.external or confidential) try self.savePublic();
         try self.stage.start(talk.script, talk.external or talk.kind == .sntp, relay.time(self.io));
         self.stage.player.programs[0].event_depth = talk.depth;
+        self.stage.player.programs[0].profile_only = talk.profile_only;
         self.temporary_since = null;
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
@@ -16387,7 +16586,7 @@ const Session = struct {
         d.authority = self.authority;
         d.confidential = confidential or self.confidential_context;
         d.suppress_log = d.suppress_log or self.suppress_log;
-        d.external = d.external or d.confidential;
+        if (d.confidential and !(d.kind == .embedrestart and self.profileContinuation())) d.external = true;
         if ((d.external and d.plugin) or (d.confidential and d.target != null)) return;
         // A recognition reply may echo the transcript. Never queue it in a
         // timer, including timers raised through a retained private link.
@@ -17383,7 +17582,7 @@ const Session = struct {
                     try stage.player.setSurface(c.scope, signed);
                 }
                 if (stage.outfit.poses.get(c.scope) == stage.player.surface(c.scope)) {
-                    stage.outfit.motion.resetAdjustments(c.scope, now);
+                    try stage.outfit.motion.resetAdjustments(c.scope, now);
                 } else try self.pose(a, c.scope);
             },
             .animation => try stage.animation(c, now),
@@ -19152,6 +19351,10 @@ const Session = struct {
 
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
+        const entered = relay.time(self.io);
+        // Expiring a timer is not itself a new script frame.
+        var drew = false;
+        var restarted = false;
         if (try stage.outfit.motion.tick(self.gpa, now) and stage.player.shell_lock == .unlocked) stage.dirty = true;
         if (self.scaling_due) |due| if (now >= due) self.tickScaling(now);
         var scratch = Arena.init(self.gpa);
@@ -19172,7 +19375,14 @@ const Session = struct {
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
-            const effect = stage.player.stepWithSurfaces(now, stage.poseFilter()) catch |err| {
+            const effect = stage.player.stepWithSurfaces(now, stage.poseFilter(), .{
+                .motion = &stage.outfit.motion,
+                .dirty = &stage.dirty,
+                .speech_revision = stage.revision,
+                .motion_now = now +| (relay.time(self.io) -| entered),
+                .drew = &drew,
+                .restarted = restarted,
+            }) catch |err| {
                 stage.dirty = true;
                 self.hover = null;
                 return err;
@@ -19197,7 +19407,8 @@ const Session = struct {
             const prior_update = self.update_context;
             self.update_context = stage.player.speech.updating;
             defer self.update_context = prior_update;
-            stage.updateSpeech(now, if (effect) |e| e == .finished else false);
+            if (stage.revision != stage.player.revision) drew = true;
+            try stage.updateSpeech(now, if (effect) |e| e == .finished else false);
             if (resumed) continue;
             if (effect) |e| switch (e) {
                 .finished => {
@@ -19241,7 +19452,14 @@ const Session = struct {
                 .directive => |d| if (!stage.player.biff and stage.player.clock_access != .compare and stage.player.clock_access != .restricted) {
                     self.voice_origin = stage.player.voice_generation;
                     defer self.voice_origin = null;
-                    try self.issue(a, d, stage.player.confidential, self.depth);
+                    // A clocked tail restart replaces the root rather than
+                    // nesting another script. Retain non-root authority and
+                    // the ordinary chain limit for immediate recursion.
+                    const p = &stage.player;
+                    const timed = d.kind == .embedrestart and p.depth == 1 and p.programs[0].timed and
+                        p.authority == .ghost and !p.external;
+                    try self.issue(a, d, p.confidential, if (timed) 0 else self.depth);
+                    if (timed) restarted = true;
                 },
                 .sync_wait => |request| {
                     try stage.player.sync_wait.start(request, self.io, &self.bridge.wake);
@@ -19267,6 +19485,7 @@ const Session = struct {
                     };
                 },
                 .control => |c| {
+                    if (c.kind == .animation or c.kind == .surface) drew = true;
                     self.voice_origin = stage.player.voice_generation;
                     defer self.voice_origin = null;
                     self.cause = self.depth + 1;
