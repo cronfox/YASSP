@@ -1,12 +1,14 @@
 """Measure visible E1M1 motion with a local SSP_DOOM 1.4 NAR, without audio.
 
-Linux; requires bubblewrap, Xvfb, Wine and system Python 3 with numpy, psutil
-and python-xlib. Writes one JSON object per trial to stdout. FPS describes
-the median tile's visible changes, not SHIORI requests or game ticks. Exit 2 means a trial was
-rejected. No display, profile or Wine prefix from the caller is used.
+Linux; requires bubblewrap, Xvfb and system Python 3 with numpy, psutil and
+python-xlib. Windows DLLs require Wine. Ninix comparisons use xcompmgr and
+pycairo for all participants. Writes one JSON object per trial. FPS describes
+the median tile's visible changes, not SHIORI requests or game ticks. Exit 2
+means a trial was rejected. No host display, profile or Wine prefix is used.
 """
 
 import argparse
+import hashlib
 import json
 import mmap
 import os
@@ -25,10 +27,14 @@ MODES = ("tiles", "tiles256", "tiles320", "tiles320_256", "balloon", "balloon320
 PROFILE = Path("/case/profile")
 GHOST = PROFILE / "ghost/ssp_doom"
 TRACE = Path("/case/trace")
+NINIX = {
+    "ninix-kagari": ("bin/ninix", "lib/yaya/libaya5.so"),
+    "ninixw": ("bin/ninixw", "lib/libaya5.so"),
+}
 
 
 def prepare(mode, reference):
-    # The two engines get independent writable profiles. Never install the NAR
+    # All engines get independent writable profiles. Never install the NAR
     # or load bundled Ghosts, plugins, audio or a previous user's saved state.
     packages = [("/input.nar", {"ghost/master/": GHOST / "ghost/master",
                                 "shell/": GHOST / "shell", "doomb/": PROFILE / "balloon/doomb"})]
@@ -81,9 +87,49 @@ def framebuffer():
                       strides=(hdr[12], 4))
 
 
-def wait_game(display, screen, mode, process, evidence):
+def composite(display):
+    from Xlib import Xatom
+    # xcompmgr's default grey backdrop would count transparent holes as pixels.
+    root = display.screen().root
+    black = root.create_pixmap(1, 1, display.screen().root_depth)
+    black.fill_rectangle(black.create_gc(foreground=0), 0, 0, 1, 1)
+    root.change_property(display.intern_atom("_XROOTPMAP_ID"), Xatom.PIXMAP, 32, [black.id])
+    owner = display.intern_atom("_NET_WM_CM_S0")
+    display.sync()
+    process = subprocess.Popen(["/tools/xcompmgr", "-n"], stdout=subprocess.DEVNULL)
+    deadline = time.monotonic() + 5
+    while not display.get_selection_owner(owner):
+        if process.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("xcompmgr did not acquire the X11 compositor selection")
+        time.sleep(.02)
+    return process
+
+
+def find_hud(screen, row):
+    # The counters and face change, but not the textured top edge of surface 5.
+    # Match the rendered pixels, not an engine's particular window hierarchy.
+    width = len(row)
+    ys, xs = np.nonzero((screen[:, :screen.shape[1] - width + 1] & 0xffffff) == row[0])
+    for dx in (1, 2, width // 2):
+        keep = (screen[ys, xs + dx] & 0xffffff) == row[dx]
+        ys, xs = ys[keep], xs[keep]
+    for y, x in zip(ys, xs):
+        if ((screen[y, x:x + width] & 0xffffff) == row).mean() > .9:
+            return int(x), int(y)
+    return None
+
+
+def wait_game(display, screen, mode, process, evidence, compositor):
     from Xlib import X, error
     w, h = (640, 336) if "320" in mode else (480, 252)
+    bh = h * 4 // 21
+    if compositor:
+        import cairo
+        shell = GHOST / "shell" / ("master320" if "320" in mode else "master")
+        hud = cairo.ImageSurface.create_from_png(str(shell / "surface5.png"))
+        if (hud.get_width(), hud.get_height()) != (w, bh):
+            raise ValueError("unexpected SSP_DOOM HUD size")
+        row = np.frombuffer(hud.get_data(), dtype="<u4", count=w) & 0xffffff
     deadline = time.monotonic() + 55
     warm = False
     while time.monotonic() < deadline:
@@ -98,35 +144,55 @@ def wait_game(display, screen, mode, process, evidence):
                     windows.append((window, g.x, g.y, g.width, g.height))
             except (error.BadWindow, error.BadDrawable):  # loading window disappeared
                 continue
-        bar = next((v for v in windows if v[3:] == (w, h * 4 // 21)), None)
-        evidence.update(windows=len(windows), hud=bool(bar))
-        if not bar:
+        if compositor:
+            if compositor.poll() is not None:
+                raise RuntimeError("X11 compositor exited before gameplay")
+            bar = find_hud(screen, row) if windows else None
+        else:
+            bar = next((v[1:3] for v in windows if v[3:] == (w, bh)), None)
+        evidence.update(windows=len(windows), hud=bar is not None)
+        if bar is None:
             continue
-        x, y = bar[1], bar[2] - h
+        x, top = bar
+        y = top - h
         panels = [v for v in windows if v[3:] == (w, h)]
         offsets = [(v[1] - x, v[2] - y) for v in panels]
         evidence.update(region=[x, y, w, h], panel_offsets=offsets)
-        if x < 0 or y < 0 or x + w > screen.shape[1] or bar[2] + bar[4] > screen.shape[0]:
+        if x < 0 or y < 0 or x + w > screen.shape[1] or top + bh > screen.shape[0]:
             continue
         if mode.startswith("tiles"):
             tiles = {(v[1], v[2]) for v in windows if v[3:] == (w // 8, h // 7)}
             expected = {(x + i * w // 8, y + j * h // 7) for i in range(8) for j in range(7)}
             evidence.update(tiles=len(tiles), misplaced=sorted(tiles - expected)[:4])
-            if offsets != [(0, 0)] or tiles != expected:
+            if not compositor and (offsets != [(0, 0)] or tiles != expected):
                 continue
-        elif offsets != [(0, 0), (0, 0)]:
+        elif not compositor and offsets != [(0, 0), (0, 0)]:
+            continue
+        # Preserve the strict window-layout regression test on bare Xvfb.
+        # Composited desktops can also present one flattened playfield.
+        focus = next((v[0] for v in windows if v[1] <= x and v[2] <= y
+                      and v[1] + v[3] >= x + w and v[2] + v[4] >= top), None)
+        evidence["playfield"] = focus is not None
+        if focus is None and mode.startswith("tiles") and tiles == expected:
+            focus = next(v[0] for v in windows if v[1:3] == (x, y))
+            evidence["playfield"] = True
+        if focus is None:
             continue
         # The title has an empty ammo counter. Wait for the red digits on the HUD.
-        ammo = screen[bar[2]:bar[2] + bar[4], x:x + w // 7]
+        ammo = screen[top:top + bh, x:x + w // 7]
         evidence["ammo_red"] = round(float(((ammo & 0xff0000) > 0x950000).mean()), 3)
         if evidence["ammo_red"] > .05:
             if not warm:
                 warm = True
                 time.sleep(.6)
                 continue  # Recheck window geometry after startup animations.
-            panels[0][0].set_input_focus(X.RevertToParent, X.CurrentTime)
+            focus.set_input_focus(X.RevertToParent, X.CurrentTime)
             display.sync()
-            return screen[y:bar[2] + bar[4], x:x + w], h
+            return screen[y:top + bh, x:x + w], h
+    if not evidence.get("hud"):
+        raise RuntimeError("no visible HUD before startup deadline")
+    if not evidence.get("playfield"):
+        raise RuntimeError("HUD visible but no aligned playfield above it")
     raise RuntimeError("no active gameplay layout with ammo HUD")
 
 
@@ -219,7 +285,49 @@ def analyze(times, frames, idle, result):
     result.update(median_ms=round(median, 1), p95_ms=round(p95, 1), first_ms=round(first * 1000, 1))
 
 
-def measure(mode, seconds, reference, result):
+def launch(engine):
+    if engine == "ssp":
+        return ["wine", "ssp.exe"]
+    if engine == "yassp":
+        return ["/app/yassp", "--profile", PROFILE, "--sstp-listen", "none", "--ghost", GHOST,
+                "--balloon", PROFILE / "balloon/doomb"]
+    binary = Path("/opt") / engine / NINIX[engine][0]
+    os.environ["PATH"] = f"{binary.parent}:{os.environ['PATH']}"
+    command = [binary, "--ghost", GHOST.name]
+    if engine == "ninix-kagari":
+        (Path.home() / ".ninix").symlink_to(PROFILE)
+        command.append("--exit-if-not-found")
+    else:
+        os.environ["NINIXW_HOME_PATH"] = str(PROFILE)
+    return command
+
+
+def proof(stage, image):
+    if not Path("/proof").exists():
+        return
+    with open(f"/proof/{stage}.ppm", "wb") as f:
+        f.write(f"P6\n{image.shape[1]} {image.shape[0]}\n255\n".encode())
+        f.write(image.view(np.uint8).reshape(*image.shape, 4)[:, :, 2::-1].tobytes())
+
+
+def native_loaded(library):
+    # A launcher's search path can select another copy despite our bind mount.
+    # Check once outside the sampling interval, in the private PID namespace.
+    # The bind target is immutable. On btrfs /proc reports the superblock
+    # device, not the subvolume device returned by stat().
+    target = b" " + os.fsencode(library) + b"\n"
+    for maps in Path("/proc").glob("[0-9]*/maps"):
+        try:
+            with maps.open("rb") as lines:
+                for line in lines:
+                    if line.endswith(target) and b"x" in line.split(None, 2)[1]:
+                        return True
+        except (ProcessLookupError, FileNotFoundError, PermissionError):  # exited or non-dumpable helper
+            continue
+    return False
+
+
+def measure(mode, seconds, engine, result):
     from Xlib import XK, X, display
     from Xlib.ext import xtest
     screen = framebuffer()
@@ -230,15 +338,22 @@ def measure(mode, seconds, reference, result):
         xtest.fake_input(d, X.KeyPress if down else X.KeyRelease, code)
         d.sync()
 
-    command = ["wine", "ssp.exe"] if reference else [
-        "/app/yassp", "--profile", PROFILE, "--sstp-listen", "none", "--ghost", GHOST,
-        "--balloon", PROFILE / "balloon/doomb"]
+    compositor = composite(d) if Path("/tools/xcompmgr").exists() else None
+    command = launch(engine)
+    native = os.environ.get("BENCH_NATIVE_YAYA")
     _, excluded = totals({})
-    launch = time.monotonic()
+    started = time.monotonic()
     with TRACE.open("wb") as log:
-        process = subprocess.Popen(command, cwd=PROFILE if reference else "/case", stdout=log, stderr=log)
-    area, h = wait_game(d, screen, mode, process, result)
-    result["ready_seconds"] = round(time.monotonic() - launch, 3)
+        process = subprocess.Popen(command, cwd=PROFILE if engine == "ssp" else "/case", stdout=log, stderr=log)
+    try:
+        area, h = wait_game(d, screen, mode, process, result, compositor)
+        if native and not native_loaded(native):
+            raise RuntimeError("the requested native YAYA library is not loaded")
+    except RuntimeError:
+        result["wait_seconds"] = round(time.monotonic() - started, 3)
+        proof("failed", screen)
+        raise
+    result["ready_seconds"] = round(time.monotonic() - started, 3)
     idle = capture(area[:h], .35)
     start_image = area.copy()
     _, cpu = totals(excluded)
@@ -263,11 +378,10 @@ def measure(mode, seconds, reference, result):
         if result["paused"] or time.monotonic() >= deadline:
             break
         time.sleep(.05)
-    if Path("/proof").exists():
-        for stage, image in (("start", start_image), ("motion", motion), ("pause", pause)):
-            with open(f"/proof/{stage}.ppm", "wb") as f:
-                f.write(f"P6\n{image.shape[1]} {image.shape[0]}\n255\n".encode())
-                f.write(image.view(np.uint8).reshape(*image.shape, 4)[:, :, 2::-1].tobytes())
+    for stage, image in (("start", start_image), ("motion", motion), ("pause", pause)):
+        proof(stage, image)
+    if compositor and compositor.poll() is not None:
+        raise RuntimeError("X11 compositor exited during measurement")
     analyze(times, frames, idle, result)
     if not result["paused"]:
         raise RuntimeError("Escape did not display the pause panel")
@@ -284,18 +398,18 @@ def worker():
     for folder in ("home", "runtime"):
         Path(folder).mkdir(mode=0o700)
     Path("/tmp/.X11-unix").mkdir(mode=0o700, exist_ok=True)
-    mode, seconds = sys.argv[1:]
-    reference = Path("/ssp.zip").exists()
+    engine, mode, seconds = sys.argv[1:]
     result = {}
     try:
-        prepare(mode, reference)
-        measure(mode, float(seconds), reference, result)
+        prepare(mode, engine == "ssp")
+        measure(mode, float(seconds), engine, result)
     except (RuntimeError, ValueError, OSError, zipfile.BadZipFile) as exc:
+        result.pop("fps", None)
         result["error"] = str(exc)
     print(json.dumps(result), flush=True)
 
 
-def sandbox(args, mode, reference, folder):
+def sandbox(args, mode, engine, folder):
     command = ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
                "--hostname", "doom-bench", "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", folder, "/case", "--chdir", "/case",
@@ -308,17 +422,33 @@ def sandbox(args, mode, reference, folder):
             command += ["--symlink", Path(path).resolve(), path]
         elif Path(path).exists():
             command += ["--ro-bind", path, path]
-    if reference:
+    if args.ninix_kagari or args.ninixw:
+        command += ["--ro-bind", shutil.which("xcompmgr"), "/tools/xcompmgr"]
+    native = None
+    if engine == "ssp":
         command += ["--ro-bind", args.ssp_zip, "/ssp.zip"]
-    else:
+    elif engine == "yassp":
         command += ["--ro-bind", args.yassp, "/app/yassp"]
-        for name in ("yassp-wrapper-i386.exe", "libyassp-wx.so", "i18n"):
+        for name in ("libyassp-wx.so", "i18n"):
             command += ["--ro-bind", args.yassp.parent / name, f"/app/{name}"]
+        if args.native_yaya:
+            native = GHOST / "ghost/master/libaya5.so"
+        else:
+            wrapper = "yassp-wrapper-i386.exe"
+            command += ["--ro-bind", args.yassp.parent / wrapper, f"/app/{wrapper}"]
+    else:
+        root = Path("/opt") / engine
+        command += ["--ro-bind", args.ninix_kagari if engine == "ninix-kagari" else args.ninixw, root]
+        native = root / NINIX[engine][1]
+    if native:
+        command += ["--ro-bind", args.native_yaya, native, "--setenv", "BENCH_NATIVE_YAYA", native]
+    evidence = []
     if args.output:
-        for stage in ("start", "motion", "pause"):
-            path = args.output / f"{'ssp' if reference else 'yassp'}-{mode}-{stage}.ppm"
+        for name in ("start.ppm", "motion.ppm", "pause.ppm", "failed.ppm", "trace.log"):
+            path = args.output / f"{engine}-{mode}-{name}"
             path.touch(mode=0o600, exist_ok=False)
-            command += ["--bind", path, f"/proof/{stage}.ppm"]
+            evidence.append(path)
+            command += ["--bind", path, TRACE if name == "trace.log" else f"/proof/{name}"]
     # Local X tools may not be installed in /usr. Do not expose the caller's
     # PATH, library directories, desktop session or other environment variables.
     libs = {}
@@ -334,16 +464,20 @@ def sandbox(args, mode, reference, folder):
     env = dict(HOME="/case/home", PATH="/tools:/usr/bin", LD_LIBRARY_PATH="/tools/lib", LANG="C.UTF-8",
                USER="tester", LOGNAME="tester", XDG_RUNTIME_DIR="/case/runtime", OPENBLAS_NUM_THREADS="1",
                WINEPREFIX="/case/private", WINEDEBUG="-all", WINEDLLOVERRIDES=",".join(disabled) + "=",
-               GDK_BACKEND="x11", GDK_SCALE="1", NO_AT_BRIDGE="1", GTK_USE_PORTAL="0", GTK_A11Y="none",
+               XDG_SESSION_TYPE="x11", GDK_BACKEND="x11", GDK_SCALE="1", NO_AT_BRIDGE="1", GTK_USE_PORTAL="0", GTK_A11Y="none",
                LIBGL_ALWAYS_SOFTWARE="1", SDL_AUDIODRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
     for key, value in env.items():
         command += ["--setenv", key, value]
     command += ["/usr/bin/python3", "-I", "-c", 'import runpy; runpy.run_path("/bench.py")["worker"]()',
-                mode, str(args.seconds)]
+                engine, mode, str(args.seconds)]
     try:
         proc = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=90 + args.seconds)
     except subprocess.TimeoutExpired:
         return {"error": "sandbox timeout"}
+    finally:
+        for path in evidence:
+            if not path.stat().st_size:
+                path.unlink()
     if proc.returncode:
         return {"error": f"sandbox exited {proc.returncode}"}
     return json.loads(proc.stdout)
@@ -351,31 +485,66 @@ def sandbox(args, mode, reference, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("yassp", type=Path, help="installed Linux executable with adjacent wx and Wine helpers")
+    parser.add_argument("yassp", type=Path, help="Linux desktop executable; include Wine helper unless using --native-yaya")
     parser.add_argument("nar", type=Path, help="local SSP_DOOM 1.4 NAR")
     parser.add_argument("--ssp-zip", type=Path, help="also measure original SSP, e.g. ssp_2_9_53d.zip")
+    parser.add_argument("--native-yaya", type=Path, help="use one Linux libaya5.so for YASSP and both Ninix hosts")
+    parser.add_argument("--ninix-kagari", type=Path, help="also measure a Kagari prefix containing bin/ninix")
+    parser.add_argument("--ninixw", type=Path, help="also measure a ninixw prefix containing bin/ninixw")
     parser.add_argument("--mode", choices=MODES, help="default: all six modes")
     parser.add_argument("--seconds", type=float, default=3, help="hold D for 0.5–10 seconds (default: 3)")
     parser.add_argument("--output", type=Path, help="save results.jsonl and cropped PPM evidence in a new directory")
     args = parser.parse_args()
     if not .5 <= args.seconds <= 10:
         parser.error("--seconds must be between 0.5 and 10")
-    for tool in ("bwrap", "Xvfb"):
+    engines = ["yassp"]
+    for engine, prefix in (("ninix-kagari", args.ninix_kagari), ("ninixw", args.ninixw)):
+        if prefix:
+            if not args.native_yaya:
+                parser.error(f"--{engine} requires --native-yaya /path/to/libaya5.so")
+            binary, library = NINIX[engine]
+            if not os.access(prefix / binary, os.X_OK) or not (prefix / library).is_file():
+                parser.error(f"--{engine} needs an installation containing {binary} and {library}")
+            if engine == "ninixw" and (prefix / "lib/yaya.dll").resolve() != (prefix / library).resolve():
+                parser.error("--ninixw needs lib/yaya.dll linked to lib/libaya5.so")
+            engines.append(engine)
+    composited = len(engines) > 1
+    tools = ["bwrap", "Xvfb"]
+    if composited:
+        tools.append("xcompmgr")
+        if subprocess.run(["/usr/bin/python3", "-I", "-c", "import cairo"], capture_output=True).returncode:
+            parser.error("Ninix comparisons require pycairo for /usr/bin/python3")
+    for tool in tools:
         if not shutil.which(tool):
             parser.error(f"missing {tool} on PATH")
     args.yassp = args.yassp.resolve(strict=True)
     args.nar = args.nar.resolve(strict=True)
+    if args.native_yaya:
+        args.native_yaya = args.native_yaya.resolve(strict=True)
+        if not args.native_yaya.is_file():
+            parser.error("--native-yaya must be a Linux shared library")
+        with args.native_yaya.open("rb") as lib:
+            if lib.read(4) != b"\x7fELF":
+                parser.error("--native-yaya must be a Linux shared library")
+            lib.seek(0)
+            with mmap.mmap(lib.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                native_hash = hashlib.sha256(data).hexdigest()
     if args.ssp_zip:
         args.ssp_zip = args.ssp_zip.resolve(strict=True)
+        engines.append("ssp")
     if args.output:
         args.output.mkdir(mode=0o700, parents=True)
     failed = False
     for mode in (args.mode,) if args.mode else MODES:
-        for reference in (False, True) if args.ssp_zip else (False,):
+        for engine in engines:
             with tempfile.TemporaryDirectory(prefix="yassp-doom-") as folder:
-                trial = sandbox(args, mode, reference, folder)
+                trial = sandbox(args, mode, engine, folder)
             failed |= "error" in trial
-            line = json.dumps(dict(engine="ssp" if reference else "yassp", mode=mode, **trial))
+            if args.native_yaya and engine != "ssp":
+                trial.update(shiori="native", yaya_sha256=native_hash)
+            else:
+                trial["shiori"] = "wine"
+            line = json.dumps(dict(engine=engine, mode=mode, composited=composited, **trial))
             print(line, flush=True)
             if args.output:
                 with (args.output / "results.jsonl").open("a") as output:

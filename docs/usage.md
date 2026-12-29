@@ -379,7 +379,7 @@ K=zig-out/examples/kitsune/shell/master
 
 手动启动时，Ghost 可能按本体版本提示「SSP 2.9.45 未満」。这是 Ghost 的版本判断，YASSP 不伪报 SSP 版本。按 Esc 关闭提示，双击标题画面选择显示方式、章节和难度。点击游戏窗口获得焦点，按 Esc 暂停或继续。
 
-[可选压测脚本](../tests/doom_bench.py)只用你提供的 **SSP_DOOM 1.4 NAR** 和可选的原版 SSP ZIP。请使用可信来源的包，测试会实际运行其中的 SHIORI 和原版程序。Linux 需要 `bwrap`、`Xvfb`、Wine（能运行 x86 程序），以及装有 NumPy、psutil、python-xlib 的 `/usr/bin/python3`。
+[可选压测脚本](../tests/doom_bench.py)使用你提供的 **SSP_DOOM 1.4 NAR**。Linux 需要 `bwrap`、`Xvfb`，以及装有 NumPy、psutil、python-xlib 的 `/usr/bin/python3`。运行原版 SSP 或包内 DLL 还需要能执行 x86 程序的 Wine。只使用可信的安装包和程序，测试会实际运行它们。
 
 ```sh
 zig build wine -Doptimize=ReleaseFast
@@ -387,8 +387,19 @@ python3 tests/doom_bench.py zig-out/bin/yassp /path/to/SSP_DOOM.nar \
   --ssp-zip /path/to/ssp_2_9_53d.zip --seconds 6 --output /tmp/yassp-doom-results
 ```
 
-- 去掉 `--ssp-zip` 只测 YASSP。默认分别测试 `tiles`、`tiles256`、`tiles320`、`tiles320_256`、`balloon` 和 `balloon320`，可用 `--mode balloon320` 单测一种。每项独立创建无网络的 X11 显示、配置目录和 Wine 前缀，不提取音频。不会操作当前桌面。
-- 进入 E1M1 后，检查 8×7 个瓦片窗口或气球与主窗口、状态栏是否对齐。先采样静止画面，再按住 D 转向，松开后按 Esc 检查暂停面板。`--output` 必须指向新目录，保存 `results.jsonl` 和各阶段的 PPM 截图。也可省略，只输出 JSON 行。布局错误、画面没有持续变化或暂停失败时返回非零状态。
+在 Linux 上横向对比时，可另外提供已经构建好的 [ninix-kagari](https://github.com/Tatakinov/ninix-kagari) 和 [ninixw](https://github.com/Tatakinov/ninixw) **安装目录**，可只选其中一个。需要 `xcompmgr` 和系统 Python 的 `pycairo`。以各自上游布局安装，前者需含 `bin/ninix`、`lib/yaya/libaya5.so`，后者需含 `bin/ninixw`、`libexec/`、`lib/libaya5.so` 和指向它的 `lib/yaya.dll`。运行依赖也要在安装目录或系统 `/usr` 内可用，不会读取日用环境中的 Ruby、Go 配置。
+
+```sh
+python3 tests/doom_bench.py zig-out/bin/yassp /path/to/SSP_DOOM.nar \
+  --native-yaya /path/to/libaya5.so \
+  --ninix-kagari /opt/ninix-kagari --ninixw /opt/ninixw \
+  --ssp-zip /path/to/ssp_2_9_53d.zip --output /tmp/doom-linux
+```
+
+- `--native-yaya` 也可单独用于 YASSP。对比 Ninix 时必填，建议用与 Ghost 自带 DLL 同版本的 [YAYA Tc608-11](https://github.com/YAYA-shiori/yaya-shiori/tree/Tc608-11)（带子模块构建 `make -f makefile.linux libaya5.so`）。三个 Linux 本体在沙箱内只读挂载同一份库，计分前检查进程实际映射的文件，结果记录指定库的 SHA-256。可选 `--ssp-zip` 始终使用 Wine 和 Ghost 自带 DLL，不能视作同一原生运行时的开销。
+- 默认逐个测试 `tiles`、`tiles256`、`tiles320`、`tiles320_256`、`balloon` 和 `balloon320`，可用 `--mode balloon320` 单测一种。每次独立创建无网络的 X11 显示、配置目录和 Wine 前缀，不提取音频，不操作当前桌面或写入原安装目录。
+- 仅测 YASSP 或与 SSP 对比时，检查 8×7 个瓦片窗口或气球与主窗口、状态栏是否对齐。加入 Ninix 后，**所有参测本体**都使用相同的 Xvfb + xcompmgr，以实际画面的状态栏纹理、弹药数字和上方视口定位，不要求窗口数量相同。两种环境的成绩不宜直接混比。
+- 进入 E1M1 后先采样静止画面，再按住 D 转向，松开后按 Esc 检查暂停面板。`--output` 必须指向新目录，保存 `results.jsonl`、本体输出和分阶段 PPM 截图；开局失败时保留桌面截图。省略则只输出 JSON 行。未进入游戏、转向不持续或暂停失败的组合记录 `error`，不报 FPS；继续测完其余组合后返回 2。
 - `fps` 是 **56 个区域中较低中位数的每秒可见变化次数**，不是游戏逻辑帧率、完整帧率或 SHIORI 请求数。约每 2 毫秒采样一次，每 4 像素取一点；单区至少 5% 的采样点变色才记一次，12 毫秒内去重。清黑后重现同一画面不计数。`coverage` 是非黑采样点的比例，深色场景也会影响它。
 - `median_ms` 和 `p95_ms` 汇总各区域的变化间隔，`first_ms` 为按下 D 后各有变化区域第一次变色的中位时间。`cpu_cores` 只计两次采样都存在的进程，`process_churn` 标出进出数量；`endpoint_rss_mib` 是结束时进程 RSS 之和，含 Wine 辅助进程，可能重复计算共享页，不是峰值。Xvfb 数据不能外推为原生 Windows 或 Wayland 性能。
 
