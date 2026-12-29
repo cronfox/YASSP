@@ -270,7 +270,8 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
             xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk \
-            dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0 libayatana-appindicator3-1
+            dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0 libayatana-appindicator3-1 \
+            gir1.2-gtk-3.0 openbox x11-utils
       - run: zig build
       - name: X11 on bare Xvfb
         if: matrix.backend == 'x11'
@@ -284,6 +285,13 @@ jobs:
             python3 tests/balloon_recommend_smoke.py zig-out/bin/yassp
             python3 tests/preferences_smoke.py zig-out/bin/yassp
             python3 tests/explorer_smoke.py zig-out/bin/yassp
+          '
+      - name: External editor focus on managed X11
+        if: matrix.backend == 'x11'
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' sh -ec '
+            openbox &
+            /usr/bin/python3 tests/focus_smoke.py zig-out/bin/yassp x11
           '
       - name: Native Wayland on headless labwc
         if: matrix.backend == 'wayland'
@@ -309,6 +317,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-layer-shell0
           labwc -C "$XDG_RUNTIME_DIR" -S "sh -ec '
             python3 tests/desktop_smoke.py zig-out/bin/yassp wayland
+            /usr/bin/python3 tests/focus_smoke.py zig-out/bin/yassp wayland
             touch $XDG_RUNTIME_DIR/layer-passed
           '"
           test -f "$XDG_RUNTIME_DIR/layer-passed"

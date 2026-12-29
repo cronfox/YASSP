@@ -67,9 +67,9 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 
 `balloonoffset` 的普通数值覆盖描述文件偏移，前缀 `@` 表示在原偏移上累加；两个方向都另外保留用户的拖动偏移。`\![set,balloonoffset]` 取消脚本偏移，`\![execute,resetballoonpos]` 清除所有气球的拖动偏移，`\![execute,resetwindowpos]` 只恢复角色位置。
 
-Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-layer-shell`（Ubuntu：`libgtk-layer-shell0`）且合成器支持 layer-shell v4 时可独立定位。关闭设置后，如果合成器没有把键盘焦点还给角色，先点击角色再用快捷键。
+Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-layer-shell`（Ubuntu：`libgtk-layer-shell0`）且合成器支持 layer-shell v4 时可独立定位。启动 Ghost、弹出气球或重新显示角色时不会主动取得键盘焦点。要向 Ghost 输入文字或使用快捷键，先点击角色或气球。
 
-没有相应库或协议时，Wayland 下每个角色使用一个普通顶层窗口，气球是跟随该角色的独立子表面。仍可分别拖动，但合成器决定角色位置和任务切换器列表，无法保证贴边或隐藏条目，脚本移动角色会得到取消结果。此模式不会自动切换到 XWayland。
+没有相应库或协议时，Wayland 下每个角色使用一个普通顶层窗口，气球是跟随该角色的独立子表面。仍可分别拖动，但合成器决定新窗口的焦点、角色位置和任务切换器列表，无法保证不抢焦点、贴边或隐藏条目，脚本移动角色会得到取消结果。此模式不会自动切换到 XWayland。
 
 静态 `balloon --shell … --preview` 和 PNG 导出仍是一张合成图，不能像常驻窗口那样分别拖动。
 

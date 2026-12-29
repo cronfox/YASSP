@@ -11,6 +11,8 @@ const Edge = enum(c_int) { left = 0, right = 1, top = 2, bottom = 3 };
 // GTK keeps the library's registered types and callbacks for process life.
 var library: ?std.DynLib = null;
 var table: ?Layer = null;
+const Commit = *const fn (*W) callconv(.c) void;
+var tryCommit: ?Commit = null;
 
 gtk_layer_get_protocol_version: *const fn () callconv(.c) c_uint,
 gtk_layer_init_for_window: *const fn (*W) callconv(.c) void,
@@ -32,6 +34,7 @@ pub fn load() ?*const Layer {
         // Version zero means unsupported; versions before four only offer
         // exclusive keyboard capture, which would steal input from other apps.
         if (api.gtk_layer_get_protocol_version() < 4) return null;
+        tryCommit = library.?.lookup(Commit, "gtk_layer_try_force_commit");
         table = api;
     }
     return if (table) |*api| api else null;
@@ -40,12 +43,28 @@ pub fn load() ?*const Layer {
 pub fn configure(self: *const Layer, widget: *W, title: [*:0]const u8) void {
     self.gtk_layer_init_for_window(widget);
     self.gtk_layer_set_namespace(widget, title);
-    self.gtk_layer_set_keyboard_mode(widget, 2); // ON_DEMAND
+    self.passive(widget);
     self.gtk_layer_set_anchor(widget, .left, 1);
     self.gtk_layer_set_anchor(widget, .bottom, 1);
     // GDK Wayland normally only knows the whole output. Let the compositor
     // subtract exclusive panels from the anchor instead of covering them.
     self.gtk_layer_set_exclusive_zone(widget, 0);
+}
+
+// KWin can activate an interactive layer on map, or when keyboard input
+// becomes available on a TOP surface. Separate both from click eligibility.
+pub fn passive(self: *const Layer, widget: *W) void {
+    self.gtk_layer_set_keyboard_mode(widget, 0); // NONE; pointer input still works
+    self.topmost(widget, false);
+}
+
+pub fn enableClicks(self: *const Layer, widget: *W) bool {
+    self.gtk_layer_set_keyboard_mode(widget, 2); // ON_DEMAND
+    // Since 0.9 this also works when an occluded surface gets no frame
+    // callbacks. Older versions commit the invalidation on the next paint.
+    const commit = tryCommit orelse return false;
+    commit(widget);
+    return true;
 }
 
 pub fn topmost(self: *const Layer, widget: *W, enabled: bool) void {

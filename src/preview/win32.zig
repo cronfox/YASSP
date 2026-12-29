@@ -790,7 +790,7 @@ const Part = struct {
         if (SetWindowPos(self.hwnd, @bitCast(z), 0, 0, 0, 0, 0x13) == 0) return error.WindowPositionFailed;
     }
 
-    fn presentFrame(self: *Part, allow_activation: bool) !void {
+    fn presentFrame(self: *Part) !void {
         // Iconic popups have synthetic coordinates. Restore from the newest
         // frame, not the one that happened to be visible at minimize time.
         if (self.signals.minimized or self.app.minimized()) return;
@@ -835,8 +835,9 @@ const Part = struct {
         self.signals.position = target;
         if (showing) {
             self.signals.visible = true;
-            const activate = allow_activation and self.signals.primary;
-            _ = ShowWindow(self.hwnd, if (activate) 5 else 4); // SW_SHOW / SW_SHOWNOACTIVATE
+            // Mapping artwork is not an activation request. Keep the HWND
+            // focusable for normal clicks and the explicit activation path.
+            _ = ShowWindow(self.hwnd, 4); // SW_SHOWNOACTIVATE
             try self.syncTopmost();
         }
         if (self.collision_ink) |*ink| {
@@ -1002,7 +1003,7 @@ const Part = struct {
         if (self.signals.display_changed) {
             self.signals.display_changed = false;
             self.uploaded = 0;
-            try self.presentFrame(false);
+            try self.presentFrame();
         }
     }
 
@@ -1205,7 +1206,7 @@ const Live = struct {
             if (i == self.handles.len or self.handles.items[i].scope != scope) try self.add(scope);
         }
         for (frames, self.windows()) |*frame, part| part.frame = frame.*;
-        for (self.windows()) |part| try part.presentFrame(!self.started and update.speech_order == null);
+        for (self.windows()) |part| try part.presentFrame();
     }
 
     fn restack(self: *Live, plan: *const groups.Plan) !void {

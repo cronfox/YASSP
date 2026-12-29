@@ -182,6 +182,7 @@ const Api = struct {
     gtk_selection_data_get_uris: *const fn (Handle) callconv(.c) ?Strings,
     g_filename_from_uri: *const fn ([*:0]const u8, *?[*:0]u8, ?Handle) callconv(.c) ?[*:0]u8,
     g_strfreev: *const fn (Strings) callconv(.c) void,
+    g_idle_add: *const fn (*const fn (*Window) callconv(.c) c_int, *Window) callconv(.c) c_uint,
     g_timeout_add: *const fn (u32, *const fn (*Pump) callconv(.c) c_int, *Pump) callconv(.c) u32,
     g_source_remove: *const fn (u32) callconv(.c) c_int,
     g_get_monotonic_time: *const fn () callconv(.c) i64,
@@ -646,6 +647,10 @@ const Pump = struct {
             const task = &self.task.?;
             task.configure(title, null);
             try task.showAnchor();
+            // GTK's Wayland focus-on-map hint is a no-op. Only after show
+            // does the proxy have an xdg_toplevel to minimize, and its first
+            // buffer hasn't been committed yet. Leave the artwork visible.
+            self.api.gtk_window_iconify(task.widget);
         } else if (self.task) |*task| {
             task.deinit();
             self.task = null;
@@ -714,11 +719,6 @@ const Pump = struct {
             return;
         }
         if (!self.sameWindows(frames)) try self.reconcile(frames);
-        // The primary Shell normally accepts focus on map. A speech
-        // restack may coincide with its first appearance or a remap.
-        const primary = if (update.speech_order != null) self.find(.{}) else null;
-        if (primary) |w| self.api.gtk_window_set_focus_on_map(w.widget, 0);
-        defer if (primary) |w| self.api.gtk_window_set_focus_on_map(w.widget, 1);
         var pair: usize = 0;
         while (pair < frames.len) : (pair += 2) {
             // Wayland has no sibling-restack protocol for layer surfaces.
@@ -825,7 +825,7 @@ const Pump = struct {
             if (self.task) |*task| self.api.gtk_window_deiconify(task.widget);
             // Rejecting a minimize is not permission to steal focus.
             if (self.restoreForActivation()) |w| {
-                if (update.activate) gtk.api.gtk_window_present(w.widget);
+                if (update.activate) w.activate();
             }
         }
         if (plan) |*changes| self.restack(changes);
@@ -1121,6 +1121,9 @@ const Window = struct {
     configured: bool = false,
     iconified: bool = false,
     is_task: bool = false,
+    layer_phase: enum { passive, arming, ready } = .ready,
+    layer_idle: c_uint = 0,
+    activation_pending: bool = false,
 
     fn subsurface(self: *const Window) bool {
         return self.id.part == .balloon and !self.pump.x11 and self.pump.layer == null;
@@ -1154,12 +1157,16 @@ const Window = struct {
             // A custom header suppresses server decoration, but GTK also
             // copies its empty title into the window when installing it.
             api.gtk_window_set_titlebar(widget, api.gtk_header_bar_new());
-        } else if (self.pump.layer) |layer| layer.configure(widget, title);
+        } else if (self.pump.layer) |layer| {
+            layer.configure(widget, title);
+            self.layer_phase = .passive;
+            gtk.connect(widget, "unmap", layerUnmapped, self);
+        }
         gtk.api.gtk_window_set_title(widget, title);
         if (parent) |shell| {
             if (self.pump.layer == null) api.gtk_window_set_transient_for(widget, shell.widget);
         }
-        if (self.is_task or parent != null or self.id.scope != 0) api.gtk_window_set_focus_on_map(widget, 0);
+        if (self.pump.mode == .desktop) api.gtk_window_set_focus_on_map(widget, 0);
         api.gtk_window_set_decorated(widget, 0);
         api.gtk_window_set_resizable(widget, 0);
         api.gtk_widget_set_app_paintable(widget, 1);
@@ -1192,9 +1199,41 @@ const Window = struct {
         self.rects.deinit(self.pump.gpa);
     }
 
+    fn activate(self: *Window) void {
+        if (self.layer_phase != .ready) {
+            self.activation_pending = true;
+            return;
+        }
+        gtk.api.gtk_window_present(self.widget);
+    }
+
+    fn layerUnmapped(widget: *W, self: *Window) callconv(.c) void {
+        // gtk-layer-shell also remaps internally on monitor changes.
+        if (self.layer_idle != 0) _ = self.api.g_source_remove(self.layer_idle);
+        self.layer_idle = 0;
+        self.activation_pending = false;
+        self.layer_phase = .passive;
+        self.pump.layer.?.passive(widget);
+    }
+
+    fn afterLayerPaint(self: *Window) callconv(.c) c_int {
+        self.layer_idle = 0;
+        if (self.layer_phase == .passive) {
+            self.layer_phase = .arming;
+            if (!self.pump.layer.?.enableClicks(self.widget)) return 0;
+        }
+        self.layer_phase = .ready;
+        self.setTopmost();
+        if (self.activation_pending) {
+            self.activation_pending = false;
+            self.activate();
+        }
+        return 0;
+    }
+
     fn setTopmost(self: *Window) void {
         if (self.pump.layer) |layer| {
-            layer.topmost(self.widget, self.pump.topmost or self.pump.raised);
+            if (self.layer_phase == .ready) layer.topmost(self.widget, self.pump.topmost or self.pump.raised);
         } else if (!self.subsurface()) {
             self.api.gtk_window_set_keep_above(self.widget, @intFromBool(self.pump.topmost));
         }
@@ -1454,6 +1493,10 @@ const Window = struct {
         api.cairo_set_source_surface(cr, self.surface.?, 0, 0);
         api.cairo_pattern_set_filter(api.cairo_get_source(cr), 3); // NEAREST
         api.cairo_paint(cr);
+        // GDK submits the first buffer after draw returns. Arm keyboard
+        // input afterwards, never in the commit that first maps the layer.
+        if (self.layer_phase != .ready and self.layer_idle == 0)
+            self.layer_idle = api.g_idle_add(afterLayerPaint, self);
         return 1;
     }
 
