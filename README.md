@@ -23,8 +23,9 @@ Windows archives include wxMSW DLLs and require the matching
 [Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 
 Linux distribution packages and normal source builds dynamically link the
-system wxGTK, even in Release mode. For the official prebuilt configuration
-see [Linux release builds](docs/usage.md#linux-预编译包).
+system wxGTK, even in Release mode. Only `-Dwx-static=true` prepares the
+pinned wxWidgets checkout and its three required submodules automatically.
+See [Linux release builds](docs/usage.md#linux-预编译包).
 
 For the current source tree, install Zig 0.17.1, CMake 3.18+, a C++17
 compiler and [wxWidgets](docs/usage.md#wxwidgets-桌面依赖). On Arch Linux

@@ -13,7 +13,7 @@ fn platform(mod: *Build.Module, target: Build.ResolvedTarget) void {
 fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     const bridge = b.option([]const u8, "wx-bridge", "Prebuilt wxWidgets bridge for the target (required when cross-compiling)");
     const runtime = b.option([]const u8, "wx-runtime-dir", "Directory containing the target wxMSW release DLLs");
-    const wx_static = b.option(bool, "wx-static", "Build the Linux bridge with the pinned static wxGTK instead of system wxGTK") orelse false;
+    const wx_static = b.option(bool, "wx-static", "Sync the pinned wxWidgets submodules and statically link wxGTK on Linux") orelse false;
     if (wx_static and (target.os.tag != .linux or bridge != null)) {
         b.getInstallStep().dependOn(&b.addFail("-Dwx-static builds wxGTK from source on Linux; do not combine it with -Dwx-bridge").step);
         return;
@@ -68,11 +68,18 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     const install = b.addInstallDirectory(.{ .source_dir = files, .install_dir = .bin, .install_subdir = "" });
     install.step.dependOn(&package.step);
     b.getInstallStep().dependOn(&install.step);
-    b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
-    if (wx_static) {
-        for ([_][]const u8{ "src/jpeg/README", "3rdparty/pcre/LICENCE.md", "3rdparty/nanosvg/LICENSE.txt" }) |notice| {
-            b.installFile(b.pathJoin(&.{ "vendor/wxWidgets", notice }), b.pathJoin(&.{ "share/licenses/yassp/wxWidgets", notice }));
-        }
+    if (!wx_static) {
+        b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
+        return;
+    }
+    package.addFileInput(b.path("src/ui/wx_static.cmake"));
+    // CMake populates the SDK at build time. Don't race its checkout by
+    // trying to install notices from an empty or out-of-date submodule.
+    for ([_][]const u8{ "docs/licence.txt", "src/jpeg/README", "3rdparty/pcre/LICENCE.md", "3rdparty/nanosvg/LICENSE.txt" }) |notice| {
+        const dest = if (std.mem.eql(u8, notice, "docs/licence.txt")) "LICENSE" else notice;
+        const copy = b.addInstallFile(b.path(b.pathJoin(&.{ "vendor/wxWidgets", notice })), b.pathJoin(&.{ "share/licenses/yassp/wxWidgets", dest }));
+        copy.step.dependOn(&package.step);
+        b.getInstallStep().dependOn(&copy.step);
     }
 }
 

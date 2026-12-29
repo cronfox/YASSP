@@ -319,16 +319,16 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 官方包的目标为 glibc 2.35 及以上，不适用于纯 musl 环境。应在 Ubuntu 22.04 或等效的目标架构构建环境中编译整个包：只给 Zig 指定较低的 glibc 版本，不能降低 C++ 编译器和系统头文件引入的 ABI 要求。以下命令使用原生 x86-64 或 ARM64 的 GCC，无需安装 `libwxgtk*-dev`。
 
 ```sh
-sudo apt install build-essential cmake pkg-config libgtk-3-dev libpng-dev zlib1g-dev libexpat1-dev python3
+sudo apt install git build-essential cmake pkg-config libgtk-3-dev libpng-dev zlib1g-dev libexpat1-dev python3
 git submodule update --init --recursive -- vendor/7zip vendor/encoding
-git submodule update --init --checkout --depth 1 -- vendor/wxWidgets
-git -C vendor/wxWidgets submodule update --init --depth 1 --jobs 3 -- src/jpeg 3rdparty/pcre 3rdparty/nanosvg
 target="$(uname -m)-linux-gnu"
 zig build wine -Dtarget="$target.2.35" -Doptimize=ReleaseSafe -Dwx-static=true -p zig-out/portable
 python3 .github/package.py "$target" --prefix zig-out/portable
 ```
 
-`vendor/wxWidgets` 默认跳过，只有预编译构建需要显式初始化。`-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
+普通构建跳过 `vendor/wxWidgets`。在 Git 工作区，`-Dwx-static=true` 自动将 wxWidgets 和它的 `src/jpeg`、`3rdparty/pcre`、`3rdparty/nanosvg` 同步到仓库锁定的提交。首次构建或缺少目标提交时需要联网；本地已有目标提交时可离线重建。子模块有未提交的源码修改时先自行保存，构建不会强制覆盖。没有 `.git` 的源码包需预先带齐这些源码。
+
+`-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
 
 验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器：
 

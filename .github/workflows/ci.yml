@@ -55,7 +55,7 @@ jobs:
           echo "$sha  zig.tar.xz" | sha256sum -c -
           tar -xJf zig.tar.xz
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
-      - name: Prepare the pinned wxGTK source and a display without system wxWidgets
+      - name: Prepare static build dependencies and a display without system wxWidgets
         if: contains(matrix.target, 'linux')
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -64,8 +64,6 @@ jobs:
             libpng-dev zlib1g-dev libexpat1-dev python3 xvfb xauth xdotool fonts-dejavu-core
           # The mounted workspace belongs to the runner, not container root.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git submodule update --init --checkout --depth 1 -- vendor/wxWidgets
-          git -C vendor/wxWidgets submodule update --init --depth 1 --jobs 3 -- src/jpeg 3rdparty/pcre 3rdparty/nanosvg
       - name: Verify native desktop or cross-compiled Windows host architectures
         env:
           TARGET: ${{ matrix.target }}

@@ -178,32 +178,7 @@ else()
 endif()
 
 if(YASSP_WX_STATIC)
-    set(wx_source "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/wxWidgets")
-    if(NOT EXISTS "${wx_source}/CMakeLists.txt")
-        message(FATAL_ERROR "Initialize vendor/wxWidgets with git submodule update --init --checkout vendor/wxWidgets (see docs/usage.md)")
-    endif()
-    set(wxBUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(wxBUILD_PIC ON CACHE BOOL "" FORCE)
-    set(wxBUILD_TOOLKIT gtk3 CACHE STRING "" FORCE)
-    set(wxBUILD_INSTALL OFF CACHE BOOL "" FORCE)
-    # Avoid distro-specific JPEG sonames, the optional PCRE2-32 runtime and
-    # libraries selected just because their SDK is present on the builder.
-    foreach(feature LIBJPEG REGEX NANOSVG)
-        set(wxUSE_${feature} builtin CACHE STRING "" FORCE)
-    endforeach()
-    # wxWidgets caches a fallback to builtin when development headers are
-    # missing. Retry the system lookup on the next configure.
-    foreach(feature EXPAT LIBPNG ZLIB)
-        set(wxUSE_${feature} sys CACHE STRING "" FORCE)
-    endforeach()
-    foreach(feature LIBTIFF LIBWEBP LIBSDL LIBNOTIFY APPINDICATOR LIBMSPACK
-                    LIBGNOMEVFS XTEST DETECT_SM SECRETSTORE SPELLCHECK WEBVIEW WEBREQUEST MEDIACTRL STC OPENGL)
-        set(wxUSE_${feature} OFF CACHE STRING "" FORCE)
-    endforeach()
-    add_subdirectory("${wx_source}" wxWidgets EXCLUDE_FROM_ALL)
-    # Link only core and base, not the SDK's aggregate wxWidgets target.
-    target_link_libraries(yassp-wx PRIVATE wx::core wx::base)
-    target_link_options(yassp-wx PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+    include(wx_static.cmake)
 elseif(TARGET wxWidgets::wxWidgets)
     target_link_libraries(yassp-wx PRIVATE wxWidgets::wxWidgets)
 elseif(wxWidgets_FOUND)
