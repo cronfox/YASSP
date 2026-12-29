@@ -1,8 +1,10 @@
-# Repository Guidelines
+# YASSP Repository Guidelines
+
+A Ukagaka Baseware based on Ziglang.
 
 ## Project Overview
 
-YASSP（Yet Another SakuraScript Player）是用 Zig 实现的伺か桌面本体，面向 Linux 和 Windows，按功能逐项对齐 SSP。判断兼容性要看 Ghost 能否完成交互，不能把识别标签当成已经执行。
+YASSP（Yet Another SakuraScript Player）是用 Zig 实现的伺か桌面本体，面向 Linux 和 Windows，按功能逐项对齐 SSP。
 
 ## Architecture & Data Flow
 
@@ -35,6 +37,10 @@ zig build fuzz -- 10000 12345     # 迭代次数、可重放种子
 ```
 
 ## Code Conventions & Common Patterns
+
+### 权威文档
+
+最新的Ukagaka(包括SSP等和广泛可用的SHIORI)的相关权威文档应当使用Ukadoc MCP进行查询，其次是更新ukadoc submodule(可作为权威来源速度过慢时的权威参考，但仅限Ukagaka相关协议内容)。
 
 ### 代码风格
 
