@@ -120,6 +120,7 @@
 
 - [Linux 预编译包](docs/usage.md#linux-预编译包)改为静态链接 wxGTK，跟进 3.4 维护分支，目标为 glibc 2.35 及以上，不再附带单独的 wxWidgets 动态库。发行版打包和普通源码构建继续动态链接系统 wxGTK
 - Linux 静态构建自动准备并更新到项目锁定的 wxWidgets 源码和所需子模块，无需手动检出；普通构建不下载 wxWidgets
+- Linux 和 Windows 发行包根目录改用面向使用者的 `readme.txt`，`docs/` 随包提供 [SSP 2025 逐项对照](docs/ssp-2025.md)
 - Wine 辞书补丁机制更名为 Karikeiyaku，附[修改启动问候的示例教程](docs/karikeiyaku.md)。英文索引 `data/karikeiyaku.txt` 配合 GNU unified diff 文件，无需重新编译。同一 Ghost 的多处修正须全部匹配才生效，原始辞书不变
 - 使用旧开发版的启动脚本时，请将 `YASSP_GHOST_PATCH_FILE` 改为 `YASSP_KARIKEIYAKU_FILE`，将 `YASSP_DISABLE_GHOST_PATCHES=1` 改为 `YASSP_DISABLE_KARIKEIYAKU=1`
 - 每个 Ghost 可同时保留 64 个角色，支持跨角色同步显示、窗口分组和分块绘制，不再截断第 17 个及后续角色

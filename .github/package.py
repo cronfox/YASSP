@@ -46,10 +46,11 @@ def package(target, prefix, output):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / name
         root.mkdir()
-        for path in ('README.md', 'CHANGELOGS.MD', 'LICENSE'):
+        shutil.copy2('readme.bundle.txt', root / 'readme.txt')
+        for path in ('CHANGELOGS.MD', 'LICENSE'):
             shutil.copy2(path, root)
         (root / 'docs').mkdir()
-        for guide in ('usage', 'compatibility', 'balloon', 'shiori3', 'shiori-events', 'taromati2', 'karikeiyaku'):
+        for guide in ('usage', 'compatibility', 'balloon', 'shiori3', 'shiori-events', 'ssp-2025', 'taromati2', 'karikeiyaku'):
             shutil.copy2(Path('docs') / f'{guide}.md', root / 'docs')
         shutil.copytree(prefix / 'share/licenses', root / 'share/licenses')
         binary = prefix / 'bin'

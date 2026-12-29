@@ -314,6 +314,8 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 
 **官方 Linux 压缩包**将 wxGTK 3.4 系列和 C++ 运行库静态链接进 `libyassp-wx.so`，不需要系统 wxWidgets 或随包的 `libwx*.so`。主程序仍按需加载该桥接库，不是单文件程序。两种链接方式都使用系统 GTK 3.24、PangoCairo 和桌面字体，Wayland 的可选组件需求不变。
 
+第三方许可见压缩包中的 `share/licenses/yassp/`。Linux 预编译桥接库包含 PCRE2、NanoSVG 和 JPEG 支持。This software is based in part on the work of the Independent JPEG Group.
+
 `vendor/wxWidgets` 锁定到具体提交。`.github/dependabot.yml` 配置为每周检查上游 `3.4` 维护分支，通过独立 PR 提议更新。合并后才切换版本，不在编译时追踪分支最新提交。
 
 官方包的目标为 glibc 2.35 及以上，不适用于纯 musl 环境。应在 Ubuntu 22.04 或等效的目标架构构建环境中编译整个包：只给 Zig 指定较低的 glibc 版本，不能降低 C++ 编译器和系统头文件引入的 ABI 要求。以下命令使用原生 x86-64 或 ARM64 的 GCC，无需安装 `libwxgtk*-dev`。
@@ -375,7 +377,7 @@ K=zig-out/examples/kitsune/shell/master
 
 - `zig build` 默认安装到 `zig-out/bin/`；也可用 `zig build run -- --help`。Linux、Windows 的 GNU 目标均有 `x86_64`、`aarch64` 构建配置。交叉构建桌面包时还需[目标界面库](#交叉构建)；只编译宿主可用 `zig build host -Dtarget=x86_64-windows-gnu`。交叉编译不代表已验证目标桌面。
 - `zig build test fuzz-test` 运行单元测试和输入语料测试；`zig build fuzz -- 10000 12345` 用指定轮次和种子运行。`zig build fixtures` 单独生成示例动态库。Linux 另有 `zig build wine`，用途见下文。
-- 普通构建和单元测试不下载示例。可选脚本需要 Python 3.9+。默认获取两套 [Shell](../tests/examples.json) 和四套 [Balloon](../tests/balloons.json)，也可指定单个名称。只提取 GitHub 固定提交归档中的清单文件，逐文件校验 SHA-256，复用通过校验的 `zig-out/examples/` 缓存。Shell 旁生成的 `ghost/master/descript.txt` 供 SSP 离线导出使用，**不含可启动的引擎或词典**。素材授权见 [README](../README.md#shell-credits) 和 [Balloon 指南](balloon.md)。Linux 画文字需要 PangoCairo 和系统字体。
+- 普通构建和单元测试不下载示例。可选脚本需要 Python 3.9+。默认获取两套 [Shell](../tests/examples.json) 和四套 [Balloon](../tests/balloons.json)，也可指定单个名称。只提取 GitHub 固定提交归档中的清单文件，逐文件校验 SHA-256，复用通过校验的 `zig-out/examples/` 缓存。Shell 旁生成的 `ghost/master/descript.txt` 供 SSP 离线导出使用，**不含可启动的引擎或词典**。素材授权见 [仓库 README](https://github.com/cronfox/YASSP#shell-credits) 和 [Balloon 指南](balloon.md)。Linux 画文字需要 PangoCairo 和系统字体。
 
 ### 伺かDOOM 实测
 
