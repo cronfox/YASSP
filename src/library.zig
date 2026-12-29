@@ -461,22 +461,37 @@ pub fn copyList(a: Allocator, items: []const t.Pack) ![]t.Pack {
     return out;
 }
 
-// A later rescan can discover a new master under the same package root.
-// Keep the active named descriptor's metadata for that case.
-pub fn borrowsMetadata(catalog: []const t.Pack, g: *const @import("ghost.zig").Ghost) bool {
-    const entry = match(catalog, g.root) orelse return false;
-    return std.ascii.eqlIgnoreCase(path.basename(entry.ghost_dir), "master") and samePath(entry.ghost_dir, g.descriptorDir());
-}
+/// A matching master borrows the catalog's metadata. Pin named descriptors
+/// separately: a later scan can select a new master at the same package root.
+pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, launch: ?t.Pack, g: *const @import("ghost.zig").Ghost) !?*const @import("library/metadata.zig").Metadata {
+    const ghost_dir = g.descriptorDir();
+    const catalog_entry = match(catalog, g.root);
+    if (catalog_entry) |entry| {
+        if (std.ascii.eqlIgnoreCase(path.basename(entry.ghost_dir), "master") and samePath(entry.ghost_dir, ghost_dir)) return null;
+    }
+    if (launch) |pack| {
+        if (samePath(pack.ghost_dir, ghost_dir)) {
+            if (pack.metadata) |data| return try data.copy(owner);
+            if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
+        }
+    }
 
-pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, ghost_dir: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("library/metadata.zig").Metadata {
     var meta: @import("library/metadata.zig").Descriptor = .{};
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var lines = std.mem.tokenizeAny(u8, g.balloon_descriptor, "\r\n");
     while (lines.next()) |line| {
         const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
         meta.field(std.mem.trim(u8, key, " \t"), std.mem.trim(u8, value, " \t"));
     }
-    meta.data.package_uuid = package_uuid;
-    return meta.finish(io, owner, scratch, root, ghost_dir);
+    meta.data.package_uuid = g.package_uuid;
+    // Creation time belongs to the package, not its selected descriptor.
+    // Only an uncatalogued, path-only load needs a fresh directory handle.
+    if (catalog_entry) |entry| {
+        if (entry.metadata) |data| meta.data.install_time = data.install_time;
+    } else if (try openChild(io, Io.Dir.cwd(), g.root)) |dir| {
+        defer dir.close(io);
+        meta.data.install_time = @import("library/package_time.zig").created(dir);
+    }
+    return meta.finish(io, owner, scratch, g.root, ghost_dir);
 }
 
 const InventoryBuilder = struct {
@@ -1209,8 +1224,18 @@ test "Ghost art follows the selected descriptor, not a package namesake or anoth
     try testing.expectEqualStrings(g.master, try path.join(a, &.{ night.path, night.ghost_dir }));
     try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, alternate ++ "/img/Face.ico", a), night.metadata.?.icon.?);
     try testing.expectEqualStrings(try tmp.dir.realPathFileAlloc(io, alternate ++ "/Thumbnail.PNR", a), night.metadata.?.thumbnail.?);
-    const live = (try ghostMetadata(io, a, a, g.root, g.descriptorDir(), g.balloon_descriptor, g.package_uuid)).?;
+    const live = (try ghostMetadata(io, a, a, &.{}, null, &g)).?;
     try testing.expect(live.same(night.metadata.?.*));
+
+    // The catalog owns the package time, even when the filesystem supplied none.
+    // A named Ghost still rebuilds its own art from the active descriptor.
+    for ([_]?i64{ 1_709_164_807, null }) |created| {
+        var scanned = night;
+        scanned.metadata = &.{ .install_time = created, .icon = "stale.ico" };
+        const refreshed = (try ghostMetadata(io, a, a, &.{scanned}, null, &g)).?;
+        try testing.expectEqual(created, refreshed.install_time);
+        try testing.expectEqualStrings(night.metadata.?.icon.?, refreshed.icon.?);
+    }
 
     // Don't guess a backend from directory enumeration order.
     try fixture(tmp.dir, package ++ "/Ghost/Other", "type,ghost\nname,Other\n");
@@ -1222,7 +1247,8 @@ test "Ghost art follows the selected descriptor, not a package namesake or anoth
     const day = days[0];
     try testing.expectEqualStrings("Day", day.name);
     try testing.expect(day.metadata.?.icon == null);
-    try testing.expect(!borrowsMetadata(days, &g));
+    const pinned = (try ghostMetadata(io, a, a, days, null, &g)).?;
+    try testing.expect(live.same(pinned.*));
     var renamed = day;
     renamed.name = night.name;
     try testing.expect(!recent.matches(io, renamed));
@@ -1265,7 +1291,20 @@ test "retained descriptor paths cannot follow a replaced Ghost directory" {
     try tmp.dir.writeFile(io, .{ .sub_path = "other/thumbnail.png", .data = "outside" });
     try tmp.dir.writeFile(io, .{ .sub_path = "thumbnail.png", .data = "package" });
     try tmp.dir.symLink(io, "../other", "ghost/master", .{ .is_directory = true });
-    const data = (try ghostMetadata(io, a, a, root, "ghost/master", "craftman,A\nicon,face.ico", null)).?;
+    const g: @import("ghost.zig").Ghost = .{
+        .root = root,
+        .master = try path.join(a, &.{ root, "ghost", "master" }),
+        .balloon_descriptor = "craftman,A\nicon,face.ico",
+        .name = "Test",
+        .sakura = "A",
+        .kero = "",
+        .dll = "",
+        .shell = "",
+        .default_surface = 0,
+        .charset = "UTF-8",
+        .alpha = null,
+    };
+    const data = (try ghostMetadata(io, a, a, &.{}, null, &g)).?;
     try testing.expect(data.icon == null and data.thumbnail == null);
 }
 

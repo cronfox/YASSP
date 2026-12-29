@@ -523,10 +523,7 @@ pub const Stage = struct {
             info.kero = updated.kero;
             info.selfname2 = updated.selfname2;
             info.ghost_dir = updated.descriptorDir();
-            info.metadata = if (library.borrowsMetadata(info.installed, updated))
-                null
-            else
-                try library.ghostMetadata(io, memory.allocator(), scratch, updated.root, info.ghost_dir, updated.balloon_descriptor, updated.package_uuid);
+            info.metadata = try library.ghostMetadata(io, memory.allocator(), scratch, info.installed, null, updated);
             const target = if (fresh) |*outfit| outfit else &self.outfit;
             target.characters = try Characters.init(memory.allocator(), updated.balloon_descriptor, text);
             if (self.appearance_pool) |*old| old.deinit();

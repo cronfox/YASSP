@@ -913,6 +913,7 @@ test "property metadata survives an absolute launch, peer transfer and path-only
     var props: @import("session/properties.zig").Properties = .{};
     defer props.deinit(gpa);
     var info: t.Identity = .{ .name = "Away", .sakura = "A", .root = root, .id = "id", .shell = .{ .name = "", .path = "" }, .balloon = .{ .name = "", .path = "" } };
+    const created = @import("library/package_time.zig").created(tmp.dir);
     for ([_]Bytes{ "Author", "Reloaded" }, 0..) |author, i| {
         const descriptor = try std.fmt.allocPrint(a, "name,Away\nsakura.name,A\ncraftmanw,{s}\nhomeurl,https://name:private@example.org/\n", .{author});
         try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = descriptor });
@@ -923,13 +924,15 @@ test "property metadata survives an absolute launch, peer transfer and path-only
             const scratch = temp.allocator();
             const pack = if (i == 0) try library.resolve(io, scratch, root, &.{}, root) else t.Pack{ .name = "", .path = root };
             const g = try ghost.load(io, scratch, pack.path);
-            info.metadata = try launchMetadata(io, a, scratch, &.{}, pack, &g);
+            info.metadata = try library.ghostMetadata(io, a, scratch, &.{}, pack, &g);
+            try std.testing.expectEqual(created, info.metadata.?.install_time);
             try std.testing.expect(g.package_uuid != null);
             try std.testing.expectEqual(g.package_uuid, info.metadata.?.package_uuid);
             const active = t.ActiveGhost{ .name = g.name, .path = g.root, .sakura = g.sakura, .metadata = info.metadata };
             const bytes = try relay.encode(scratch, active);
             try std.testing.expect(std.mem.find(u8, bytes, "private") == null);
             peer = try (try relay.decode(t.ActiveGhost, scratch, bytes)).copy(a);
+            try std.testing.expectEqual(created, peer.metadata.?.install_time);
         }
         const local = try props.variables(io, a, info, .{}, "", .{ .player = &player });
         try std.testing.expectEqualStrings(author, try @import("sakura/translate.zig").expand(a, "%property[currentghost.craftmanw]", local));
@@ -1037,17 +1040,6 @@ test "live roster delivers installed author edits and public username changes to
 }
 
 const property_metadata = @import("library/metadata.zig");
-
-fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, pack: t.Pack, g: *const ghost.Ghost) !?*const property_metadata.Metadata {
-    if (library.borrowsMetadata(catalog, g)) return null;
-    if (library.samePath(pack.ghost_dir, g.descriptorDir())) {
-        if (pack.metadata) |data| return try data.copy(owner);
-        if (pack.name.len != 0) return null; // Fully discovered, with no metadata.
-    }
-    // Reloads and switch rollbacks retain only the authorized path. Reuse the
-    // loader's already-decoded descriptor rather than reopening the package.
-    return library.ghostMetadata(io, owner, scratch, g.root, g.descriptorDir(), g.balloon_descriptor, g.package_uuid);
-}
 
 /// A menu may be dismissed and its originating IPC frame released before
 /// the outer UI pump can safely ask for consent.
@@ -1761,7 +1753,7 @@ const App = struct {
         inst.io = self.io;
         inst.g = g;
         inst.permission_mode = policy;
-        inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
+        inst.metadata = try library.ghostMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("sstp/direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
