@@ -1878,21 +1878,22 @@ test "Win32 reload recycles retired pairs without moving hidden or surviving HWN
         frames[2 * i + 1] = .{ .id = .{ .scope = scope, .part = .balloon } };
     }
     try std.testing.expectError(error.TooManyScopes, handles.next());
-    const last = handles.parts[30..32].*;
+    const tail = frames.len - 2;
+    const last = handles.parts[tail..].*;
     const retired = handles.parts[4..6].*;
     // Replace a middle scope at capacity. Every retained frame is hidden.
-    for (frames[4..30], frames[6..32]) |*dst, src| dst.* = src;
-    frames[30].id.scope = 99;
-    frames[31].id.scope = 99;
+    @memmove(frames[4..tail], frames[6..]);
+    frames[tail].id.scope = 999;
+    frames[tail + 1].id.scope = 999;
     try std.testing.expectEqualSlices(*u8, &retired, handles.retain(&frames));
     try std.testing.expectEqual(retired, try handles.next());
-    handles.insert(.{ .scope = 99, .shell = 199, .balloon = 200 });
-    try std.testing.expectEqual(last, handles.parts[28..30].*);
-    try std.testing.expectEqual(t.WindowHandles{ .scope = 15, .shell = 31, .balloon = 32 }, handles.slice()[14]);
+    handles.insert(.{ .scope = 999, .shell = 199, .balloon = 200 });
+    try std.testing.expectEqual(last, handles.parts[tail - 2 .. tail].*);
+    try std.testing.expectEqual(t.WindowHandles{ .scope = t.max_scopes - 1, .shell = tail + 1, .balloon = tail + 2 }, handles.slice()[t.max_scopes - 2]);
 
     // Reload with the default pair, then switch the third scope repeatedly.
     const defaults = handles.parts[0..4].*;
-    for (16..64) |i| {
+    for (t.max_scopes..t.max_scopes + 48) |i| {
         const scope: u32 = @intCast(i);
         frames[4].id.scope = scope;
         frames[5].id.scope = scope;

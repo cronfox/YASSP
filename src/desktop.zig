@@ -934,11 +934,11 @@ pub const Desktop = struct {
         // Decide against the entire previous frame before replacing any
         // slot. A hidden partner can retain a token after its speaker moves
         // on, but its own unpresented dialogue must remain eligible.
-        var remember: u16 = 0;
+        var remember: t.ScopeMask = 0;
         for (data.scene.actors, 0..) |*actor, slot| {
             const speech = actor.speech;
             if (speech.serial == 0 or self.presented_speech[slot] == speech.serial) continue;
-            const bit = @as(u16, 1) << @intCast(slot);
+            const bit = @as(t.ScopeMask, 1) << @intCast(slot);
             if (std.mem.findScalar(u64, &self.presented_speech, speech.serial) == null) {
                 if (visible & bit == 0) continue;
                 if (policy.raise == .always or (policy.raise == .except_updates and !speech.updating)) raise = true;

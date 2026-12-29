@@ -7562,9 +7562,10 @@ test "frozen active link erasure rejects a reused click and delayed hover even w
         }
     };
     const script = "\\__q[OnOld]A\\_w[100]\\![lock,balloonrepaint,manual]\\c[char,1]\\__q\\q[B,OnNew]";
-    const overflow = "\\p[1]\\p[2]\\p[3]\\p[4]\\p[5]\\p[6]\\p[7]\\p[8]\\p[9]\\p[10]\\p[11]\\p[12]\\p[13]\\p[14]\\p[15]\\p[16]";
+    var overflow: std.ArrayList(u8) = .empty;
+    for (1..t.max_scopes + 1) |i| try overflow.print(a, "\\p[{d}]", .{i});
     const hide = "\\q[A,OnOld]\\_w[100]\\![lock,balloonrepaint,manual]\\b[-1]\\c\\b[0]\\q[B,OnNew]\\_w[100]";
-    for ([_]Bytes{ script ++ "\\_w[100]", script ++ overflow, hide }) |source| {
+    for ([_]Bytes{ script ++ "\\_w[100]", try std.mem.concat(a, u8, &.{ script, overflow.items }), hide }) |source| {
         var fixture: ExplorerTest = undefined;
         try fixture.init(a, tmp.dir);
         defer fixture.deinit();
@@ -7579,7 +7580,7 @@ test "frozen active link erasure rejects a reused click and delayed hover even w
         try s.gesture(a, .{ .input = .{ .kind = .move }, .hit = hit, .generation = page });
         const due = s.hover.?.at.?;
         const before = recorder.calls;
-        if (std.mem.endsWith(u8, source, overflow)) {
+        if (std.mem.endsWith(u8, source, overflow.items)) {
             try std.testing.expectError(error.ScriptLimit, s.advance(100));
         } else try s.advance(100);
         try std.testing.expectEqualStrings("OnNew", s.stage.player.link(0, 0).?.id);

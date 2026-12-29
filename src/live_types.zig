@@ -250,7 +250,9 @@ pub const Link = struct {
     wallpaper_script: bool = false,
 };
 pub const max_ghosts = @import("peer_calls.zig").max_peers;
-pub const max_scopes = 16;
+// Slots are dense and append-only. A sparse character ID is never a bit index.
+pub const ScopeMask = u64;
+pub const max_scopes = @bitSizeOf(ScopeMask);
 pub const BalloonPosition = struct {
     pub const Axis = struct { value: i32, relative: bool };
     x: ?@This().Axis = null,

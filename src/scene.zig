@@ -156,7 +156,7 @@ const HitMap = struct {
 pub const View = struct {
     frames: []t.Frame,
     // Player slot bits, independent of the sorted native frame order.
-    speech_slots: u16 = 0,
+    speech_slots: t.ScopeMask = 0,
     balloon_extents: [t.max_scopes]u32 = @splat(0),
     next_online: ?u64 = null,
     sizes: []const Size,
@@ -1041,7 +1041,7 @@ pub const Renderer = struct {
         if (!scene.balloon_locked) _ = pool.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const speech_arena = pool.allocator();
         var embedded: artwork.Budget = .{};
-        var speech_slots: u16 = 0;
+        var speech_slots: t.ScopeMask = 0;
         for (indices, hits, 0..) |actor_index, *map, index| {
             const actor = &actors[actor_index];
             const entry = try self.slots.getOrPut(gpa, actor.scope);
@@ -1167,7 +1167,7 @@ pub const Renderer = struct {
                 .height = if (visible) meta.height else 0,
             };
             if (bubble) |b| {
-                if (actor.speech.serial != 0 and !actor.speech_hidden) speech_slots |= @as(u16, 1) << @intCast(actor_index);
+                if (actor.speech.serial != 0 and !actor.speech_hidden) speech_slots |= @as(t.ScopeMask, 1) << @intCast(actor_index);
                 if (b.online_after_ms) |delay| {
                     const due = scene.now_ms +| delay;
                     next_online = @min(next_online orelse due, due);
@@ -3574,7 +3574,7 @@ test "scene bounds oversized display zoom independently for shell and balloon wi
     try testing.expectEqual(t.Point{ .x = -16, .y = -120 }, small.local(.{}, .{ .x = -8, .y = -10 }).?);
 }
 
-test "scene keeps full zoom for sixteen sparse scopes and a distant balloon without a shared canvas" {
+test "scene keeps full zoom and speech ownership for sparse scopes without a shared canvas" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3585,9 +3585,9 @@ test "scene keeps full zoom for sixteen sparse scopes and a distant balloon with
     try swatch(a, tmp.dir, "surface0.png", 1024, 1, red);
     try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\nsakura.balloon.offsetx,-100000\n" });
-    var actors: [16]t.Actor = undefined;
+    var actors: [t.max_scopes]t.Actor = undefined;
     for (&actors, 0..) |*actor, i| actor.* = .{ .scope = @intCast(std.math.maxInt(u32) - i) };
-    actors[15] = .{ .wait = true, .balloon_position = .{ .locked = true } };
+    actors[actors.len - 1] = .{ .wait = true, .speech = .{ .serial = 1 }, .balloon_position = .{ .locked = true } };
     var renderer: Renderer = .{};
     defer renderer.deinit(testing.allocator);
     const view = try renderer.draw(io, testing.allocator, a, .{
@@ -3597,12 +3597,13 @@ test "scene keeps full zoom for sixteen sparse scopes and a distant balloon with
         .balloon = path,
         .alpha = "full",
     });
-    try testing.expectEqual(32, view.frames.len);
+    try testing.expectEqual(2 * actors.len, view.frames.len);
+    try testing.expectEqual(@as(t.ScopeMask, 1) << (actors.len - 1), view.speech_slots);
     try testing.expectEqual(-100064, view.frames[1].origin.x);
     try testing.expect(view.frames[1].locked);
     try testing.expectEqual(.balloon, view.hit(.{ .part = .balloon }, .{}).part);
-    for (0..16) |i| {
-        const scope = actors[15 - i].scope;
+    for (0..actors.len) |i| {
+        const scope = actors[actors.len - 1 - i].scope;
         const body = view.frames[2 * i];
         try testing.expectEqual(t.WindowId{ .scope = scope }, body.id);
         try testing.expectEqual(t.WindowId{ .scope = scope, .part = .balloon }, view.frames[2 * i + 1].id);

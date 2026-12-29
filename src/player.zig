@@ -710,7 +710,7 @@ pub const Player = struct {
     scopes: [t.max_scopes]Scope = undefined,
     count: usize = 0,
     current: usize = 0,
-    sync: u16 = 0,
+    sync: t.ScopeMask = 0,
     programs: [16]Program = undefined,
     web_parent: ?struct { depth: usize, external: bool } = null,
     reading: @import("voice.zig").Reading = .{},
@@ -1207,8 +1207,9 @@ pub const Player = struct {
     fn write(p: *Player, bytes: Bytes, layout: ?t.Inline) !void {
         if (bytes.len == 0) return;
         if (!p.external and !p.confidential and (layout == null or bytes[0] == '\n')) try p.reading.append(p.gpa, bytes);
-        for (p.scopes[0..p.count], 0..) |*s, i| {
-            if (!p.target(i)) continue;
+        var targets = p.targetMask();
+        while (targets != 0) : (targets &= targets - 1) {
+            const s = &p.scopes[@ctz(targets)];
             if (s.active) |link_index| {
                 // An embedded response may add private or untrusted text to
                 // a caption opened in a different program.
@@ -1226,8 +1227,8 @@ pub const Player = struct {
         }
     }
 
-    fn target(p: *const Player, i: usize) bool {
-        return if (p.sync == 0) i == p.current else p.sync & (@as(u16, 1) << @intCast(i)) != 0;
+    fn targetMask(p: *const Player) t.ScopeMask {
+        return if (p.sync == 0) @as(t.ScopeMask, 1) << @intCast(p.current) else p.sync;
     }
 
     fn synchronize(p: *Player, args: []const Bytes) !void {
@@ -1235,11 +1236,11 @@ pub const Player = struct {
             p.sync = 0;
             return;
         }
-        var mask: u16 = 0;
+        var mask: t.ScopeMask = 0;
         const ids: []const Bytes = if (args.len == 0) &.{ "0", "1" } else args;
         for (ids) |value| {
             const id = std.fmt.parseInt(u32, value, 10) catch continue;
-            mask |= @as(u16, 1) << @intCast(try p.slot(id));
+            mask |= @as(t.ScopeMask, 1) << @intCast(try p.slot(id));
         }
         p.sync = mask;
     }
@@ -1248,8 +1249,9 @@ pub const Player = struct {
         const args = token.args;
         const single = token.name[0] == 'q';
         if (single and args.len >= 2 and !p.external and !p.confidential) try p.reading.append(p.gpa, args[@intFromBool(token.legacy_choice)]);
-        for (p.scopes[0..p.count], 0..) |*s, i| {
-            if (!p.target(i)) continue;
+        var targets = p.targetMask();
+        while (targets != 0) : (targets &= targets - 1) {
+            const s = &p.scopes[@ctz(targets)];
             if (args.len == 0) {
                 s.endLink();
                 continue;

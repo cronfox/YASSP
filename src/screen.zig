@@ -150,7 +150,7 @@ pub fn movementPeers(arena: Allocator, groups: []const Group, self_id: Bytes) ![
 }
 
 fn appendId(a: Allocator, list: *std.ArrayList(u8), name: ?Bytes, id: u32, separator: u8) !void {
-    // Up to 32 residents with 16 scopes each. Bound repeated package names
+    // Bound repeated package names across all residents and scopes
     // before expanding them into a potentially quadratic SHIORI reference.
     if (list.items.len + (if (name) |s| s.len else 0) + 12 > 1024 * 1024) return error.ScreenReferenceTooLong;
     if (list.items.len != 0) try list.append(a, separator);
