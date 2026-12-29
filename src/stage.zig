@@ -121,7 +121,15 @@ test "Stage dimensions discover late artwork and discard decoded pixels on a des
     const a = pool.allocator();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Test\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface7\n{\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface7
+        \\{
+        \\}
+        \\surface8
+        \\{
+        \\element1,overlay,surface7.png,0,0
+        \\}
+    });
     try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
     const pack: t.Pack = .{ .name = "Test", .path = path };
     const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = "full" };
@@ -150,6 +158,12 @@ test "Stage dimensions discover late artwork and discard decoded pixels on a des
         }
         try std.testing.expectEqual(@as(i32, @intCast(width)), (try stage.dimensions(0, 7)).x);
     }
+    // The element alone would render successfully with the wrong width.
+    const base = try sm.Bitmap.init(a, 9, 2);
+    @memset(base.pixels, .{ .r = 0, .g = 0, .b = 255, .a = 255 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface8.png", .data = try image.encode(a, base) });
+    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 2_000_000_000 } } });
+    try std.testing.expectEqual(9, (try stage.dimensions(0, 8)).x);
 }
 
 test "an installed remembered Shell with unreadable resources falls back to the Ghost's own Shell" {
@@ -785,6 +799,7 @@ pub const Stage = struct {
         const settings: surface.Settings = .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black };
         const resources = self.outfit.resources;
         const defs = &self.outfit.definitions;
+        resources.beginDraw();
         const view = resources.render(a, defs, self.outfit.descriptor, @intCast(id), selection, settings) catch |err| retry: {
             if (err != error.SurfaceNotFound and err != error.FileNotFound) return err;
             // Only a changed catalog requires temporary definitions; an

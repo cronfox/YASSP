@@ -168,6 +168,8 @@ pub const Live = struct {
     prepared: renderer.Prepared,
     images: Images,
     directory_time: Io.Timestamp,
+    draw: u64,
+    probe: ?Probe,
     sources: std.ArrayList(Source) = .empty,
 
     const Source = struct {
@@ -183,23 +185,47 @@ pub const Live = struct {
 
     const Change = enum { unchanged, artwork, catalog };
 
-    fn changed(self: *const Live) Change {
-        const io = self.loader.io;
-        const dir = self.loader.root;
-        for (self.sources.items) |source| {
-            const stat = dir.statFile(io, source.name, .{ .follow_symlinks = false }) catch return .catalog;
-            if (stat.size != source.size or stat.mtime.nanoseconds != source.mtime.nanoseconds) return .catalog;
+    const Probe = struct {
+        change: ?Change = null,
+        checked_sources: bool = false,
+    };
+
+    /// A freshly opened or refreshed index needs no probes. On subsequent
+    /// draws share each directory check across all scopes and layers.
+    pub fn beginDraw(self: *Live) void {
+        self.draw +%= 1;
+        self.probe = .{};
+    }
+
+    fn directoryChange(self: *Live) Change {
+        const probe = if (self.probe) |*p| p else return .unchanged;
+        if (probe.change) |change| return change;
+        probe.change = if (self.loader.root.stat(self.loader.io)) |root|
+            if (root.mtime.nanoseconds != self.directory_time.nanoseconds) .artwork else .unchanged
+        else |_|
+            .catalog;
+        return probe.change.?;
+    }
+
+    fn changed(self: *Live) Change {
+        const probe = if (self.probe) |*p| p else return .unchanged;
+        if (!probe.checked_sources) {
+            probe.checked_sources = true;
+            for (self.sources.items) |source| {
+                const stat = self.loader.root.statFile(self.loader.io, source.name, .{ .follow_symlinks = false }) catch return .catalog;
+                if (stat.size != source.size or stat.mtime.nanoseconds != source.mtime.nanoseconds) return .catalog;
+            }
         }
-        const root = dir.stat(io) catch return .catalog;
-        if (root.mtime.nanoseconds != self.directory_time.nanoseconds or self.images.stale_directory) return .artwork;
-        return .unchanged;
+        return self.directoryChange();
     }
 
     /// Probe only after a missing pose or file. A late element or PNG for
     /// an existing definition needs a new index, not a second parsed Shell.
     pub fn refreshOnMiss(self: *Live, path: Bytes, defs: *const model.Shell) !Change {
         const change = self.changed();
-        if (change != .artwork) return change;
+        if (change == .unchanged) return .unchanged;
+        self.probe = null;
+        if (change == .catalog) return .catalog;
         var pool = std.heap.ArenaAllocator.init(self.pool.child_allocator);
         defer pool.deinit();
         var next = try Loader.open(self.loader.io, pool.allocator(), path);
@@ -218,7 +244,7 @@ pub const Live = struct {
         std.mem.swap(std.heap.ArenaAllocator, &self.index, &pool);
         std.mem.swap(Loader, &self.loader, &next);
         self.loader.arena = self.index.allocator();
-        self.loader.retained = &self.images;
+        self.loader.retained = self;
         return .artwork;
     }
 
@@ -233,11 +259,13 @@ pub const Live = struct {
         errdefer self.loader.close();
         self.mode = mode;
         self.directory_time = (try self.loader.root.stat(io)).mtime;
+        self.draw = 0;
+        self.probe = null;
         self.sources = .empty;
         const defs = try self.loader.definitionsWithSources(mode, self.pool.allocator(), &self.sources);
         self.prepared = try renderer.prepare(self.pool.allocator(), &defs);
         self.images = .{ .gpa = gpa };
-        self.loader.retained = &self.images;
+        self.loader.retained = self;
         definitions.* = defs;
         return self;
     }
@@ -385,7 +413,7 @@ const Entry = struct {
     kind: Io.File.Kind,
     children: ?*Folder = null,
 
-    const Folder = struct { entries: []Entry, mtime: ?Io.Timestamp };
+    const Folder = struct { entries: []Entry, mtime: ?Io.Timestamp, checked_draw: u64 };
 
     fn less(_: void, lhs: Entry, rhs: Entry) bool {
         return switch (std.mem.order(u16, lhs.key, rhs.key)) {
@@ -431,7 +459,6 @@ const Images = struct {
     entries: std.array_hash_map.Auto(Loader.CacheKey, Saved) = .empty,
     pixels: usize = 0,
     hand: usize = 0,
-    stale_directory: bool = false,
 
     fn deinit(self: *Images) void {
         for (self.entries.values()) |item| self.gpa.free(item.bitmap.pixels);
@@ -470,7 +497,7 @@ pub const Loader = struct {
     images: std.array_hash_map.Auto(u32, *Entry) = .empty,
     masks: std.array_hash_map.Auto(u32, *Entry) = .empty,
     cache: std.AutoHashMapUnmanaged(CacheKey, model.Bitmap) = .empty,
-    retained: ?*Images = null,
+    retained: ?*Live = null,
 
     // Per-render budgets cover all directories and both normal and asis loads.
     entries_left: usize = 65536,
@@ -689,15 +716,17 @@ pub const Loader = struct {
 
     const Resource = struct { dir: Io.Dir, entries: []Entry, entry: *Entry };
 
-    const Parent = struct { dir: Io.Dir, entries: []Entry, name: Bytes, mtime: ?Io.Timestamp };
+    const Parent = struct { dir: Io.Dir, entries: []Entry, name: Bytes, folder: ?*Entry.Folder };
 
-    fn missing(self: *Loader, dir: Io.Dir, mtime: ?Io.Timestamp) error{FileNotFound} {
-        // Installing a file below an indexed subdirectory need not change
-        // the root directory's timestamp. Never stat successful lookups.
-        if (mtime) |old| {
-            const stat = dir.stat(self.io) catch return error.FileNotFound;
-            if (old.nanoseconds != stat.mtime.nanoseconds) self.retained.?.stale_directory = true;
-        }
+    fn missing(self: *Loader, dir: Io.Dir, folder: ?*Entry.Folder) error{FileNotFound} {
+        // A new file below an indexed directory need not change the root.
+        // Its first miss can overturn an earlier scope's negative root probe.
+        const live = self.retained orelse return error.FileNotFound;
+        const child = folder orelse return error.FileNotFound;
+        if (live.probe == null or child.checked_draw == live.draw) return error.FileNotFound;
+        child.checked_draw = live.draw;
+        const stat = dir.stat(self.io) catch return error.FileNotFound;
+        if (child.mtime.?.nanoseconds != stat.mtime.nanoseconds) live.probe.?.change = .artwork;
         return error.FileNotFound;
     }
 
@@ -710,30 +739,31 @@ pub const Loader = struct {
         var dir = self.root;
         errdefer if (dir.handle != self.root.handle) dir.close(self.io);
         var entries = self.entries;
-        var mtime: ?Io.Timestamp = null;
+        var folder: ?*Entry.Folder = null;
         var parts = std.mem.tokenizeAny(u8, path, "/\\");
         var name = parts.next() orelse return error.UnsafeShellPath;
         while (parts.next()) |next| : (name = next) {
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) return error.UnsafeShellPath;
-            const part = try Entry.find(entries, name) orelse return self.missing(dir, mtime);
+            const part = try Entry.find(entries, name) orelse return self.missing(dir, folder);
             if (part.kind != .directory and part.kind != .unknown) return error.UnsafeShellPath;
             const child = try openDirectory(self.io, dir, part.name);
             if (dir.handle != self.root.handle) dir.close(self.io);
             dir = child;
             if (part.children == null) {
-                const folder = try (self.index_arena orelse self.arena).create(Entry.Folder);
-                folder.* = .{
+                const index = try (self.index_arena orelse self.arena).create(Entry.Folder);
+                index.* = .{
                     .mtime = if (self.retained != null) (try dir.stat(self.io)).mtime else null,
+                    .checked_draw = if (self.retained) |live| live.draw else 0,
                     .entries = try self.scan(dir),
                 };
-                part.children = folder;
+                part.children = index;
             }
-            entries = part.children.?.entries;
-            mtime = part.children.?.mtime;
+            folder = part.children;
+            entries = folder.?.entries;
         }
         if (std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".")) return error.UnsafeShellPath;
-        return .{ .dir = dir, .entries = entries, .name = name, .mtime = mtime };
+        return .{ .dir = dir, .entries = entries, .name = name, .folder = folder };
     }
 
     /// Enumerate a marker series using exactly the same no-follow directory
@@ -751,9 +781,15 @@ pub const Loader = struct {
         const entries = folder.entries;
         const name = folder.name;
         const entry = try Entry.find(entries, name) orelse blk: {
-            if (dir.handle != self.root.handle or !std.ascii.endsWithIgnoreCase(name, ".png")) return self.missing(dir, folder.mtime);
+            if (dir.handle != self.root.handle or !std.ascii.endsWithIgnoreCase(name, ".png")) return self.missing(dir, folder.folder);
             const id = surfaceId(name) orelse return error.FileNotFound;
-            break :blk self.images.get(id) orelse return error.FileNotFound;
+            if (self.images.get(id)) |alias| break :blk alias;
+            // The compositor may legally omit an absent implicit base. If the
+            // index is stale, stop before it can cache an element-only pose.
+            if (self.retained) |live| {
+                if (live.directoryChange() != .unchanged) return error.SurfaceNotFound;
+            }
+            return error.FileNotFound;
         };
         return .{ .dir = dir, .entries = entries, .entry = entry };
     }
@@ -776,8 +812,8 @@ pub const Loader = struct {
         const key: CacheKey = .{ .entry = entry, .asis = asis, .alpha = self.alpha, .paint_black = paint_black };
         if (self.cache.get(key)) |bitmap| return bitmap;
         if (self.cache.count() >= 4096) return error.TooManyShellFiles;
-        if (self.retained) |images| {
-            if (images.entries.getPtr(key)) |saved| {
+        if (self.retained) |live| {
+            if (live.images.entries.getPtr(key)) |saved| {
                 // A hit costs the same per-pose budget as the PNG and PNA
                 // together, once even when several spellings name the file.
                 if (saved.bytes > self.bytes_left) return error.FileTooBig;
@@ -802,16 +838,16 @@ pub const Loader = struct {
             }
             if (companion) |pna| mask = try self.readImage(dir, pna);
         }
-        const allocator = if (self.retained) |images| images.gpa else self.arena;
+        const allocator = if (self.retained) |live| live.images.gpa else self.arena;
         const bitmap = try image.prepareWithOptions(allocator, data, mask, self.alpha, asis, paint_black);
-        if (self.retained) |images| {
+        if (self.retained) |live| {
             errdefer allocator.free(bitmap.pixels);
-            try images.entries.put(allocator, key, .{
+            try live.images.entries.put(allocator, key, .{
                 .bitmap = bitmap,
                 .bytes = before_bytes - self.bytes_left,
                 .pixels = before_pixels - self.pixels_left,
             });
-            images.pixels += bitmap.pixels.len;
+            live.images.pixels += bitmap.pixels.len;
         }
         try self.cache.put(self.arena, key, bitmap);
         return bitmap;

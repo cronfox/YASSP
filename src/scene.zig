@@ -925,7 +925,6 @@ const ShellCache = struct {
     resources: ?*shell.Live = null,
     definitions: sm.Shell = .{},
     failure: ?anyerror = null,
-    checked: bool = false,
 
     fn clear(self: *ShellCache, gpa: Allocator) void {
         if (self.resources) |live| live.deinit();
@@ -951,8 +950,6 @@ const ShellCache = struct {
     }
 
     fn refreshOnMiss(self: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene) !bool {
-        if (self.checked) return false;
-        self.checked = true;
         const live = self.resources.?;
         switch (try live.refreshOnMiss(scene.shell, &self.definitions)) {
             .unchanged => return false,
@@ -975,7 +972,6 @@ const ShellCache = struct {
         _ = try self.descriptor(io, gpa, scene);
         if (self.resources != null) return;
         if (self.failure) |err| return err;
-        self.checked = true;
         self.resources = shell.Live.open(io, gpa, scene.shell, .render, &self.definitions) catch |err| {
             // Several scopes may retain old frames after a broken update.
             // Do not parse the same broken catalog once for each of them.
@@ -1019,7 +1015,7 @@ pub const Renderer = struct {
         // Failed requests stay memoized per slot. A different pose on a
         // subsequent draw can recover from a partial installation.
         self.cache.failure = null;
-        self.cache.checked = false;
+        if (self.cache.resources) |live| live.beginDraw();
         // An empty directory can acquire its first artwork before the next
         // pose. Keep negative requests per slot, not a permanent empty index.
         defer if (self.cache.resources != null and self.cache.definitions.surfaces.count() == 0) {
@@ -1711,7 +1707,7 @@ test "scene retains the active descriptor and recovers from a broken catalog on 
     try testing.expectEqualStrings("New", repaired.hit(.{}, .{}).region.name);
 }
 
-test "scene discovers a declared pose whose artwork appeared after the first paint" {
+test "scene discovers a declared pose in a changed subdirectory after an earlier scope missed" {
     const io = testing.io;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1735,13 +1731,39 @@ test "scene discovers a declared pose whose artwork appeared after the first pai
     try tmp.dir.setTimestamps(io, "parts", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
     var renderer: Renderer = .{};
     defer renderer.deinit(gpa);
-    var actors = [_]t.Actor{.{}};
+    var actors = [_]t.Actor{ .{}, .{ .scope = 2, .surface = -1 } };
     const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
     _ = try renderer.draw(io, gpa, a, scene);
     try swatch(a, tmp.dir, "parts/part.png", 2, 1, blue);
+    actors[0].surface = 99;
+    actors[1].surface = 1;
+    const after = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(red, after.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expect(after.frames[2].bitmap != null);
+    try testing.expectEqual(blue, after.frames[2].bitmap.?.at(0, 0).*);
+}
+
+test "scene includes a late implicit base beneath element one" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try swatch(a, tmp.dir, "surface0.png", 1, 1, red);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface1\n{\nelement1,overlay,surface0.png,0,0\n}\n" });
+    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var actors = [_]t.Actor{.{}};
+    const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    _ = try renderer.draw(io, gpa, a, scene);
+    try swatch(a, tmp.dir, "surface1.png", 2, 1, blue);
     actors[0].surface = 1;
     const after = try renderer.draw(io, gpa, a, scene);
-    try testing.expectEqual(blue, after.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expectEqualSlices(sm.Pixel, &.{ red, blue }, after.frames[0].bitmap.?.pixels);
 }
 
 test "scene shares source artwork across scopes and retains independent hit masks through a failed reload" {
