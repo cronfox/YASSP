@@ -303,6 +303,11 @@ runonce state before interpreting differences.
 [CI](.github/workflows/ci.yml) separates build, unit, input fuzz, engine
 and GUI checks. Cross-compilation is not desktop verification.
 
+Pushing a `vX.Y.Z` tag matching `.version` in `build.zig.zon` publishes a
+GitHub Release after all CI checks pass. It contains the Linux and Windows
+archives for x86_64 and aarch64 plus `SHA256SUMS`. Branch pushes, pull
+requests and manual runs never publish a release.
+
 | Desktop | GUI smoke and input testing | Additional desktop checks |
 | --- | --- | --- |
 | Linux / Wayland | GDK Wayland, headless labwc | Independent drag and follow, input regions, focus, fractional scaling and multi-output moves |

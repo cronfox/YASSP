@@ -40,7 +40,8 @@ def check_linux_binary(path):
 def package(target, prefix, output):
     arch, system, _ = target.split('-')
     version = re.search(r'\.version\s*=\s*"([0-9.]+)"', Path('build.zig.zon').read_text()).group(1)
-    name = f'YASSP-v{version}-{system}-{arch}'
+    tag = f'v{version}'
+    name = f'YASSP-{tag}-{system}-{arch}'
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / name
@@ -75,6 +76,9 @@ def package(target, prefix, output):
                     if f.is_file():
                         archive.write(f, f.relative_to(root.parent))
     print(path)
+    if github_output := os.environ.get('GITHUB_OUTPUT'):
+        with open(github_output, 'a', encoding='utf-8') as outputs:
+            print(f'tag={tag}', file=outputs)
 
 
 if __name__ == '__main__':
