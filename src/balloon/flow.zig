@@ -147,10 +147,10 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
             const label = if (part.span) |id| opt.spans[id].label else line.label;
             if (!vertical) {
                 const width = line.width orelse try style.measure(text);
-                try appendRun(arena, &runs, clip, text, label, part.span, pen, origin.y + offset + size - step, step, width, false);
+                try appendRun(arena, &runs, clip, text, label, part.span, pen, origin.y + offset, step, width, false);
                 pen += @intCast(width);
             } else {
-                const left = origin.x - offset - @divTrunc(size + step, 2);
+                const left = origin.x - offset - step;
                 pen = try appendColumn(arena, &runs, clip, style, text, label, part.span, left, pen, step);
             }
             if (pen >= edge) break;
@@ -242,6 +242,7 @@ const Rich = struct {
     alignment: t.TextAlignment = .{},
     descent: i32 = 0,
     size: i32 = 0,
+    content: i32 = 0,
     start: usize = 0,
     // A vertical text entry represents one span of upright cells until the
     // viewport is known. Only then do we measure its visible glyphs.
@@ -411,6 +412,7 @@ const Rich = struct {
             }
             const cell = self.cellMetrics(run);
             self.size = @max(self.size, cell.step);
+            self.content = @max(self.content, cell.extent);
             self.descent = @max(self.descent, cell.descent);
             const advance = if (self.window.vertical) h else w;
             if (self.along().* > (1 << 29) - advance) return error.InvalidBalloonCoordinate;
@@ -420,22 +422,23 @@ const Rich = struct {
         try self.items.append(self.window.arena, run);
     }
 
-    // Use a full em as the alignment box for scripts. Superscripts sit at
-    // its top; subscripts descend below it, reserving space on the next row.
-    const Cell = struct { step: i32, shift: i32 = 0, descent: i32 = 0 };
+    // Align to the largest em or inline picture, not to the leading after
+    // a font. Superscripts and subscripts share the full-size alignment box.
+    const Cell = struct { step: i32, extent: i32, shift: i32 = 0, descent: i32 = 0 };
 
     fn cellMetrics(self: *const Rich, run: m.Run) Cell {
         const actual = if (self.window.vertical) run.bounds.width() else run.bounds.height();
-        if (run.span) |id| {
-            const style = &self.opt.spans[id].style;
-            if (run.picture == null and style.baseline != .normal) {
-                const step: i32 = @intCast(style.lineStep(self.body_step, self.opt.disabled_height));
-                if (style.baseline == .sup) return .{ .step = step };
-                const descent = @divTrunc(step, 6);
-                return .{ .step = step, .shift = step - actual + descent, .descent = descent };
-            }
+        if (run.picture != null) return .{ .step = actual, .extent = actual };
+        var cell: Cell = .{ .step = actual, .extent = emSize(actual) };
+        const style = &self.opt.spans[run.span orelse return cell].style;
+        if (style.baseline == .normal) return cell;
+        cell.step = @intCast(style.lineStep(self.body_step, self.opt.disabled_height));
+        cell.extent = emSize(cell.step);
+        if (style.baseline == .sub) {
+            cell.descent = @divTrunc(cell.step, 6);
+            cell.shift = cell.step - actual + cell.descent;
         }
-        return .{ .step = actual };
+        return cell;
     }
 
     fn newline(self: *Rich, fallback: i32, percent: i32) !void {
@@ -471,9 +474,8 @@ const Rich = struct {
         for (self.items.items[self.start..]) |*run| {
             if (self.positioned(run.*) != null) continue;
             const cell = self.cellMetrics(run.*);
-            const spare = self.size - cell.step;
-            const valign: @TypeOf(self.alignment.vertical.?) = self.alignment.vertical orelse if (vertical) .center else .bottom;
-            const cross = cell.shift + switch (valign) {
+            const spare = self.content - cell.extent;
+            const cross = cell.shift + switch (self.alignment.vertical orelse .top) {
                 .top => @as(i32, 0),
                 .center => @divTrunc(spare, 2),
                 .bottom => spare,
@@ -481,6 +483,7 @@ const Rich = struct {
             if (vertical) shift(&run.bounds, -cross, inset) else shift(&run.bounds, inset, cross);
         }
         self.size = 0;
+        self.content = 0;
         self.descent = 0;
         self.occupied = false;
         self.start = self.items.items.len;
@@ -1059,14 +1062,14 @@ test "script typography removing a positioned row carries vertical alignment pas
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const page = try scriptPage(pool.allocator(), testGeometry(),
-        \\\_q\q[A,OnA]\f[height,18]D\f[height,default]\_l[0,20]\f[valign,top]B\f[align,right]\_l[0,40]\q[C,OnC]\f[height,18]E\c[line,1,1]
+        \\\_q\q[A,OnA]\f[height,18]D\f[height,default]\_l[0,20]\f[valign,bottom]B\f[align,right]\_l[0,40]\q[C,OnC]\f[height,18]E\c[line,1,1]
     );
     try std.testing.expectEqual(4, page.runs.len);
     try std.testing.expectEqual(0, page.runs[0].label);
-    try std.testing.expectEqual(15, page.runs[0].bounds.top);
+    try std.testing.expectEqual(5, page.runs[0].bounds.top);
     try std.testing.expectEqual(3, page.runs[0].bounds.left);
     try std.testing.expectEqual(1, page.runs[2].label);
-    try std.testing.expectEqual(45, page.runs[2].bounds.top);
+    try std.testing.expectEqual(55, page.runs[2].bounds.top);
     try std.testing.expectEqual(3, page.runs[2].bounds.left);
 }
 
@@ -1130,7 +1133,7 @@ test "script typography vertical alignment repositions earlier runs, survives mo
     try std.testing.expectEqual(5, page.runs[0].bounds.top);
     try std.testing.expectEqual(25, page.runs[3].bounds.top);
     try std.testing.expectEqual(50, page.runs[4].bounds.top);
-    try std.testing.expectEqual(75, page.runs[7].bounds.top);
+    try std.testing.expectEqual(65, page.runs[7].bounds.top);
 }
 
 test "shaped line widths, soft word breaks and multiline label identity" {
@@ -1195,6 +1198,7 @@ test "inline style changes preserve link identity and scroll by actual line heig
     try std.testing.expectEqual(3, page.runs.len);
     try std.testing.expectEqual(@as(?u32, 0), page.runs[0].label);
     try std.testing.expectEqual(@as(?u32, 0), page.runs[1].label);
+    try std.testing.expectEqual(5, page.runs[0].bounds.top);
     try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 17, .bottom = 25 }, page.runs[1].bounds);
     try std.testing.expectEqual(null, page.runs[2].label);
     try std.testing.expectEqual(25, page.runs[2].bounds.top);
@@ -1639,6 +1643,36 @@ test "rich pure image link keeps scaled half-open edges even across the clip and
     try std.testing.expectEqual(m.Rect{ .left = 35, .top = 10, .right = 44, .bottom = 16 }, run.bounds);
 }
 
+test "inline images align to the text em without borrowing the gap before the next row" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const icon = try @import("../surface/model.zig").Bitmap.init(a, 8, 7);
+    var face: TestFace = .{ .line_height = 14 };
+    const Case = struct { alignment: t.TextAlignment, y: i32 };
+    for ([_]Case{
+        .{ .alignment = .{}, .y = 5 },
+        .{ .alignment = .{ .vertical = .top }, .y = 5 },
+        .{ .alignment = .{ .vertical = .center }, .y = 7 },
+        .{ .alignment = .{ .vertical = .bottom }, .y = 10 },
+    }) |case| {
+        const page = try layout(a, testGeometry(), .{
+            .text = "\u{fffc}A\nB",
+            .spans = &.{
+                .{ .start = 0, .end = 3, .label = 0, .layout = .{ .picture = .{ .path = "icon" } } },
+                .{ .start = 4, .end = 4, .layout = .{ .alignment = case.alignment } },
+            },
+            .labels = &.{.{ .text = "" }},
+            .pictures = &.{icon},
+        }, &face, 0);
+        try std.testing.expectEqual(3, page.runs.len);
+        try std.testing.expectEqual(m.Rect{ .left = 3, .top = case.y, .right = 11, .bottom = case.y + 7 }, page.runs[0].bounds);
+        try std.testing.expectEqual(0, page.runs[0].label);
+        try std.testing.expectEqual(5, page.runs[1].bounds.top);
+        try std.testing.expectEqual(19, page.runs[2].bounds.top);
+    }
+}
+
 test "rich inline images advance the shaped pen, wrap, and set the row height; explicit images do not" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1656,12 +1690,12 @@ test "rich inline images advance the shaped pen, wrap, and set the row height; e
         .pictures = &.{ bitmap, bitmap, bitmap },
     }, &face, 0);
     try std.testing.expectEqual(6, page.runs.len);
-    try std.testing.expectEqual(9, page.runs[0].bounds.top);
+    try std.testing.expectEqual(5, page.runs[0].bounds.top);
     try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 15, .bottom = 19 }, page.runs[1].bounds);
     try std.testing.expectEqual(m.Rect{ .left = 26, .top = 33, .right = 34, .bottom = 47 }, page.runs[2].bounds);
     try std.testing.expectEqual(15, page.runs[3].bounds.left);
     try std.testing.expectEqual(m.Rect{ .left = 3, .top = 19, .right = 11, .bottom = 33 }, page.runs[4].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 11, .top = 23, .right = 21, .bottom = 33 }, page.runs[5].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 11, .top = 19, .right = 21, .bottom = 29 }, page.runs[5].bounds);
 }
 
 test "rich scrolling follows physical rows through signed breaks and keeps fixed art stationary" {
@@ -1723,7 +1757,7 @@ test "rich vertical text moves left by a line, advances by image height, then wr
         .pictures = &.{ null, bitmap, null },
     }, &face, 0);
     try std.testing.expectEqual(4, page.runs.len);
-    try std.testing.expectEqual(m.Rect{ .left = 15, .top = 5, .right = 21, .bottom = 17 }, page.runs[1].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 17, .top = 5, .right = 23, .bottom = 17 }, page.runs[1].bounds);
     try std.testing.expectEqual(m.Rect{ .left = 16, .top = 17, .right = 20, .bottom = 25 }, page.runs[2].bounds);
     try std.testing.expectEqual(m.Rect{ .left = 3, .top = 5, .right = 13, .bottom = 13 }, page.runs[3].bounds);
     try std.testing.expectEqual(@as(?u32, 0), page.runs[3].label);
