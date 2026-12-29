@@ -14596,7 +14596,7 @@ test "resident reload scopes descriptors, keeps previous snapshots and respects 
     {
         const file = try tmp.dir.createFile(io, "surfaces.txt", .{});
         defer file.close(io);
-        try file.setLength(io, (8 << 20) + 1);
+        try file.setLength(io, 1 << 30);
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Evening\n" });
     try stage.start("\\![reload,descript,shell]", false, 4);
@@ -14641,7 +14641,7 @@ test "resident reload keeps visible pixels and hits through a broken refresh wit
     {
         const file = try tmp.dir.createFile(io, "surfaces.txt", .{});
         defer file.close(io);
-        try file.setLength(io, (8 << 20) + 1);
+        try file.setLength(io, 1 << 30);
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = base ++ "seriko.alignmenttodesktop,top\n" });
     try stage.start("\\![reload,descript,shell]", false, 1);

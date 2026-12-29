@@ -271,10 +271,11 @@ fn baseAxis(value: ?i32, scale: i32, origin: i32, extent: u32, fallback: u32) i3
     return std.math.cast(i32, displayed) orelse @intCast(fallback);
 }
 
-// The Shell parser, collision masks and rendered canvas share one lifetime.
-// The display transform has a shorter lifetime, independent of disk loading.
+// A retained picture owns its pixels and hit map independently of the
+// current revision. Only the descriptor is shared with other pictures.
 const Picture = struct {
     pool: std.heap.ArenaAllocator,
+    text: *ShellText,
     metadata: *shell.Metadata,
     canvas: sm.Canvas,
     shell_alignment: ?t.DesktopAlignment,
@@ -282,17 +283,20 @@ const Picture = struct {
     variant: ?struct { scale: Axes, alpha: u8, bitmap: sm.Bitmap, id: u64 } = null,
     annotation: ?struct { options: overlay.Options, bitmap: sm.Bitmap, id: u64 } = null,
 
-    fn load(io: Io, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
+    fn load(cache: *ShellCache, gpa: Allocator, scene: t.Scene, id: u32, selection: sm.Selection) !Picture {
         var pool = std.heap.ArenaAllocator.init(gpa);
         errdefer pool.deinit();
         const a = pool.allocator();
         const metadata = try a.create(shell.Metadata);
-        metadata.* = .{};
-        const canvas = try shell.renderWithOptions(io, a, scene.shell, id, selection, .{
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const text = cache.text.?;
+        const canvas = try cache.resources.?.render(scratch.allocator(), &cache.definitions, text.text, id, selection, .{
             .alpha = scene.alpha,
             .paint_black = scene.paint_black,
             .no_move = scene.no_move,
             .metadata = metadata,
+            .output = a,
         });
         // A move changes the origin without growing the bitmap. The cached
         // picture must still leave room for a balloon at any later zoom.
@@ -305,8 +309,10 @@ const Picture = struct {
             // Keep the unshifted pixels, but never restore an unsafe origin.
             metadata.layout.movement = .{};
         }
+        text.refs += 1;
         return .{
             .pool = pool,
+            .text = text,
             .metadata = metadata,
             .canvas = canvas,
             .shell_alignment = desktopAlignment(metadata.descriptor, selection.scope, .shell),
@@ -386,6 +392,7 @@ const Picture = struct {
 
     fn deinit(self: *Picture, gpa: Allocator) void {
         self.releaseVariant(gpa);
+        self.text.release(gpa);
         self.pool.deinit();
     }
 
@@ -457,20 +464,22 @@ const Request = struct {
         return true;
     }
 
-    fn resolve(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
-        return resolvePose(io, gpa, scene, requested, layers, retain, rejected_move) catch |err| switch (err) {
+    fn resolve(cache: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
+        return resolvePose(cache, io, gpa, scene, requested, layers, retain, rejected_move) catch |err| switch (err) {
+            error.FileNotFound => null,
             error.InvalidPng, error.InvalidImageSize, error.UnsupportedAnimatedPng, error.ImageBudgetExceeded, error.EndOfStream, error.FileTooBig, error.AccessDenied, error.PermissionDenied, error.UnexpectedEndOfFile, error.UnsafeShellPath, error.TooManyShellFiles => if (retain) null else return err,
             else => return err,
         };
     }
 
-    fn resolvePose(io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
+    fn resolvePose(cache: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene, requested: u32, layers: sm.Selection, retain: bool, rejected_move: ?*bool) !?Picture {
+        try cache.ensure(io, gpa, scene);
         var selection = layers;
         var id = requested;
         var unshifted: ?[]sm.Frame = null;
         defer if (unshifted) |frames| gpa.free(frames);
         while (true) {
-            return Picture.load(io, gpa, scene, id, selection) catch |err| switch (err) {
+            return Picture.load(cache, gpa, scene, id, selection) catch |err| switch (err) {
                 error.InvalidImageSize, error.RenderLimitExceeded, error.InvalidMoveOrigin => {
                     if (err == error.InvalidMoveOrigin) {
                         if (rejected_move) |flag| flag.* = true;
@@ -500,6 +509,9 @@ const Request = struct {
                     continue;
                 },
                 error.SurfaceNotFound, error.FileNotFound => {
+                    // A pose may already be defined while its PNG or an
+                    // element was missing from the original directory scan.
+                    if (try cache.refreshOnMiss(io, gpa, scene)) continue;
                     if (retain or selection.scope > 1) return null;
                     const fallback: u32 = if (selection.scope == 0) 0 else 10;
                     if (id == fallback) return null;
@@ -561,7 +573,7 @@ const Slot = struct {
         return !scene.render_policy.defined_only or meta.surface.?.defined;
     }
 
-    fn update(self: *Slot, io: Io, gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !void {
+    fn update(self: *Slot, cache: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene, actor: *const t.Actor) !void {
         if (scene.shell_locked or scene.selection_epoch < self.hold_until) return;
         self.shown = actor.surface >= 0;
         self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
@@ -582,7 +594,7 @@ const Slot = struct {
         // Keep a same-Shell picture and hit map together until the replacement
         // has decoded. Remember a broken request too: retry on a new revision
         // or pose, not once per glyph. Launch and cross-Shell errors propagate.
-        if (try Request.resolve(io, gpa, scene, next.id, next.selection, self.picture != null, &next.rejected_move)) |picture| {
+        if (try Request.resolve(cache, io, gpa, scene, next.id, next.selection, self.picture != null, &next.rejected_move)) |picture| {
             if (self.picture) |*old| old.deinit(gpa);
             self.picture = picture;
         }
@@ -675,7 +687,11 @@ pub const SelectionSource = struct {
         if (scene.shell_locked) return null;
         // Match Slot.update: retry without missing frames, retain the last
         // usable picture, or resolve the primary/partner startup fallback.
-        var picture = try Request.resolve(io, gpa, scene, id, layers, old != null, null) orelse
+        // The renderer is no longer locked. Do not mutate its source cache
+        // from the interpreter thread, even for a same-Shell request.
+        var cache: ShellCache = .{};
+        defer cache.clear(gpa);
+        var picture = try Request.resolve(&cache, io, gpa, scene, id, layers, old != null, null) orelse
             return if (old) |prior| prior.area else null;
         defer picture.deinit(gpa);
         return query.area(picture.metadata);
@@ -884,6 +900,7 @@ fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: pos
 // A speaking scope may never have had a picture. Keep only the decoded
 // descriptor, not the Loader's directory scan or the redraw arena.
 const ShellText = struct {
+    refs: usize = 1,
     path: t.Bytes,
     revision: u64,
     text: t.Bytes,
@@ -898,23 +915,97 @@ const ShellText = struct {
         return try loader.textFile("descript.txt") orelse "";
     }
 
-    fn load(io: Io, gpa: Allocator, a: Allocator, scene: t.Scene) !ShellText {
-        const text = try read(io, a, scene.shell);
+    fn load(io: Io, gpa: Allocator, scene: t.Scene) !*ShellText {
+        var pool = std.heap.ArenaAllocator.init(gpa);
+        defer pool.deinit();
+        const text = try read(io, pool.allocator(), scene.shell);
         const path = try gpa.dupe(u8, scene.shell);
         errdefer gpa.free(path);
-        return .{ .path = path, .revision = scene.shell_descriptor_revision orelse scene.shell_revision, .text = try gpa.dupe(u8, text) };
+        const self = try gpa.create(ShellText);
+        errdefer gpa.destroy(self);
+        self.* = .{ .path = path, .revision = scene.shell_descriptor_revision orelse scene.shell_revision, .text = try gpa.dupe(u8, text) };
+        return self;
     }
 
-    fn deinit(self: ShellText, gpa: Allocator) void {
+    fn release(self: *ShellText, gpa: Allocator) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
         gpa.free(self.path);
         gpa.free(self.text);
+        gpa.destroy(self);
+    }
+};
+
+const ShellCache = struct {
+    revision: u64 = 0,
+    text: ?*ShellText = null,
+    resources: ?*shell.Live = null,
+    definitions: sm.Shell = .{},
+    failure: ?anyerror = null,
+    checked: bool = false,
+
+    fn clear(self: *ShellCache, gpa: Allocator) void {
+        if (self.resources) |live| live.deinit();
+        if (self.text) |text| text.release(gpa);
+        self.* = .{};
+    }
+
+    fn sync(self: *ShellCache, gpa: Allocator, scene: t.Scene) void {
+        if (self.text) |text| {
+            if (self.revision != scene.shell_revision or !std.mem.eql(u8, text.path, scene.shell)) self.clear(gpa);
+        }
+        self.revision = scene.shell_revision;
+    }
+
+    fn descriptor(self: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene) !t.Bytes {
+        if (self.text) |text| {
+            if (text.revision == (scene.shell_descriptor_revision orelse scene.shell_revision)) return text.text;
+        }
+        const next = try ShellText.load(io, gpa, scene);
+        if (self.text) |old| old.release(gpa);
+        self.text = next;
+        return next.text;
+    }
+
+    fn refreshOnMiss(self: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene) !bool {
+        if (self.checked) return false;
+        self.checked = true;
+        const live = self.resources.?;
+        switch (try live.refreshOnMiss(scene.shell, &self.definitions)) {
+            .unchanged => return false,
+            .artwork => return true,
+            .catalog => {
+                // Catalog invalidation is independent of descriptor reloads.
+                // Retained pictures still use the last published policy even
+                // if the replacement resources cannot be read.
+                live.deinit();
+                self.resources = null;
+                self.definitions = .{};
+                try self.ensure(io, gpa, scene);
+                return true;
+            },
+        }
+    }
+
+    fn ensure(self: *ShellCache, io: Io, gpa: Allocator, scene: t.Scene) !void {
+        self.sync(gpa, scene);
+        _ = try self.descriptor(io, gpa, scene);
+        if (self.resources != null) return;
+        if (self.failure) |err| return err;
+        self.checked = true;
+        self.resources = shell.Live.open(io, gpa, scene.shell, .render, &self.definitions) catch |err| {
+            // Several scopes may retain old frames after a broken update.
+            // Do not parse the same broken catalog once for each of them.
+            if (err != error.OutOfMemory and err != error.Canceled and err != error.FileNotFound) self.failure = err;
+            return err;
+        };
     }
 };
 
 pub const Renderer = struct {
     slots: std.array_hash_map.Auto(u32, Slot) = .empty,
     engine: Engine = .{},
-    shell_text: ?ShellText = null,
+    cache: ShellCache = .{},
     bitmap_id: u64 = 0,
     // Balloon pixels and targets outlive the desktop's per-draw arena.
     // Reuse the last page directly while locked, without cloning bitmaps.
@@ -923,7 +1014,7 @@ pub const Renderer = struct {
     pub fn deinit(self: *Renderer, gpa: Allocator) void {
         self.speech_memory.promote(gpa).deinit();
         self.engine.deinit(gpa);
-        if (self.shell_text) |cached| cached.deinit(gpa);
+        self.cache.clear(gpa);
         for (self.slots.values()) |*slot| slot.deinit(gpa);
         self.slots.deinit(gpa);
         self.* = .{};
@@ -941,17 +1032,21 @@ pub const Renderer = struct {
         for (indices, 0..) |*slot, i| slot.* = @intCast(i);
         std.mem.sort(u8, indices, actors, before);
 
-        if (self.shell_text) |cached| {
-            if (cached.revision != (scene.shell_descriptor_revision orelse scene.shell_revision) or !std.mem.eql(u8, cached.path, scene.shell)) {
-                cached.deinit(gpa);
-                self.shell_text = null;
-            }
-        }
-        // A descriptor-only reload supersedes the text embedded in the
-        // retained picture, without parsing surfaces.txt or touching pixels.
-        if (scene.shell_descriptor_revision != null and self.shell_text == null)
-            self.shell_text = try ShellText.load(io, gpa, arena, scene);
-        var descriptor: ?t.Bytes = if (self.shell_text) |cached| cached.text else null;
+        self.cache.sync(gpa, scene);
+        // Failed requests stay memoized per slot. A different pose on a
+        // subsequent draw can recover from a partial installation.
+        self.cache.failure = null;
+        self.cache.checked = false;
+        // An empty directory can acquire its first artwork before the next
+        // pose. Keep negative requests per slot, not a permanent empty index.
+        defer if (self.cache.resources != null and self.cache.definitions.surfaces.count() == 0) {
+            self.cache.clear(gpa);
+        };
+        // Selections can request a previous Shell. Share its initial render
+        // within this draw without displacing the current revision.
+        var selected: ShellCache = .{};
+        defer selected.clear(gpa);
+        if (scene.shell_descriptor_revision != null) _ = try self.cache.descriptor(io, gpa, scene);
         const frames = try arena.alloc(t.Frame, 2 * actors.len);
         const hits = try arena.alloc(HitMap, actors.len);
         var balloon_extents: [t.max_scopes]u32 = @splat(0);
@@ -985,20 +1080,22 @@ pub const Renderer = struct {
             // and its visibility, transform and request intact for restore.
             if (actor.park_shell) continue;
             var request_scene = scene;
+            var cache = &self.cache;
             if (actor.selection) |selection| {
                 request_scene.shell_locked = scene.shell_locked or selection.retained;
                 request_scene.shell = selection.shell;
                 request_scene.shell_revision = selection.revision;
                 request_scene.render_policy = selection.render_policy;
+                if (selection.revision != scene.shell_revision or !std.mem.eql(u8, selection.shell, scene.shell)) {
+                    request_scene.shell_descriptor_revision = null;
+                    cache = &selected;
+                }
             }
-            try slot.update(io, gpa, request_scene, actor);
+            try slot.update(cache, io, gpa, request_scene, actor);
 
             // A frozen scope can still be displaying the previous Shell.
             // Its descriptor must not become another scope's fallback.
-            const shared_descriptor = descriptor;
-            defer if (actor.selection != null and slot.picture != null) {
-                descriptor = shared_descriptor;
-            };
+            var descriptor: ?t.Bytes = if (self.cache.text) |text| text.text else null;
             if (actor.selection != null or scene.shell_descriptor_revision == null) {
                 if (slot.picture) |*picture| descriptor = picture.metadata.descriptor;
             }
@@ -1006,10 +1103,7 @@ pub const Renderer = struct {
             if (!actor.online) slot.online_since = null;
             if (actor.online and slot.online_since == null) slot.online_since = scene.now_ms;
             if (!scene.balloon_locked and actor.balloon >= 0 and (actor.text.len != 0 or actor.links.len != 0 or actor.wait or actor.marker or actor.online or actor.balloon_sender != null or actor.balloon_number != null)) {
-                if (descriptor == null) {
-                    self.shell_text = try ShellText.load(io, gpa, arena, scene);
-                    descriptor = self.shell_text.?.text;
-                }
+                if (descriptor == null) descriptor = try self.cache.descriptor(io, gpa, scene);
                 const facing = balloon.Facing.resolve(descriptor.?, scene.ghost_descriptor, actor.scope, actor.balloon_position, actor.balloon_right);
                 // A wheel request is explicit. Otherwise retain the actual
                 // first visible row, not the bottom of the growing document.
@@ -1596,6 +1690,122 @@ test "scripted surface opacity changes hits and alignment independently across t
     try testing.expectEqual(.shell, restored.hit(.{}, .{}).part);
     try testing.expectEqual(.free, restored.frames[2].desktop_alignment);
     try testing.expectEqual(128, restored.frames[2].bitmap.?.at(0, 0).a);
+}
+
+test "scene retains the active descriptor and recovers from a broken catalog on the next pose" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try swatch(a, tmp.dir, "surface0.png", 2, 1, red);
+    try swatch(a, tmp.dir, "surface2.png", 3, 1, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface0\n{\ncollision0,0,0,1,1,Old\n}\n" });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var actors = [_]t.Actor{.{}};
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    _ = try renderer.draw(io, gpa, a, scene);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "seriko.alignmenttodesktop,top\n" });
+    scene.shell_descriptor_revision = 1;
+    const before = try renderer.draw(io, gpa, a, scene);
+    const id = before.frames[0].bitmap_id;
+    for ([_]t.Bytes{ "surfaces.txt", "descript.txt" }) |name| {
+        const file = try tmp.dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.setLength(io, 1 << 30);
+    }
+    actors[0].surface = 1;
+    const broken = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(id, broken.frames[0].bitmap_id);
+    try testing.expectEqual(.top, broken.frames[0].desktop_alignment);
+    try testing.expectEqualStrings("Old", broken.hit(.{}, .{}).region.name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface2\n{\ncollision0,0,0,1,1,New\n}\n" });
+    actors[0].surface = 2;
+    const repaired = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(blue, repaired.frames[0].bitmap.?.at(0, 0).*);
+    try testing.expectEqual(.top, repaired.frames[0].desktop_alignment);
+    try testing.expectEqualStrings("New", repaired.hit(.{}, .{}).region.name);
+}
+
+test "scene discovers a declared pose whose artwork appeared after the first paint" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "parts");
+    try swatch(a, tmp.dir, "parts/base.png", 1, 1, red);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface0
+        \\{
+        \\element0,overlay,parts/base.png,0,0
+        \\}
+        \\surface1
+        \\{
+        \\element0,overlay,parts/part.png,0,0
+        \\}
+    });
+    try tmp.dir.setTimestamps(io, "parts", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var actors = [_]t.Actor{.{}};
+    const scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    _ = try renderer.draw(io, gpa, a, scene);
+    try swatch(a, tmp.dir, "parts/part.png", 2, 1, blue);
+    actors[0].surface = 1;
+    const after = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(blue, after.frames[0].bitmap.?.at(0, 0).*);
+}
+
+test "scene shares source artwork across scopes and retains independent hit masks through a failed reload" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try swatch(a, tmp.dir, "part.png", 2, 1, red);
+    try swatch(a, tmp.dir, "mask.png", 1, 1, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\surface2-3
+        \\{
+        \\element0,overlay,part.png,0,0
+        \\collisionex0,Eye,region,mask.png,0,0,255
+        \\}
+        \\char2.collisionoption
+        \\{
+        \\nodrag0,Eye
+        \\}
+    });
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var actors = [_]t.Actor{ .{ .scope = 2, .surface = 2 }, .{ .scope = 3, .surface = -1 } };
+    var scene: t.Scene = .{ .actors = &actors, .shell = path, .balloon = "", .alpha = "full" };
+    _ = try renderer.draw(io, gpa, a, scene);
+    try swatch(a, tmp.dir, "part.png", 2, 1, blue);
+    try swatch(a, tmp.dir, "mask.png", 1, 1, red);
+    actors[1].surface = 3;
+    const shared = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(red, shared.frames[2].bitmap.?.at(0, 0).*);
+    try testing.expectEqualStrings("Eye", shared.hit(.{ .scope = 3 }, .{}).region.name);
+    // Scope 2 keeps its old picture and mask; scope 3 takes the new revision.
+    actors[0].surface = 4;
+    scene.shell_revision += 1;
+    const next = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(blue, next.frames[2].bitmap.?.at(0, 0).*);
+    try testing.expectEqualStrings("", next.hit(.{ .scope = 3 }, .{}).region.name);
+    const old = next.hit(.{ .scope = 2 }, .{}).region;
+    try testing.expectEqualStrings("Eye", old.name);
+    try testing.expect(old.nodrag);
 }
 
 test "scene refreshes cached artwork and hits when an installation replaces the current shell" {

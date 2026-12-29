@@ -49,6 +49,7 @@ fn descriptor(io: Io, a: Allocator, path: Bytes, shell_cursors: ?*pointer.Defaul
 
 const Outfit = struct {
     pool: Arena,
+    resources: *surface.Live,
     definitions: sm.Shell,
     ids: t.SurfaceLists,
     render_policy: sm.RenderPolicy = .{},
@@ -66,19 +67,22 @@ const Outfit = struct {
         var pool = Arena.init(gpa);
         errdefer pool.deinit();
         const a = pool.allocator();
-        var defs = try surface.readDefinitions(io, a, shell.path);
+        var defs: sm.Shell = undefined;
+        const resources = try surface.Live.open(io, gpa, shell.path, .catalog, &defs);
+        errdefer resources.deinit();
         var wardrobe_pool = Arena.init(gpa);
         errdefer wardrobe_pool.deinit();
         const text = try descriptor(io, wardrobe_pool.allocator(), shell.path, &defs.pointer.defaults);
         const wardrobe = try Wardrobe.init(wardrobe_pool.allocator(), text);
         const characters: Characters = if (owner) |data| try Characters.init(wardrobe_pool.allocator(), data, text) else .{};
         const ids = try lists.shell(gpa, a, &defs);
-        return .{ .pool = pool, .definitions = defs, .wardrobe_pool = wardrobe_pool, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
+        return .{ .pool = pool, .resources = resources, .definitions = defs, .wardrobe_pool = wardrobe_pool, .descriptor = text, .wardrobe = wardrobe, .characters = characters, .ids = ids, .groups = Groups.descriptor(text) };
     }
 
     fn deinit(self: *Outfit, gpa: Allocator) void {
         self.pointer_state.deinit(gpa);
         self.motion.deinit(gpa);
+        self.resources.deinit();
         self.wardrobe_pool.deinit();
         self.pool.deinit();
     }
@@ -107,6 +111,47 @@ test "an outfit owns large converted descriptors through the last wardrobe alloc
     try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, outfit.groups.sticky.members(0));
 }
 
+test "Stage dimensions discover late artwork and discard decoded pixels on a descriptor artwork change" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Test\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data = "surface7\n{\n}\n" });
+    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    const pack: t.Pack = .{ .name = "Test", .path = path };
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = "full" };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = undefined,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = pack, .shells = &.{pack}, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    const image = @import("surface/image.zig");
+    for ([_]u32{ 3, 5 }) |width| {
+        const bitmap = try sm.Bitmap.init(a, width, 2);
+        @memset(bitmap.pixels, .{ .r = 255, .g = 0, .b = 0, .a = 255 });
+        try tmp.dir.writeFile(io, .{ .sub_path = "surface7.png", .data = try image.encode(a, bitmap) });
+        if (width == 5) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Test\ndisable.onmousemove,1\n" });
+            try stage.reread(a, .{ .shell = true }, .descriptors, 1);
+        }
+        try std.testing.expectEqual(@as(i32, @intCast(width)), (try stage.dimensions(0, 7)).x);
+    }
+}
+
 test "an installed remembered Shell with unreadable resources falls back to the Ghost's own Shell" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -122,7 +167,7 @@ test "an installed remembered Shell with unreadable resources falls back to the 
     {
         const file = try tmp.dir.createFile(io, "shell/large/surfaces.txt", .{});
         defer file.close(io);
-        try file.setLength(io, (8 << 20) + 1);
+        try file.setLength(io, 1 << 30);
     }
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     const shells = try library.list(io, a, path, .shell);
@@ -498,8 +543,12 @@ pub const Stage = struct {
         self.shell_revision +%= 1;
         // Always expire stale dress rows. Leave the renderer's artwork key
         // intact for descriptor-only changes to layout or labels.
-        if (fresh != null or ghost.artworkChanged(self.outfit.descriptor, text))
+        if (fresh != null or ghost.artworkChanged(self.outfit.descriptor, text)) {
             self.artwork_revision = self.shell_revision;
+            // Motion still borrows the existing definitions on a descriptor
+            // reload, but freshly measured poses need this revision's pixels.
+            if (fresh == null) self.outfit.resources.discardImages();
+        }
         if (fresh) |*outfit| {
             std.mem.swap(Outfit, &self.outfit, outfit);
             self.outfit.pointer_state.balloon(self.balloon_cursors);
@@ -725,16 +774,29 @@ pub const Stage = struct {
         const a = scratch.allocator();
         var actor: t.Actor = .{ .scope = scope };
         try self.outfit.wardrobe.apply(a, &actor);
-        const view = surface.renderWithOptions(self.bridge.io, a, self.info.shell.path, @intCast(id), .{
+        const selection: sm.Selection = .{
             .render_policy = self.outfit.render_policy,
             .scope = scope,
             .defaults = false,
             .binds = actor.binds,
             .unbinds = actor.unbinds,
             .frames = try self.outfit.motion.frames(a, scope),
-        }, .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black }) catch |err| switch (err) {
-            error.SurfaceNotFound, error.FileNotFound => return .{},
-            else => return err,
+        };
+        const settings: surface.Settings = .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black };
+        const resources = self.outfit.resources;
+        const defs = &self.outfit.definitions;
+        const view = resources.render(a, defs, self.outfit.descriptor, @intCast(id), selection, settings) catch |err| retry: {
+            if (err != error.SurfaceNotFound and err != error.FileNotFound) return err;
+            // Only a changed catalog requires temporary definitions; an
+            // element installed late can reuse the live motion catalog.
+            break :retry (switch (try resources.refreshOnMiss(self.info.shell.path, defs)) {
+                .unchanged => return .{},
+                .artwork => resources.render(a, defs, self.outfit.descriptor, @intCast(id), selection, settings),
+                .catalog => surface.renderWithOptions(self.bridge.io, a, self.info.shell.path, @intCast(id), selection, settings),
+            }) catch |retry_err| switch (retry_err) {
+                error.SurfaceNotFound, error.FileNotFound => return .{},
+                else => return retry_err,
+            };
         };
         const point: t.Point = .{ .x = @intCast(view.bitmap.width), .y = @intCast(view.bitmap.height) };
         if (self.outfit.dimensions.count() >= 512) self.outfit.dimensions.clearRetainingCapacity();

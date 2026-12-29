@@ -14,7 +14,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
 
-/// Borrowed from the render scratch arena, including active hit masks.
+/// One-shot renders borrow their arena. Live pictures own the active layout
+/// and placement fields, and share only their immutable descriptor.
 pub const Metadata = struct {
     descriptor: Bytes = "",
     surface: ?model.Surface = null,
@@ -79,9 +80,16 @@ pub const Batch = struct {
     pub fn open(io: Io, arena: Allocator, dir: Bytes, selection: model.Selection, settings: Settings) !Batch {
         var loader = try Loader.open(io, arena, dir);
         errdefer loader.close();
+        const descriptor = try loader.textFile("descript.txt") orelse "";
+        var batch = try configure(loader, arena, descriptor, selection, settings);
+        batch.definitions = try batch.loader.definitions(.render);
+        return batch;
+    }
+
+    fn configure(source: Loader, arena: Allocator, descriptor: Bytes, selection: model.Selection, settings: Settings) !Batch {
+        var loader = source;
         loader.alpha = alphaMode(settings.alpha orelse "0");
         loader.paint_black = settings.paint_black;
-        const descriptor = try loader.textFile("descript.txt") orelse "";
         var no_move = settings.no_move;
         var bindings: Bindings = .{};
         var lines = std.mem.tokenizeAny(u8, descriptor, "\r\n");
@@ -100,9 +108,8 @@ pub const Batch = struct {
                 try bindings.read(arena, selection.scope, key, value);
             }
         }
-        const definitions = try loader.definitions(.render);
         const dressed = try bindings.select(arena, selection);
-        return .{ .loader = loader, .definitions = definitions, .dressed = dressed, .descriptor = descriptor, .settings = settings, .no_move = no_move };
+        return .{ .loader = loader, .definitions = .{}, .dressed = dressed, .descriptor = descriptor, .settings = settings, .no_move = no_move };
     }
 
     pub fn close(self: *Batch) void {
@@ -110,8 +117,11 @@ pub const Batch = struct {
     }
 
     pub fn render(self: *Batch, arena: Allocator, id: u32, animation: enum { startup, snapshot }) !model.Canvas {
+        return self.paint(arena, &self.definitions, id, animation == .startup, null);
+    }
+
+    fn paint(self: *Batch, arena: Allocator, definitions: *const model.Shell, id: u32, initial: bool, prepared: ?*const renderer.Prepared) !model.Canvas {
         const settings = self.settings;
-        const definitions = &self.definitions;
         var loader = self.loader;
         loader.index_arena = loader.arena;
         loader.arena = arena;
@@ -119,18 +129,16 @@ pub const Batch = struct {
             self.loader.entries_left = loader.entries_left;
             self.loader.names_left = loader.names_left;
         }
-        const snapshot = if (animation == .startup) try startup.select(arena, definitions, id, self.dressed) else self.dressed;
+        const snapshot = if (initial) try startup.select(arena, definitions, id, self.dressed) else self.dressed;
         var layout: Layout = .{};
         const canvas = try renderer.compose(arena, definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
             .output = settings.output,
             .layout = if (settings.metadata != null) &layout else null,
+            .prepared = prepared,
         });
         errdefer if (settings.output) |output| output.free(canvas.bitmap.pixels);
         if (settings.metadata) |out| {
-            try loader.loadMasks(layout.base);
-            for (layout.foreground.items) |group| try loader.loadMasks(group.regions);
-            for (layout.background.items) |group| try loader.loadMasks(group.regions);
-            out.* = .{
+            var meta: Metadata = .{
                 .descriptor = self.descriptor,
                 .surface = definitions.surfaces.get(id),
                 .layout = layout,
@@ -142,8 +150,177 @@ pub const Batch = struct {
                 .width = canvas.bitmap.width,
                 .height = canvas.bitmap.height,
             };
+            var hits: HitData = .{ .loader = &loader, .owner = if (prepared != null) settings.output orelse arena else null };
+            try hits.resolve(&meta);
+            out.* = meta;
         }
         return canvas;
+    }
+};
+
+/// Per-thread resources for one Shell revision. The returned definitions
+/// borrow this object; neither Outfit nor the renderer has to stay pinned.
+pub const Live = struct {
+    pool: std.heap.ArenaAllocator,
+    index: std.heap.ArenaAllocator,
+    loader: Loader,
+    mode: Loader.Mode,
+    prepared: renderer.Prepared,
+    images: Images,
+    directory_time: Io.Timestamp,
+    sources: std.ArrayList(Source) = .empty,
+
+    const Source = struct {
+        name: Bytes,
+        size: u64,
+        mtime: Io.Timestamp,
+    };
+
+    pub fn discardImages(self: *Live) void {
+        self.images.deinit();
+        self.images = .{ .gpa = self.pool.child_allocator };
+    }
+
+    const Change = enum { unchanged, artwork, catalog };
+
+    fn changed(self: *const Live) Change {
+        const io = self.loader.io;
+        const dir = self.loader.root;
+        for (self.sources.items) |source| {
+            const stat = dir.statFile(io, source.name, .{ .follow_symlinks = false }) catch return .catalog;
+            if (stat.size != source.size or stat.mtime.nanoseconds != source.mtime.nanoseconds) return .catalog;
+        }
+        const root = dir.stat(io) catch return .catalog;
+        if (root.mtime.nanoseconds != self.directory_time.nanoseconds or self.images.stale_directory) return .artwork;
+        return .unchanged;
+    }
+
+    /// Probe only after a missing pose or file. A late element or PNG for
+    /// an existing definition needs a new index, not a second parsed Shell.
+    pub fn refreshOnMiss(self: *Live, path: Bytes, defs: *const model.Shell) !Change {
+        const change = self.changed();
+        if (change != .artwork) return change;
+        var pool = std.heap.ArenaAllocator.init(self.pool.child_allocator);
+        defer pool.deinit();
+        var next = try Loader.open(self.loader.io, pool.allocator(), path);
+        defer next.close();
+        var count: usize = 0;
+        for (next.entries) |entry| {
+            if (entry.kind != .directory and isSurfaceFile(entry.name)) count += 1;
+        }
+        if (count != self.sources.items.len) return .catalog;
+        try next.indexImages(self.mode);
+        for (next.images.keys()) |id| {
+            if (!defs.surfaces.contains(id)) return .catalog;
+        }
+        self.directory_time = (try next.root.stat(next.io)).mtime;
+        self.discardImages();
+        std.mem.swap(std.heap.ArenaAllocator, &self.index, &pool);
+        std.mem.swap(Loader, &self.loader, &next);
+        self.loader.arena = self.index.allocator();
+        self.loader.retained = &self.images;
+        return .artwork;
+    }
+
+    pub fn open(io: Io, gpa: Allocator, dir: Bytes, mode: Loader.Mode, definitions: *model.Shell) !*Live {
+        const self = try gpa.create(Live);
+        errdefer gpa.destroy(self);
+        self.pool = .init(gpa);
+        errdefer self.pool.deinit();
+        self.index = .init(gpa);
+        errdefer self.index.deinit();
+        self.loader = try Loader.open(io, self.index.allocator(), dir);
+        errdefer self.loader.close();
+        self.mode = mode;
+        self.directory_time = (try self.loader.root.stat(io)).mtime;
+        self.sources = .empty;
+        const defs = try self.loader.definitionsWithSources(mode, self.pool.allocator(), &self.sources);
+        self.prepared = try renderer.prepare(self.pool.allocator(), &defs);
+        self.images = .{ .gpa = gpa };
+        self.loader.retained = &self.images;
+        definitions.* = defs;
+        return self;
+    }
+
+    pub fn deinit(self: *Live) void {
+        const gpa = self.pool.child_allocator;
+        self.images.deinit();
+        self.loader.close();
+        self.index.deinit();
+        self.pool.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Only the descriptor and output allocator must survive a live picture.
+    /// Dimensions use no metadata and can discard the whole result at once.
+    pub fn render(self: *Live, arena: Allocator, definitions: *const model.Shell, descriptor: Bytes, id: u32, selection: model.Selection, settings: Settings) !model.Canvas {
+        var batch = try Batch.configure(self.loader, arena, descriptor, selection, settings);
+        defer {
+            self.loader.entries_left = batch.loader.entries_left;
+            self.loader.names_left = batch.loader.names_left;
+            self.images.trim();
+        }
+        return batch.paint(arena, definitions, id, selection.defaults, &self.prepared);
+    }
+};
+
+/// A replaced or locked pose must not pin an entire old animation catalog.
+const HitData = struct {
+    loader: *Loader,
+    owner: ?Allocator,
+    copies: std.AutoHashMapUnmanaged([*]model.Pixel, []model.Pixel) = .empty,
+
+    fn resolve(self: *HitData, meta: *Metadata) !void {
+        const layout = &meta.layout;
+        if (self.owner) |a| {
+            if (meta.surface) |s| meta.surface = .{
+                .id = s.id,
+                .defined = s.defined,
+                .base_x = s.base_x,
+                .base_y = s.base_y,
+                .balloon_offsets = try a.dupe(model.BalloonOffset, s.balloon_offsets),
+            };
+            const options = meta.options;
+            meta.options = .empty;
+            for (options.keys(), options.values()) |key, value| {
+                if (key.scope == meta.scope) try meta.options.put(a, key, try a.dupe(u8, value));
+            }
+            layout.foreground = try layout.foreground.clone(a);
+            layout.background = try layout.background.clone(a);
+        }
+        layout.base = try self.regions(layout.base);
+        for (layout.foreground.items) |*group| group.regions = try self.regions(group.regions);
+        for (layout.background.items) |*group| group.regions = try self.regions(group.regions);
+    }
+
+    fn regions(self: *HitData, src: []const model.Collision) ![]const model.Collision {
+        if (self.owner == null) {
+            for (src) |c| {
+                if (c.shape == .region) break;
+            } else return src;
+        }
+        const a = self.owner orelse self.loader.arena;
+        const dst = try a.dupe(model.Collision, src);
+        for (dst) |*c| {
+            if (self.owner != null) {
+                c.name = try a.dupe(u8, c.name);
+                if (c.shape == .polygon) c.shape.polygon = try a.dupe(model.Collision.Point, c.shape.polygon);
+            }
+            if (c.shape != .region) continue;
+            const mask = try a.create(model.Collision.Mask);
+            mask.* = c.shape.region.*;
+            c.shape.region = mask;
+            mask.bitmap = try self.loader.loadMask(mask.file);
+            if (self.owner != null) {
+                mask.file = try a.dupe(u8, mask.file);
+                if (mask.bitmap) |*bitmap| {
+                    const entry = try self.copies.getOrPut(self.loader.arena, bitmap.pixels.ptr);
+                    if (!entry.found_existing) entry.value_ptr.* = try a.dupe(model.Pixel, bitmap.pixels);
+                    bitmap.pixels = entry.value_ptr.*;
+                }
+            }
+        }
+        return dst;
     }
 };
 
@@ -190,6 +367,10 @@ pub fn alphaMode(raw: Bytes) model.Alpha {
     return .key;
 }
 
+fn isSurfaceFile(name: Bytes) bool {
+    return std.ascii.startsWithIgnoreCase(name, "surfaces") and std.ascii.endsWithIgnoreCase(name, ".txt");
+}
+
 fn surfaceId(name: Bytes) ?u32 {
     if (!std.ascii.startsWithIgnoreCase(name, "surface")) return null;
     if (!std.ascii.endsWithIgnoreCase(name, ".png") and !std.ascii.endsWithIgnoreCase(name, ".pna")) return null;
@@ -202,7 +383,9 @@ const Entry = struct {
     name: Bytes,
     key: []const u16,
     kind: Io.File.Kind,
-    children: ?[]Entry = null,
+    children: ?*Folder = null,
+
+    const Folder = struct { entries: []Entry, mtime: ?Io.Timestamp };
 
     fn less(_: void, lhs: Entry, rhs: Entry) bool {
         return switch (std.mem.order(u16, lhs.key, rhs.key)) {
@@ -234,10 +417,48 @@ fn openDirectory(io: Io, parent: Io.Dir, name: Bytes) !Io.Dir {
     return dir;
 }
 
+/// A second-chance cache of immutable, decoded source pixels. Evict only
+/// between renders: the compositor can borrow several sources at once.
+const Images = struct {
+    const Saved = struct {
+        bitmap: model.Bitmap,
+        bytes: usize,
+        pixels: usize,
+        used: bool = true,
+    };
+
+    gpa: Allocator,
+    entries: std.array_hash_map.Auto(Loader.CacheKey, Saved) = .empty,
+    pixels: usize = 0,
+    hand: usize = 0,
+    stale_directory: bool = false,
+
+    fn deinit(self: *Images) void {
+        for (self.entries.values()) |item| self.gpa.free(item.bitmap.pixels);
+        self.entries.deinit(self.gpa);
+    }
+
+    fn trim(self: *Images) void {
+        while (self.entries.count() > 4096 or self.pixels > 16 << 20) {
+            if (self.hand >= self.entries.count()) self.hand = 0;
+            const item = &self.entries.values()[self.hand];
+            if (item.used) {
+                item.used = false;
+                self.hand += 1;
+                continue;
+            }
+            self.pixels -= item.bitmap.pixels.len;
+            self.gpa.free(item.bitmap.pixels);
+            self.entries.swapRemoveAt(self.hand);
+        }
+    }
+};
+
 /// Case-folded resource lookup shared by Shells and Balloons. All resources
 /// use the same no-follow, text, compressed-byte and decoded-pixel limits.
 pub const Loader = struct {
-    const CacheKey = struct { entry: *Entry, asis: bool };
+    const CacheKey = struct { entry: *Entry, asis: bool, alpha: model.Alpha, paint_black: bool };
+    const Mode = enum { render, catalog };
 
     io: Io,
     arena: Allocator,
@@ -249,6 +470,7 @@ pub const Loader = struct {
     images: std.array_hash_map.Auto(u32, *Entry) = .empty,
     masks: std.array_hash_map.Auto(u32, *Entry) = .empty,
     cache: std.AutoHashMapUnmanaged(CacheKey, model.Bitmap) = .empty,
+    retained: ?*Images = null,
 
     // Per-render budgets cover all directories and both normal and asis loads.
     entries_left: usize = 65536,
@@ -318,17 +540,42 @@ pub const Loader = struct {
         return stat.kind == .file;
     }
 
-    fn definitions(self: *Loader, mode: enum { render, catalog }) !model.Shell {
+    fn definitions(self: *Loader, mode: Mode) !model.Shell {
+        return self.definitionsWithSources(mode, self.arena, null);
+    }
+
+    fn definitionsWithSources(self: *Loader, mode: Mode, arena: Allocator, sources: ?*std.ArrayList(Live.Source)) !model.Shell {
+        try self.indexImages(mode);
+        // All strings borrowed by the parser and change probe must outlive
+        // replacement of the directory index, including converted text.
+        const index = self.arena;
+        self.arena = arena;
+        defer self.arena = index;
         var files: std.ArrayList(model.File) = .empty;
+        var surface_bytes: usize = 64 << 20;
         for (self.entries) |*entry| {
             if (entry.kind == .directory) continue;
             const name = entry.name;
-            if ((std.ascii.startsWithIgnoreCase(name, "surfaces") and std.ascii.endsWithIgnoreCase(name, ".txt")) or
-                (mode == .catalog and std.ascii.eqlIgnoreCase(name, "alias.txt")))
-            {
+            const surfaces = isSurfaceFile(name);
+            if (surfaces or (mode == .catalog and std.ascii.eqlIgnoreCase(name, "alias.txt"))) {
                 if (files.items.len >= 4096) return error.TooManyShellFiles;
-                try files.append(self.arena, .{ .name = name, .text = try self.readText(entry) });
-            } else if (surfaceId(name)) |number| {
+                const text = if (surfaces) blk: {
+                    const resource = try self.openResource(self.root, entry, @min(32 << 20, surface_bytes));
+                    defer resource.file.close(self.io);
+                    if (sources) |list| try list.append(arena, .{ .name = try arena.dupe(u8, name), .size = resource.size, .mtime = resource.mtime });
+                    break :blk try charset.text(self.arena, try self.readOpened(resource, &surface_bytes));
+                } else try self.readText(entry);
+                try files.append(arena, .{ .name = name, .text = text });
+            }
+        }
+        return shell.parse(arena, files.items, self.images.keys());
+    }
+
+    fn indexImages(self: *Loader, mode: Mode) !void {
+        for (self.entries) |*entry| {
+            if (entry.kind == .directory) continue;
+            const name = entry.name;
+            if (surfaceId(name)) |number| {
                 const index = if (std.ascii.endsWithIgnoreCase(name, ".png")) &self.images else &self.masks;
                 const slot = try index.getOrPut(self.arena, number);
                 // Prefer the canonical spelling over a zero-padded alias.
@@ -345,31 +592,26 @@ pub const Loader = struct {
                 if (!try self.regularImage(self.images.values()[i])) self.images.swapRemoveAt(i);
             }
         }
-        return shell.parse(self.arena, files.items, self.images.keys());
     }
 
-    fn loadMasks(self: *Loader, regions: []const model.Collision) !void {
-        for (regions) |region| {
-            if (region.shape != .region) continue;
-            const mask = region.shape.region;
-            // Optional hit maps must never hide an otherwise usable shell.
-            // As-is decoding preserves RGB independently of transparency.
-            mask.bitmap = load(self, self.arena, mask.file, true) catch |err| switch (err) {
-                error.FileNotFound,
-                error.NotDir,
-                error.UnsafeShellPath,
-                error.AccessDenied,
-                error.InvalidPng,
-                error.InvalidImageSize,
-                error.FileTooBig,
-                error.ImageBudgetExceeded,
-                error.TooManyShellFiles,
-                error.NameTooLong,
-                error.UnexpectedEndOfFile,
-                => null,
-                else => return err,
-            };
-        }
+    fn loadMask(self: *Loader, file: Bytes) !?model.Bitmap {
+        // Optional hit maps must never hide an otherwise usable shell.
+        // As-is decoding preserves RGB independently of transparency.
+        return load(self, self.arena, file, true) catch |err| switch (err) {
+            error.FileNotFound,
+            error.NotDir,
+            error.UnsafeShellPath,
+            error.AccessDenied,
+            error.InvalidPng,
+            error.InvalidImageSize,
+            error.FileTooBig,
+            error.ImageBudgetExceeded,
+            error.TooManyShellFiles,
+            error.NameTooLong,
+            error.UnexpectedEndOfFile,
+            => null,
+            else => return err,
+        };
     }
 
     fn scan(self: *Loader, dir: Io.Dir) ![]Entry {
@@ -392,19 +634,25 @@ pub const Loader = struct {
         return entries.items;
     }
 
-    fn openResource(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize) !struct { file: Io.File, size: usize } {
+    const Opened = struct { file: Io.File, size: usize, mtime: Io.Timestamp };
+
+    fn openResource(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize) !Opened {
         if (entry.kind != .file and entry.kind != .unknown) return error.UnsafeShellPath;
         const file = try dir.openFile(self.io, entry.name, .{ .follow_symlinks = false, .resolve_beneath = true });
         errdefer file.close(self.io);
         const stat = try file.stat(self.io);
         if (stat.kind != .file) return error.UnsafeShellPath;
         if (stat.size > limit) return error.FileTooBig;
-        return .{ .file = file, .size = @intCast(stat.size) };
+        return .{ .file = file, .size = @intCast(stat.size), .mtime = stat.mtime };
     }
 
     fn readFile(self: *Loader, dir: Io.Dir, entry: *const Entry, limit: usize, remaining: *usize) !Bytes {
         const resource = try self.openResource(dir, entry, @min(limit, remaining.*));
         defer resource.file.close(self.io);
+        return self.readOpened(resource, remaining);
+    }
+
+    fn readOpened(self: *Loader, resource: Opened, remaining: *usize) !Bytes {
         const bytes = try self.arena.alloc(u8, resource.size);
         remaining.* -= bytes.len;
         if (try resource.file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.UnexpectedEndOfFile;
@@ -441,7 +689,17 @@ pub const Loader = struct {
 
     const Resource = struct { dir: Io.Dir, entries: []Entry, entry: *Entry };
 
-    const Parent = struct { dir: Io.Dir, entries: []Entry, name: Bytes };
+    const Parent = struct { dir: Io.Dir, entries: []Entry, name: Bytes, mtime: ?Io.Timestamp };
+
+    fn missing(self: *Loader, dir: Io.Dir, mtime: ?Io.Timestamp) error{FileNotFound} {
+        // Installing a file below an indexed subdirectory need not change
+        // the root directory's timestamp. Never stat successful lookups.
+        if (mtime) |old| {
+            const stat = dir.stat(self.io) catch return error.FileNotFound;
+            if (old.nanoseconds != stat.mtime.nanoseconds) self.retained.?.stale_directory = true;
+        }
+        return error.FileNotFound;
+    }
 
     fn parent(self: *Loader, path: Bytes) !Parent {
         if (path.len == 0 or path.len > 4096 or path[0] == '/' or path[0] == '\\' or
@@ -452,21 +710,30 @@ pub const Loader = struct {
         var dir = self.root;
         errdefer if (dir.handle != self.root.handle) dir.close(self.io);
         var entries = self.entries;
+        var mtime: ?Io.Timestamp = null;
         var parts = std.mem.tokenizeAny(u8, path, "/\\");
         var name = parts.next() orelse return error.UnsafeShellPath;
         while (parts.next()) |next| : (name = next) {
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) return error.UnsafeShellPath;
-            const part = try Entry.find(entries, name) orelse return error.FileNotFound;
+            const part = try Entry.find(entries, name) orelse return self.missing(dir, mtime);
             if (part.kind != .directory and part.kind != .unknown) return error.UnsafeShellPath;
             const child = try openDirectory(self.io, dir, part.name);
             if (dir.handle != self.root.handle) dir.close(self.io);
             dir = child;
-            if (part.children == null) part.children = try self.scan(dir);
-            entries = part.children.?;
+            if (part.children == null) {
+                const folder = try (self.index_arena orelse self.arena).create(Entry.Folder);
+                folder.* = .{
+                    .mtime = if (self.retained != null) (try dir.stat(self.io)).mtime else null,
+                    .entries = try self.scan(dir),
+                };
+                part.children = folder;
+            }
+            entries = part.children.?.entries;
+            mtime = part.children.?.mtime;
         }
         if (std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".")) return error.UnsafeShellPath;
-        return .{ .dir = dir, .entries = entries, .name = name };
+        return .{ .dir = dir, .entries = entries, .name = name, .mtime = mtime };
     }
 
     /// Enumerate a marker series using exactly the same no-follow directory
@@ -484,7 +751,7 @@ pub const Loader = struct {
         const entries = folder.entries;
         const name = folder.name;
         const entry = try Entry.find(entries, name) orelse blk: {
-            if (dir.handle != self.root.handle or !std.ascii.endsWithIgnoreCase(name, ".png")) return error.FileNotFound;
+            if (dir.handle != self.root.handle or !std.ascii.endsWithIgnoreCase(name, ".png")) return self.missing(dir, folder.mtime);
             const id = surfaceId(name) orelse return error.FileNotFound;
             break :blk self.images.get(id) orelse return error.FileNotFound;
         };
@@ -505,9 +772,25 @@ pub const Loader = struct {
         defer if (dir.handle != self.root.handle) dir.close(self.io);
         const entry = item.entry;
         const entries = item.entries;
-        const key: CacheKey = .{ .entry = entry, .asis = asis };
+        const paint_black = self.paint_black orelse (self.alpha == .key);
+        const key: CacheKey = .{ .entry = entry, .asis = asis, .alpha = self.alpha, .paint_black = paint_black };
         if (self.cache.get(key)) |bitmap| return bitmap;
         if (self.cache.count() >= 4096) return error.TooManyShellFiles;
+        if (self.retained) |images| {
+            if (images.entries.getPtr(key)) |saved| {
+                // A hit costs the same per-pose budget as the PNG and PNA
+                // together, once even when several spellings name the file.
+                if (saved.bytes > self.bytes_left) return error.FileTooBig;
+                if (saved.pixels > self.pixels_left) return error.ImageBudgetExceeded;
+                self.bytes_left -= saved.bytes;
+                self.pixels_left -= saved.pixels;
+                saved.used = true;
+                try self.cache.put(self.arena, key, saved.bitmap);
+                return saved.bitmap;
+            }
+        }
+        const before_bytes = self.bytes_left;
+        const before_pixels = self.pixels_left;
         const data = try self.readImage(dir, entry);
         var mask: ?Bytes = null;
         if (!asis and std.ascii.endsWithIgnoreCase(entry.name, ".png")) {
@@ -519,9 +802,17 @@ pub const Loader = struct {
             }
             if (companion) |pna| mask = try self.readImage(dir, pna);
         }
-        // The implicit paint setting depends on the final, shell-overridden alpha mode.
-        const paint_black = self.paint_black orelse (self.alpha == .key);
-        const bitmap = try image.prepareWithOptions(self.arena, data, mask, self.alpha, asis, paint_black);
+        const allocator = if (self.retained) |images| images.gpa else self.arena;
+        const bitmap = try image.prepareWithOptions(allocator, data, mask, self.alpha, asis, paint_black);
+        if (self.retained) |images| {
+            errdefer allocator.free(bitmap.pixels);
+            try images.entries.put(allocator, key, .{
+                .bitmap = bitmap,
+                .bytes = before_bytes - self.bytes_left,
+                .pixels = before_pixels - self.pixels_left,
+            });
+            images.pixels += bitmap.pixels.len;
+        }
         try self.cache.put(self.arena, key, bitmap);
         return bitmap;
     }
@@ -941,6 +1232,50 @@ test "shell loader counts decoded images, not case or separator aliases, against
     const again = try Loader.load(&loader, a, "PARTS\\Face.PNG", false);
     try testing.expectEqual(180, again.at(0, 0).a);
     try testing.expectError(error.ImageBudgetExceeded, Loader.load(&loader, a, "parts/eyes.png", false));
+}
+
+test "warm Shell sources respect alpha changes and still charge companion mask pixels" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = try swatch(a, 80, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.pna", .data = try swatch(a, 100, 255) });
+    var defs: model.Shell = undefined;
+    const live = try Live.open(io, gpa, root, .catalog, &defs);
+    defer live.deinit();
+    const layers: model.Selection = .{ .defaults = false };
+    const full = try live.render(a, &defs, "seriko.use_self_alpha,full", 0, layers, .{});
+    try testing.expectEqual(255, full.bitmap.at(0, 0).a);
+    const masked = try live.render(a, &defs, "", 0, layers, .{});
+    try testing.expectEqual(100, masked.bitmap.at(0, 0).a);
+    live.loader.pixels_left = 1;
+    try testing.expectError(error.ImageBudgetExceeded, live.render(a, &defs, "", 0, layers, .{}));
+}
+
+test "only surfaces files have the larger Shell text allowance" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = try tmp.dir.createFile(io, "surfaces-extra.txt", .{});
+    defer file.close(io);
+    const header = "surface5\n{\nname,Hidden\n}\n//";
+    try file.writePositionalAll(io, header, 0);
+    try file.setLength(io, (8 << 20) + 1);
+    const defs = try readDefinitions(io, a, root);
+    try testing.expectEqual(5, defs.names.get("Hidden").?);
+    const desc = try tmp.dir.createFile(io, "descript.txt", .{});
+    defer desc.close(io);
+    try desc.setLength(io, (8 << 20) + 1);
+    try testing.expectError(error.FileTooBig, render(io, a, root, 5, .{}, null));
 }
 
 test "shell loader rejects oversized text before loading it into memory" {
