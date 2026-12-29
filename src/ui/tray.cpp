@@ -6,7 +6,7 @@
 #include <wx/taskbar.h>
 #include <wx/timer.h>
 #ifdef __WXGTK3__
-#include <gtk/gtk.h>
+#include "tray_gtk.hpp"
 #endif
 #include <wx/notifmsg.h>
 #if wxUSE_NOTIFICATION_MESSAGE
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <climits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -115,6 +116,13 @@ struct TrayView {
     std::vector<wxBitmapBundle> frames;
     size_t index = 0;
     std::shared_ptr<wxTaskBarIcon> icon;
+    // A panel can export the menu for its entire lifetime. Native popups
+    // use the same items, handlers and translation updates.
+    std::unique_ptr<wxMenu> actions;
+    std::string labels[YWX_TRAY_QUIT + 1];
+#ifdef __WXGTK3__
+    std::unique_ptr<yassp::TrayIndicator> indicator;
+#endif
     bool popup = false;
     YasspWxTrayAction command = YWX_TRAY_IDLE, result = YWX_TRAY_IDLE;
     uint64_t active = 0;
@@ -134,46 +142,84 @@ struct TrayView {
         return next;
     }
 
-    void menu(YasspWxPulse pulse) {
-        // A notification can rotate the MSW receiver while the popup is open.
-        auto owner = icon;
-        wxMenu menu;
-        const auto append = [&](YasspWxTrayAction action, const wxString& text) {
-            auto *item = menu.Append(wxID_ANY, text);
-            menu.Bind(wxEVT_MENU, [this, action](wxCommandEvent&) { command = action; }, item->GetId());
-        };
-        append(YWX_TRAY_ACTIVATE, caption(name.utf8_str(), true));
+    wxMenu& menu() {
+        const bool create = !actions;
+        if (create) {
+            actions = std::make_unique<wxMenu>();
+            actions->Append(wxID_HIGHEST + YWX_TRAY_ACTIVATE, caption(name.utf8_str(), true));
+            actions->Bind(wxEVT_MENU, [this](wxCommandEvent& event) {
+                command = static_cast<YasspWxTrayAction>(event.GetId() - wxID_HIGHEST);
+            }, wxID_HIGHEST + YWX_TRAY_ACTIVATE, wxID_HIGHEST + YWX_TRAY_QUIT);
+        }
         for (auto id : {YWX_TRAY_EXPLORER, YWX_TRAY_CALENDAR, YWX_TRAY_SETTINGS,
                         YWX_TRAY_GHOST, YWX_TRAY_CLOSE, YWX_TRAY_QUIT}) {
-            if (id == YWX_TRAY_EXPLORER || id == YWX_TRAY_SETTINGS || id == YWX_TRAY_CLOSE)
-                menu.AppendSeparator();
-            append(id, caption(label(id), false));
+            const char *text = label(id);
+            if (!create && labels[id] == text) continue;
+            labels[id] = text;
+            if (create) {
+                if (id == YWX_TRAY_EXPLORER || id == YWX_TRAY_SETTINGS || id == YWX_TRAY_CLOSE)
+                    actions->AppendSeparator();
+                actions->Append(wxID_HIGHEST + id, caption(text, false));
+            } else {
+                actions->SetLabel(wxID_HIGHEST + id, caption(text, false));
+            }
         }
-        MenuPulse timer(menu, pulse);
+        return *actions;
+    }
+
+    void showMenu(YasspWxPulse pulse) {
+        // A notification can rotate the MSW receiver while the popup is open.
+        auto owner = icon;
+        auto& popupMenu = menu();
+        MenuPulse timer(popupMenu, pulse);
         if (!timer.Start(40)) return;
-        owner->PopupMenu(&menu);
+        owner->PopupMenu(&popupMenu);
         timer.Stop();
         if (timer.cancelled) command = YWX_TRAY_IDLE;
     }
 
+    void start() {
+        auto stock = wxArtProvider::GetBitmapBundle(wxART_INFORMATION, wxART_OTHER, wxSize(16, 16));
+        if (!stock.IsOk()) return;
+        frames.push_back(stock);
+        // wxGTK's optional AppIndicator implementation uses one application
+        // ID for every icon. Publish each Ghost separately instead.
+#if !defined(__WXGTK3__) || !wxUSE_APPINDICATOR
+        if (wxTaskBarIcon::IsAvailable()) icon = install();
+#endif
+#ifdef __WXGTK3__
+        if (!icon && yassp::TrayIndicator::supported()) {
+            auto panel = std::make_unique<yassp::TrayIndicator>(command);
+            if (panel->open(menu(), name, frames)) indicator = std::move(panel);
+        }
+#endif
+    }
+
     int icons(const YasspWxIcon *files, size_t count, const char *tooltip) {
-        if (!icon || !count) return 0;
+        if (!count) return YWX_ICON_INVALID;
         std::vector<wxBitmapBundle> next;
         next.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             auto image = decode(files[i]);
-            if (!image.IsOk()) return 0;
+            if (!image.IsOk()) return YWX_ICON_INVALID;
             next.push_back(std::move(image));
         }
         auto text = tooltip ? wxString::FromUTF8(tooltip) : name;
-        if (!icon->SetIcon(next[0], text)) return 0;
+#ifdef __WXGTK3__
+        if (indicator) return indicator->replace(next, text) ? YWX_ICON_SET : YWX_ICON_FAILED;
+#endif
+        if (!icon) return YWX_ICON_NO_PROVIDER;
+        if (!icon->SetIcon(next[0], text)) return YWX_ICON_FAILED;
         frames.swap(next);
         tip = std::move(text);
         index = 0;
-        return 1;
+        return YWX_ICON_SET;
     }
 
     int frame(size_t i) {
+#ifdef __WXGTK3__
+        if (indicator) return indicator->frame(i);
+#endif
         if (!icon || i >= frames.size() || !icon->SetIcon(frames[i], tip)) return 0;
         index = i;
         return 1;
@@ -229,12 +275,18 @@ struct TrayView {
         return std::exchange(result, YWX_TRAY_IDLE);
     }
 
-    int available() const {
+    int available() {
+#ifdef __WXGTK3__
+        if (indicator) {
+            menu(); // Include any language changes since the last panel poll.
+            return indicator->available();
+        }
+#endif
         return icon && icon->IsIconInstalled() && wxTaskBarIcon::IsAvailable();
     }
 
     YasspWxTrayAction input(YasspWxPulse pulse) {
-        if (std::exchange(popup, false) && icon) menu(pulse);
+        if (std::exchange(popup, false) && icon) showMenu(pulse);
         return std::exchange(command, YWX_TRAY_IDLE);
     }
 };
@@ -252,13 +304,7 @@ YasspWxTray *openTray(const char *name, YasspWxTrayLabel label) noexcept {
         auto view = std::make_shared<TrayView>();
         view->name = view->tip = wxString::FromUTF8(name);
         view->label = label;
-        if (wxTaskBarIcon::IsAvailable()) {
-            auto stock = wxArtProvider::GetBitmapBundle(wxART_INFORMATION, wxART_OTHER, wxSize(16, 16));
-            if (stock.IsOk()) {
-                view->frames.push_back(stock);
-                view->icon = view->install();
-            }
-        }
+        view->start();
         return new YasspWxTray{std::move(view)};
     } catch (...) { return nullptr; }
 }

@@ -269,7 +269,8 @@ jobs:
       - name: Install SDL3 input witness and display tools
         run: |
           sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
-            xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk
+            xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk \
+            dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0 libayatana-appindicator3-1
       - run: zig build
       - name: X11 on bare Xvfb
         if: matrix.backend == 'x11'
@@ -300,6 +301,7 @@ jobs:
             python3 tests/gui_smoke.py zig-out/bin/yassp wayland --iterations 60 --seed 12345
             python3 tests/pointer_smoke.py zig-out/bin/yassp wayland
             python3 tests/desktop_smoke.py zig-out/bin/yassp wayland
+            /usr/bin/python3 tests/tray_smoke.py zig-out/bin/yassp
             touch $XDG_RUNTIME_DIR/passed
           '"
           test -f "$XDG_RUNTIME_DIR/passed"

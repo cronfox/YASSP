@@ -158,7 +158,9 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 「选项」可按 Ghost 设置说话时前置、更新时除外或不前置，还可在说完后退到后面；不会主动抢键盘焦点。已置顶时优先尊重置顶。Shell 缩放的「其他倍率」接受 25～300 的整数。「恢复默认显示设置」只撤销当前 Ghost 的置顶与缩放覆盖，不撤销资料授权、语言、Wine 前缀和其他 Shell 的选择。
 
-系统提供通知区域时，同一实例可从任务栏或托盘找回。托盘左键激活该 Ghost，右键可打开设置、管理器、日历，或关闭当前实例。没有可用入口时不提供无法还原的最小化。Wayland 上是否展示入口由合成器和面板决定。
+系统提供通知区域时，同一实例可从任务栏或托盘找回。托盘左键激活该 Ghost，右键可打开设置、管理器、日历，或关闭当前实例。Linux 面板若将左键用于弹出菜单，可用菜单首项或中键激活。没有可用入口时不提供无法还原的最小化。
+
+Linux 上没有传统托盘时（包括原生 Wayland），YASSP 可通过系统的 Ayatana AppIndicator 把同一个菜单交给桌面面板。需要支持 StatusNotifierItem 的面板和 `libayatana-appindicator3.so.1`（Arch：`libayatana-appindicator`；Ubuntu：`libayatana-appindicator3-1`）。缺少托盘不影响角色窗口。面板恢复时会重新注册各 Ghost 的图标。
 
 `descript.txt` 中的 `icon` 只相对于该文件所在目录。例如 `ghost/master/descript.txt` 中的 `icon,./img/ico/face.ico` 指向 `ghost/master/img/ico/face.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
 

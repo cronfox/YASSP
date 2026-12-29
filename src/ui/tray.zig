@@ -65,8 +65,12 @@ fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, script_root: ?[]const u8, ma
     var files: [model.max_frames]c.YasspWxIcon = undefined;
     for (images, files[0..images.len]) |data, *file| file.* = .{ .data = data.ptr, .length = data.len };
     const tip = if (icon.tip.len == 0) null else (try a.dupeSentinel(u8, icon.tip, 0)).ptr;
-    if (self.api.icons.?(self.view, &files, images.len, tip) == 0) return error.IconUnavailable;
-    self.animation = .start(relay.time(io), images.len, icon.duration, icon.runs);
+    switch (self.api.icons.?(self.view, &files, images.len, tip)) {
+        c.YWX_ICON_SET => self.animation = .start(relay.time(io), images.len, icon.duration, icon.runs),
+        c.YWX_ICON_NO_PROVIDER => {}, // Notification-only desktop; no icon to animate.
+        c.YWX_ICON_INVALID => return error.InvalidIcon,
+        else => return error.IconUnavailable,
+    }
 }
 
 pub fn apply(self: *Tray, io: std.Io, gpa: Allocator, g: *const Ghost, cmd: model.Command, depth: u8) !void {

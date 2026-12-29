@@ -103,11 +103,12 @@ typedef enum {
     YWX_TRAY_CLICK, YWX_TRAY_DISMISS
 } YasspWxTrayAction;
 typedef enum { YWX_TRAY_INFO, YWX_TRAY_WARNING, YWX_TRAY_ERROR, YWX_TRAY_NONE } YasspWxTraySymbol;
+enum { YWX_ICON_INVALID = -1, YWX_ICON_FAILED = 0, YWX_ICON_SET = 1, YWX_ICON_NO_PROVIDER = 2 };
 typedef const char *(*YasspWxTrayLabel)(YasspWxTrayAction);
 typedef struct {
     YasspWxTray *(*open)(const char *caption, YasspWxTrayLabel label);
     void (*destroy)(YasspWxTray *);
-    // Install a whole sequence atomically. Bytes and strings are borrowed for this call only.
+    // YWX_ICON_*: install the whole sequence or none. Input is borrowed for this call only.
     int (*icons)(YasspWxTray *, const YasspWxIcon *, size_t count, const char *tip);
     int (*frame)(YasspWxTray *, size_t index);
     int (*notify)(YasspWxTray *, uint64_t token, const char *title, const char *text,
