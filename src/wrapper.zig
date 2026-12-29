@@ -146,7 +146,7 @@ const Win = struct {
 
 // UKADOC DLL ABI: the recipient owns each fixed memory block. The sentinel
 // accommodates older modules, but the explicit C long never includes it.
-fn transfer(bytes: Bytes) ![*]u8 {
+pub fn transfer(bytes: Bytes) ![*]u8 {
     const ptr: [*]u8 = if (windows)
         Win.GlobalAlloc(0, bytes.len + 1) orelse return error.OutOfMemory
     else
@@ -302,25 +302,29 @@ pub fn protocolOutput(io: Io) !Io.File {
 pub fn run(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !void {
     const output = protocolOutput(io) catch |err| return ipc.send(io, .stdout(), .failure, @errorName(err));
     defer output.close(io);
-    return serve(io, allocator, kind, dll_path, .stdin(), output);
+    _ = try serve(io, allocator, kind, dll_path, .stdin(), output);
 }
 
-fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !void {
-    var module: ?Module = Module.open(io, allocator, kind, dll_path) catch |err|
-        return ipc.send(io, output, .failure, @errorName(err));
+pub const ServeExit = enum { shutdown, init_failed, eof };
+
+pub fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !ServeExit {
+    var module: ?Module = Module.open(io, allocator, kind, dll_path) catch |err| {
+        try ipc.send(io, output, .failure, @errorName(err));
+        return .init_failed;
+    };
     const result = requests(io, allocator, &module, kind, dll_path, input, output);
     if (module) |active| try active.close();
-    try result;
+    return result;
 }
 
-fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !void {
+fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !ServeExit {
     try ipc.send(io, output, .ready, "");
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     while (try ipc.receive(io, scratch.allocator(), input)) |frame| {
         defer _ = scratch.reset(.retain_capacity);
         switch (frame.kind) {
-            .shutdown => return,
+            .shutdown => return .shutdown,
             .module_unload, .module_load => {
                 // The parent cannot supply a different library on this pipe.
                 if (frame.payload.len != 0 or !(std.mem.eql(u8, kind, "shiori") or std.mem.eql(u8, kind, "makoto"))) {
@@ -358,6 +362,7 @@ fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_pat
             else => try ipc.send(io, output, .failure, "UnsupportedFrame"),
         }
     }
+    return .eof;
 }
 
 test "PE dispatch uses the DOS offset and selects the adjacent i386 child only on compatible hosts" {
@@ -494,13 +499,14 @@ test "wrapper reports initialization failure before reading requests or sending 
     const io = testing.io;
     const file = try tmp.dir.createFile(io, "frames", .{});
     defer file.close(io);
-    try serve(io, testing.allocator, "sstp", "not-a-module", file, file);
+    try testing.expectEqual(.init_failed, try serve(io, testing.allocator, "sstp", "not-a-module", file, file));
     const output = try tmp.dir.openFile(io, "frames", .{});
     defer output.close(io);
     const frame = (try ipc.receive(io, testing.allocator, output)) orelse return error.NoFrame;
     defer testing.allocator.free(frame.payload);
     try testing.expectEqual(ipc.Kind.failure, frame.kind);
     try testing.expectEqualStrings("UnsupportedModuleKind", frame.payload);
+    try testing.expect(try ipc.receive(io, testing.allocator, output) == null);
 }
 
 test "SAORI startup requires a successful version response, not an echoed request or another protocol" {

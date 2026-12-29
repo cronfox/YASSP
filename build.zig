@@ -133,6 +133,13 @@ pub fn build(b: *Build) void {
         core.linkSystemLibrary("oleaut32", .{});
     }
     const release = b.addOptions();
+    const saori_proof = b.option(bool, "saori-proof", "Enable the isolated Wine CPUID experiment") orelse false;
+    if (saori_proof and target.result.os.tag != .linux) {
+        std.log.err("-Dsaori-proof requires a Linux host target", .{});
+        b.invalid_user_input = true;
+        return;
+    }
+    release.addOption(bool, "saori_proof", saori_proof);
     const host = b.step("host", "Install the headless host without the desktop toolkit");
     b.getInstallStep().dependOn(host);
     const wx_name = if (target.result.os.tag == .windows) "yassp-wx.dll" else "libyassp-wx.so";
@@ -257,19 +264,51 @@ pub fn build(b: *Build) void {
         const helper = b.addExecutable(.{
             .name = "yassp-wrapper-i386",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/wrapper_main.zig"),
+                .root_source_file = b.path(if (saori_proof) "src/saori_proof_wrapper_main.zig" else "src/wrapper_main.zig"),
                 .target = x86,
                 .imports = &.{.{ .name = "shiori_wire", .module = wire }},
                 .optimize = optimize,
                 .link_libc = true,
             }),
         });
+        // Unlike a DLL, an EXE does not publish Zig exports by default.
+        if (saori_proof) helper.dll_export_fns = true;
         const install = b.addInstallArtifact(helper, .{});
         if (target.result.os.tag == .windows) {
             host.dependOn(&install.step);
         } else {
             const wrapper = b.step("wine-wrapper", "Install the x86 Windows DLL wrapper for Wine");
             wrapper.dependOn(&install.step);
+            if (saori_proof) {
+                const proof = b.step("saori-proof", "Install the Wine CPUID experiment and its Win32 fixtures");
+                proof.dependOn(host);
+                proof.dependOn(wrapper);
+                inline for (.{ "probe-shiori", "cpuid-bridge" }, .{ "saori_probe", "saori_bridge" }) |name, source| {
+                    const mod = b.createModule(.{
+                        .root_source_file = b.path("tests/" ++ source ++ ".zig"),
+                        .target = x86,
+                        .optimize = optimize,
+                    });
+                    platform(mod, x86);
+                    if (comptime std.mem.eql(u8, source, "saori_probe")) {
+                        mod.addAnonymousImport("proof_library", .{ .root_source_file = b.path("src/platform/library.zig") });
+                        mod.addAnonymousImport("proof_protocol", .{
+                            .root_source_file = b.path("src/protocol.zig"),
+                            .imports = &.{.{ .name = "shiori_wire", .module = wire }},
+                        });
+                    }
+                    const dll = b.addLibrary(.{ .name = name, .linkage = .dynamic, .root_module = mod });
+                    proof.dependOn(&b.addInstallArtifact(dll, .{
+                        .dest_dir = .{ .override = .{ .custom = "fixtures" } },
+                        .implib_dir = .disabled,
+                    }).step);
+                }
+                const suite = b.addTest(.{
+                    .root_module = core,
+                    .filters = &.{ "ipc.test.", "wrapper.test.", "worker.test.", "saori_proof.test.", "karikeiyaku.view.test." },
+                });
+                b.step("saori-proof-test", "Test the Wine CPUID experiment").dependOn(&b.addRunArtifact(suite).step);
+            }
             const wine = b.step("wine", "Install the Linux desktop with the x86 Windows DLL wrapper");
             wine.dependOn(b.getInstallStep());
             wine.dependOn(wrapper);
