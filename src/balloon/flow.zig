@@ -82,14 +82,15 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     const start = if (vertical) origin.y else origin.x;
     const limit = wrap - start;
     const edge = if (vertical) clip.bottom else clip.right;
-    const remaining = @as(u32, @intCast(@max(0, @min(wrap, edge) - start))) -| indent;
+    const remaining = @min(wrap, edge) - start - @as(i32, @intCast(@min(indent, 1 << 20)));
     var window: Window = .{
         .arena = arena,
         .scroll = opt.scroll,
         .capacity = viewport.capacity(min_step, opt.scroll == 0),
         .vertical = vertical,
-        .extent = @intCast(@max(0, limit)),
+        .extent = limit,
         .first_extent = if (indent == 0) null else remaining,
+        .margin = @intCast(@max(0, edge - wrap)),
         .spans = opt.spans,
         .disabled_height = opt.disabled_height,
     };
@@ -326,7 +327,7 @@ const Rich = struct {
             while (cursor.offset < end) {
                 // Keep shaping bounded even for an invisible 64 KiB suffix.
                 // Its advance still matters for subsequent relative moves.
-                const remaining: u32 = if (no_wrap) 16384 else @intCast(@max(0, self.wrap - self.along().*));
+                const remaining = if (no_wrap) 16384 else self.wrap - self.along().*;
                 const br = try self.window.fitLine(face, bytes, cursor, end, remaining, if (no_wrap) .nowrap else if (self.occupied) .occupied else .empty);
                 if (br.end == 0) {
                     try self.newline(step, 100);
@@ -553,8 +554,11 @@ const Window = struct {
     scroll: u32,
     capacity: u32,
     vertical: bool,
-    extent: u32,
-    first_extent: ?u32,
+    extent: i32,
+    first_extent: ?i32,
+    // wordwrappoint is the last permitted pen position. The final glyph
+    // may use the margin after it, but must still fit inside validrect.
+    margin: u32,
     spans: []const t.Span,
     disabled_height: u16,
     lines: std.ArrayList(Line) = .empty,
@@ -575,25 +579,29 @@ const Window = struct {
 
     // Shape complete pieces until the first overflow. Break words across
     // style boundaries only after fitting, just as for unmarked paragraphs.
-    fn fitLine(self: *const Window, face: anytype, text: Bytes, start: Cursor, end: usize, limit: u32, mode: enum { empty, occupied, nowrap }) !Break {
+    fn fitLine(self: *const Window, face: anytype, text: Bytes, start: Cursor, end: usize, limit: i32, mode: enum { empty, occupied, nowrap }) !Break {
+        if (limit < 0 and mode == .occupied) return .{ .end = 0, .next = 0 };
         var cursor = start;
-        var remaining = limit;
+        var remaining: u32 = @intCast(@max(0, limit));
+        const margin = if (mode == .nowrap or limit < 0 or self.vertical) 0 else self.margin;
         var width: ?u32 = null;
         var protected: usize = 0;
         while (cursor.offset < end) {
             const part = cursor.next(self, end, face.line_height);
             const piece = text[cursor.offset..part.end];
+            const compact = mode != .nowrap and part.span != null and self.spans[part.span.?].compact_choice;
+            const available = remaining + margin;
             const fit = if (self.vertical)
                 columnFit(piece, part.step, remaining)
             else
-                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), remaining, .wrap);
+                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), if (compact) available else remaining, .{ .wrap = if (compact) 0 else margin });
             const advance = fit.width.?;
             const occupied = mode == .occupied or cursor.offset != start.offset;
-            if (mode != .nowrap and part.span != null and self.spans[part.span.?].compact_choice) {
-                if (fit.end == piece.len and advance <= remaining) {
+            if (compact) {
+                if (fit.end == piece.len and advance <= available) {
                     // A later word break must not backtrack into this title.
                     protected = part.end - start.offset;
-                } else if (occupied or remaining < self.extent) {
+                } else if (occupied or limit < self.extent) {
                     // Retry from the origin. On a full, empty line the usual
                     // bounded fit keeps even an oversized title scrollable.
                     const count = cursor.offset - start.offset;
@@ -601,10 +609,10 @@ const Window = struct {
                 }
             }
             // Oversized first glyphs advance only on a fresh, unmarked line.
-            if (advance > remaining and occupied) break;
+            if (advance > available and occupied) break;
             width = if (cursor.offset == start.offset) advance else null;
             cursor.offset += fit.end;
-            if (cursor.offset != part.end or advance >= remaining) break;
+            if (cursor.offset != part.end or advance > remaining or advance == available) break;
             remaining -= advance;
         }
         const count = cursor.offset - start.offset;
@@ -718,7 +726,7 @@ const Span = struct {
     // Probe shaped spans, not individual advances (kerning matters). Grow
     // exponentially before bisecting so a narrow view of a long paragraph never
     // measures every remaining suffix. An oversized first scalar still advances.
-    fn fitWidth(self: Span, face: anytype, limit: u32, mode: enum { wrap, cover }) !Fit {
+    fn fitWidth(self: Span, face: anytype, limit: u32, mode: union(enum) { wrap: u32, cover }) !Fit {
         var fit: Fit = .{ .end = 0 };
         const first = self.boundary(1);
         var end = self.boundary(@min(8, self.text.len));
@@ -737,17 +745,33 @@ const Span = struct {
             var mid = self.boundary(fit.end + (end - fit.end) / 2);
             if (mid == end) mid = self.boundary(fit.end + 1);
             const width = try self.probe(face, mid, first);
-            if (width != null and (width.? <= limit or mid == first)) {
+            if (width != null and width.? <= limit) {
                 fit = .{ .end = mid, .width = width };
             } else {
                 end = mid;
                 upper = width;
             }
         }
-        // Only include a caption's partial edge glyph if the backend can
-        // actually shape the span that contains it.
-        if (mode == .cover and upper != null and fit.width.? < limit)
-            return .{ .end = end, .width = upper };
+        // The first over-limit probe is also the last glyph starting at
+        // or before the wrap point. A caption instead covers a clipped edge.
+        const next = upper orelse return fit;
+        switch (mode) {
+            .cover => if (fit.end == 0 or fit.width.? < limit) return .{ .end = end, .width = next },
+            .wrap => |margin| if (fit.end == 0 or next <= limit + margin) {
+                // Keep marks and variation selectors with the overhanging glyph.
+                if (end < self.text.len and self.text[end] >= 0x80) {
+                    var after = fit.end;
+                    _ = clusters.next(self.text, &after);
+                    if (after > end) {
+                        const width = try self.probe(face, after, first) orelse
+                            return if (fit.end == 0) error.MaskTooLarge else fit;
+                        if (fit.end == 0 or width <= limit + margin) return .{ .end = after, .width = width };
+                        return fit;
+                    }
+                }
+                return .{ .end = end, .width = next };
+            },
+        }
         return fit;
     }
 };
@@ -836,6 +860,53 @@ fn scriptPage(arena: Allocator, geo: m.Geometry, script: Bytes) !m.Page {
     return layout(arena, geo, .{ .text = actor.text, .spans = actor.spans, .labels = labels }, &face, 0);
 }
 
+test "wordwrappoint admits the glyph starting on the boundary, not a second glyph or a clipped one" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var geo = testGeometry();
+    var face: TestFace = .{};
+    for ([_]i32{ 19, 20, 21, 29, 30 }, [_]Bytes{ "──", "───", "───", "───", "────" }) |room, first| {
+        geo.wrap = geo.origin.x + room;
+        const page = try layout(a, geo, .{ .text = "────" }, &face, 0);
+        try std.testing.expectEqualStrings(first, page.runs[0].text);
+    }
+    geo.wrap = geo.origin.x;
+    const joined = try layout(a, geo, .{ .text = "e\u{301}X" }, &face, 0);
+    try std.testing.expectEqualStrings("e\u{301}", joined.runs[0].text);
+    try std.testing.expectEqualStrings("X", joined.runs[1].text);
+    geo.wrap = 23;
+    geo.valid.right = 32;
+    const clipped = try layout(a, geo, .{ .text = "───" }, &face, 0);
+    try std.testing.expectEqualStrings("──", clipped.runs[0].text);
+    try std.testing.expectEqualStrings("─", clipped.runs[1].text);
+}
+
+test "wordwrappoint carries through styles, choices and hard breaks without leaving a separator fragment" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var geo = testGeometry();
+    geo.wrap = 23;
+    for ([_]Bytes{ "\\_q──\\f[color,red]─\\f[default]\\n\\q[Next,go]", "\\_q──\\__q[go]─\\__q\\nNext" }) |script| {
+        const page = try scriptPage(a, geo, script);
+        try std.testing.expectEqual(2, page.lines);
+        try std.testing.expectEqual(3, page.runs.len);
+        try std.testing.expectEqual(5, page.runs[1].bounds.top);
+        try std.testing.expectEqual(33, page.runs[1].bounds.right);
+        try std.testing.expectEqual(15, page.runs[2].bounds.top);
+        try std.testing.expectEqualStrings("Next", page.runs[2].text);
+    }
+    const title = try scriptPage(a, geo, "\\_q──\\q[──,go]");
+    try std.testing.expectEqual(1, title.lines);
+    try std.testing.expectEqual(0, title.runs[1].label);
+    try std.testing.expectEqual(43, title.runs[1].bounds.right);
+    const marked = try scriptPage(a, geo, "\\_q\\_l[21,0]A\\f[color,red]B\\nZ");
+    try std.testing.expectEqual(5, marked.runs[0].bounds.top);
+    try std.testing.expectEqual(15, marked.runs[1].bounds.top);
+    try std.testing.expectEqual(25, marked.runs[2].bounds.top);
+}
+
 test "choice wrapping uses the shaped pixel boundary for a whole short title on plain and aligned rows" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
@@ -847,6 +918,7 @@ test "choice wrapping uses the shaped pixel boundary for a whole short title on 
     try std.testing.expectEqual(1, exact.lines);
     try std.testing.expectEqual(m.Rect{ .left = 11, .top = 5, .right = 18, .bottom = 15 }, exact.runs[1].bounds);
     geo.wrap -= 1;
+    geo.valid.right = geo.wrap;
     for ([_]Bytes{ "\\_qXX\\q[AV,go]", "\\_qXX\\f[align,right]\\q[AV,go]" }, [_]i32{ 3, 10 }) |script, x| {
         const page = try scriptPage(a, geo, script);
         try std.testing.expectEqual(2, page.runs.len);
@@ -877,7 +949,9 @@ test "choice wrapping allows a break after a compact CJK or hyphen title before 
         .{ .script = "\\_q\\q[猫,go]\\__q[next]ABC\\__q", .title = "猫", .left = 3, .right = 13, .next = 3 },
         .{ .script = "\\_q\\f[align,right]\\q[A-,go]\\__q[next]ABC\\__q", .title = "A-", .left = 13, .right = 21, .next = 9 },
     }) |case| {
-        const page = try scriptPage(pool.allocator(), testGeometry(), case.script);
+        var geo = testGeometry();
+        geo.valid.right = geo.wrap;
+        const page = try scriptPage(pool.allocator(), geo, case.script);
         try std.testing.expectEqual(2, page.runs.len);
         try std.testing.expectEqualStrings(case.title, page.runs[0].text);
         try std.testing.expectEqual(0, page.runs[0].label);
@@ -894,6 +968,7 @@ test "choice wrapping protects title spaces from later word breaks and keeps ove
     const a = pool.allocator();
     var geo = testGeometry();
     geo.wrap = 13;
+    geo.valid.right = geo.wrap;
     const adjacent = try scriptPage(a, geo, "\\_q\\q[\"AB \",first]\\q[\" CD\",second]");
     try std.testing.expectEqual(2, adjacent.runs.len);
     try std.testing.expectEqualStrings("AB ", adjacent.runs[0].text);
@@ -1053,15 +1128,16 @@ test "shaped line widths, soft word breaks and multiline label identity" {
         .text = "AV  blue",
         .labels = &.{ .{ .text = "あいう" }, .{ .text = "OK", .kind = .anchor } },
     }, &face, 0);
-    try std.testing.expectEqual(6, page.lines);
-    try std.testing.expectEqual(6, page.runs.len);
+    try std.testing.expectEqual(5, page.lines);
+    try std.testing.expectEqual(5, page.runs.len);
     try std.testing.expectEqualStrings("AV", page.runs[0].text);
     try std.testing.expectEqual(m.Rect{ .left = 3, .top = 5, .right = 10, .bottom = 15 }, page.runs[0].bounds);
     try std.testing.expectEqualStrings("blue", page.runs[1].text);
     try std.testing.expectEqual(null, page.runs[1].label);
-    try std.testing.expectEqualStrings("う", page.runs[4].text);
-    try std.testing.expectEqual(@as(?u32, 0), page.runs[4].label);
-    try std.testing.expectEqual(@as(?u32, 1), page.runs[5].label);
+    try std.testing.expectEqualStrings("あい", page.runs[2].text);
+    try std.testing.expectEqualStrings("う", page.runs[3].text);
+    try std.testing.expectEqual(@as(?u32, 0), page.runs[3].label);
+    try std.testing.expectEqual(@as(?u32, 1), page.runs[4].label);
 }
 
 test "inline links occupy their UTF-8 substring, not another line after the body" {
@@ -1073,14 +1149,14 @@ test "inline links occupy their UTF-8 substring, not another line after the body
         .spans = &.{ .{ .start = 1, .end = 5, .label = 1 }, .{ .start = 6, .end = 12, .label = 0 } },
         .labels = &.{ .{ .text = "あい" }, .{ .text = "𠮷", .kind = .anchor } },
     }, &face, 0);
-    try std.testing.expectEqual(3, page.lines);
+    try std.testing.expectEqual(2, page.lines);
     try std.testing.expectEqual(6, page.runs.len);
     for (page.runs, [_]?u32{ null, 1, null, 0, 0, null }, [_]Bytes{ "A", "𠮷", "B", "あ", "い", "Z" }) |run, label, text| {
         try std.testing.expectEqualStrings(text, run.text);
         try std.testing.expectEqual(label, run.label);
     }
     try std.testing.expectEqual(m.Rect{ .left = 7, .top = 5, .right = 17, .bottom = 15 }, page.runs[1].bounds);
-    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 25, .right = 13, .bottom = 35 }, page.runs[4].bounds);
+    try std.testing.expectEqual(m.Rect{ .left = 3, .top = 15, .right = 13, .bottom = 25 }, page.runs[4].bounds);
     try std.testing.expectEqual(13, page.runs[5].bounds.left);
 }
 
@@ -1319,10 +1395,10 @@ test "Japanese after a space fills the available line without breaking the follo
     var face: TestFace = .{};
     var geo = testGeometry();
     geo.wrap = 29;
-    const page = try layout(arena.allocator(), geo, .{ .text = "OK あいabcd" }, &face, 0);
+    const page = try layout(arena.allocator(), geo, .{ .text = "OK あいうabcd" }, &face, 0);
     try std.testing.expectEqual(2, page.lines);
-    try std.testing.expectEqualStrings("OK あ", page.runs[0].text);
-    try std.testing.expectEqualStrings("いabcd", page.runs[1].text);
+    try std.testing.expectEqualStrings("OK あい", page.runs[0].text);
+    try std.testing.expectEqualStrings("うabcd", page.runs[1].text);
 }
 
 test "invalid native widths cannot overflow run coordinates" {
@@ -1347,16 +1423,16 @@ test "inline marker shortens only logical line zero, never the next page" {
     const text = "abcdefghi";
     const top = try layout(arena.allocator(), geo, .{ .text = text }, &face, 8);
     try std.testing.expectEqual(3, top.lines);
-    try std.testing.expectEqualStrings("ab", top.runs[0].text);
+    try std.testing.expectEqualStrings("abc", top.runs[0].text);
     try std.testing.expectEqual(11, top.runs[0].bounds.left);
-    try std.testing.expectEqualStrings("cdef", top.runs[1].text);
+    try std.testing.expectEqualStrings("defgh", top.runs[1].text);
     try std.testing.expectEqual(3, top.runs[1].bounds.left);
 
     const next = try layout(arena.allocator(), geo, .{ .text = text, .scroll = 1 }, &face, 8);
     try std.testing.expectEqual(1, next.first);
-    try std.testing.expectEqualStrings("cdef", next.runs[0].text);
+    try std.testing.expectEqualStrings("defgh", next.runs[0].text);
     try std.testing.expectEqual(3, next.runs[0].bounds.left);
-    try std.testing.expectEqualStrings("ghi", next.runs[1].text);
+    try std.testing.expectEqualStrings("i", next.runs[1].text);
 }
 
 test "marker alone uses one row without losing the first glyph or doubling a leading newline" {
@@ -1370,7 +1446,7 @@ test "marker alone uses one row without losing the first glyph or doubling a lea
     try std.testing.expectEqual(3, blank.runs[0].bounds.left);
 
     geo.valid.bottom = 15;
-    const narrow = try layout(arena.allocator(), geo, .{ .text = "字ab" }, &face, 10);
+    const narrow = try layout(arena.allocator(), geo, .{ .text = "字ab" }, &face, 19);
     try std.testing.expectEqual(2, narrow.lines);
     try std.testing.expectEqual(0, narrow.runs.len);
     const next = try layout(arena.allocator(), geo, .{ .text = "字ab", .scroll = 1 }, &face, 100);
@@ -1442,6 +1518,7 @@ test "oversized measurement probes narrow the search without hiding other font e
     defer arena.deinit();
     var geo = testGeometry();
     geo.wrap = 13;
+    geo.valid.right = geo.wrap;
     const page = try layout(arena.allocator(), geo, .{ .text = text }, &face, 0);
     try std.testing.expectEqual(8, page.lines);
     try std.testing.expectEqualStrings(zeros ++ "W", page.runs[0].text);
@@ -1462,8 +1539,8 @@ test "long paragraphs never measure every remaining suffix" {
     var text: [4097]u8 = @splat('a');
     text[4096] = 'Z';
     const page = try layout(arena.allocator(), geo, .{ .text = &text, .scroll = 10000 }, &face, 0);
-    try std.testing.expectEqual(1025, page.lines);
-    try std.testing.expectEqualStrings("Z", page.runs[0].text);
+    try std.testing.expectEqual(820, page.lines);
+    try std.testing.expectEqualStrings("aZ", page.runs[0].text);
     try std.testing.expect(face.measured_bytes < text.len * 32);
 }
 
