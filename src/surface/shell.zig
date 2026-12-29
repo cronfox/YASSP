@@ -48,7 +48,12 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
             const selector = trim(append orelse suffix);
             if (selector.len == 0 or (!std.ascii.isDigit(selector[0]) and selector[0] != '!')) continue;
             const patch = try temp.create(Patch);
-            patch.* = .{ .body = block.body, .settings = settings, .work = Patch.cost(block.body) };
+            patch.* = .{
+                .body = block.body,
+                .settings = settings,
+                // Charge both long lines and many short record-producing lines.
+                .work = @sizeOf(*Patch) + block.body.len + block.lines * @sizeOf(model.Element),
+            };
             try index.select(selector, append != null, patch);
         }
     }
@@ -148,7 +153,7 @@ fn number(comptime T: type, text: Bytes) !T {
 
 const Blocks = struct {
     text: Bytes,
-    const Block = struct { header: Bytes, body: Bytes };
+    const Block = struct { header: Bytes, body: Bytes, lines: u64 };
 
     fn next(self: *Blocks) ?Block {
         var lines = std.mem.tokenizeAny(u8, self.text, "\r\n");
@@ -161,11 +166,12 @@ const Blocks = struct {
                 continue;
             }
             const start = lines.index;
-            while (lines.next()) |inner| {
+            var count: u64 = 0;
+            while (lines.next()) |inner| : (count += 1) {
                 if (!eq(trim(inner), "}")) continue;
                 const body = self.text[start .. lines.index - inner.len];
                 self.text = self.text[lines.index..];
-                return .{ .header = header, .body = body };
+                return .{ .header = header, .body = body, .lines = count };
             }
         }
         return null;
@@ -200,14 +206,6 @@ const Patch = struct {
     body: Bytes,
     settings: Settings,
     work: u64,
-
-    fn cost(body: Bytes) u64 {
-        // Account for both long lines and many short record-producing lines.
-        var work: u64 = @sizeOf(*Patch) + body.len;
-        var lines = std.mem.tokenizeAny(u8, body, "\r\n");
-        while (lines.next() != null) work += @sizeOf(model.Element);
-        return work;
-    }
 };
 
 // A selector can assign one definition to many IDs. Keep the history shared
@@ -316,20 +314,110 @@ const Index = struct {
     }
 };
 
-const AnimationDraft = struct {
-    data: model.Animation,
-    patterns: std.ArrayList(model.Pattern) = .empty,
+// Reserve both final slices once per distinct history. Ordered definitions
+// stream straight into them, without an ID index or per-animation allocation.
+const Animations = struct {
+    records: std.ArrayList(model.Animation),
+    patterns: []model.Pattern,
+    current: Slot = .{},
+    slots: ?*Slots = null,
+
+    const Slot = struct {
+        animation: ?*model.Animation = null,
+        next: usize = 0,
+    };
+    const Slots = std.AutoHashMapUnmanaged(u32, Slot);
+
+    fn init(draft: *Draft) !Animations {
+        var count: usize = 0;
+        var patterns: usize = 0;
+        var last: ?u32 = null;
+        var grouped = true;
+        for (draft.patches.items) |patch| {
+            var lines = std.mem.tokenizeAny(u8, patch.body, "\r\n");
+            while (lines.next()) |line| {
+                const key, _ = std.mem.cutScalar(u8, line, ',') orelse continue;
+                const anim = animationKey(trim(key)) orelse continue;
+                if (eq(anim.field, "interval")) {
+                    if (last != null and last.? >= anim.id) grouped = false;
+                    last = anim.id;
+                    count += 1;
+                } else if (!std.mem.startsWith(u8, anim.field, "collision")) {
+                    if (last != anim.id) grouped = false;
+                    if (anim.pattern_id != null) patterns += 1;
+                }
+            }
+        }
+        var result: Animations = .{
+            .records = .initBuffer(try draft.allocator.alloc(model.Animation, count)),
+            .patterns = try draft.allocator.alloc(model.Pattern, patterns),
+        };
+        if (grouped) return result;
+
+        // An append can resume any earlier animation. Count its complete
+        // run up front, but expose the interval only when replay reaches it.
+        const slots = &draft.slots;
+        slots.clearRetainingCapacity();
+        try slots.ensureTotalCapacity(draft.temp, @intCast(count));
+        for (draft.patches.items) |patch| {
+            var lines = std.mem.tokenizeAny(u8, patch.body, "\r\n");
+            while (lines.next()) |line| {
+                const key, _ = std.mem.cutScalar(u8, line, ',') orelse continue;
+                const anim = animationKey(trim(key)) orelse continue;
+                if (eq(anim.field, "interval")) {
+                    const entry = slots.getOrPutAssumeCapacity(anim.id);
+                    if (!entry.found_existing) entry.value_ptr.* = .{};
+                } else if (anim.pattern_id != null) {
+                    if (slots.getPtr(anim.id)) |slot| slot.next += 1;
+                }
+            }
+        }
+        result.slots = slots;
+        return result;
+    }
+
+    fn add(self: *Animations, anim: AnimationKey, value: Bytes, ascend: bool) !void {
+        const slot = if (self.slots) |slots| slots.getPtr(anim.id) orelse return error.MissingInterval else &self.current;
+        if (eq(anim.field, "interval")) {
+            if (value.len == 0) return error.MissingInterval;
+            if (self.slots != null) {
+                if (slot.animation != null) return error.DuplicateAnimation;
+                // Turn the pre-count into a write cursor in declaration order.
+                const count = slot.next;
+                slot.next = self.current.next;
+                self.current.next += count;
+            }
+            const animation = self.records.addOneAssumeCapacity();
+            animation.* = .{ .id = anim.id, .interval = value, .ascend = ascend };
+            slot.animation = animation;
+            return;
+        }
+        const animation = slot.animation orelse return error.MissingInterval;
+        if (eq(anim.field, "name")) {
+            animation.name = value;
+        } else if (eq(anim.field, "option")) {
+            const options = if (std.mem.cutScalar(u8, value, ',')) |pair| pair[0] else value;
+            var parts = std.mem.tokenizeScalar(u8, options, '+');
+            while (parts.next()) |option| {
+                if (eq(trim(option), "background")) animation.background = true;
+            }
+        } else {
+            const start = slot.next - animation.patterns.len;
+            self.patterns[slot.next] = try pattern(anim.pattern_id.?, value, anim.modern);
+            slot.next += 1;
+            animation.patterns = self.patterns[start..slot.next];
+        }
+    }
 };
 
 const Draft = struct {
     allocator: Allocator,
     temp: Allocator,
     patches: std.ArrayList(*const Patch) = .empty,
-    animations: std.AutoHashMapUnmanaged(u32, AnimationDraft) = .empty,
+    slots: Animations.Slots = .empty,
     animation_hits: std.AutoHashMapUnmanaged(u32, collision.Draft) = .empty,
 
     fn compile(self: *Draft, group: *const Group) !model.Surface {
-        self.animations.clearRetainingCapacity();
         self.animation_hits.clearRetainingCapacity();
         var hits: collision.Draft = .{};
         self.patches.clearRetainingCapacity();
@@ -338,10 +426,12 @@ const Draft = struct {
             try self.patches.append(self.temp, patch);
             part = part.prev.?;
         }
+        std.mem.reverse(*const Patch, self.patches.items);
+        var animations = try Animations.init(self);
         var surface: model.Surface = .{ .id = 0 };
         var elements: std.ArrayList(model.Element) = .empty;
         var offsets: std.ArrayList(model.BalloonOffset) = .empty;
-        while (self.patches.pop()) |patch| {
+        for (self.patches.items) |patch| {
             var lines = std.mem.tokenizeAny(u8, patch.body, "\r\n");
             while (lines.next()) |line| {
                 const left, const right = std.mem.cutScalar(u8, line, ',') orelse continue;
@@ -367,30 +457,7 @@ const Draft = struct {
                         continue;
                     }
                     if (anim.modern != patch.settings.modern) return error.SerikoVersionMismatch;
-                    if (eq(anim.field, "interval")) {
-                        if (self.animations.count() == 0) surface.ascend = patch.settings.ascend;
-                        if (value.len == 0) return error.MissingInterval;
-                        const entry = try self.animations.getOrPut(self.temp, anim.id);
-                        if (entry.found_existing) return error.DuplicateAnimation;
-                        entry.value_ptr.* = .{ .data = .{
-                            .id = anim.id,
-                            .interval = value,
-                            .ascend = patch.settings.ascend,
-                        } };
-                        continue;
-                    }
-                    const animation = self.animations.getPtr(anim.id) orelse return error.MissingInterval;
-                    if (eq(anim.field, "name")) {
-                        animation.data.name = value;
-                    } else if (eq(anim.field, "option")) {
-                        const options = if (std.mem.cutScalar(u8, value, ',')) |pair| pair[0] else value;
-                        var parts = std.mem.tokenizeScalar(u8, options, '+');
-                        while (parts.next()) |option| {
-                            if (eq(trim(option), "background")) animation.data.background = true;
-                        }
-                    } else {
-                        try animation.patterns.append(self.allocator, try pattern(anim.pattern_id.?, value, anim.modern));
-                    }
+                    try animations.add(anim, value, patch.settings.ascend);
                 } else if (BalloonField.parse(key)) |field| {
                     if (field.offset(value)) |offset| try offsets.append(self.allocator, offset);
                 }
@@ -401,18 +468,20 @@ const Draft = struct {
         surface.collisions = hits.finish();
         if (!orderedUnique(model.Element, elements.items)) return error.DuplicateElement;
         surface.elements = elements.items;
-        const animations = try self.allocator.alloc(model.Animation, self.animations.count());
-        var it = self.animations.valueIterator();
-        for (animations) |*out| {
-            const animation = it.next().?;
-            if (animation.patterns.items.len == 0) return error.MissingPattern;
-            if (!orderedUnique(model.Pattern, animation.patterns.items)) return error.DuplicatePattern;
-            out.* = animation.data;
-            out.patterns = animation.patterns.items;
-            if (self.animation_hits.getPtr(out.id)) |draft| out.collisions = draft.finish();
+        const items = animations.records.items;
+        if (items.len != 0) surface.ascend = items[0].ascend.?;
+        var patterns = animations.patterns;
+        for (items) |*animation| {
+            const len = animation.patterns.len;
+            if (len == 0) return error.MissingPattern;
+            if (!orderedUnique(model.Pattern, patterns[0..len])) return error.DuplicatePattern;
+            patterns = patterns[len..];
+            if (self.animation_hits.count() != 0) {
+                if (self.animation_hits.getPtr(animation.id)) |draft| animation.collisions = draft.finish();
+            }
         }
-        std.mem.sortUnstable(model.Animation, animations, {}, byId(model.Animation));
-        surface.animations = animations;
+        if (animations.slots != null and !orderedUnique(model.Animation, items)) return error.DuplicateAnimation;
+        surface.animations = items;
         return surface;
     }
 };
@@ -427,6 +496,10 @@ fn byId(comptime T: type) fn (void, T, T) bool {
 
 fn orderedUnique(comptime T: type, items: []T) bool {
     if (items.len < 2) return true;
+    for (items[1..], 0..) |item, i| {
+        if (item.id == items[i].id) return false;
+        if (item.id < items[i].id) break;
+    } else return true;
     std.mem.sortUnstable(T, items, {}, byId(T));
     for (items[1..], 0..) |item, i| {
         if (item.id == items[i].id) return false;
@@ -760,6 +833,72 @@ test "repeated surface blocks can extend earlier animations but cannot redefine 
         "surface.append2\n{\n6pattern4,2,2,overlay,0,0\n}\n" }}, &.{}));
 }
 
+test "many ordered animations fit once in a bounded arena across a shared range" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "descript\n{\nversion,1\n}\nsurface10-109\n{\n");
+    for (0..1024) |i| {
+        const id = i * 1000;
+        try source.print(testing.allocator, "animation{d}.interval,never\nanimation{d}.pattern0,overlay,{d},0\nanimation{d}.pattern4,overlay,-1,60\n", .{ id, id, i, id });
+    }
+    try source.appendSlice(testing.allocator, "}\n");
+
+    const storage = try testing.allocator.alloc(u8, 384 * 1024);
+    defer testing.allocator.free(storage);
+    var bounded = std.heap.FixedBufferAllocator.init(storage);
+    const shell = try parse(bounded.allocator(), &.{.{ .name = "surfaces.txt", .text = source.items }}, &.{});
+    const first = shell.surfaces.get(10).?.animations;
+    const last = shell.surfaces.get(109).?.animations;
+    try testing.expectEqual(1024, first.len);
+    try testing.expectEqual(1023000, last[1023].id);
+    try testing.expectEqualStrings("1023", last[1023].patterns[0].target);
+    try testing.expectEqual(60, first[0].patterns[1].wait_min_ms);
+}
+
+test "interleaved appends order sparse animations and preserve each fork's patterns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const base =
+        \\surface1-3
+        \\{
+        \\5interval,never
+        \\5pattern9,3,1,overlay
+        \\4294967295interval,bind
+        \\4294967295pattern3,4,2,overlay
+        \\}
+        \\
+    ;
+    const append =
+        \\surface.append2-3
+        \\{
+        \\5pattern4,6,8,overlay
+        \\1interval,never
+        \\4294967295pattern5,8,1,overlay
+        \\5name,hat
+        \\1pattern2,7,3,overlay
+        \\5pattern7,9,4,overlay
+        \\}
+        \\
+    ;
+    const shell = try parse(arena.allocator(), &.{.{ .name = "surfaces.txt", .text = base ++ append }}, &.{});
+    const original = shell.surfaces.get(1).?.animations;
+    try testing.expectEqual(2, original.len);
+    try testing.expectEqual(9, original[0].patterns[0].id);
+    try testing.expectEqual(null, original[0].name);
+    const extended = shell.surfaces.get(2).?.animations;
+    try testing.expectEqual(1, extended[0].id);
+    try testing.expectEqualStrings("7", extended[0].patterns[0].target);
+    try testing.expectEqualStrings("hat", extended[1].name.?);
+    try testing.expectEqual(3, extended[1].patterns.len);
+    try testing.expectEqual(4, extended[1].patterns[0].id);
+    try testing.expectEqualStrings("9", extended[1].patterns[1].target);
+    try testing.expectEqual(9, extended[1].patterns[2].id);
+    try testing.expectEqual(4294967295, extended[2].id);
+    try testing.expectEqualStrings("8", extended[2].patterns[1].target);
+    try testing.expectError(error.DuplicatePattern, parse(arena.allocator(), &.{.{ .name = "surfaces.txt", .text = base ++ append ++
+        "surface.append3\n{\n5pattern7,2,1,overlay\n}\n" }}, &.{}));
+}
+
 test "distinct appends cannot expand a shared range into millions of element records" {
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(testing.allocator);
@@ -836,6 +975,9 @@ test "invalid definitions do not wrap, explode ranges or mix SERIKO grammars" {
         .{ .text = "surface0-4294967295\n{\n}", .err = error.TooManySurfaces },
         .{ .text = "surface0\n{\nelement1,overlay,a.png,0,0\nelement1,overlay,b.png,0,0\n}", .err = error.DuplicateElement },
         .{ .text = "surface1\n{\n2pattern0,1,1,overlay,0,0\n}", .err = error.MissingInterval },
+        .{ .text = "surface1\n{\n2pattern0,1,1,overlay\n2interval,bind\n}", .err = error.MissingInterval },
+        .{ .text = "surface1\n{\n2interval,never\n}", .err = error.MissingPattern },
+        .{ .text = "surface1\n{\n2interval,never\n3interval,never\n2interval,bind\n}", .err = error.DuplicateAnimation },
         .{ .text = "surface1\n{\n2interval,bind\n2pattern0,1,429496730,overlay,0,0\n}", .err = error.InvalidWait },
         .{ .text = "surface1\n{\nanimation2.interval,bind\n}", .err = error.SerikoVersionMismatch },
         .{ .text = "descript\n{\nversion,1\n}\nsurface1\n{\n2interval,bind\n}", .err = error.SerikoVersionMismatch },
