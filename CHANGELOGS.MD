@@ -120,7 +120,8 @@
 
 - [Linux 预编译包](docs/usage.md#linux-预编译包)改为静态链接 wxGTK，跟进 3.4 维护分支，目标为 glibc 2.35 及以上，不再附带单独的 wxWidgets 动态库。发行版打包和普通源码构建继续动态链接系统 wxGTK
 - Linux 静态构建自动准备并更新到项目锁定的 wxWidgets 源码和所需子模块，无需手动检出；普通构建不下载 wxWidgets
-- [Wine 兼容补丁](docs/usage.md#添加或试用规则)改用英文索引 `data/ghost_patch.txt` 和 GNU unified diff 文件。无需重新编译，同一 Ghost 的多处修正须全部匹配才生效，原始辞书不变
+- Wine 辞书补丁机制更名为 [Karikeiyaku](docs/usage.md#karikeiyakuwine-下的-ghost-兼容补丁)。英文索引 `data/karikeiyaku.txt` 配合 GNU unified diff 文件，无需重新编译。同一 Ghost 的多处修正须全部匹配才生效，原始辞书不变
+- 使用旧开发版的启动脚本时，请将 `YASSP_GHOST_PATCH_FILE` 改为 `YASSP_KARIKEIYAKU_FILE`，将 `YASSP_DISABLE_GHOST_PATCHES=1` 改为 `YASSP_DISABLE_KARIKEIYAKU=1`
 - 每个 Ghost 可同时保留 64 个角色，支持跨角色同步显示、窗口分组和分块绘制，不再截断第 17 个及后续角色
 - 大型 Shell 中按编号排列的动画定义共用紧凑的存储空间，减少加载时的内存占用
 - 同一个 Shell 的多个角色共用立绘目录和已解码的素材。单个 `surfaces*.txt` 可达 32 MiB，合计 64 MiB；缺图补齐后可在下次请求时重新发现

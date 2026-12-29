@@ -1,4 +1,4 @@
-"""Offline Linux smoke: python3 tests/ghost_patch_smoke.py EXE FIXTURE_I386 FIXTURE_NATIVE DIC
+"""Offline Linux smoke: python3 tests/karikeiyaku_smoke.py EXE FIXTURE_I386 FIXTURE_NATIVE DIC
 
 Supply the known private Taromati2 file.dic and a disposable Wine prefix.
 """
@@ -18,7 +18,7 @@ from windows_smoke import TIMEOUT, check_machine
 
 
 META = "https://raw.githubusercontent.com/Taromati2/Taromati2/master/.ukagaka/"
-PATCH = b"Wine Ghost patch: GHOST.INgit"
+PATCH = b"Karikeiyaku: GHOST.INgit"
 BOOT = SHIORI + b"Value: \\0Fixture boot\\e\r\n\r\n"
 
 
@@ -49,12 +49,12 @@ def exercise(args, root):
             path.write_bytes(content)
         child_env = dict(os.environ, YASSP_HOME=str(root / "profile"))
         child_env.pop("WAYLAND_DISPLAY", None)
-        child_env.pop("YASSP_DISABLE_GHOST_PATCHES", None)
-        child_env.pop("YASSP_GHOST_PATCH_FILE", None)
+        child_env.pop("YASSP_DISABLE_KARIKEIYAKU", None)
+        child_env.pop("YASSP_KARIKEIYAKU_FILE", None)
         if index is not None:
-            child_env["YASSP_GHOST_PATCH_FILE"] = str(index)
+            child_env["YASSP_KARIKEIYAKU_FILE"] = str(index)
         if disabled:
-            child_env["YASSP_DISABLE_GHOST_PATCHES"] = "1"
+            child_env["YASSP_DISABLE_KARIKEIYAKU"] = "1"
         # Keep child diagnostics and private dictionary bytes out of failure reports.
         with tempfile.TemporaryFile(dir=root) as log:
             result = subprocess.run([args.exe, "boot", package], env=child_env, timeout=TIMEOUT,
@@ -90,7 +90,7 @@ def exercise(args, root):
     paragraph = b"Demo.Walk{\n\treturn 0\n}"
     dictionary = b"\xef\xbb\xbf// unrelated\n" + paragraph + b"\n// end\n"
     demo = dict(name="Demo", meta=None, data=dictionary.replace(b"\n", b"\r\n"),
-                marker=b"Wine Ghost patch: Demo.Walk")
+                marker=b"Karikeiyaku: Demo.Walk")
     boot("unlisted Ghost", False, **demo)
 
     before, after = root / "before.dic", root / "after.dic"
@@ -101,7 +101,7 @@ def exercise(args, root):
     expect("GNU diff found changes", diff.returncode, 1)
     patch = root / "demo.diff"
     patch.write_bytes(diff.stdout)
-    index = root / "ghost_patch.txt"
+    index = root / "karikeiyaku.txt"
     digest = hashlib.sha256(paragraph).hexdigest()
     index.write_text("// External patches\r\n"
                      f"Demo\t\tDemo.Walk\t{digest}\t{patch.name}\tChange return value\r\n",
@@ -138,7 +138,7 @@ def main():
         expect("native fixture", image.read(4), b"\x7fELF")
     with tempfile.TemporaryDirectory(prefix="yassp-patch-", dir="/tmp") as tmp:
         exercise(args, Path(tmp))
-    print("Wine Ghost patch smoke passed: identity, unified diffs, block matching, isolation and cleanup")
+    print("Karikeiyaku smoke passed: identity, unified diffs, block matching, isolation and cleanup")
 
 
 if __name__ == "__main__":

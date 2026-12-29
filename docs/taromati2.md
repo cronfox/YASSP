@@ -34,7 +34,7 @@
 
 **原版 SSP 也能复现。** 使用 [SSP 2.9.53d](https://sspnormal.shillest.net/archive/ssp_2_9_53d.zip)、同一轻量 NAR 的原始辞书和 DLL、空存档与非 Git 目录，直接运行 `wine ssp.exe --option nobootcheck --sstp-listen none --ghost Taromati2`，没有 YASSP 进程。系统 Wine 11.23 在 95 秒观察期结束时仍显示加载窗，文件跟踪中超过 6900 次长父路径查询。另一个只改变路径归一化算法的实验版 Wine 约 35 秒出现角色和气球，仍有大量重复查询。两组都启用文件跟踪并在无声的 Xvfb 环境禁用了 XAudio 2.7–2.9；否则 SSP 在加载 SHIORI 之前即在 `xaudio2_9.dll` 异常退出。此对照不是 Windows 10 测试，也不是永久挂死的证明。
 
-YASSP 采用[按 Ghost 全名和辞书函数段指纹双重匹配的临时修正](usage.md#wine-下的-ghost-兼容补丁)，保留真实 Git 检查，最多搜索到盘符根。无需创建 Git 仓库、安装附加辞书、替换 DLL 或修改系统 Wine。对照时可设 `YASSP_DISABLE_GHOST_PATCHES=1`。
+YASSP 通过 [Karikeiyaku](usage.md#karikeiyakuwine-下的-ghost-兼容补丁) 在加载时临时修正命中的函数段，保留真实 Git 检查，最多搜索到盘符根。无需创建 Git 仓库、安装附加辞书、替换 DLL 或修改系统 Wine。对照时可设 `YASSP_DISABLE_KARIKEIYAKU=1`。
 
 ## 当前验收边界
 
@@ -46,7 +46,7 @@ YASSP 采用[按 Ghost 全名和辞书函数段指纹双重匹配的临时修正
 | 未修正的普通目录首启 | 复现阻塞 | 原包引擎创建了数据库，但 `OnFirstBoot` 超时。原版 SSP 对照也持续查询根目录的上级 |
 | 普通目录，轻量包 | 首启、交互、重启通过 | 首启 2.72 秒，重启 2.96 秒。原版 DLL、辞书和相关配置共 104 份，运行中和退出后 SHA-256 均未改变 |
 | 普通目录，轻量包加官方数据包 | 首启、交互、重启通过 | 首启 2.77 秒，重启 3.01 秒。核对 105 份原始文件。`QuickStart.dic` 仍在，不把这当成完成了在线更新 |
-| 运行时修正的生效范围 | 通过 | 仅载入阶段使用临时辞书，显示窗口时临时目录已删除，正常退出后路径别名也已移除。另用[隔离测试](../tests/ghost_patch_smoke.py)检查包目录改名、函数外编辑、同名异 UUID、不同名、段落修改或重复、原生引擎与手动禁用 |
+| 运行时修正的生效范围 | 通过 | 仅载入阶段使用临时辞书，显示窗口时临时目录已删除，正常退出后路径别名也已移除。另用[隔离测试](../tests/karikeiyaku_smoke.py)检查包目录改名、函数外编辑、同名异 UUID、不同名、段落修改或重复、原生引擎与手动禁用 |
 | 离线版对话 | Git 对照组部分通过 | 使用固定镜像的默认 Shell、原版辞书和 DLL，另装同一镜像的 wiz，不含其他外壳和音频。实测姓名提交、Esc 取消输入、双击打开菜单、选择「休闲 → 话题」和 F2 输入中文后收到 `OnCommunicate`。没有逐字比对回复 |
 | 输入框、选择项和菜单 | 两种普通目录安装均通过 | 姓名和密码提示各点一次「跳过」，每次收到 `OnChoiceSelectEx` 并恢复空闲 `GET OnSecondChange`。双击后点菜单文字间的黑色背景，进入「休闲 → 话题」。F2 中文输入按回车后仅收到一次 `OnCommunicate`。密码遮蔽与按 ID 关闭另有原创回归用例 |
 | 退出与再启动 | 两种普通目录安装均通过 | 全退依次收到 `OnCloseAll`、`OnClose`、`OnDestroy`，退出后无残留窗口。相同数据目录再次启动收到 `OnBoot`，没有重复 `OnFirstBoot`。数据库、AI 和变量文件有写入，未核对 SQL、AI、MAGIC 的全部内容 |

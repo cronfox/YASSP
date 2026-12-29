@@ -21,10 +21,10 @@ test "Wine patch requires the Ghost name even with a valid UUID and rejects a co
     const a = pool.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    inline for (.{ "ghost_patch.txt", "taromati2-git-root.diff" }) |file| {
+    inline for (.{ "karikeiyaku.txt", "taromati2-git-root.diff" }) |file| {
         try tmp.dir.writeFile(io, .{ .sub_path = file, .data = @embedFile("data/" ++ file) });
     }
-    const path = try tmp.dir.realPathFileAlloc(io, "ghost_patch.txt", a);
+    const path = try tmp.dir.realPathFileAlloc(io, "karikeiyaku.txt", a);
     const official = "R5dVNluBvKjtQqjP0dAuoA==".*;
     try testing.expect(try Catalog.load(io, a, path, "Taromati2", official) != null);
     try testing.expect(try Catalog.load(io, a, path, "Taromati2", "wmsqJe9zhfqNux4euCyXSg==".*) != null);

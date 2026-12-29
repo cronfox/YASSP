@@ -1,5 +1,5 @@
-//! Linux Wine Ghost workarounds. Package paths and engine hashes can vary;
-//! only a verified set of dictionary paragraphs can produce a load view.
+//! Karikeiyaku: load-time dictionary fixes for Ghosts running under Wine.
+//! Only a verified set of dictionary paragraphs can produce a load view.
 const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
@@ -60,21 +60,21 @@ fn locate(io: Io, a: Allocator, root: Bytes, master: Bytes, rules: []const Catal
 }
 
 pub fn prepare(io: Io, arena: Allocator, exe: Bytes, ghost: *const @import("../ghost.zig").Ghost) !?View {
-    if (std.c.getenv("YASSP_DISABLE_GHOST_PATCHES")) |flag| {
+    if (std.c.getenv("YASSP_DISABLE_KARIKEIYAKU")) |flag| {
         if (mem.eql(u8, mem.span(flag), "1")) return null;
     }
     if (!try @import("../wrapper.zig").needsWine(io, ghost.dll)) return null;
     var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer tmp.deinit();
     const a = tmp.allocator();
-    const path = if (std.c.getenv("YASSP_GHOST_PATCH_FILE")) |p|
+    const path = if (std.c.getenv("YASSP_KARIKEIYAKU_FILE")) |p|
         mem.span(p)
     else
-        try Dir.path.join(a, &.{ Dir.path.dirname(exe) orelse return null, "data", "ghost_patch.txt" });
+        try Dir.path.join(a, &.{ Dir.path.dirname(exe) orelse return null, "data", "karikeiyaku.txt" });
     const rules = (Catalog.load(io, a, path, ghost.name, ghost.package_uuid) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            std.log.warn("Wine Ghost patches disabled: {t}", .{err});
+            std.log.warn("Karikeiyaku disabled: {t}", .{err});
             return null;
         },
     }) orelse return null;
@@ -90,7 +90,7 @@ pub fn project(io: Io, arena: Allocator, root: Bytes, master: Bytes, dll: Bytes,
         else => return err,
     } orelse return null;
     const view = try View.create(io, arena, root, dll, files);
-    for (rules) |rule| std.log.info("Wine Ghost patch: {s}", .{rule.function});
+    for (rules) |rule| std.log.info("Karikeiyaku: {s}", .{rule.function});
     return view;
 }
 

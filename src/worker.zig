@@ -10,7 +10,7 @@ const stdio = @import("shiori_transport");
 const wire = @import("shiori_wire");
 const Request = @import("shiori/reply.zig").Request;
 const wrapper = @import("wrapper.zig");
-const patches = @import("ghost-special-patch/root.zig");
+const karikeiyaku = @import("karikeiyaku/root.zig");
 const linux = @import("builtin").os.tag == .linux;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
@@ -156,7 +156,7 @@ fn prepareProfile(io: Io, a: Allocator, master: Io.Dir) !void {
 pub const Backend = union(enum) {
     dll: struct {
         client: ipc.Client,
-        view: if (linux) ?patches.View else void,
+        view: if (linux) ?karikeiyaku.View else void,
     },
     direct: stdio.Client,
 
@@ -170,7 +170,7 @@ pub const Backend = union(enum) {
             .dll => {
                 // Only package launches get a compatibility view. Direct
                 // module probes, native engines and plugins use the real path.
-                var view: ?patches.View = if (linux) try patches.prepare(io, arena, self_exe, g) else null;
+                var view: ?karikeiyaku.View = if (linux) try karikeiyaku.prepare(io, arena, self_exe, g) else null;
                 errdefer if (view) |*v| v.close(io);
                 const dll = if (view) |v| v.dll else g.dll;
                 var client = try wrapper.spawn(io, arena, arena, self_exe, "shiori", dll, .{ .prefix = wine_prefix });

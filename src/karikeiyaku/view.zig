@@ -118,14 +118,14 @@ fn discardStaging(self: *View, io: Io) void {
     const here = self.parent.statFile(io, self.staging, .{ .follow_symlinks = false }) catch return;
     const original = dir.stat(io) catch return;
     if (here.kind != .directory or here.inode != original.inode) return;
-    self.parent.deleteTree(io, self.staging) catch |err| std.log.warn("Wine Ghost patch cleanup: {t}", .{err});
+    self.parent.deleteTree(io, self.staging) catch |err| std.log.warn("Karikeiyaku staging cleanup: {t}", .{err});
 }
 
 pub fn close(self: *View, io: Io) void {
     defer self.parent.close(io);
     defer self.discardStaging(io);
     if (self.ownsAlias(io)) self.parent.deleteFile(io, std.fs.path.basename(self.path)) catch |err|
-        std.log.warn("Wine Ghost alias cleanup: {t}", .{err});
+        std.log.warn("Karikeiyaku alias cleanup: {t}", .{err});
 }
 
 test "Wine view rolls back all targets if a sibling disappears or becomes a symlink" {

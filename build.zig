@@ -156,7 +156,7 @@ pub fn build(b: *Build) void {
     }
     if (target.result.os.tag == .linux) {
         host.dependOn(&b.addInstallDirectory(.{
-            .source_dir = b.path("src/ghost-special-patch/data"),
+            .source_dir = b.path("src/karikeiyaku/data"),
             .install_dir = .bin,
             .install_subdir = "data",
             .include_extensions = &.{ ".txt", ".diff" },

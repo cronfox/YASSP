@@ -1,4 +1,4 @@
-// Wine fixes for Ghost dictionaries
+// Karikeiyaku: dictionary fixes for Ghosts running under Wine
 //
 // Use one row per function. Separate columns with a single tab. The last column is optional.
 // Use the exact Ghost name from descript.txt. Separate accepted package UUIDs with commas.
