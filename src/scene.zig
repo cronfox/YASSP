@@ -775,6 +775,8 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
     else
         null;
     result.editor_height = height;
+    // A stacked editor is a composite, not a replacement dialogue image.
+    result.geometry.side_heights = .{ null, null };
     if (result.alternate) |*other| {
         other.width = @max(other.width, slider_width);
         other.height += slider_height;
@@ -840,8 +842,13 @@ fn balloonOrigin(character: sm.Canvas, point: balloon.model.Point) !t.Point {
     };
 }
 
-fn scaledOffset(point: balloon.model.Point, percent: u32) !balloon.model.Point {
-    return .{ .x = try scaled(point.x, percent), .y = try scaled(point.y, percent) };
+fn placementGeometry(source: balloon.model.Geometry, offset: balloon.model.Point, percent: u32) !balloon.model.Geometry {
+    var geo = source;
+    geo.offset = .{ .x = try scaled(offset.x, percent), .y = try scaled(offset.y, percent) };
+    for (&geo.side_heights) |*height| {
+        if (height.*) |h| height.* = @intCast(@max(1, try scaled(@intCast(h), percent)));
+    }
+    return geo;
 }
 
 fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: positioning.Placement, descriptor: t.Bytes, ghost: t.Bytes, surface: ?sm.Surface, actor: *const t.Actor, character: sm.Canvas, scale: u32) !void {
@@ -859,8 +866,7 @@ fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: pos
         bitmap.width = size.width;
         bitmap.height = size.height;
     }
-    var geo = b.geometry;
-    geo.offset = try scaledOffset(other.offset, percent);
+    const geo = try placementGeometry(b.geometry, other.offset, percent);
     const opposite: t.Actor = .{
         .scope = actor.scope,
         .balloon_position = actor.balloon_position,
@@ -1101,8 +1107,7 @@ pub const Renderer = struct {
                     .height = @intCast(@max(1, try scaled(art_size.y, percent))),
                     .pixels = &.{},
                 } else bitmap;
-                var geo = b.geometry;
-                geo.offset = try scaledOffset(geo.offset, percent);
+                const geo = try placementGeometry(b.geometry, b.geometry.offset, percent);
                 var anchor = character;
                 const placement = positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, basis, geo) catch |err| blk: {
                     // Negative layers shift the origin; positive ones extend
@@ -2797,6 +2802,41 @@ test "scene selects matching directional art, sidecar placement and local links"
     try testing.expectEqual(4, missing.frames[1].origin.x);
     try testing.expectEqual(-96, missing.frames[1].alternate.?.x);
     try testing.expectEqual(null, missing.frames[1].alternate_size);
+}
+
+test "scene keeps scaled side balloons on their own default baseline across flips and missing art" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,full\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloonk4s.txt", .data = "windowposition.y,20\n" });
+    try swatch(a, tmp.dir, "surface0.png", 80, 60, red);
+    try swatch(a, tmp.dir, "balloons1.png", 100, 122, blue);
+    try swatch(a, tmp.dir, "balloonk0.png", 100, 61, red);
+    try swatch(a, tmp.dir, "balloonk4.png", 100, 81, red);
+    try swatch(a, tmp.dir, "balloonk5.png", 100, 71, blue);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+    var actor: t.Actor = .{ .scope = 1, .balloon = 4, .wait = true };
+    const scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = path, .balloon = path, .alpha = "full", .balloon_scale = 150 };
+    const left = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+    try testing.expectEqual(0, left.origin.y);
+    // k1 is absent: use k0, not s1. Both heights are scaled before subtraction.
+    try testing.expectEqual(-15, left.alternate.?.y);
+    actor.balloon_right = true;
+    const right = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+    try testing.expectEqual(-15, right.origin.y);
+    try testing.expectEqual(0, right.alternate.?.y);
+
+    try tmp.dir.deleteFile(io, "balloonk5.png");
+    try swatch(a, tmp.dir, "balloonk1.png", 100, 70, blue);
+    actor.balloon_position = .{ .alignment = .right, .y = .{ .value = 0, .relative = false } };
+    const reused = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+    try testing.expectEqual(14, reused.origin.y);
 }
 
 test "scene predicts each automatic side from its own artwork before and after flipping" {

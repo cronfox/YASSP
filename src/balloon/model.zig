@@ -44,6 +44,8 @@ pub const Geometry = struct {
     box: Rect,
     offset: Point,
     position: Position,
+    /// Undecorated heights of this speaker's default left/right dialogue pair.
+    side_heights: [2]?u32 = .{ null, null },
     limit: bool = true,
     dpi: u32 = 96,
 };

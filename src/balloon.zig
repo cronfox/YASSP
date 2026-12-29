@@ -433,6 +433,26 @@ const Background = struct {
         return select(loader, fields, scope, inventory.selected orelse return error.BalloonNotFound, false, facing);
     }
 
+    fn sideHeights(loader: *surface.Loader, scope: u32) ![2]?u32 {
+        const left = try names.backgrounds(loader.arena, scope, 0, false);
+        const right = try names.backgrounds(loader.arena, scope, 1, false);
+        // A single default serves both sides before falling back to the
+        // next speaker. Read headers only; these are not requested images.
+        for (left, right) |l, r| {
+            var heights: [2]?u32 = .{ null, null };
+            for ([_]Bytes{ l, r }, &heights) |name, *height| {
+                if (try loader.pairedImage(&.{name}) == null) continue;
+                const size = loader.imageSize(name) catch |err| switch (err) {
+                    error.FileNotFound, error.InvalidImageSize, error.InvalidPng, error.UnsafeShellPath, error.PermissionDenied, error.AccessDenied, error.FileTooBig => continue,
+                    else => return err,
+                };
+                height.* = size.height;
+            }
+            if (heights[0] != null or heights[1] != null) return heights;
+        }
+        return .{ null, null };
+    }
+
     // Only the selected picture's definition is authoritative. An unusable
     // opposite definition must not prevent drawing this side of the pair.
     fn probeSidecar(loader: *surface.Loader, fields: *model.Fields, name: Bytes) !bool {
@@ -612,6 +632,7 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, options: Opt
         };
     }
     var geo = try geometry.resolve(&fields, dst.width, dst.height, if (opt.input and !fallback) id else null);
+    if (!opt.input and id >= 2) geo.side_heights = try Background.sideHeights(&loader, opt.scope);
     const disabled_used = opt.disabled or for (opt.spans) |*span| {
         if (span.link_palette != null) break true;
         if (span.style.color) |color| if (color == .disable) break true;

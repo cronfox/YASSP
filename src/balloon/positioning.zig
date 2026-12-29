@@ -180,7 +180,13 @@ fn point(layout: *const Layout, position: t.BalloonPosition, direction: Directio
         .any => unreachable,
     } + geo.offset.x;
     const by = switch (direction) {
-        .left, .right => top,
+        // SSP aligns the bottom edge with the default image on this side
+        // before applying windowposition.y and the shell or script offset.
+        .left, .right => blk: {
+            const index = @intFromBool(direction == .right);
+            const height = geo.side_heights[index] orelse geo.side_heights[index ^ 1] orelse balloon.height;
+            break :blk top + height - balloon.height;
+        },
         .center => top - balloon.height,
         .bottom => bottom,
         .any => unreachable,
@@ -262,6 +268,38 @@ test "balloon placement uses forced shell alignment for both axes and directiona
     try testing.expectEqual(m.Point{ .x = 102, .y = 15 }, try place(text ++ "right", null, 0, 0, character_image, balloon_image, geo));
 }
 
+test "side balloons use the requested side's default height even with opposite artwork and absolute offsets" {
+    // One-sided artwork 4 has its own window offset. SSP still uses image
+    // 1's baseline on the right, not the baseline for the even artwork ID.
+    const skin = "sakura.balloon.offsetx,13\nsakura.balloon.offsety,17";
+    const character: sm.Canvas = .{ .bitmap = .{ .width = 160, .height = 180, .pixels = &.{} } };
+    const image: sm.Bitmap = .{ .width = 200, .height = 180, .pixels = &.{} };
+    var geo = std.mem.zeroes(m.Geometry);
+    geo.offset = .{ .x = 7, .y = 40 };
+    geo.side_heights = .{ 110, 125 };
+    var actor: t.Actor = .{ .balloon_position = .{
+        .alignment = .right,
+        .x = .{ .value = 0, .relative = false },
+        .y = .{ .value = 0, .relative = false },
+    } };
+    const fixed = try live(skin, "", null, &actor, 4, character, image, geo);
+    try testing.expectEqual(m.Point{ .x = 167, .y = -15 }, fixed.point);
+
+    actor.balloon_position.alignment = .none;
+    actor.balloon_position.y = .{ .value = 6, .relative = true };
+    const automatic = try live(skin, "", null, &actor, 4, character, image, geo);
+    try testing.expectEqual(m.Point{ .x = -193, .y = -7 }, automatic.point);
+    try testing.expectEqual(m.Point{ .x = 167, .y = 8 }, automatic.alternate.?);
+}
+
+test "a single default balloon anchors shorter images on either side" {
+    var geo = std.mem.zeroes(m.Geometry);
+    geo.side_heights = .{ 50, null };
+    try testing.expectEqual(m.Point{ .x = 110, .y = 35 }, try place("", null, 0, 3, character_image, balloon_image, geo));
+    geo.side_heights = .{ null, 45 };
+    try testing.expectEqual(m.Point{ .x = -30, .y = 30 }, try place("", null, 0, 2, character_image, balloon_image, geo));
+}
+
 test "balloon placement centers above and below the logical surface with independent bottom fallbacks" {
     const text =
         \\sakura.balloon.alignment,none
@@ -271,6 +309,7 @@ test "balloon placement centers above and below the logical surface with indepen
         \\sakura.balloon.offsetyb,-8
     ;
     var geo = std.mem.zeroes(m.Geometry);
+    geo.side_heights = .{ 50, 60 };
     geo.position = .top;
     geo.offset.y = -5;
     try testing.expectEqual(m.Point{ .x = 44, .y = -11 }, try place(text, null, 0, 0, character_image, balloon_image, geo));
