@@ -24,6 +24,7 @@ const cairo_format_a8 = 2;
 const Api = struct {
     g_object_unref: *const fn (*anyopaque) callconv(.c) void,
     pango_cairo_font_map_new: *const fn () callconv(.c) ?*FontMap,
+    pango_cairo_font_map_get_default: *const fn () callconv(.c) ?*FontMap,
     pango_font_map_create_context: *const fn (*FontMap) callconv(.c) *Context,
     pango_language_from_string: *const fn ([*:0]const u8) callconv(.c) *Language,
     pango_context_set_language: *const fn (*Context, *Language) callconv(.c) void,
@@ -79,7 +80,7 @@ const Api = struct {
 
 // PangoFc can queue shutdown on a detached fontconfig worker when the last
 // map is released. Pin the library for the process, including after a failed
-// Face.init. Only the loader result is shared; layouts and maps stay private.
+// Face.init. Layouts and contexts stay private to each face.
 const Runtime = struct {
     // On glibc and musl pthread_once_t is an int and PTHREAD_ONCE_INIT is 0.
     extern "c" fn pthread_once(*c_int, *const fn () callconv(.c) void) c_int;
@@ -217,10 +218,13 @@ pub const Face = struct {
     pub fn init(arena: Allocator, spec: m.Font) !Face {
         const api = try Runtime.get();
 
-        // A private font map avoids a default map tied to the thread. Layout
-        // retains the context, which in turn retains the map and its caches.
-        const map = api.pango_cairo_font_map_new() orelse return error.FontUnavailable;
-        defer api.g_object_unref(map);
+        // Borrow Pango's per-thread system map across frames. Package fonts
+        // must never change that map or retain the frame's private files.
+        const map = if (spec.files != null)
+            api.pango_cairo_font_map_new() orelse return error.FontUnavailable
+        else
+            api.pango_cairo_font_map_get_default() orelse return error.FontUnavailable;
+        defer if (spec.files != null) api.g_object_unref(map);
         if (spec.files) |files| addFiles(map, files);
         const context = api.pango_font_map_create_context(map);
         defer api.g_object_unref(context);
