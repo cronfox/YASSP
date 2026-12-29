@@ -118,17 +118,24 @@ pub const Placement = struct {
     right: bool = false,
 };
 
+pub const LiveOptions = struct {
+    const Base = struct { width: u32, height: u32, scale: @import("../scaling.zig").Axes };
+    const Artwork = struct { bitmap: sm.Bitmap, geometry: m.Geometry };
+    base: ?Base = null,
+    alternate: ?Artwork = null,
+};
+
 /// Return the balloon's top left in character bitmap coordinates. The bitmap
 /// may extend left/up of the shell's logical origin to fit negative layers.
 pub fn place(shell_text: Bytes, surface: ?sm.Surface, scope: u32, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !m.Point {
-    return (try resolve(shell_text, "", surface, scope, null, id, character, balloon, geo)).point;
+    return (try resolve(shell_text, "", surface, scope, null, id, character, balloon, geo, .{})).point;
 }
 
-pub fn live(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, actor: *const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !Placement {
-    return resolve(shell_text, ghost_text, surface, actor.scope, actor, id, character, balloon, geo);
+pub fn live(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, actor: *const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry, options: LiveOptions) !Placement {
+    return resolve(shell_text, ghost_text, surface, actor.scope, actor, id, character, balloon, geo, options);
 }
 
-fn resolve(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, scope: u32, actor: ?*const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !Placement {
+fn resolve(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, scope: u32, actor: ?*const t.Actor, id: u32, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry, options: LiveOptions) !Placement {
     var layout: Layout = .{};
     layout.read(ghost_text, scope, false);
     layout.read(shell_text, scope, false);
@@ -153,18 +160,39 @@ fn resolve(shell_text: Bytes, ghost_text: Bytes, surface: ?sm.Surface, scope: u3
         },
     };
     var result: Placement = .{
-        .point = try point(&layout, position, direction, character, balloon, geo),
+        .point = try anchoredPoint(&layout, position, direction, character, options.base, balloon, geo),
         .locked = layout.global_lock or layout.scope_lock or position.locked,
         .right = direction == .right,
     };
     if (actor != null and selected == .none and geo.position == .side) {
         const other: Direction = if (direction == .left) .right else .left;
-        // An invalid unused side must not suppress the selected balloon.
-        result.alternate = point(&layout, position, other, character, balloon, geo) catch |err| switch (err) {
+        // One-sided packs reuse the artwork, not the selected side's anchor.
+        const art: LiveOptions.Artwork = options.alternate orelse .{ .bitmap = balloon, .geometry = geo };
+        result.alternate = anchoredPoint(&layout, position, other, character, options.base, art.bitmap, art.geometry) catch |err| switch (err) {
             error.InvalidBalloonOffset => null,
         };
     }
     return result;
+}
+
+fn anchoredPoint(layout: *const Layout, position: t.BalloonPosition, direction: Direction, character: sm.Canvas, base: ?LiveOptions.Base, balloon: sm.Bitmap, geo: m.Geometry) !m.Point {
+    return point(layout, position, direction, character, balloon, geo) catch |err| {
+        const b = base orelse return err;
+        const fallback: sm.Canvas = .{ .bitmap = .{
+            .width = if (b.width == 0) 0 else @intCast(@max(1, @as(u64, b.width) * @abs(b.scale.x) / 10000)),
+            .height = if (b.height == 0) 0 else @intCast(@max(1, @as(u64, b.height) * @abs(b.scale.y) / 10000)),
+            .pixels = &.{},
+        } };
+        if (character.x == 0 and character.y == 0 and character.bitmap.width == fallback.bitmap.width and
+            character.bitmap.height == fallback.bitmap.height) return err;
+        // Expansion or movement can put just one side outside the coordinate
+        // range. Keep the result in the displayed bitmap's coordinates.
+        const p = try point(layout, position, direction, fallback, balloon, geo);
+        return .{
+            .x = std.math.sub(i32, p.x, character.x) catch return error.InvalidBalloonOffset,
+            .y = std.math.sub(i32, p.y, character.y) catch return error.InvalidBalloonOffset,
+        };
+    };
 }
 
 fn point(layout: *const Layout, position: t.BalloonPosition, direction: Direction, character: sm.Canvas, balloon: sm.Bitmap, geo: m.Geometry) !m.Point {
@@ -282,12 +310,12 @@ test "side balloons use the requested side's default height even with opposite a
         .x = .{ .value = 0, .relative = false },
         .y = .{ .value = 0, .relative = false },
     } };
-    const fixed = try live(skin, "", null, &actor, 4, character, image, geo);
+    const fixed = try live(skin, "", null, &actor, 4, character, image, geo, .{});
     try testing.expectEqual(m.Point{ .x = 167, .y = -15 }, fixed.point);
 
     actor.balloon_position.alignment = .none;
     actor.balloon_position.y = .{ .value = 6, .relative = true };
-    const automatic = try live(skin, "", null, &actor, 4, character, image, geo);
+    const automatic = try live(skin, "", null, &actor, 4, character, image, geo, .{});
     try testing.expectEqual(m.Point{ .x = -193, .y = -7 }, automatic.point);
     try testing.expectEqual(m.Point{ .x = 167, .y = 8 }, automatic.alternate.?);
 }
@@ -334,7 +362,7 @@ test "windowposition.limit leaves the script-relative top and bottom contact poi
         const local = "windowposition.x,9\n" ++ case.sidecar;
         const fields = try @import("descriptor.zig").parse(arena.allocator(), base, local);
         const geo = try @import("geometry.zig").resolve(&fields, balloon_image.width, balloon_image.height, null);
-        const placed = try live(skin, "", null, &actor, 1, character_image, balloon_image, geo);
+        const placed = try live(skin, "", null, &actor, 1, character_image, balloon_image, geo, .{});
         try testing.expectEqual(case.expected, placed.point);
         try testing.expect(placed.alternate == null);
     }
@@ -358,7 +386,7 @@ test "live balloon automatic sides resolve distinct layered offsets before scrip
     var geo = std.mem.zeroes(m.Geometry);
     geo.offset = .{ .x = 3, .y = -2 };
     var actor: t.Actor = .{};
-    const initial = try live(skin, ghost, surface, &actor, 1, character_image, balloon_image, geo);
+    const initial = try live(skin, ghost, surface, &actor, 1, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = 110, .y = 9 }, initial.point);
     try testing.expectEqual(m.Point{ .x = -11, .y = 22 }, initial.alternate.?);
 
@@ -366,11 +394,11 @@ test "live balloon automatic sides resolve distinct layered offsets before scrip
         .x = .{ .value = -8, .relative = true },
         .y = .{ .value = -1, .relative = false },
     };
-    const moved = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo);
+    const moved = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = -19, .y = 12 }, moved.point);
     try testing.expectEqual(m.Point{ .x = 118, .y = 12 }, moved.alternate.?);
     actor.balloon_position.alignment = .right;
-    const fixed = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo);
+    const fixed = try live(skin, ghost, surface, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(moved.alternate.?, fixed.point);
     try testing.expect(fixed.alternate == null);
 }
@@ -385,20 +413,20 @@ test "live balloon side chooses explicit artwork before geometry and respects au
     try testing.expect(side(skin, ghost, 1, .{ .alignment = .center }) == null);
     try testing.expect(side(skin, ghost, 1, .{ .alignment = .none }) == null);
     var geo = std.mem.zeroes(m.Geometry);
-    const forced = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    const forced = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo, .{});
     try testing.expect(!forced.right and forced.alternate == null);
     actor.balloon_position.alignment = .none;
-    const preferred = try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo);
+    const preferred = try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expect(preferred.right);
     try testing.expectEqual(m.Point{ .x = 110, .y = 15 }, preferred.point);
     try testing.expectEqual(forced.point, preferred.alternate.?);
     actor.balloon_right = false;
-    const opposite = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    const opposite = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo, .{});
     try testing.expect(!opposite.right);
     try testing.expectEqual(preferred.point, opposite.alternate.?);
     geo.position = .top;
     actor.balloon_right = true;
-    const above = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo);
+    const above = try live(skin, ghost, null, &actor, 1, character_image, balloon_image, geo, .{});
     try testing.expect(!above.right and above.alternate == null);
     try testing.expectEqual(m.Point{ .x = 40, .y = -15 }, above.point);
 }
@@ -410,12 +438,12 @@ test "live effective offset overflows restore only the affected descriptor axis"
         .x = .{ .value = -1048576, .relative = false },
         .y = .{ .value = 20, .relative = true },
     } };
-    const moved = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    const moved = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = -22, .y = 29 }, moved.point);
     try testing.expectEqual(m.Point{ .x = 102, .y = 29 }, moved.alternate.?);
     actor.balloon_position.x = .{ .value = 0, .relative = false };
     actor.balloon_position.y = .{ .value = 1048576, .relative = true };
-    const restored = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    const restored = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = -30, .y = 9 }, restored.point);
 }
 
@@ -424,7 +452,7 @@ test "live extra scopes inherit partner offsets but not partner alignment or dra
     const skin = "kero.balloon.offsetx,12\nchar1.balloon.offsety,-3\nkero.balloon.dontmove,1\nkero.balloon.alignment,right";
     var geo = std.mem.zeroes(m.Geometry);
     geo.position = .bottom;
-    const result = try live(skin, ghost, null, &.{ .scope = 42 }, 0, character_image, balloon_image, geo);
+    const result = try live(skin, ghost, null, &.{ .scope = 42 }, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = 47, .y = 172 }, result.point);
     try testing.expect(result.alternate == null and !result.locked);
 }
@@ -434,30 +462,30 @@ test "live balloon locks combine global and per-character keys after shell overr
     const skin = "char42.balloon.dontmove,0\n";
     const geo = std.mem.zeroes(m.Geometry);
     var actor: t.Actor = .{ .scope = 42 };
-    try testing.expect((try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    try testing.expect((try live(skin, ghost, null, &actor, 0, character_image, balloon_image, geo, .{})).locked);
     const unlocked = skin ++ "balloon.dontmove,false\n";
-    try testing.expect(!(try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
-    try testing.expect((try live("balloon.dontmove,0", ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    try testing.expect(!(try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo, .{})).locked);
+    try testing.expect((try live("balloon.dontmove,0", ghost, null, &actor, 0, character_image, balloon_image, geo, .{})).locked);
     actor.balloon_position.locked = true;
-    try testing.expect((try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo)).locked);
+    try testing.expect((try live(unlocked, ghost, null, &actor, 0, character_image, balloon_image, geo, .{})).locked);
 }
 
 test "live balloon absolute offsets ignore invalid metadata and auto placement tolerates an unusable opposite side" {
     const skin = "sakura.balloon.alignment,right\nsakura.balloon.offsetxr,bad";
     const geo = std.mem.zeroes(m.Geometry);
     var actor: t.Actor = .{ .balloon_position = .{ .alignment = .none } };
-    const automatic = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo);
+    const automatic = try live(skin, "", null, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = -30, .y = 15 }, automatic.point);
     try testing.expect(automatic.alternate == null);
     actor.balloon_position = .{
         .x = .{ .value = -10, .relative = false },
         .y = .{ .value = 6, .relative = true },
     };
-    const fixed = try live(skin, "sakura.balloon.offsety,4", null, &actor, 0, character_image, balloon_image, geo);
+    const fixed = try live(skin, "sakura.balloon.offsety,4", null, &actor, 0, character_image, balloon_image, geo, .{});
     try testing.expectEqual(m.Point{ .x = 120, .y = 25 }, fixed.point);
     try testing.expect(fixed.alternate == null);
     actor.balloon_position.x.?.relative = true;
-    try testing.expectError(error.InvalidBalloonOffset, live(skin, "", null, &actor, 0, character_image, balloon_image, geo));
+    try testing.expectError(error.InvalidBalloonOffset, live(skin, "", null, &actor, 0, character_image, balloon_image, geo, .{}));
 }
 
 test "balloon placement rejects extreme selected coordinates without breaking standalone shell loading" {

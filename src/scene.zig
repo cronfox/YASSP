@@ -867,13 +867,8 @@ fn placementGeometry(source: balloon.model.Geometry, offset: balloon.model.Point
     return geo;
 }
 
-fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: positioning.Placement, descriptor: t.Bytes, ghost: t.Bytes, surface: ?sm.Surface, actor: *const t.Actor, character: sm.Canvas, scale: u32) !void {
-    const other = b.alternate orelse {
-        // One-sided packs can reuse the same bitmap on either side.
-        if (placement.alternate) |alt| speech.alternate = try balloonOrigin(character, alt);
-        return;
-    };
-    speech.alternate_limit = other.limit;
+fn alternatePlacement(options: *positioning.LiveOptions, b: *const balloon.Result, scale: u32) !void {
+    const other = b.alternate orelse return;
     var bitmap: sm.Bitmap = .{ .width = other.width, .height = other.height, .pixels = &.{} };
     const percent = displayScale(bitmap, scale);
     if (percent != 100) {
@@ -882,19 +877,7 @@ fn alternatePlacement(speech: *t.Frame, b: *const balloon.Result, placement: pos
         bitmap.width = size.width;
         bitmap.height = size.height;
     }
-    const geo = try placementGeometry(b.geometry, other.offset, percent);
-    const opposite: t.Actor = .{
-        .scope = actor.scope,
-        .balloon_position = actor.balloon_position,
-        .balloon_right = !placement.right,
-    };
-    const alt = positioning.live(descriptor, ghost, surface, &opposite, b.id ^ 1, character, bitmap, geo) catch |err| switch (err) {
-        error.InvalidBalloonOffset => return,
-    };
-    speech.alternate = try balloonOrigin(character, alt.point);
-    const primary = speech.bitmap.?;
-    if (speech.balloon_body != null or primary.width != bitmap.width or primary.height != bitmap.height)
-        speech.alternate_size = .{ .x = @intCast(bitmap.width), .y = @intCast(bitmap.height) };
+    options.alternate = .{ .bitmap = bitmap, .geometry = try placementGeometry(b.geometry, other.offset, percent) };
 }
 
 // A speaking scope may never have had a picture. Keep only the decoded
@@ -1202,27 +1185,17 @@ pub const Renderer = struct {
                     .pixels = &.{},
                 } else bitmap;
                 const geo = try placementGeometry(b.geometry, b.geometry.offset, percent);
-                var anchor = character;
-                const placement = positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, basis, geo) catch |err| blk: {
-                    // Negative layers shift the origin; positive ones extend
-                    // the far edges. Use the logical base for placement only,
-                    // keeping the rendered pixels and hit geometry intact.
-                    if (slot.picture == null) return err;
-                    const applied = slot.picture.?.variant.?.scale;
-                    const width = meta.layout.base_width;
-                    const height = meta.layout.base_height;
-                    anchor = .{ .bitmap = .{
-                        .width = if (width == 0) 0 else @intCast(@max(1, @as(u64, width) * @abs(applied.x) / 10000)),
-                        .height = if (height == 0) 0 else @intCast(@max(1, @as(u64, height) * @abs(applied.y) / 10000)),
-                        .pixels = &.{},
-                    } };
-                    if (character.x == 0 and character.y == 0 and character.bitmap.width == anchor.bitmap.width and
-                        character.bitmap.height == anchor.bitmap.height) return err;
-                    break :blk try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, anchor, basis, geo);
+                var options: positioning.LiveOptions = .{};
+                if (slot.picture) |*picture| options.base = .{
+                    .width = meta.layout.base_width,
+                    .height = meta.layout.base_height,
+                    .scale = picture.variant.?.scale,
                 };
+                try alternatePlacement(&options, &b, balloon_scale);
+                const placement = try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, character, basis, geo, options);
                 speech.bitmap = bitmap;
                 if (actor.editor) |editor| speech.editor_position = editor.position;
-                speech.origin = try balloonOrigin(anchor, placement.point);
+                speech.origin = try balloonOrigin(character, placement.point);
                 if (b.body_size != null) {
                     const x = try scaled(b.canvas.x, percent);
                     const y = try scaled(b.canvas.y, percent);
@@ -1231,7 +1204,14 @@ pub const Renderer = struct {
                     speech.origin.y +|= y;
                 }
                 speech.balloon_limit = geo.limit;
-                try alternatePlacement(speech, &b, placement, descriptor.?, scene.ghost_descriptor, meta.surface, actor, anchor, balloon_scale);
+                if (placement.alternate) |alt| {
+                    speech.alternate = try balloonOrigin(character, alt);
+                    if (options.alternate) |other| {
+                        speech.alternate_limit = b.alternate.?.limit;
+                        if (speech.balloon_body != null or bitmap.width != other.bitmap.width or bitmap.height != other.bitmap.height)
+                            speech.alternate_size = .{ .x = @intCast(other.bitmap.width), .y = @intCast(other.bitmap.height) };
+                    }
+                }
                 speech.locked = placement.locked;
                 speech.right = placement.right;
                 self.bitmap_id += 1;
@@ -3137,6 +3117,61 @@ test "scene takes live animation and wardrobe selections only, including in-plac
     actors[0].unbinds = &.{9};
     const unbound = try renderer.draw(io, testing.allocator, a, scene);
     try testing.expectEqualSlices(sm.Pixel, &.{ red, red }, unbound.frames[0].bitmap.?.pixels);
+}
+
+test "scene predicts independent balloon anchors across flips with paired or one-sided artwork" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\animation1.interval,never
+        \\animation1.pattern0,move,0,0,100,-1
+        \\}
+    });
+    try swatch(a, tmp.dir, "surface0.png", 8, 12, red);
+    try swatch(a, tmp.dir, "balloons0.png", 64, 42, blue);
+    var actor: t.Actor = .{ .frames = &.{.{ .animation = 1, .pattern = 0 }}, .wait = true };
+    var scene: t.Scene = .{
+        .actors = (&actor)[0..1],
+        .shell = path,
+        .balloon = path,
+        .alpha = "full",
+        .ghost_descriptor = "sakura.balloon.offsetyl,1048576\nsakura.balloon.offsetyr,1048575\n",
+    };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(testing.allocator);
+
+    // The move pushes only the left side past the coordinate limit.
+    const base = t.Point{ .x = -64, .y = 1048576 };
+    const moved = t.Point{ .x = 108, .y = 1048575 };
+    for ([_]bool{ false, true }) |paired| {
+        if (paired) try swatch(a, tmp.dir, "balloons1.png", 70, 48, red);
+        actor.balloon_right = false;
+        const left = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+        try testing.expectEqual(base, left.origin);
+        try testing.expectEqual(moved, left.alternate.?);
+        actor.balloon_right = true;
+        const right = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+        try testing.expectEqual(moved, right.origin);
+        try testing.expectEqual(base, right.alternate.?);
+    }
+
+    // Neither anchor can rescue the unused side. Keep the valid dialogue.
+    scene.ghost_descriptor = "sakura.balloon.offsetyl,1048577\n";
+    const valid = (try renderer.draw(io, testing.allocator, a, scene)).frames[1];
+    try testing.expectEqual(t.Point{ .x = 108 }, valid.origin);
+    try testing.expectEqual(null, valid.alternate);
 }
 
 test "scene anchors dialogue to the base when signed animation expansion exhausts the balloon coordinate range" {
