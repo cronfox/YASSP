@@ -1,6 +1,6 @@
 # YASSP 与 SSP 的功能对照
 
-本页记录当前开发分支的用户可见行为，不把仅能解析的指令算作可用功能。使用 v0.3.0 的读者请看[发行版对照](https://github.com/cronfox/YASSP/blob/v0.3.0/docs/compatibility.md)。[Taromati2 互操作性验收](taromati2.md)单列，不推断任意 Ghost 都能正常运行。
+本页记录 [YASSP v0.4.0](https://github.com/cronfox/YASSP/releases/tag/v0.4.0) 的用户可见行为，不把仅能解析的指令算作可用功能。[Taromati2 互操作性验收](taromati2.md)单列，不推断任意 Ghost 都能正常运行。
 
 **无参数启动是常驻桌面，`--headless` 是同一事件循环的无界面模式。** 接入引擎后，脚本驱动立绘、文字和气球；点击、计时和脚本指令产生新的 SHIORI 事件。`parse-*`、`boot`、`request`、`snapshot`、`render`、`preview` 和 [`balloon`](balloon.md) 是独立的诊断或静态工具。目录规则及命令示例见[使用指南](usage.md)。
 

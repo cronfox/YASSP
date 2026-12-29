@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本文介绍当前开发分支，包含未发布的功能。使用 [v0.3.0 发行包](https://github.com/cronfox/YASSP/releases/tag/v0.3.0) 时，请看[对应版本的使用指南](https://github.com/cronfox/YASSP/blob/v0.3.0/docs/usage.md)。版本差异见[更新日志](../CHANGELOGS.MD)。
+本文适用于 [YASSP v0.4.0](https://github.com/cronfox/YASSP/releases/tag/v0.4.0)。请将发行包完整解压到新目录，保留可执行文件旁的界面库、包装器、`i18n/` 和 Linux 包中的 `data/`。版本差异见[更新日志](../CHANGELOGS.MD#040)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -185,7 +185,7 @@ Linux 上没有传统托盘时（包括原生 Wayland），YASSP 可通过系统
 
 ### 关于与开发者选项
 
-「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.3.0+4ce54413`，测试构建（Zig `debug`）为 `YASSP v0.3.0-dev+4ce54413`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
+「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.4.0+0123abcd`，测试构建（Zig `debug`）为 `YASSP v0.4.0-dev+0123abcd`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
 
 提交或切换版本后重新运行 `zig build` 即可刷新提交号，无需清理缓存。从不含 Git 信息的源码包构建时显示 `+unknown`。运行时不需要 Git。
 
