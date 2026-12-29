@@ -1470,6 +1470,8 @@ pub const Player = struct {
         } else if (is(verb, "set") and is(subject, "balloonwait")) {
             p.glyph_ms = speed(value, p.timing.glyph_ms, p.glyph_ms);
         } else if (!p.external) {
+            if (is(verb, "gamepad"))
+                return .{ .control = .{ .kind = .gamepad, .args = args } };
             if (is(verb, "wait") and is(subject, "syncobject"))
                 return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
             if (@import("script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };

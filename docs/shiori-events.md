@@ -9,8 +9,8 @@
 | 2025 年末原表 | 269 | 213 | 51 | 0 | 5 |
 | 2025 年末标注 SSP | 268 | 213 | 51 | 0 | 4 |
 | 四方交集 | 42 | 36 | 6 | 0 | 0 |
-| 仓库参考表（含后续追加） | 325 | 214 | 56 | 0 | 55 |
-| 参考表标注 SSP 且未废止 | 322 | 214 | 54 | 0 | 54 |
+| 仓库参考表（含后续追加） | 325 | 214 | 61 | 0 | 50 |
+| 参考表标注 SSP 且未废止 | 322 | 214 | 59 | 0 | 49 |
 
 各行有重叠，不能相加。统计单位是事件 ID，不是参数数量、功能权重或测试通过率。
 
@@ -166,11 +166,11 @@
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
-| — | [`OnGamepadButtonDown`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadButtonDown) | 实体或键盘模拟手柄的按钮刚按下 | 2.7.54 | — | 否 | 未实现 | — |
-| — | [`OnGamepadButtonUp`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadButtonUp) | 实体或键盘模拟手柄的按钮松开 | 2.7.54 | — | 否 | 未实现 | — |
-| — | [`OnGamepadAxisMove`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadAxisMove) | 手柄摇杆或扳机明显变动或回中 | 2.7.54 | — | 否 | 未实现 | — |
-| — | [`OnGamepadConnected`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadConnected) | 手柄已连接、新接入或首次绑定模拟按键 | 2.7.54 | — | 否 | 未实现 | — |
-| — | [`OnGamepadDisconnected`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadDisconnected) | 手柄断开或解除最后一个模拟按键绑定 | 2.7.54 | — | 否 | 未实现 | — |
+| — | [`OnGamepadButtonDown`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadButtonDown) | 实体或键盘模拟手柄的按钮刚按下 | 2.7.54 | — | 否 | 部分 | [键盘模拟](usage.md#键盘模拟手柄)的 4 号手柄，按住不重复；不接收实体手柄 |
+| — | [`OnGamepadButtonUp`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadButtonUp) | 实体或键盘模拟手柄的按钮松开 | 2.7.54 | — | 否 | 部分 | 仅键盘；同一按钮的最后一个键松开、取消绑定或失焦时释放 |
+| — | [`OnGamepadAxisMove`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadAxisMove) | 手柄摇杆或扳机明显变动或回中 | 2.7.54 | — | 否 | 部分 | 仅键盘；摇杆为 −32767、0 或 32767，扳机为 0 或 255，同时给出归一化值 |
+| — | [`OnGamepadConnected`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadConnected) | 手柄已连接、新接入或首次绑定模拟按键 | 2.7.54 | — | 否 | 部分 | 仅首次有效键盘绑定后，Ref0 为 `4`，Ref1 为 `keyboard` |
+| — | [`OnGamepadDisconnected`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGamepadDisconnected) | 手柄断开或解除最后一个模拟按键绑定 | 2.7.54 | — | 否 | 部分 | 仅解除最后一个键盘绑定时通知；卸载 SHIORI 时直接丢弃映射 |
 
 ## 气球
 

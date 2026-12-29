@@ -28,6 +28,7 @@
 | [设置菜单标题](https://ukatech.shillest.net/ukadoc-spec/list/shiori-resource/ownerdraw-item-name/configurationrootbutton.caption.md) | `configurationrootbutton` 控制「选项」父菜单，`configurationbutton` 控制「本体设置」子项；均支持 `.caption` 和 `.visible` | 否 | 父菜单仅标注 SSP |
 | [脚本打开设置](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/open/bang-open-configurationdialog-ID.md) | 部分：可按 SSP 页面 ID 打开本体设置；没有对应选项的页只提供说明 | 是 | 四方都标注 |
 | [播放器通知](#播放器通知) | 支持音乐回退，扩展元数据和视频分类部分支持 | 否 | 三个事件都只标注 SSP |
+| [键盘模拟手柄](usage.md#键盘模拟手柄) | 支持按键分配、解除、清空和五种手柄事件；没有实体手柄输入 | 否 | [SSP 2.9.45 扩展](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/gamepad/notes_gamepad_keyassign.md) |
 
 ## 功能矩阵
 

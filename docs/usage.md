@@ -73,6 +73,18 @@ Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-laye
 
 静态 `balloon --shell … --preview` 和 PNG 导出仍是一张合成图，不能像常驻窗口那样分别拖动。
 
+### 键盘模拟手柄
+
+点击角色或气球使它获得焦点。本地 Ghost 可以在 `OnInitialize` 的 `ValueNotify` 或普通回复中发送：
+
+```text
+\![gamepad,keyassign,w,LeftStickY+]\![gamepad,keyassign,s,LeftStickY-]\![gamepad,keyassign,space,A]
+```
+
+按住空格只产生一次 `OnGamepadButtonDown`，松开产生 `OnGamepadButtonUp`。同时按住 W 和 S 时摇杆回中。虚拟手柄编号为 `4`，事件的最后一项 `Reference` 是 `keyboard`。`\![gamepad,keyunassign,space]` 解除一个键，`\![gamepad,keyclear]` 清空当前 Ghost 的映射。切换 Shell 不清空映射；重载 SHIORI 后需重新注册。
+
+同一 YASSP 实例中，**所有绑定了该键的活跃 Ghost** 都能按自己的映射收到手柄事件。已绑定的键不重复发送 `OnKeyPress`。切换到其他应用时释放按住的键；不会读取其他应用或编辑框中的输入。不接收实体手柄。详见[手柄事件对照](shiori-events.md#手柄)。
+
 ## 管理器
 
 右键主角 → **功能 → 管理器**，或在角色窗口按 `Ctrl+E`。一个数据目录只开一个管理器。标题栏显示它当前控制的 Ghost。换一个角色按 `Ctrl+E` 会切过去；该 Ghost 退出时，管理器转到其他仍在运行的角色。`yassp --explorer` 也可唤起同一窗口。

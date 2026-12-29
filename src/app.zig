@@ -151,6 +151,110 @@ test "unattended transport limits are explicit and ghost lists stop at flags" {
     try std.testing.expectEqualStrings("b", shortcut.roots[1]);
 }
 
+test "gamepad routes shared assignments and retires only holds still owned by a departing window" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    // File-backed IPC exercises the actual private notices without a desktop.
+    {
+        const replies = try tmp.dir.createFile(io, "replies", .{});
+        defer replies.close(io);
+        for (0..32) |_| try ipc.send(io, replies, .response, "");
+    }
+    const replies = try tmp.dir.openFile(io, "replies", .{});
+    defer replies.close(io);
+    var net: Network = undefined;
+    var app: App = undefined;
+    app.io = io;
+    app.gpa = a;
+    app.opts = .{};
+    app.quitting = false;
+    app.pickers = .{};
+    app.activity = .{};
+    app.pad_press_time = @splat(0);
+    app.count = 4;
+    var residents: [4]Instance = undefined;
+    const names = [_]Bytes{ "first", "shared", "single", "second" };
+    var opened: usize = 0;
+    defer for (residents[0..opened]) |*inst| inst.client.child.stdin.?.close(io);
+    for (&residents, names, 0..) |*inst, name, i| {
+        app.instances[i] = inst;
+        inst.io = io;
+        inst.id = @splat(@intCast(i));
+        inst.g.name = name;
+        inst.g.root = name;
+        inst.closing = false;
+        inst.disconnected = false;
+        inst.pad = .{};
+        inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+        inst.client.child.id = null;
+        inst.client.child.stdin = try tmp.dir.createFile(io, name, .{});
+        inst.client.child.stdout = replies;
+        opened += 1;
+    }
+    const both = relay.Notice{ .kind = .pad_interest, .pad_mask = .{ 0, 18, 0, 0 } };
+    const one = relay.Notice{ .kind = .pad_interest, .pad_mask = .{ 0, 2, 0, 0 } };
+    const none = relay.Notice{ .kind = .pad_interest, .pad_mask = .{ 0, 0, 0, 0 } };
+    const first = relay.Notice{ .kind = .pad_button, .pad_key = 'A', .pad_down = true, .pad_time = 10 };
+    const other = relay.Notice{ .kind = .pad_button, .pad_key = 'D', .pad_down = true, .pad_time = 10 };
+    const up = relay.Notice{ .kind = .pad_button, .pad_key = 'A', .pad_time = 10 };
+    const reset = relay.Notice{ .kind = .pad_button };
+    const close = relay.Notice{ .kind = .close };
+    _ = try app.message(&net, a, 1, both);
+    _ = try app.message(&net, a, 2, one);
+    _ = try app.message(&net, a, 2, one);
+    // An interested source handles its own binding locally, without echo.
+    _ = try app.message(&net, a, 1, first);
+    _ = try app.message(&net, a, 1, up);
+    var press = first;
+    press.event = .{ .id = "OnKeyPress", .refs = &.{"not pad input"} };
+    _ = try app.message(&net, a, 0, press);
+    var hold = first;
+    hold.pad_time = 20;
+    _ = try app.message(&net, a, 3, hold);
+    // The old window's pipe still contains a release and a complete tap.
+    // Neither can cancel the newer hold, even when focus is reset.
+    _ = try app.message(&net, a, 0, up);
+    _ = try app.message(&net, a, 0, first);
+    _ = try app.message(&net, a, 0, up);
+    // A different key and a repeated press in the same clock tick still count.
+    _ = try app.message(&net, a, 0, other);
+    _ = try app.message(&net, a, 0, reset);
+    _ = try app.message(&net, a, 0, other);
+    _ = try app.message(&net, a, 3, close);
+    _ = try app.message(&net, a, 3, hold);
+    // Even after retirement a queued old press must not revive the key.
+    _ = try app.message(&net, a, 0, first);
+    _ = try app.message(&net, a, 2, none);
+    app.detach(0); // No final release arrived for D.
+    _ = try app.message(&net, a, 0, none);
+
+    const expected = [_][]const relay.Notice{
+        &.{both},
+        &.{ one, first, first, other, .{ .kind = .pad_button, .pad_key = 'D' }, other, up, none, reset },
+        &.{ both, first, up, first, first, reset, none },
+        &.{ both, close },
+    };
+    for (names, expected) |name, messages| {
+        const file = try tmp.dir.openFile(io, name, .{});
+        defer file.close(io);
+        for (messages) |*want| {
+            const frame = try ipc.receive(io, a, file) orelse return error.MissingPadNotice;
+            const actual = try relay.decode(relay.Notice, a, frame.payload);
+            try std.testing.expectEqual(want.kind, actual.kind);
+            try std.testing.expectEqualDeep(want.pad_mask, actual.pad_mask);
+            try std.testing.expectEqual(want.pad_key, actual.pad_key);
+            try std.testing.expectEqual(want.pad_down, actual.pad_down);
+            try std.testing.expect(actual.pad_time == null);
+            try std.testing.expect(actual.event == null);
+        }
+        try std.testing.expect(try ipc.receive(io, a, file) == null);
+    }
+}
+
 test "Ghost lifecycle supervisor resolves aliases against installed and available Ghosts, not launch history" {
     const packs = [_]t.Pack{
         .{ .name = "One", .path = "/one" },
@@ -1028,6 +1132,17 @@ const BackendGeneration = struct {
     }
 };
 
+const pad_key_count = 256;
+const PadKeys = std.bit_set.Array(u64, pad_key_count);
+const PadRoute = struct {
+    assigned: PadKeys = .empty,
+    peers: PadKeys = .empty,
+    // Exactly one source owns a key at a time. A recipient only gets
+    // releases for presses actually forwarded during its registration.
+    sent: PadKeys = .empty,
+    received: PadKeys = .empty,
+};
+
 const Instance = struct {
     arena: Arena,
     io: Io,
@@ -1059,6 +1174,7 @@ const Instance = struct {
     windows_seen: [t.max_scopes]screen.Window = undefined,
     windows_count: usize = 0,
     geometry_pending: bool = false,
+    pad: PadRoute = .{},
     address_bar: ?relay.AddressBar = null,
     prompt: union(enum) { none, active: usize, dismissed: u64 } = .none,
     asset_queue: asset_request.Queue,
@@ -1201,6 +1317,20 @@ const Instance = struct {
 
     pub fn send(self: *Instance, a: Allocator, msg: relay.Notice) !void {
         _ = try self.call(a, .signal, try relay.encode(a, msg));
+    }
+
+    fn sendPad(self: *Instance, a: Allocator, key: ?u8, down: bool, encoded: *?Bytes) void {
+        // Never relay the incoming notice: no event, text or other key data.
+        if (encoded.* == null) encoded.* = relay.encode(a, .{
+            .kind = @as(@FieldType(relay.Notice, "kind"), .pad_button),
+            .pad_key = key,
+            .pad_down = down,
+        }) catch |err| {
+            std.log.warn("gamepad notice: {t}", .{err});
+            return;
+        };
+        _ = self.call(a, .signal, encoded.*.?) catch return;
+        if (key) |vk| self.pad.received.setValue(vk, down) else self.pad.received = .empty;
     }
 
     fn peerRequest(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
@@ -1420,6 +1550,7 @@ const App = struct {
     status_source: statusfeed.Source = .{},
     bin: recycle.Monitor = .{},
     pickers: dialogs.Queue = .{},
+    pad_press_time: [pad_key_count]u64 = @splat(0),
     geometry_dirty: bool = false,
     relations: screen.Relations = .{},
     activity: history.Store = .{},
@@ -1520,6 +1651,7 @@ const App = struct {
         self.geometry_dirty = true;
         self.instances[self.count] = cached;
         self.count += 1;
+        self.publishPadPeers(a);
         self.manager.dirty = true;
         // Resume elapsed time and MRU order without another launch or Balloon selection.
         const g = &cached.g;
@@ -1637,6 +1769,7 @@ const App = struct {
         inst.dialog_dir = null;
         inst.windows_count = 0;
         inst.geometry_pending = self.count != 0;
+        inst.pad = .{};
         inst.address_bar = null;
         inst.prompt = .none;
         inst.asset_queue = .{};
@@ -1758,6 +1891,7 @@ const App = struct {
         inst.tray = self.openTray(inst);
         self.instances[self.count] = inst;
         self.count += 1;
+        self.publishPadPeers(a);
         self.geometry_dirty = true;
         self.manager.dirty = true;
         if (halted != null) library.recordHalt(self.io, self.base, null) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
@@ -1799,12 +1933,92 @@ const App = struct {
     }
 
     fn detach(self: *App, i: usize) void {
-        self.windowsChanged(self.instances[i]);
+        const inst = self.instances[i];
+        self.windowsChanged(inst);
         self.manager.dirty = true;
-        self.pickers.forget(self.instances[i].id);
-        self.activity.stop(self.instances[i].g.root, relay.time(self.io));
+        self.pickers.forget(inst.id);
+        self.activity.stop(inst.g.root, relay.time(self.io));
         self.count -= 1;
         for (i..self.count) |j| self.instances[j] = self.instances[j + 1];
+        // Also cover a worker that disappeared without a close request.
+        if (!inst.closing and !inst.disconnected) {
+            var scratch = Arena.init(self.gpa);
+            defer scratch.deinit();
+            self.retirePad(scratch.allocator(), inst);
+        }
+        inst.pad.received = .empty;
+    }
+
+    fn publishPadPeers(self: *App, a: Allocator) void {
+        if (self.quitting) return;
+        var all: PadKeys = .empty;
+        var shared: PadKeys = .empty;
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            shared.setUnion(all.intersectWith(inst.pad.assigned));
+            all.setUnion(inst.pad.assigned);
+        }
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.closing or inst.disconnected) continue;
+            const mask = all.differenceWith(inst.pad.assigned).unionWith(shared);
+            if (mask.eql(inst.pad.peers)) continue;
+            inst.pad.sent.setIntersection(mask);
+            inst.send(a, .{ .kind = .pad_interest, .pad_mask = mask.masks }) catch continue;
+            inst.pad.peers = mask;
+        }
+    }
+
+    fn padButton(self: *App, a: Allocator, source: *Instance, key: ?u8, down: bool, time: ?u64) void {
+        if (key) |vk| {
+            if (source.pad.sent.isSet(vk) == down) return;
+            if (down) {
+                if (!source.pad.peers.isSet(vk)) return;
+                // Each pipe is FIFO, but an older tap can arrive after another
+                // window's press. Keep its watermark even after release.
+                if (time) |stamp| {
+                    if (stamp < self.pad_press_time[vk]) return;
+                    self.pad_press_time[vk] = stamp;
+                }
+                source.pad.received.unset(vk);
+            }
+            source.pad.sent.setValue(vk, down);
+        } else if (source.pad.sent.eql(.empty)) return;
+
+        var encoded: ?Bytes = null;
+        for (self.instances[0..self.count]) |peer| {
+            if (peer == source or peer.closing or peer.disconnected) continue;
+            if (key) |vk| {
+                // A new focus owner's press can overtake the old owner's
+                // release because the two pipes are polled independently.
+                if (down) peer.pad.sent.unset(vk);
+                if (!peer.pad.assigned.isSet(vk) or (!down and !peer.pad.received.isSet(vk))) continue;
+            } else {
+                if (peer.pad.received.eql(.empty)) continue;
+                // Cancel opposing directions together, but never reset keys
+                // already owned by a different window.
+                if (!peer.pad.received.subsetOf(source.pad.sent)) {
+                    var keys = peer.pad.received.intersectWith(source.pad.sent);
+                    while (keys.toggleFirstSet()) |vk| {
+                        var single: ?Bytes = null;
+                        peer.sendPad(a, @intCast(vk), false, &single);
+                    }
+                    continue;
+                }
+            }
+            peer.sendPad(a, key, down, &encoded);
+        }
+        if (key == null) source.pad.sent = .empty;
+    }
+
+    fn retirePad(self: *App, a: Allocator, inst: *Instance) void {
+        if (self.quitting) return;
+        self.padButton(a, inst, null, false, null);
+        if (!inst.pad.assigned.eql(.empty)) self.publishPadPeers(a);
+    }
+
+    fn beginClosing(self: *App, a: Allocator, inst: *Instance) void {
+        inst.closing = true;
+        self.retirePad(a, inst);
     }
 
     // A move may leave both relation sets unchanged. Only other residents
@@ -2936,7 +3150,7 @@ const App = struct {
             },
             .vanish_ready => if (inst.ticket) |*ticket| {
                 if (!inst.closing and !self.quitting and try ticket.ready(msg.vanish_id orelse return false, msg.reason))
-                    inst.closing = true;
+                    self.beginClosing(a, inst);
             },
             .install => if (!self.quitting and !inst.closing and !inst.disconnected) self.dropped(a, inst, msg.others) catch |err| std.log.warn("drop: {t}", .{err}),
             .manager_proxy => {
@@ -3235,6 +3449,21 @@ const App = struct {
                 };
             },
             .event, .other_call, .talk_before, .talk_after => self.deliver(a, inst, msg) catch |err| std.log.warn("peer event: {t}", .{err}),
+            .pad_interest => {
+                if (self.quitting or inst.disconnected or self.opts.headless) return false;
+                const keys = PadKeys{ .masks = msg.pad_mask orelse return error.InvalidWorkerCommand };
+                if (inst.pad.assigned.eql(keys)) return false;
+                inst.pad.assigned = keys;
+                inst.pad.received.setIntersection(keys);
+                // A switch may be cancelled or cached. Remember assignments
+                // made during farewell, but never advertise an inactive peer.
+                if (!inst.closing) self.publishPadPeers(a);
+            },
+            .pad_button => {
+                if (self.quitting or inst.closing or inst.disconnected or self.opts.headless) return false;
+                if (msg.pad_key == null and msg.pad_down) return error.InvalidWorkerCommand;
+                self.padButton(a, inst, msg.pad_key, msg.pad_down, msg.pad_time);
+            },
             .geometry => {
                 const report = msg.windows orelse return error.InvalidWorkerCommand;
                 if (report.len > t.max_scopes) return error.InvalidWorkerCommand;
@@ -3265,7 +3494,7 @@ const App = struct {
                     return false;
                 };
                 if (is(result, "closing")) {
-                    inst.closing = true;
+                    self.beginClosing(a, inst);
                     if (reply.idle_last == true) {
                         // The only resident already accepted its farewell.
                         // Stop admission without broadcasting another quit.
@@ -3280,7 +3509,7 @@ const App = struct {
                     self.finishAll(a, msg.scope, msg.menu_scope, .quit);
                 } else if (!inst.closing) {
                     try inst.send(a, msg);
-                    inst.closing = true;
+                    self.beginClosing(a, inst);
                 }
             },
             .peer_boot => {
@@ -3296,6 +3525,11 @@ const App = struct {
                 inst.closing = false;
                 self.manager.dirty = true;
                 // The farewell excluded this resident from snapshot broadcasts.
+                if (!inst.disconnected and !inst.pad.received.eql(.empty)) {
+                    var encoded: ?Bytes = null;
+                    inst.sendPad(a, null, false, &encoded);
+                }
+                self.publishPadPeers(a);
                 self.syncManagerProxy(a, inst);
                 if (!inst.disconnected) inst.send(a, .{
                     .kind = .activity,
@@ -3368,8 +3602,9 @@ const App = struct {
                     std.log.warn("change Ghost: {t}", .{err});
                     return false;
                 };
-                inst.closing = true;
+                self.beginClosing(a, inst);
             },
+            .draining => if (!inst.closing) self.beginClosing(a, inst),
             .stopped, .failed, .cache_suspended => {
                 if (msg.kind == .failed and !self.quitting)
                     library.recordHalt(self.io, self.base, inst.g.name) catch |err| std.log.warn("Ghost halt history: {t}", .{err});
@@ -3378,6 +3613,7 @@ const App = struct {
                     // endpoint (503), not silently send the next packet to a peer.
                     self.activity.stop(inst.g.root, relay.time(self.io));
                     inst.disconnected = true;
+                    self.retirePad(a, inst);
                     inst.closeTray();
                     self.windowsChanged(inst);
                     return false;
@@ -3518,7 +3754,7 @@ const App = struct {
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
                 switch (msg.kind) {
-                    .balloon_question, .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary => if (relay.endedReport(report)) continue,
+                    .balloon_question, .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary, .pad_interest, .pad_button => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -4617,6 +4853,7 @@ test "temporary Ghost expiry stops the listener only after the last resident acc
         inst.temporary = true;
         inst.closing = false;
         inst.disconnected = false;
+        inst.pad = .{};
         inst.prompt = .none;
         inst.address_bar = null;
         inst.client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true };
@@ -5031,6 +5268,7 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
         inst.replacement_key = null;
         inst.closing = false;
         inst.disconnected = false;
+        inst.pad = .{};
         inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
         inst.client.child.id = null;
         inst.client.child.stdin = input;
@@ -5946,6 +6184,7 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     child.replacement_key = null;
     child.closing = true;
     child.disconnected = false;
+    child.pad = .{};
     child.replacement = .{ .name = "", .path = try gpa.dupe(u8, "/second") };
     defer child.clearReplacement(gpa);
     var app: App = undefined;
@@ -5955,6 +6194,7 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     app.manager.store.data = .{};
     app.activity = .{};
     app.instances[0] = &child;
+    app.count = 1;
     var net: Network = undefined;
 
     // OnGhostChanging can still be blocked. Do not consume a settings job

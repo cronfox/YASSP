@@ -8192,6 +8192,85 @@ const PointerPeer = struct {
     }
 };
 
+test "resident gamepad delivers assigned key edges, retains ordinary keys and releases on focus loss" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const bind = "\\![gamepad,keyassign,d,DPadRight]";
+    const key: relay.Gesture = .{ .input = .{ .kind = .key, .vk = 'D' } };
+    var up = key;
+    up.input.key_up = true;
+    try s.restricted(a, bind, true, 0, false);
+    try s.gesture(a, key);
+    try s.gesture(a, up);
+    try peer.expect(&.{"OnKeyPress"});
+    try s.restricted(a, bind, false, 0, true);
+    try peer.expect(&.{});
+    try s.dispatchPad(a);
+    try s.gesture(a, key);
+    try s.gesture(a, key);
+    try s.gesture(a, up);
+    try s.gesture(a, key);
+    try s.gesture(a, .{ .input = .{ .kind = .focus_lost } });
+    try s.dispatchPad(a);
+    try peer.arguments(1, &.{ "4", "DPadRight", "keyboard" });
+    try peer.expect(&.{ "OnGamepadConnected", "OnGamepadButtonDown", "OnGamepadButtonUp", "OnGamepadButtonDown", "OnGamepadButtonUp" });
+    try s.stage.start("\\![gamepad,keyclear]\\e", false, 0);
+    // Private profile grants suppress public talk, not local pad control.
+    s.stage.player.confidential = true;
+    try s.advance(0);
+    try s.dispatchPad(a);
+    try s.gesture(a, key);
+    try peer.expect(&.{ "OnGamepadDisconnected", "OnKeyPress" });
+}
+
+test "gamepad routing excludes editors, repeats, unrelated keys and peer echoes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: PointerPeer = .{};
+    const s = peer.connect(&fixture);
+    const bridge = s.bridge;
+    var mask: [4]u64 = @splat(0);
+    mask['W' / 64] = 1 << ('W' % 64);
+    bridge.setPeerAssignments(mask);
+    const key: t.Input = .{ .kind = .key, .vk = 'W' };
+    try s.gesture(a, .{ .input = key, .editor_serial = 19 });
+    try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 'S' } });
+    try s.gesture(a, .{ .input = key, .pad_only = true });
+    try peer.expect(&.{"OnKeyPress"});
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try s.gesture(a, .{ .input = key });
+    var repeat = key;
+    repeat.repeat = 2;
+    try s.gesture(a, .{ .input = repeat });
+    try s.gesture(a, .{ .input = .{ .kind = .focus_lost, .pointer_only = true } });
+    const pressed = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expect(pressed.kind == .pad_button and pressed.pad_key == 'W' and pressed.pad_down);
+    try s.gesture(a, .{ .input = .{ .kind = .focus_lost } });
+    const released = try relay.decode(relay.Notice, a, try bridge.poll(a));
+    try std.testing.expect(released.kind == .pad_button and released.pad_key == null and !released.pad_down);
+    try s.restricted(a, "\\![gamepad,keyassign,w,A]", false, 0, false);
+    try s.dispatchPad(a);
+    _ = try bridge.poll(a);
+    try s.gesture(a, .{ .input = key, .pad_only = true });
+    try s.gesture(a, .{ .input = .{ .kind = .focus_lost }, .pad_only = true });
+    try std.testing.expectEqualStrings("", try bridge.poll(a));
+    try peer.expect(&.{ "OnKeyPress", "OnKeyPress", "OnGamepadConnected", "OnGamepadButtonDown", "OnGamepadButtonUp" });
+}
+
 test "resident pointer dispatches Ex first, preserves middle compatibility and honors replies before clicks and menus" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15551,6 +15630,8 @@ const Session = struct {
     archives: @import("script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
     sntp: sntp.Manager = .{},
+    pad: @import("gamepad.zig").Pad = .{},
+    forwarded_keys: std.StaticBitSet(256) = .empty,
     web_root: ?u64 = null,
     bin_allowed: ?u64 = null,
     bin_pending: ?struct { generation: u64, at: u64 } = null,
@@ -15854,6 +15935,9 @@ const Session = struct {
         self.bridge.sound.beginShutdown(self.io, self.gpa);
         if (channel.loaded) {
             try channel.unload(a, self.stage.g);
+            try self.releasePeers(a);
+            self.pad = .{};
+            self.bridge.updateAssignments(&self.pad, false);
             self.inspector.clearScripts();
             self.inspector = .{ .unlocked = self.inspector.unlocked };
             if (self.inspector_memory) |*memory| _ = memory.reset(.free_all);
@@ -16573,6 +16657,8 @@ const Session = struct {
                 try self.issue(a, d, confidential, depth);
             } else if (!external and is(token.args[0], "set") and (is(token.args[1], "trayicon") or is(token.args[1], "trayballoon"))) {
                 try self.tray(a, token.args, depth);
+            } else if (!external and is(token.args[0], "gamepad")) {
+                self.configurePad(token.args);
             } else if (!external and is(token.args[0], "sound")) {
                 _ = try self.sound(a, &token, depth, confidential);
             } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
@@ -17386,6 +17472,51 @@ const Session = struct {
         if (!self.stage.player.busy) self.done = try self.vanish.complete(self.bridge, a);
     }
 
+    fn configurePad(self: *Session, args: []const Bytes) void {
+        if (self.authority != .ghost or self.close_by != null) return;
+        self.pad.configure(args);
+        self.bridge.updateAssignments(&self.pad, false);
+        if (self.pad.count != 0) self.bridge.wake.set(self.io);
+    }
+
+    // Only mapped edges from a focused, non-editor window cross the
+    // supervisor channel. Do not forward text, modifiers or peer input.
+    fn forwardPad(self: *Session, a: Allocator, input: t.Input, at: ?u64) !void {
+        const vk = std.math.cast(u8, if (input.physical_vk == 0) input.vk else input.physical_vk) orelse return;
+        if (input.key_up) {
+            if (!self.forwarded_keys.isSet(vk)) return;
+            self.forwarded_keys.unset(vk);
+        } else {
+            if (input.repeat > 1 or !self.bridge.peerAssigned(vk) or self.forwarded_keys.isSet(vk)) return;
+            self.forwarded_keys.set(vk);
+        }
+        try self.bridge.signal(a, .{ .kind = .pad_button, .pad_key = vk, .pad_down = !input.key_up, .pad_time = at orelse history.moment(self.io) });
+    }
+
+    fn releasePeers(self: *Session, a: Allocator) !void {
+        if (self.forwarded_keys.count() == 0) return;
+        try self.bridge.signal(a, .{ .kind = .pad_button });
+        self.forwarded_keys = .empty;
+    }
+
+    fn dispatchPad(self: *Session, a: Allocator) !void {
+        // A response may change the bindings again. Deliver those transitions
+        // on a later turn, never recursively during the assigning command.
+        const count = @min(self.pad.count, self.exchanges_left, 24);
+        var await_peers = false;
+        defer if (!await_peers and self.pad.count != 0) self.bridge.wake.set(self.io);
+        for (0..count) |_| {
+            if (self.exchanges_left == 0 or self.bridge.stop.isSet()) break;
+            if (!self.done and self.pad.connecting() and self.stage.info.others.len != 0 and self.bridge.padRoutingPending()) {
+                // The controller wakes us once its routing table is live.
+                await_peers = true;
+                break;
+            }
+            const event = self.pad.next() orelse break;
+            _ = try self.send(a, event);
+        }
+    }
+
     fn control(self: *Session, a: Allocator, c: t.Control) anyerror!bool {
         const stage = &self.stage;
         const now = relay.time(self.io);
@@ -17586,6 +17717,10 @@ const Session = struct {
                 } else try self.pose(a, c.scope);
             },
             .animation => try stage.animation(c, now),
+            .gamepad => {
+                if (stage.player.external or stage.player.authority != .ghost) return false;
+                self.configurePad(c.args);
+            },
             .move => {
                 try self.startMove(a, c);
                 return true;
@@ -18032,6 +18167,15 @@ const Session = struct {
     }
 
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
+        if (g.pad_only) {
+            if (self.close_by != null or self.done or self.cached) return;
+            if (g.input.kind == .focus_lost) {
+                self.pad.releaseSource(true);
+            } else if (g.input.key_up or !self.stage.prompt.active()) {
+                _ = self.pad.edge(g.input, true);
+            }
+            return self.dispatchPad(a);
+        }
         if (g.os_event) |event| {
             if (self.close_by != null or self.done) return;
             defer if (self.minimized) self.cancelPointer();
@@ -18057,6 +18201,17 @@ const Session = struct {
             else => self.userControl(a, cmd),
         };
         if (g.relations) |relations| return self.geometry.global.update(self.gpa, a, self.dispatcher(), relations, true);
+        if ((input.kind == .focus_lost and !input.pointer_only) or input.kind == .minimize) {
+            self.pad.releaseSource(false);
+            try self.releasePeers(a);
+        }
+        if (input.kind == .key) {
+            if (input.key_up or (g.editor_serial == 0 and !self.stage.prompt.active())) {
+                try self.forwardPad(a, input, g.pad_time);
+                if (self.pad.key(input)) return self.dispatchPad(a);
+            }
+            if (input.key_up) return;
+        }
         if (input.kind == .key and input.ctrl and input.shift and input.vk == 'M' and self.synthesis != null)
             return self.stopSynthesis(a);
         if (interaction.shortcut(&input)) |cmd| return self.userControl(a, cmd);
@@ -18659,6 +18814,7 @@ const Session = struct {
                 try self.replaceUpdates(msg);
                 self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
+                self.bridge.updateAssignments(&self.pad, true);
                 self.stage.player.reading.enabled = self.synthesis != null;
                 self.stage.temporary = msg.temporary;
                 self.temporary_pending = false;
@@ -18759,6 +18915,9 @@ const Session = struct {
         if (self.switch_script) |owned| self.gpa.free(owned);
         self.switch_script = null;
         self.switching = false;
+        self.pad.release();
+        try self.releasePeers(a);
+        try self.dispatchPad(a);
         _ = try self.send(a, .{ .id = "OnCacheSuspend" });
         // Both the farewell and OnCacheSuspend's ValueNotify can start audio.
         self.bridge.sound.beginShutdown(self.io, self.gpa);
@@ -19269,6 +19428,11 @@ const Session = struct {
             if (pending.generation != self.stage.generation or now >= pending.expires or self.close_by != null) self.cancelBalloon();
         }
         if (self.vanish.turn_due) |due| if (now >= due) self.turnPage(now);
+        if (self.stage.prompt.active()) {
+            self.pad.release();
+            try self.releasePeers(a);
+        }
+        if (self.pad.count != 0) try self.dispatchPad(a);
         try self.sntp.poll(a, self.clockHost(), now);
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
             defer delivery.finish();
@@ -19607,6 +19771,10 @@ const Session = struct {
                 .messenger => |queued| self.deliverMessage(a, queued, relay.time(self.io)) catch |err| std.log.warn("messenger reply: {t}", .{err}),
                 .deferred => |raw| self.deferredNotice(a, raw) catch |err| std.log.warn("deferred notice: {t}", .{err}),
                 .release_packages => self.releasePackages(),
+                .release_keys => {
+                    self.pad.release();
+                    try self.releasePeers(a);
+                },
                 .reset_declined => self.display_reset_pending = false,
                 .manager_proxy => |enabled| self.stage.manager_proxy = enabled,
                 .request => |req| {

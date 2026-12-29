@@ -355,10 +355,58 @@ fn keyInput(symbol: u32, code: u16, state: u32) t.Input {
     return .{
         .kind = .key,
         .vk = virtualKey(symbol, code),
+        .physical_vk = switch (symbol) {
+            0xffe1...0xffe4 => 160 + symbol - 0xffe1, // Shift_L/R, Control_L/R
+            0xffe9 => 164,
+            0xffea, 0xfe03 => 165, // Alt_R, ISO_Level3_Shift
+            else => 0,
+        },
         .ctrl = state & 4 != 0,
         .shift = state & 1 != 0,
         .alt = state & 8 != 0,
     };
+}
+
+const KeyState = struct {
+    repeat: u32 = 0,
+    vk: u8 = 0,
+    physical_vk: u8 = 0,
+    owner: enum { window, ime, menu } = .window,
+
+    fn imePress(self: *KeyState) void {
+        // Only the original press can establish ownership. A repeat
+        // consumed by a newly opened editor still owes the driver an up.
+        if (self.repeat == 0) self.owner = .ime;
+    }
+
+    fn transition(self: *KeyState, event: t.Input, pressed: bool) ?t.Input {
+        if (self.owner != .window) return null;
+        // Releasing Shift or switching layout can change the keysym while
+        // a key is held. Finish the same key that the driver saw go down.
+        if (self.repeat == 0) {
+            if (!pressed or event.vk == 0) return null;
+            self.vk = @intCast(event.vk);
+            self.physical_vk = @intCast(event.physical_vk);
+        }
+        var input = event;
+        input.vk = self.vk;
+        input.physical_vk = self.physical_vk;
+        input.key = @import("../interaction.zig").keyName(self.vk);
+        input.key_up = !pressed;
+        if (pressed) {
+            self.repeat +|= 1;
+            input.repeat = self.repeat;
+        } else self.repeat = 0;
+        return input;
+    }
+};
+
+// X11 without detectable autorepeat reports a synthetic release/press
+// pair. The second event still counts as another normal key press.
+fn repeatPair(release: *const Key, next: *const Event) bool {
+    return next.kind == .key_press and next.key.header.window == release.header.window and
+        next.key.header.time == release.header.time and next.key.code == release.code and
+        (release.code != 0 or next.key.value == release.value);
 }
 
 fn offerToIme(input: *const t.Input) bool {
@@ -483,8 +531,9 @@ const Pump = struct {
     popup: menu.Popup = .{},
     popup_owner: ?*Window = null,
     choosing: bool = false,
-    repeats: [256]u32 = @splat(0),
-    suppressed: [256]bool = @splat(false),
+    keys: [512]KeyState = @splat(.{}),
+    focus_transfer: ?struct { from: *Window, idle: c_uint } = null,
+    pending_key_loss: ?t.WindowId = null,
     updating: bool = false,
     done: bool = false,
     failure: ?anyerror = null,
@@ -791,6 +840,7 @@ const Pump = struct {
 
     fn send(self: *Pump, input: t.Input) !void {
         if (self.done or self.updating or self.mode != .desktop) return;
+        if (input.kind == .focus_lost and !input.pointer_only) self.pending_key_loss = null;
         // Mapping/hiding a widget can synchronously emit GTK signals. Never
         // re-enter the driver while converting its borrowed frame buffers.
         self.updating = true;
@@ -845,6 +895,7 @@ const Pump = struct {
         self.mode.desktop.didPresent();
         if (update.text_input != self.text_input) {
             self.text_input = update.text_input;
+            if (self.focus_transfer) |transfer| self.cancelKeys(transfer.from.id);
             if (!self.text_input) self.api.gtk_im_context_reset(self.im.?);
             if (self.focused != null) self.imFocus(self.text_input);
         }
@@ -861,6 +912,7 @@ const Pump = struct {
             else
                 self.front() orelse shell orelse return;
             owner.clearButtons();
+            self.cancelKeys(owner.id);
             // A script may request a popup before any bitmap is visible.
             if (!owner.mapped) try owner.showAnchor();
             self.popup_owner = owner;
@@ -899,7 +951,7 @@ const Pump = struct {
             for (self.order[0..self.count]) |w| self.api.gtk_window_group_add_window(group, w.widget);
             defer for (self.order[0..self.count]) |w| self.api.gtk_window_group_remove_window(group, w.widget);
             const selection = try dialog.run(self.gpa, 0, self.pulse(), self.mode.desktop);
-            if (gtk.heldActivation()) |key| self.suppressed[virtualKey(key.symbol, key.code)] = true;
+            if (gtk.heldActivation()) |key| self.keyState(key.symbol, key.code).owner = .menu;
             break :blk selection orelse return;
         };
         defer self.gpa.free(paths);
@@ -1036,19 +1088,61 @@ const Pump = struct {
         w.send(.{ .kind = .text, .text = std.mem.span(text) }) catch |err| self.fail(err);
     }
 
-    // Quarantine a menu key through release, even when GTK destroys the
-    // grab first and returns focus to a different part of this Ghost.
+    fn keyState(self: *Pump, symbol: u32, code: u16) *KeyState {
+        // XKB keycodes are 8-bit. Keep a separate range for synthetic
+        // events without a hardware code and extended Wayland keycodes.
+        if (code != 0 and code < 256) return &self.keys[code];
+        const input = keyInput(symbol, code, 0);
+        return &self.keys[256 + if (input.physical_vk != 0) input.physical_vk else input.vk];
+    }
+
+    // GDK delivers focus-out and focus-in in separate main-loop iterations.
+    // Let queued events run before deciding that the whole Ghost lost focus.
+    fn focusExpired(from: *Window) callconv(.c) c_int {
+        from.pump.focus_transfer = null;
+        from.pump.cancelKeys(from.id);
+        return 0;
+    }
+
+    fn stopTransfer(self: *Pump) void {
+        const transfer = self.focus_transfer orelse return;
+        self.focus_transfer = null;
+        _ = self.api.g_source_remove(transfer.idle);
+    }
+
+    fn cancelKeys(self: *Pump, id: t.WindowId) void {
+        self.stopTransfer();
+        // Destruction and modal entry can be synchronous during a driver
+        // update. Only the outer pump may deliver the resulting release.
+        for (&self.keys) |*state| {
+            if (state.repeat == 0) continue;
+            state.repeat = 0;
+            self.pending_key_loss = id;
+        }
+    }
+
+    fn flushKeyLoss(self: *Pump) !void {
+        if (self.pending_key_loss) |id| try self.send(.{ .kind = .focus_lost, .window = id });
+    }
+
+    // A menu or IM owns a press until physical release, even if the
+    // editor closes or a menu grab moves focus to a different part.
     fn observeKey(target: ?*W, key: *const Key, self: *Pump) callconv(.c) c_int {
-        const vk = virtualKey(key.value, key.code);
+        const state = self.keyState(key.value, key.code);
         if (key.header.kind == .key_release) {
-            self.suppressed[vk] = false;
-            self.repeats[vk] = 0;
+            if (self.x11 and (state.repeat != 0 or state.owner != .window)) {
+                if (self.api.gdk_event_peek()) |next| {
+                    defer self.api.gdk_event_free(next);
+                    if (repeatPair(key, next)) return 1;
+                }
+            }
+            state.owner = .window;
         } else if (self.choosing or self.popup.handle != null) {
-            self.suppressed[vk] = true;
+            state.owner = .menu;
         } else if (target) |widget| {
             if (self.task) |*task| if (widget == task.widget) return 0;
             for (self.order[0..self.count]) |w| if (widget == w.widget) return 0;
-            self.suppressed[vk] = true;
+            state.owner = .menu;
         }
         return 0;
     }
@@ -1089,6 +1183,7 @@ const Pump = struct {
         while (!self.done) {
             _ = gtk.api.g_main_context_iteration(null, 1);
             if (desktop and !self.done) try self.selected();
+            try self.flushKeyLoss();
         }
         if (self.failure) |err| return err;
     }
@@ -1195,7 +1290,7 @@ const Window = struct {
     fn deinit(self: *Window) void {
         if (self.animation) |iter| gtk.api.g_object_unref(iter);
         self.clearButtons();
-        self.focus(false);
+        self.focus(.retired);
         gtk.api.gtk_widget_destroy(self.widget);
         if (self.region) |region| self.api.cairo_region_destroy(region);
         if (self.input_region) |region| self.api.cairo_region_destroy(region);
@@ -1307,9 +1402,13 @@ const Window = struct {
         self.api.gdk_window_set_cursor(native, cursor.*);
     }
 
-    fn focus(self: *Window, gained: bool) void {
+    fn focus(self: *Window, change: enum { gained, lost, retired }) void {
         const pump = self.pump;
-        if (gained) {
+        if (change == .gained) {
+            if (pump.focus_transfer) |transfer| {
+                // Regaining the same window is not a sibling handoff.
+                if (transfer.from == self) pump.cancelKeys(self.id) else pump.stopTransfer();
+            }
             pump.focused = self;
             // Wayland can reactivate an xdg toplevel (including our task
             // anchor) by focus alone, without clearing an iconified bit.
@@ -1323,7 +1422,15 @@ const Window = struct {
             if (pump.text_input) pump.imFocus(false);
             if (pump.im) |im| pump.api.gtk_im_context_set_client_window(im, null);
             pump.focused = null;
-            pump.repeats = @splat(0);
+            if (change == .retired or pump.text_input or pump.choosing or pump.popup_owner != null or pump.minimized)
+                return pump.cancelKeys(self.id);
+            for (&pump.keys) |*state| {
+                if (state.repeat == 0) continue;
+                pump.focus_transfer = .{ .from = self, .idle = self.api.g_idle_add(Pump.focusExpired, self) };
+                break;
+            }
+        } else if (change == .retired) {
+            if (pump.focus_transfer) |transfer| if (transfer.from == self) pump.cancelKeys(self.id);
         }
     }
 
@@ -1552,17 +1659,17 @@ const Window = struct {
             }
             return self.resizePreview(zoomKey(key.value) orelse return);
         }
-        var input = keyInput(key.value, key.code, key.state);
-        const vk = input.vk;
-        if (pump.suppressed[vk]) return;
+        if (pump.focused != self) return;
+        const state = pump.keyState(key.value, key.code);
+        if (state.owner == .menu) return;
+        const input = keyInput(key.value, key.code, key.state);
         if (pump.text_input and offerToIme(&input)) {
-            if (self.api.gtk_im_context_filter_keypress(pump.im.?, key) != 0) return;
+            // Keep offering repeats to the IM while the editor is active.
+            // A consumed release still finishes any driver-owned press.
+            if (self.api.gtk_im_context_filter_keypress(pump.im.?, key) != 0 and pressed)
+                return state.imePress();
         }
-        if (!pressed or vk == 0) return;
-        pump.repeats[vk] +|= 1;
-        input.repeat = pump.repeats[vk];
-        input.key = @import("../interaction.zig").keyName(vk);
-        try self.send(input);
+        if (state.transition(input, pressed)) |value| try self.send(value);
     }
 
     fn scroll(self: *Window, e: *const Scroll) !void {
@@ -1720,11 +1827,12 @@ const Window = struct {
                 return false;
             },
             .focus => {
-                self.focus(e.focus.gained != 0);
+                self.focus(if (e.focus.gained != 0) .gained else .lost);
                 if (e.focus.gained == 0) {
                     const id = self.id;
+                    const task = self.is_task;
                     try self.cancelDrag();
-                    if (pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
+                    if (task or pump.find(id) == self) try self.send(.{ .kind = .focus_lost, .pointer_only = true });
                 }
                 return false;
             },
@@ -1738,7 +1846,7 @@ const Window = struct {
                 const captured = self.buttons.down != 0;
                 const id = self.id;
                 try self.cancelDrag();
-                if ((captured or self.selecting) and pump.find(id) == self) try self.send(.{ .kind = .focus_lost });
+                if ((captured or self.selecting) and pump.find(id) == self) try self.send(.{ .kind = .focus_lost, .pointer_only = true });
                 return false;
             },
             else => {},
@@ -1968,8 +2076,8 @@ test "Wayland task activation restores the minimized group without an iconified-
     pump.task = .{ .pump = &pump, .id = .{}, .api = undefined, .widget = undefined, .is_task = true };
     try pump.setMinimized(true);
     try std.testing.expect(states.minimized);
-    pump.task.?.focus(true);
-    pump.task.?.focus(true);
+    pump.task.?.focus(.gained);
+    pump.task.?.focus(.gained);
     try std.testing.expect(!pump.minimized and !states.minimized);
     try std.testing.expectEqual(2, states.count);
 }
@@ -2155,6 +2263,211 @@ test "GTK Ctrl+Return and keypad Ctrl+Enter reach the editor before the input me
         try std.testing.expect(!plain.ctrl);
         try std.testing.expect(offerToIme(&plain));
     }
+}
+
+test "GTK tracks modifier sides independently and releases the original key after a layout change" {
+    var left: KeyState = .{};
+    var right: KeyState = .{};
+    const control = left.transition(keyInput(0xffe3, 37, 0), true).?;
+    try std.testing.expectEqual(17, control.vk);
+    try std.testing.expectEqual(162, control.physical_vk);
+    try std.testing.expect(!control.key_up);
+    const second = right.transition(keyInput(0xffe4, 105, 4), true).?;
+    try std.testing.expectEqual(163, second.physical_vk);
+    try std.testing.expectEqual(1, second.repeat);
+    const release = left.transition(keyInput(0xffe3, 37, 4), false).?;
+    try std.testing.expect(release.key_up);
+    try std.testing.expectEqual(162, release.physical_vk);
+    try std.testing.expectEqual(2, right.transition(keyInput(0xffe4, 105, 4), true).?.repeat);
+    try std.testing.expect(left.transition(keyInput(0xffe3, 37, 0), false) == null);
+
+    const shifted = left.transition(keyInput('@', 11, 1), true).?;
+    const unshifted = left.transition(keyInput('2', 11, 0), false).?;
+    try std.testing.expectEqual(shifted.vk, unshifted.vk);
+    try std.testing.expect(unshifted.key_up);
+    try std.testing.expectEqual(160, keyInput(0xffe1, 50, 0).physical_vk);
+    try std.testing.expectEqual(161, keyInput(0xffe2, 62, 1).physical_vk);
+    try std.testing.expectEqual(165, keyInput(0xfe03, 108, 0).physical_vk);
+}
+
+test "GTK IM-owned repeats stay out of the driver after an editor closes until physical release" {
+    var pump = Pump{ .gpa = std.testing.allocator, .mode = undefined, .api = undefined, .display = undefined, .screen = undefined, .x11 = false, .layer = null };
+    const state = pump.keyState('w', 25);
+    const input = keyInput('w', 25, 0);
+    state.imePress();
+    try std.testing.expect(state.transition(input, true) == null);
+    try std.testing.expect(state.transition(input, true) == null);
+
+    var native: u8 = 0;
+    const release: Key = .{
+        .header = .{ .kind = .key_release, .window = &native, .sent = 0, .time = 123 },
+        .state = 0,
+        .value = 'w',
+        .len = 0,
+        .text = null,
+        .code = 25,
+        .group = 0,
+    };
+    _ = Pump.observeKey(null, &release, &pump);
+    try std.testing.expect(state.transition(input, false) == null);
+    try std.testing.expectEqual(1, state.transition(input, true).?.repeat);
+    // An editor which opened after the first press cannot take its release.
+    state.imePress();
+    try std.testing.expect(state.transition(input, false).?.key_up);
+}
+
+test "GTK sibling focus ends a drag without releasing a held key until its up or external focus loss" {
+    const Trace = struct {
+        inputs: [10]t.Input = undefined,
+        count: usize = 0,
+        idle: *const fn (*Window) callconv(.c) c_int = undefined,
+
+        fn update(ctx: *anyopaque, input: t.Input) !t.Update {
+            const trace: *@This() = @ptrCast(@alignCast(ctx));
+            trace.inputs[trace.count] = input;
+            trace.count += 1;
+            return .{};
+        }
+
+        fn acknowledge(_: *anyopaque) void {}
+
+        fn addIdle(callback: *const fn (*Window) callconv(.c) c_int, w: *Window) callconv(.c) c_uint {
+            const trace: *@This() = @ptrCast(@alignCast(w.pump.mode.desktop.context));
+            trace.idle = callback;
+            return 1;
+        }
+
+        fn remove(_: c_uint) callconv(.c) c_int {
+            return 1;
+        }
+    };
+    var trace: Trace = .{};
+    var api: Api = undefined;
+    api.g_idle_add = Trace.addIdle;
+    api.g_source_remove = Trace.remove;
+    var slots: [2]?Window = undefined;
+    var pump: Pump = .{
+        .gpa = std.testing.allocator,
+        .mode = .{ .desktop = .{
+            .context = &trace,
+            .title = "",
+            .update = Trace.update,
+            .acknowledge = Trace.acknowledge,
+            .os_change = undefined,
+            .command = undefined,
+            .ended = undefined,
+            .presented = undefined,
+        } },
+        .api = &api,
+        .display = undefined,
+        .screen = undefined,
+        .x11 = false,
+        .layer = null,
+        .slots = &slots,
+    };
+    slots[0] = .{ .pump = &pump, .id = .{}, .api = &api, .widget = undefined, .selecting = true };
+    slots[1] = .{ .pump = &pump, .id = .{ .part = .balloon }, .api = &api, .widget = undefined };
+    const shell = &slots[0].?;
+    const balloon = &slots[1].?;
+    const enter: Event = .{ .focus = .{ .kind = 12, .window = &trace, .sent = 0, .gained = 1 } };
+    var leave = enter;
+    leave.focus.gained = 0;
+    var key: Event = .{ .key = .{
+        .header = .{ .kind = .key_press, .window = &trace, .sent = 0, .time = 123 },
+        .state = 0,
+        .value = 0xffe2,
+        .len = 0,
+        .text = null,
+        .code = 62,
+        .group = 0,
+    } };
+
+    _ = try shell.event(&enter);
+    _ = try shell.event(&key);
+    shell.buttons.press(0, .{}, .draggable);
+    _ = shell.buttons.move(.{ .x = 10 });
+    _ = try shell.event(&leave);
+    try pump.flushKeyLoss();
+    // No new press can be attributed to the part that just lost focus.
+    _ = try shell.event(&key);
+    try std.testing.expectEqual(3, trace.count);
+    try std.testing.expectEqual(.drag_end, trace.inputs[1].kind);
+    try std.testing.expectEqual(.focus_lost, trace.inputs[2].kind);
+    try std.testing.expect(trace.inputs[2].pointer_only);
+    _ = try balloon.event(&enter);
+    _ = try balloon.event(&key);
+    key.key.header.kind = .key_release;
+    _ = try balloon.event(&key);
+    try std.testing.expectEqual(5, trace.count);
+    try std.testing.expectEqual(2, trace.inputs[3].repeat);
+    try std.testing.expect(trace.inputs[4].key_up);
+    try std.testing.expectEqual(161, trace.inputs[4].physical_vk);
+    try std.testing.expectEqual(balloon.id, trace.inputs[4].window);
+
+    key.key.header.kind = .key_press;
+    _ = try balloon.event(&key);
+    _ = try balloon.event(&leave);
+    _ = trace.idle(balloon);
+    try pump.flushKeyLoss();
+    try std.testing.expectEqual(8, trace.count);
+    try std.testing.expectEqual(.focus_lost, trace.inputs[7].kind);
+    try std.testing.expect(!trace.inputs[7].pointer_only);
+    _ = try shell.event(&enter);
+    key.key.header.kind = .key_release;
+    _ = try shell.event(&key);
+    try std.testing.expectEqual(8, trace.count);
+
+    // GTK can retire the old widget during a repaint, before the idle
+    // decision. Even an immediate sibling gain cannot inherit that press.
+    trace.count = 0;
+    key.key.header.kind = .key_press;
+    _ = try shell.event(&key);
+    pump.updating = true;
+    _ = try shell.event(&leave);
+    shell.focus(.retired);
+    pump.updating = false;
+    _ = try balloon.event(&enter);
+    try pump.flushKeyLoss();
+    try std.testing.expectEqual(2, trace.count);
+    try std.testing.expectEqual(.focus_lost, trace.inputs[1].kind);
+    try std.testing.expect(!trace.inputs[1].pointer_only);
+    try std.testing.expectEqual(shell.id, trace.inputs[1].window);
+}
+
+test "GTK focus loss during a repaint cancels held keys even if the window is retired" {
+    var pump = Pump{ .gpa = std.testing.allocator, .mode = undefined, .api = undefined, .display = undefined, .screen = undefined, .x11 = true, .layer = null };
+    var window = Window{ .pump = &pump, .id = .{ .scope = 3 }, .api = undefined, .widget = undefined };
+    pump.focused = &window;
+    const held = pump.keyState('w', 25);
+    const press = keyInput('w', 25, 0);
+    _ = held.transition(press, true);
+    _ = held.transition(press, true);
+    pump.updating = true;
+    window.focus(.retired);
+    try std.testing.expectEqual(window.id, pump.pending_key_loss.?);
+    try std.testing.expect(held.transition(press, false) == null);
+    try std.testing.expectEqual(1, held.transition(press, true).?.repeat);
+}
+
+test "GTK X11 repeat release must precede a press of the same hardware key at the same time" {
+    var native: u8 = 0;
+    const release: Key = .{
+        .header = .{ .kind = .key_release, .window = &native, .sent = 0, .time = 123 },
+        .state = 0,
+        .value = 'a',
+        .len = 0,
+        .text = null,
+        .code = 38,
+        .group = 0,
+    };
+    var next: Event = .{ .key = release };
+    next.key.header.kind = .key_press;
+    try std.testing.expect(repeatPair(&release, &next));
+    next.key.code = 39;
+    try std.testing.expect(!repeatPair(&release, &next));
+    next.key.code = 38;
+    next.key.header.time += 1;
+    try std.testing.expect(!repeatPair(&release, &next));
 }
 
 test "live keyboard maps GDK navigation, keypad and shortcuts to Windows virtual keys" {

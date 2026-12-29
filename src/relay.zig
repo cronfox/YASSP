@@ -64,7 +64,11 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, pad_interest, pad_button, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    pad_mask: ?[4]u64 = null,
+    pad_key: ?u8 = null,
+    pad_down: bool = false,
+    pad_time: ?u64 = null,
     manager_proxy: ?bool = null,
     temporary: bool = false,
     idle_allowed: ?bool = null,
@@ -208,6 +212,9 @@ pub const Request = struct {
 };
 
 pub const Gesture = struct {
+    // A supervised gamepad edge is never an editor key or a shortcut.
+    pad_only: bool = false,
+    pad_time: ?u64 = null,
     feedback_id: u64 = 0,
     // Repaint changed the stationary target (cursor, tooltip and link hover).
     feedback_only: bool = false,
@@ -227,6 +234,7 @@ pub const Gesture = struct {
 pub const Input = struct {
     memory: Arena,
     value: Gesture,
+    release_after: bool = false,
     movement_peers: []const @import("window_move.zig").Peer = &.{},
 
     fn copy(memory: Arena, gesture: Gesture) !Input {
@@ -299,7 +307,7 @@ const Exit = struct {
         };
         const scope = g.input.window.scope;
         if (g.input.kind == .close) return .{ .kind = .close, .scope = scope };
-        if (g.input.kind != .key or !g.input.ctrl) return null;
+        if (g.input.kind != .key or g.input.key_up or !g.input.ctrl) return null;
         return switch (g.input.vk) {
             'W', 115 => .{ .kind = .close, .scope = scope }, // Ctrl+W, Ctrl+F4
             'Q' => .{ .kind = if (g.input.shift and !g.input.alt) .force_quit else .quit, .scope = scope },
@@ -313,7 +321,7 @@ const Exit = struct {
 };
 
 pub const GraphQuery = struct { ticket: u64, index: ?u8, depth: u8 };
-pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages, reset_declined, manager_proxy: bool };
+pub const Job = union(enum) { input: Input, request: *Request, settings: SettingsUpdate, exit: Exit, movement: MoveResult, ai_graph: GraphQuery, messenger: messenger.Queued, deferred: Bytes, release_packages, release_keys, reset_declined, manager_proxy: bool };
 
 test "inspector reset survives developer mode being re-enabled before the interpreter wakes" {
     var bridge: Bridge = .{
@@ -580,6 +588,14 @@ pub const Bridge = struct {
     site: SiteMailbox = .{},
     active_menu: std.atomic.Value(u64) = .init(0),
     pointer_held: std.atomic.Value(bool) = .init(false),
+    // Only a key's assignment crosses to the desktop; the interpreter
+    // owns all held state and SHIORI transitions.
+    pad_keys: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    peer_keys: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    pad_report: ?[4]u64 = null,
+    routing_pad: bool = false,
+    release_pending: bool = false,
+    release_peers: bool = false,
     pending_settings: ?SettingsUpdate = null,
     display_defaults: ?Display = null,
     display_pins: ?personal.Pins = null,
@@ -616,13 +632,24 @@ pub const Bridge = struct {
         const data = try encode(a, message);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (data.len + self.outbox.items.len + 1 > ipc.max_payload - 160) return error.OutboxFull;
-        try self.outbox.ensureUnusedCapacity(self.gpa, data.len + 1);
-        self.outbox.appendSliceAssumeCapacity(data);
-        self.outbox.appendAssumeCapacity('\n');
+        if (!try self.appendNotice(data)) {
+            if (message.kind == .pad_button) {
+                self.release_peers = true;
+                return;
+            }
+            return error.OutboxFull;
+        }
         // A switch can end without stopping this interpreter. Open the pipe
         // gate before the supervisor observes cancellation or a parked slot.
         if (message.kind == .switch_cancelled or message.kind == .cache_suspended) self.deferred.closing = false;
+    }
+
+    fn appendNotice(self: *Bridge, data: Bytes) !bool {
+        if (data.len + self.outbox.items.len + 1 > ipc.max_payload - 160) return false;
+        try self.outbox.ensureUnusedCapacity(self.gpa, data.len + 1);
+        self.outbox.appendSliceAssumeCapacity(data);
+        self.outbox.appendAssumeCapacity('\n');
+        return true;
     }
 
     fn messengerBusy(self: *const Bridge) bool {
@@ -830,16 +857,31 @@ pub const Bridge = struct {
         defer self.mutex.unlock(self.io);
         // Give lifecycle notices priority. A saturated outbox can defer a
         // graph reply to the next poll without losing either payload.
+        if (self.release_peers) {
+            if (try self.appendNotice("{\"kind\":\"pad_button\"}")) self.release_peers = false;
+        }
         if (self.graph_result) |result| {
-            if (result.len + self.outbox.items.len + 1 <= ipc.max_payload - 160) {
-                try self.outbox.ensureUnusedCapacity(self.gpa, result.len + 1);
-                self.outbox.appendSliceAssumeCapacity(result);
-                self.outbox.appendAssumeCapacity('\n');
+            if (try self.appendNotice(result)) {
                 self.gpa.free(result);
                 self.graph_result = null;
             }
         }
-        const prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
+        // This poll can only arrive after the controller handled the
+        // previous report, including updating the other residents.
+        if (self.routing_pad) {
+            self.routing_pad = false;
+            self.wake.set(self.io);
+        }
+        var prefix: Bytes = if (self.open_settings.swap(false, .acq_rel)) "{\"kind\":\"open_settings\"}\n" else "";
+        if (self.pad_report) |mask| {
+            // Register before peer_boot or cache_suspended in this batch.
+            const assignment = try encode(a, Notice{ .kind = .pad_interest, .pad_mask = mask });
+            if (assignment.len + self.outbox.items.len + 1 <= ipc.max_payload - 160) {
+                prefix = try std.mem.concat(a, u8, &.{ assignment, "\n", prefix });
+                self.pad_report = null;
+                self.routing_pad = true;
+            }
+        }
         const changed: Bytes = if (self.explorer_changed.swap(false, .acq_rel)) "{\"kind\":\"explorer_changed\"}\n" else "";
         const consumed: Bytes = switch (self.calendar.consumed.swap(.none, .acq_rel)) {
             .none => "",
@@ -976,6 +1018,51 @@ pub const Bridge = struct {
         return false;
     }
 
+    pub fn updateAssignments(self: *Bridge, pad: *const @import("gamepad.zig").Pad, resuming: bool) void {
+        var report: [4]u64 = @splat(0);
+        var changed = false;
+        for (&self.pad_keys, &report, 0..) |*word, *mask, i| {
+            for (0..64) |bit| if (pad.assigned(@intCast(i * 64 + bit))) {
+                mask.* |= @as(u64, 1) << @intCast(bit);
+            };
+            if (word.swap(mask.*, .acq_rel) != mask.*) changed = true;
+        }
+        // A farewell can be the last notice consumed before suspension.
+        // Re-advertise even an empty mask after resuming from the cache.
+        if ((changed or resuming) and !self.config.headless) {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.pad_report = report;
+        }
+    }
+
+    pub fn padRoutingPending(self: *Bridge) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.routing_pad or self.pad_report != null;
+    }
+
+    pub fn setPeerAssignments(self: *Bridge, mask: [4]u64) void {
+        for (&self.peer_keys, mask) |*word, bits| word.store(bits, .release);
+    }
+
+    pub fn peerAssigned(self: *const Bridge, vk: u8) bool {
+        return (self.peer_keys[vk / 64].load(.acquire) & (@as(u64, 1) << @truncate(vk))) != 0;
+    }
+
+    pub fn postPad(self: *Bridge, key: ?u8, down: bool) !void {
+        try self.post(.{ .pad_only = true, .input = if (key) |vk|
+            .{ .kind = .key, .vk = vk, .key_up = !down }
+        else
+            .{ .kind = .focus_lost } });
+    }
+
+    pub fn assigned(self: *const Bridge, input: t.Input) bool {
+        if (input.kind != .key) return false;
+        const vk = if (input.physical_vk == 0) input.vk else input.physical_vk;
+        return vk < 256 and (self.pad_keys[vk / 64].load(.acquire) & (@as(u64, 1) << @truncate(vk))) != 0;
+    }
+
     pub fn post(self: *Bridge, gesture: Gesture) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -994,7 +1081,9 @@ pub const Bridge = struct {
             self.wake.set(self.io);
             return;
         };
-        if (Exit.fromGesture(&gesture)) |exit| {
+        const bound = gesture.control == null and gesture.editor_serial == 0 and self.assigned(gesture.input);
+        const exiting = if (bound) null else Exit.fromGesture(&gesture);
+        if (exiting) |exit| {
             self.site.invalidate(self.gpa);
             // A forced exit must survive both a full FIFO and any pending
             // ordinary exit, which the current dialogue might reject.
@@ -1039,8 +1128,29 @@ pub const Bridge = struct {
                     _ = memory.reset(.retain_capacity);
                 }
             }
-            if (self.jobs.len == self.jobs.buffer.len) return;
-            self.jobs.pushBackAssumeCapacity(.{ .input = try Input.copy(memory, gesture) });
+            if (self.jobs.len == self.jobs.buffer.len) {
+                // A dropped release must never leave movement held indefinitely.
+                if (gesture.input.key_up or (gesture.input.kind == .focus_lost and !gesture.input.pointer_only)) {
+                    // Each lost release belongs after its own last queued
+                    // press. A second overflow must not move the first one.
+                    var i = self.jobs.len;
+                    while (i != 0) {
+                        i -= 1;
+                        const job = self.jobs.atPtr(i);
+                        if (job.* != .input or job.input.value.input.kind != .key or job.input.value.input.key_up) continue;
+                        job.input.release_after = true;
+                        break;
+                    } else self.release_pending = true;
+                    self.wake.set(self.io);
+                }
+                return;
+            }
+            var queued = try Input.copy(memory, gesture);
+            // Compare presses across resident pipes at admission, not when
+            // the respective SHIORIs finish their current frames.
+            if (gesture.input.kind == .key and !gesture.pad_only and gesture.editor_serial == 0)
+                queued.value.pad_time = history.moment(self.io);
+            self.jobs.pushBackAssumeCapacity(.{ .input = queued });
         }
         self.wake.set(self.io);
     }
@@ -1232,7 +1342,12 @@ pub const Bridge = struct {
             @memmove(self.movements[0..self.movement_count], self.movements[1 .. self.movement_count + 1]);
             return .{ .movement = result };
         }
+        if (self.release_pending) {
+            self.release_pending = false;
+            return .release_keys;
+        }
         const item = self.jobs.popFront();
+        if (item != null and item.? == .input) self.release_pending = item.?.input.release_after;
         if (self.pending_request) |request| {
             self.pending_request = null;
             if (item == null) return .{ .request = request };
@@ -1250,7 +1365,7 @@ pub const Bridge = struct {
         self.closed = true;
         self.mutex.unlock(self.io);
         while (self.next()) |job| switch (job) {
-            .exit, .settings, .movement, .ai_graph, .release_packages, .reset_declined, .manager_proxy => {},
+            .exit, .settings, .movement, .ai_graph, .release_packages, .release_keys, .reset_declined, .manager_proxy => {},
             .messenger => |queued| self.releaseMessenger(queued),
             .deferred => |raw| self.releaseDeferred(raw),
             .request => |r| r.done.set(self.io),
@@ -1485,6 +1600,54 @@ test "a superseded menu action releases its slot to an already waiting request f
     var key = (bridge.next() orelse return error.MissingInput).input;
     defer key.memory.deinit();
     try std.testing.expectEqualStrings("b", key.value.input.key);
+    try std.testing.expect(bridge.next() == null);
+}
+
+test "gamepad bindings precede boot reports but do not steal an editor's close command" {
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var slots: [1]Job = undefined;
+    var bridge = Bridge{
+        .io = std.testing.io,
+        .gpa = std.testing.allocator,
+        .config = .{ .headless = false, .base = "", .trace = false, .identity = undefined },
+        .jobs = .initBuffer(&slots),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var pad: @import("gamepad.zig").Pad = .{};
+    pad.configure(&.{ "gamepad", "keyassign", "w", "A" });
+    try bridge.signal(a, .{ .kind = .peer_boot });
+    bridge.updateAssignments(&pad, false);
+    try std.testing.expect(bridge.padRoutingPending());
+    var report = std.mem.tokenizeScalar(u8, try bridge.poll(a), '\n');
+    try std.testing.expectEqual(.pad_interest, (try decode(Notice, a, report.next().?)).kind);
+    try std.testing.expectEqual(.peer_boot, (try decode(Notice, a, report.next().?)).kind);
+    try std.testing.expect(bridge.padRoutingPending());
+    _ = try bridge.poll(a);
+    try std.testing.expect(!bridge.padRoutingPending());
+    try bridge.post(.{ .editor_serial = 9, .input = .{ .kind = .key, .ctrl = true, .vk = 'W' } });
+    try std.testing.expectEqual(.close, (bridge.next() orelse return error.MissingExit).exit.kind);
+}
+
+test "gamepad overflow releases the old press before a new one arrives" {
+    var slots: [1]Job = undefined;
+    var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .initBuffer(&slots) };
+    defer bridge.deinit();
+    defer bridge.finish();
+    try bridge.post(.{ .input = .{ .kind = .key, .vk = 'W' } });
+    try bridge.post(.{ .input = .{ .kind = .key, .vk = 'W', .key_up = true } });
+    var first = (bridge.next() orelse return error.MissingPress).input;
+    defer first.memory.deinit();
+    try std.testing.expectEqual('W', first.value.input.vk);
+    try bridge.post(.{ .input = .{ .kind = .key, .vk = 'D' } });
+    try bridge.post(.{ .input = .{ .kind = .key, .vk = 'D', .key_up = true } });
+    try std.testing.expect((bridge.next() orelse return error.MissingRelease) == .release_keys);
+    var last = (bridge.next() orelse return error.MissingPress).input;
+    defer last.memory.deinit();
+    try std.testing.expectEqual('D', last.value.input.vk);
+    try std.testing.expect((bridge.next() orelse return error.MissingRelease) == .release_keys);
     try std.testing.expect(bridge.next() == null);
 }
 

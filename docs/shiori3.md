@@ -125,9 +125,9 @@
 | `\![notifyplugin]` | 通知插件 | 部分。仅本地级别，向已安装的目标插件发 `NOTIFY`，不执行插件返回脚本 | 否（SSP 扩展） |
 | `\![get,property]` | 获取属性（2.6.82 起） | 部分。仅本地级别。按顺序传给指定回调，未知项不占用其他项编号，扩展值限当前 Ghost | 否（SSP 扩展） |
 | `\![set,property]` | 写入属性（2.6.82 起） | 部分。仅本地级别。可改写角色表面、气球、动画、指针和菜单的可写属性；扩展写入送给当前 Ghost 的 `property.set` | 否（SSP 扩展） |
-| `\![gamepad,keyassign]` | 分配手柄按键（2.9.45 起） | 仅识别。不建立映射 | 否（SSP 扩展） |
-| `\![gamepad,keyunassign]` | 解除手柄按键分配（2.9.45 起） | 仅识别。不解除映射 | 否（SSP 扩展） |
-| `\![gamepad,keyclear]` | 清空手柄按键分配（2.9.45 起） | 仅识别。不清空映射 | 否（SSP 扩展） |
+| `\![gamepad,keyassign]` | 分配手柄按键（2.9.45 起） | 支持。本地 Ghost 以键名或 `vk:十进制编号` 绑定[键盘模拟手柄](usage.md#键盘模拟手柄)的按钮或轴 | 否（SSP 扩展） |
+| `\![gamepad,keyunassign]` | 解除手柄按键分配（2.9.45 起） | 支持。按键名解除同名按键，或按虚拟键码单独解除 | 否（SSP 扩展） |
+| `\![gamepad,keyclear]` | 清空手柄按键分配（2.9.45 起） | 支持。仅清空当前 Ghost 的键盘映射，释放按键并通知断开 | 否（SSP 扩展） |
 
 跨 Ghost 目标由[本体实例表](../src/app.zig)解析；插件和属性分别见[插件事件](../src/plugin_events.zig)与[属性系统](../src/runtime_properties.zig)。普通脚本可用的 `embed`、本地 `timerraise` 和 `timernotify` 等不在这份白名单中。
 

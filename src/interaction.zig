@@ -93,15 +93,26 @@ fn number(a: Allocator, n: anytype) !Bytes {
 /// SHIORI OnKeyPress names are based on Win32 VK and Japanese keycaps,
 /// not the text produced by the active layout or input method.
 pub fn keyName(vk: u32) Bytes {
+    return switch (vk) {
+        160, 161 => "shift",
+        162, 163 => "control",
+        164, 165 => "alt",
+        else => namedKey(vk) orelse if (vk < decimals.len) decimals[vk] else "",
+    };
+}
+
+/// Names accepted in key assignments. Unlike OnKeyPress these distinguish
+/// left/right modifiers and do not turn unnamed keys into decimal names.
+pub fn namedKey(vk: u32) ?Bytes {
     const alphabet = "abcdefghijklmnopqrstuvwxyz";
     return switch (vk) {
         8 => "back",
         9 => "tab",
         12 => "clear",
         13 => "return",
-        16, 160, 161 => "shift",
-        17, 162, 163 => "control",
-        18, 164, 165 => "alt",
+        16 => "shift",
+        17 => "control",
+        18 => "alt",
         19 => "pause",
         20 => "capslock",
         21 => "kana",
@@ -132,6 +143,12 @@ pub fn keyName(vk: u32) Bytes {
         144 => "numlock",
         145 => "scrolllock",
         146 => "=",
+        160 => "shift-left",
+        161 => "shift-right",
+        162 => "control-left",
+        163 => "control-right",
+        164 => "alt-left",
+        165 => "alt-right",
         186 => ":",
         187 => ";",
         188 => ",",
@@ -140,13 +157,13 @@ pub fn keyName(vk: u32) Bytes {
         220 => "\\",
         221 => "]",
         222 => "^",
-        else => if (vk < decimals.len) decimals[vk] else "",
+        else => null,
     };
 }
 
 /// Window commands take precedence over both the input method and OnKeyPress.
 pub fn shortcut(input: *const t.Input) ?t.Control {
-    if (input.kind != .key or !input.ctrl) return null;
+    if (input.kind != .key or input.key_up or !input.ctrl) return null;
     if (input.vk == 188 or std.mem.eql(u8, input.key, ",")) return .{ .kind = .settings };
     if (input.shift and !input.alt) return switch (input.vk) {
         'Q' => .{ .kind = .force_quit, .scope = input.window.scope },
@@ -367,6 +384,8 @@ test "resident shortcuts target the focused Balloon without consuming plain or A
     input.ctrl = true;
     input.vk = 188;
     try std.testing.expectEqual(.settings, shortcut(&input).?.kind);
+    input.key_up = true;
+    try std.testing.expect(shortcut(&input) == null);
 }
 
 test "UKADOC key names cover physical letters, keypad, function and Japanese OEM keys" {

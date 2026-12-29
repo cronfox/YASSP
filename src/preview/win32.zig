@@ -413,16 +413,50 @@ const Mouse = struct {
 
 const Keys = struct {
     counts: [256]u32 = @splat(0),
-    high: ?u16 = null,
+
+    fn physical(vk: u8, lp: usize) u8 {
+        // Both Shift keys have ordinary scan codes. Right Ctrl and Alt
+        // share their left counterpart's code with the extended bit set.
+        const extended = lp & (1 << 24) != 0;
+        return switch (vk) {
+            16 => if ((lp >> 16) & 0xff == 0x36) 161 else 160,
+            17 => if (extended) 163 else 162,
+            18 => if (extended) 165 else 164,
+            else => vk,
+        };
+    }
+
+    fn cancel(self: *Keys) bool {
+        for (&self.counts) |count| {
+            if (count == 0) continue;
+            self.* = .{};
+            return true;
+        }
+        return false;
+    }
 
     fn down(self: *Keys, vk: u8, lp: usize) t.Input {
         // The low word is a batch count, not the total since key down.
-        const count = &self.counts[vk];
-        count.* = if (lp & (1 << 30) == 0) 1 else count.* +| @max(1, @as(u16, @truncate(lp)));
-        return .{ .kind = .key, .key = interaction.keyName(vk), .vk = vk, .repeat = count.* };
+        const side = physical(vk, lp);
+        const count = &self.counts[side];
+        // A held key may repeat here after focus moved from another app.
+        // Its previous-state bit must not look like a fresh press.
+        count.* = if (lp & (1 << 30) == 0) 1 else @max(1, count.*) +| @max(1, @as(u16, @truncate(lp)));
+        return .{ .kind = .key, .key = interaction.keyName(vk), .vk = vk, .physical_vk = if (side != vk) side else 0, .repeat = count.* };
     }
 
-    fn character(self: *Keys, unit: u16, buf: *[4]u8) ?[]const u8 {
+    fn up(self: *Keys, vk: u8, lp: usize) ?t.Input {
+        const side = physical(vk, lp);
+        if (self.counts[side] == 0) return null;
+        self.counts[side] = 0;
+        return .{ .kind = .key, .key = interaction.keyName(vk), .vk = vk, .physical_vk = if (side != vk) side else 0, .key_up = true };
+    }
+};
+
+const Text = struct {
+    high: ?u16 = null,
+
+    fn character(self: *Text, unit: u16, buf: *[4]u8) ?[]const u8 {
         const high = self.high;
         self.high = null;
         if (std.unicode.utf16IsHighSurrogate(unit)) {
@@ -677,7 +711,7 @@ const Part = struct {
     layer: Layer,
     collision_ink: ?CollisionInk = null,
     signals: Signals,
-    keys: Keys = .{},
+    text: Text = .{},
     mouse: Mouse = .{},
     tracking: bool = false,
     wheel: i32 = 0,
@@ -930,13 +964,16 @@ const Part = struct {
         }
     }
 
-    fn cancelMouse(self: *Part) !void {
+    fn cancelMouse(self: *Part, notify_loss: bool) !void {
         if (self.app.pending_drag == self) self.app.pending_drag = null;
         const mouse = self.mouse;
         self.mouse = .{};
         if (GetCapture() == self.hwnd) _ = ReleaseCapture();
         if (mouse.buttons.dragging) _ = try self.send(.{ .kind = .drag_end, .point = mouse.drag_point });
-        if (!self.app.done and mouse.buttons.down != 0) _ = try self.send(.{ .kind = .focus_lost });
+        if (!self.app.done and (notify_loss or mouse.buttons.down != 0)) {
+            self.app.keys = .{};
+            _ = try self.send(.{ .kind = .focus_lost });
+        }
     }
 
     fn drop(self: *Part, hdrop: usize) !void {
@@ -967,9 +1004,8 @@ const Part = struct {
         }
         if (self.signals.focus_lost) |next| {
             self.signals.focus_lost = null;
-            self.keys = .{};
-            try self.cancelMouse();
-            if (!self.app.done and (self.frame.select_epoch != null or self.app.byHandle(next) == null)) _ = try self.send(.{ .kind = .focus_lost });
+            self.text = .{};
+            try self.cancelMouse(self.frame.select_epoch != null or self.app.byHandle(next) == null);
             if (self.app.done) return;
         }
         if (self.signals.capture_changed) {
@@ -977,8 +1013,7 @@ const Part = struct {
             // ReleaseCapture sends this notification for our own completed
             // gestures too. Only cancel a grab that was actually interrupted.
             if (self.mouse.buttons.down != 0 and GetCapture() != self.hwnd) {
-                try self.cancelMouse();
-                if (!self.app.done and self.frame.select_epoch != null) _ = try self.send(.{ .kind = .focus_lost });
+                try self.cancelMouse(false);
             }
             if (self.app.done) return;
         }
@@ -1017,29 +1052,33 @@ const Part = struct {
         const lp: usize = @bitCast(msg.lparam);
         const wp = msg.wparam;
         switch (msg.message) {
-            0x0100, 0x0104 => { // WM_KEYDOWN / WM_SYSKEYDOWN
-                if (wp < self.app.menu_keys.len and self.app.menu_keys[wp]) {
-                    // A held Enter or Escape belongs to the just-closed menu.
-                    if (lp & (1 << 30) != 0) return;
-                    self.app.menu_keys[wp] = false;
-                }
+            0x0100, 0x0101, 0x0104, 0x0105 => { // WM_[SYS]KEYDOWN / WM_[SYS]KEYUP
+                const pressed = msg.message == 0x0100 or msg.message == 0x0104;
                 // Translate only keys typed into an already open input box;
                 // a shortcut that opens one must not insert itself.
-                const translate = self.app.text_input;
+                const translate = pressed and self.app.text_input;
                 if (wp <= 255) {
-                    var key = self.keys.down(@intCast(wp), lp);
-                    key.ctrl = GetKeyState(0x11) < 0;
-                    key.shift = GetKeyState(0x10) < 0;
-                    key.alt = GetKeyState(0x12) < 0 or lp & (1 << 29) != 0;
-                    _ = try self.send(key);
+                    const vk: u8 = @intCast(wp);
+                    const menu_key = &self.app.menu_keys[Keys.physical(vk, lp)];
+                    // A held Enter or Escape belongs to the just-closed menu.
+                    if (menu_key.* and pressed and lp & (1 << 30) != 0) return;
+                    menu_key.* = false;
+                    const input = if (pressed) self.app.keys.down(vk, lp) else self.app.keys.up(vk, lp);
+                    if (input) |value| {
+                        var key = value;
+                        key.ctrl = GetKeyState(0x11) < 0;
+                        key.shift = GetKeyState(0x10) < 0;
+                        key.alt = GetKeyState(0x12) < 0 or lp & (1 << 29) != 0;
+                        _ = try self.send(key);
+                    }
                 }
                 if (self.app.done) return;
                 if (translate and self.app.text_input) _ = TranslateMessage(msg);
-                if (msg.message == 0x0104) _ = user.DispatchMessageW(msg); // Alt+F4, system menu
+                if (!pressed or msg.message == 0x0104) _ = user.DispatchMessageW(msg); // Alt+F4, system menu
             },
             0x0102, deferred_char => if (self.app.text_input) { // WM_CHAR
                 var buf: [4]u8 = undefined;
-                const text = self.keys.character(@truncate(wp), &buf) orelse return;
+                const text = self.text.character(@truncate(wp), &buf) orelse return;
                 for (0..@max(1, @as(u16, @truncate(lp)))) |_| {
                     _ = try self.send(.{ .kind = .text, .text = text });
                     if (!self.app.text_input or self.app.done) break;
@@ -1135,6 +1174,9 @@ const Live = struct {
     taskbar_pending: bool = false,
     text_input: bool = false,
     pending_popup: ?@import("../menu.zig").Popup = null,
+    // Focus may move from a Shell to a Balloon between the two edges.
+    keys: Keys = .{},
+    pending_key_loss: ?t.WindowId = null,
     menu_keys: [256]bool = @splat(false),
     done: bool = false,
 
@@ -1150,6 +1192,10 @@ const Live = struct {
             i -= 1;
             const part = retired[i];
             if (self.pending_drag == part) self.pending_drag = null;
+            // DestroyWindow runs after the callback data is detached, so
+            // this HWND cannot publish WM_KILLFOCUS through its Signals.
+            if ((part.signals.focus_lost != null or GetFocus() == part.hwnd) and self.keys.cancel())
+                self.pending_key_loss = part.frame.id;
             if (part.mouse.buttons.down != 0 and GetCapture() == part.hwnd) _ = ReleaseCapture();
             if (self.primary == part) {
                 self.lifecycle.deinit();
@@ -1299,6 +1345,7 @@ const Live = struct {
     }
 
     fn send(self: *Live, input: t.Input, source: ?*Part) !common.Press {
+        if (input.kind == .focus_lost) self.pending_key_loss = null;
         const update = try self.driver.send(input);
         self.done = update.done;
         if (self.done) return .click;
@@ -1346,7 +1393,7 @@ const Live = struct {
         self.driver.didPresent();
         if (update.popup) |popup| self.pending_popup = popup;
         if (self.text_input and !update.text_input) {
-            for (self.windows()) |part| part.keys.high = null;
+            for (self.windows()) |part| part.text.high = null;
         }
         self.text_input = update.text_input;
         if (update.clear_pointer) |id| if (self.byId(id)) |part| part.setPointer(.{ .window = id });
@@ -1435,6 +1482,12 @@ const Live = struct {
         defer popup.deinit();
         const pulse: wx.Pulse = .{ .context = self, .stop = stop };
         const owner = self.byId(.{ .scope = model_popup.options.scope }) orelse self.foreground() orelse return;
+        // TrackPopupMenuEx runs synchronously inside show and can consume
+        // key-up messages. Stop held movement before entering its loop.
+        if (self.keys.cancel()) {
+            _ = try owner.send(.{ .kind = .focus_lost });
+            if (self.done) return;
+        }
         for (self.windows()) |part| {
             part.signals.modal = true;
             if (part.drop_target) |target| target.enable(false);
@@ -1453,7 +1506,7 @@ const Live = struct {
         }
         if (stop(self) != 0) return;
         for (self.windows()) |part| {
-            if (part.mouse.buttons.down != 0) try part.cancelMouse();
+            if (part.mouse.buttons.down != 0) try part.cancelMouse(true);
             if (self.done) return;
         }
         const dialog = try popup.dispatch(self.driver) orelse return;
@@ -1478,6 +1531,10 @@ const Live = struct {
             if (closing) |part| {
                 self.pending_popup = null;
                 _ = try part.send(.{ .kind = .close });
+                continue;
+            }
+            if (self.pending_key_loss) |id| {
+                _ = try self.send(.{ .kind = .focus_lost, .window = id }, null);
                 continue;
             }
             if (self.pending_popup) |popup| {
@@ -1594,6 +1651,7 @@ extern "user32" fn PostMessageW(usize, u32, usize, isize) callconv(.winapi) i32;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn GetMessageExtraInfo() callconv(.winapi) usize;
 extern "user32" fn GetDoubleClickTime() callconv(.winapi) u32;
+extern "user32" fn GetFocus() callconv(.winapi) usize;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) usize;
 extern "user32" fn SetForegroundWindow(usize) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(usize, usize, i32, i32, i32, i32, u32) callconv(.winapi) i32;
@@ -1964,8 +2022,47 @@ test "Windows key events preserve VK, count held keys independently and reset at
     try std.testing.expectEqual(1, keys.down('W', 1).repeat);
 }
 
-test "translated text joins split UTF-16 pairs, never inserts control keys or stale surrogates" {
+test "Windows key releases match each modifier side and consume each press only once" {
     var keys: Keys = .{};
+    const shift = keys.down(16, 0x002a_0001);
+    try std.testing.expectEqual(16, shift.vk);
+    try std.testing.expectEqual(160, shift.physical_vk);
+    try std.testing.expectEqual(161, keys.down(16, 0x0036_0001).physical_vk);
+    const left = keys.up(16, 0xc02a_0001).?;
+    try std.testing.expect(left.key_up);
+    try std.testing.expectEqual(160, left.physical_vk);
+    try std.testing.expect(keys.up(16, 0xc02a_0001) == null);
+    try std.testing.expectEqual(2, keys.down(16, 0x4036_0001).repeat);
+    try std.testing.expectEqual(161, keys.up(16, 0xc036_0001).?.physical_vk);
+    try std.testing.expectEqual(162, keys.down(17, 0x001d_0001).physical_vk);
+    try std.testing.expectEqual(163, keys.down(17, 0x011d_0001).physical_vk);
+    try std.testing.expectEqual(163, keys.up(17, 0xc11d_0001).?.physical_vk);
+    try std.testing.expectEqual(165, keys.down(18, 0x2138_0001).physical_vk);
+    try std.testing.expectEqual(165, keys.up(18, 0xc138_0001).?.physical_vk);
+    _ = keys.down('W', 1);
+    const letter = keys.up('W', 0xc000_0001).?;
+    try std.testing.expect(letter.key_up);
+    try std.testing.expectEqual('W', letter.vk);
+    try std.testing.expectEqualStrings("w", letter.key);
+    keys = .{};
+    try std.testing.expect(keys.down('W', 0x4000_0001).repeat > 1);
+    try std.testing.expectEqual(1, keys.down('W', 1).repeat);
+}
+
+test "Windows modal entry cancels all held keys once even when the menu consumes releases" {
+    var keys: Keys = .{};
+    try std.testing.expect(!keys.cancel());
+    _ = keys.down('W', 1);
+    _ = keys.down(17, 0x011d_0001);
+    try std.testing.expect(keys.cancel());
+    try std.testing.expect(!keys.cancel());
+    try std.testing.expect(keys.up('W', 0xc000_0001) == null);
+    try std.testing.expect(keys.up(17, 0xc11d_0001) == null);
+    try std.testing.expectEqual(1, keys.down('W', 1).repeat);
+}
+
+test "translated text joins split UTF-16 pairs, never inserts control keys or stale surrogates" {
+    var keys: Text = .{};
     var buf: [4]u8 = undefined;
     try std.testing.expect(keys.character(13, &buf) == null);
     try std.testing.expect(keys.character(10, &buf) == null); // Ctrl+Enter must not insert a second newline.

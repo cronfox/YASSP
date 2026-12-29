@@ -35,6 +35,15 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
                 } else bridge.calendar.invalidate(generation);
                 return .{};
             }
+            if (msg.kind == .pad_interest) {
+                bridge.setPeerAssignments(msg.pad_mask orelse return error.InvalidWorkerCommand);
+                return .{};
+            }
+            if (msg.kind == .pad_button) {
+                if (msg.pad_key == null and msg.pad_down) return error.InvalidWorkerCommand;
+                try bridge.postPad(msg.pad_key, msg.pad_down);
+                return .{};
+            }
             if (msg.kind == .geometry) {
                 try bridge.queueRelations(msg.relations orelse return error.InvalidWorkerCommand, msg.window_groups);
                 return .{};
@@ -64,6 +73,50 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
         },
         else => return error.InvalidWorkerCommand,
     }
+}
+
+test "gamepad notices bypass a busy interpreter and queue pad-only edges without echoing input" {
+    const testing = std.testing;
+    var jobs: [3]relay.Job = undefined;
+    var bridge: relay.Bridge = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false },
+        .jobs = .initBuffer(&jobs),
+    };
+    defer bridge.deinit();
+    defer bridge.finish();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try bridge.queueMessenger(.{ .serial = 1, .body = "held" });
+    const held = bridge.next().?.messenger;
+    defer bridge.releaseMessenger(held);
+    for ([_]relay.Notice{
+        .{ .kind = .pad_interest, .pad_mask = .{ 0, 2, 0, 0 } },
+        .{ .kind = .pad_button, .pad_key = 'A', .pad_down = true },
+        .{ .kind = .pad_button, .pad_key = 'A' },
+        .{ .kind = .pad_button },
+    }) |msg| {
+        _ = try handle(&bridge, a, .{ .kind = .signal, .payload = try relay.encode(a, msg) });
+    }
+    _ = pool.reset(.free_all);
+    try testing.expect(bridge.peerAssigned('A') and !bridge.peerAssigned('B'));
+    try testing.expect(!bridge.assigned(.{ .kind = .key, .vk = 'A' }));
+    for (0..3) |i| {
+        var job = (bridge.next() orelse return error.MissingPadInput).input;
+        defer job.memory.deinit();
+        try testing.expect(job.value.pad_only);
+        const input = job.value.input;
+        if (i == 2) {
+            try testing.expectEqual(.focus_lost, input.kind);
+        } else {
+            try testing.expectEqual(.key, input.kind);
+            try testing.expectEqual('A', input.vk);
+            try testing.expectEqual(i == 1, input.key_up);
+        }
+    }
+    try testing.expectEqualStrings("", try bridge.poll(a));
 }
 
 test "local messenger accepts one owned draft without waiting for a stalled interpreter or a free gesture slot" {

@@ -1101,7 +1101,21 @@ pub const Desktop = struct {
             return result;
         }
         if (@import("interaction.zig").shortcut(&input)) |cmd| {
-            if (input.repeat == 1) try command(context, cmd);
+            const vk = std.math.cast(u8, if (input.physical_vk != 0) input.physical_vk else input.vk);
+            const peer_bound = if (vk) |key| bridge.peerAssigned(key) else false;
+            // If only a peer bound this key, Session forwards its edge and
+            // then performs the focused Ghost's own shortcut normally.
+            if (cmd.kind == .force_quit or cmd.kind == .force_break or self.editor_visible or
+                (!bridge.assigned(input) and (!peer_bound or input.repeat > 1)))
+            {
+                if (input.repeat == 1) try command(context, cmd);
+                return result;
+            }
+        }
+        // The worker may have processed a key assignment since the desktop
+        // saw the press. Let the same worker decide both edges of a tap.
+        if (input.key_up) {
+            try bridge.post(.{ .input = input });
             return result;
         }
         // A frozen password field can remain visible after the VM closed
