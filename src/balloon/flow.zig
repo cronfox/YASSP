@@ -60,6 +60,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
     if (face.line_height == 0 or face.line_height > 1 << 20) return error.InvalidFontMetrics;
     var min_step = face.line_height;
     var previous: usize = 0;
+    var pieces: usize = 0;
     var rich = false;
     for (opt.spans) |*span| {
         const alignment = span.layout != null and span.layout.? == .alignment;
@@ -81,8 +82,11 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
             if (!std.mem.eql(u8, opt.text[span.start..span.end], marker)) return error.InvalidSpan;
             rich = true;
         }
+        if (previous < span.start) pieces += 1;
+        if (span.layout == null) pieces += 1;
         previous = span.end;
     }
+    if (previous < opt.text.len) pieces += 1;
     const vertical = geo.vertical and !opt.input;
     const clip = if (opt.input) geo.box else geo.valid;
     const origin: m.Point = if (opt.input) .{ .x = clip.left, .y = clip.top } else geo.origin;
@@ -103,7 +107,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
         .spans = opt.spans,
         .disabled_height = opt.disabled_height,
     };
-    if (rich) return Rich.layoutPage(&window, &opt, face, origin, clip, wrap, indent);
+    if (rich) return Rich.layoutPage(&window, &opt, face, origin, clip, wrap, indent, pieces);
     if (opt.text.len > 0) try window.add(face, opt.text, null);
     if (opt.spans.len == 0) {
         for (opt.labels, 0..) |label, i| try window.add(face, label.text, @intCast(i));
@@ -183,14 +187,17 @@ const Cursor = struct {
     }
 };
 
+fn faceType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+}
+
 // A single-face caller can still lay out labeled text. Native body metrics
 // select the same shaped face here as the painter will use for this run.
 fn selectFace(face: anytype, span: ?u32) !@TypeOf(face) {
-    const T = switch (@typeInfo(@TypeOf(face))) {
-        .pointer => |p| p.child,
-        else => @TypeOf(face),
-    };
-    if (@hasDecl(T, "forSpan")) return face.forSpan(span);
+    if (@hasDecl(faceType(@TypeOf(face)), "forSpan")) return face.forSpan(span);
     return face;
 }
 
@@ -259,7 +266,7 @@ const Rich = struct {
         }
     };
 
-    fn layoutPage(window: *const Window, opt: *const m.Options, face: anytype, origin: m.Point, clip: m.Rect, wrap: i32, indent: u32) !m.Page {
+    fn layoutPage(window: *const Window, opt: *const m.Options, face: anytype, origin: m.Point, clip: m.Rect, wrap: i32, indent: u32, pieces: usize) !m.Page {
         if (!std.unicode.utf8ValidateSlice(opt.text)) return error.InvalidUtf8;
         var self: Rich = .{
             .window = window,
@@ -269,6 +276,8 @@ const Rich = struct {
             .wrap = wrap,
             .occupied = indent != 0,
             .body_step = face.line_height,
+            // Avoid retaining successive copies of a dense page in the arena.
+            .items = try .initCapacity(window.arena, pieces),
         };
         self.along().* += @intCast(@min(indent, 1 << 20));
         var cursor: Cursor = .{};
@@ -330,14 +339,46 @@ const Rich = struct {
         return result;
     }
 
+    // A strip of U+2588 after an explicit cursor move is a row of solid
+    // half-em cells, not a paragraph. Clip overhang at the viewport rather
+    // than wrapping it into a later row. Keep each style's run in document
+    // order: later moves can intentionally overpaint only part of a cell.
+    fn blocks(self: *Rich, face: anytype, cursor: *Cursor, stop: usize) !void {
+        if (!@hasDecl(faceType(@TypeOf(face)), "blockColor")) return;
+        if (self.window.vertical or self.opt.input or cursor.index == 0) return;
+        const previous = &self.opt.spans[cursor.index - 1];
+        if (previous.layout == null or previous.layout.? != .position) return;
+        const at = &previous.layout.?.position;
+        if (at.x == null and at.y == null) return;
+        const glyph = "█";
+        const strip = self.opt.text[cursor.offset..stop];
+        if (strip.len % glyph.len != 0) return;
+        var off: usize = 0;
+        while (off < strip.len) : (off += glyph.len) {
+            if (!std.mem.eql(u8, strip[off..][0..glyph.len], glyph)) return;
+        }
+        while (cursor.offset < stop) {
+            const part = cursor.next(self.window, stop, face.line_height);
+            const color = face.blockColor(part.span) orelse return;
+            const piece = self.opt.text[cursor.offset..part.end];
+            const em = emSize(part.step);
+            const width = piece.len / glyph.len * @max(1, em / 2);
+            if (width > 1 << 29) return error.InvalidBalloonCoordinate;
+            try self.place(part.span, null, piece, self.pen, @intCast(width), @intCast(em), color);
+            cursor.offset = part.end;
+        }
+    }
+
     fn text(self: *Rich, face: anytype, start: Cursor, stop: usize, no_wrap: bool) !void {
+        if (start.offset == stop) return;
         const bytes = self.opt.text[0..stop];
         const step: i32 = @intCast(face.line_height);
         var cursor = start;
+        try self.blocks(face, &cursor, stop);
         while (cursor.offset < stop) {
             const end = std.mem.findAnyPos(u8, bytes, cursor.offset, "\r\n") orelse stop;
             while (cursor.offset < end) {
-                // Keep shaping bounded even for an invisible 64 KiB suffix.
+                // Keep shaping bounded even for a long invisible suffix.
                 // Its advance still matters for subsequent relative moves.
                 const remaining = if (no_wrap) 16384 else self.wrap - self.along().*;
                 const br = try self.window.fitLine(face, bytes, cursor, end, remaining, if (no_wrap) .nowrap else if (self.occupied) .occupied else .empty);
@@ -357,7 +398,7 @@ const Rich = struct {
                         try (try selectFace(face, part.span)).measure(piece);
                     if (width > 1 << 20) return error.InvalidFontMetrics;
                     const n: i32 = @intCast(width);
-                    try self.place(part.span, null, piece, self.pen, if (self.window.vertical) height else n, if (self.window.vertical) n else height);
+                    try self.place(part.span, null, piece, self.pen, if (self.window.vertical) height else n, if (self.window.vertical) n else height, null);
                     cursor.offset = part.end;
                 }
                 cursor.offset = next;
@@ -384,11 +425,11 @@ const Rich = struct {
         const h: i32 = @intCast(image.height);
         if (pic.at) |at| {
             const pos = try self.position(at, .{ .x = 0, .y = 0 }, .{ .x = w, .y = h }, step);
-            return self.place(id, id, "", pos, w, h);
+            return self.place(id, id, "", pos, w, h, null);
         }
         const advance = if (self.window.vertical) h else w;
         if (!self.opt.spans[id].style.no_wrap and self.occupied and advance > self.wrap - self.along().*) try self.newline(step, 100);
-        try self.place(id, id, "", self.pen, w, h);
+        try self.place(id, id, "", self.pen, w, h, null);
         if (pic.balloon_marker) self.along().* += 2;
     }
 
@@ -397,12 +438,13 @@ const Rich = struct {
         return if (pic.at != null) pic else null;
     }
 
-    fn place(self: *Rich, span: ?u32, image: ?u32, bytes: Bytes, pen: m.Point, w: i32, h: i32) !void {
+    fn place(self: *Rich, span: ?u32, image: ?u32, bytes: Bytes, pen: m.Point, w: i32, h: i32, block_color: ?m.Color) !void {
         var run: m.Run = .{
             .text = bytes,
             .label = if (span) |id| self.opt.spans[id].label else null,
             .span = span,
             .picture = image,
+            .block_color = block_color,
             .bounds = .{ .left = pen.x, .top = pen.y, .right = pen.x + w, .bottom = pen.y + h },
         };
         if (self.positioned(run) == null) {
@@ -429,6 +471,7 @@ const Rich = struct {
     fn cellMetrics(self: *const Rich, run: m.Run) Cell {
         const actual = if (self.window.vertical) run.bounds.width() else run.bounds.height();
         if (run.picture != null) return .{ .step = actual, .extent = actual };
+        if (run.block_color != null) return .{ .step = actual + leading, .extent = actual };
         var cell: Cell = .{ .step = actual, .extent = emSize(actual) };
         const style = &self.opt.spans[run.span orelse return cell].style;
         if (style.baseline == .normal) return cell;
@@ -539,20 +582,21 @@ const Rich = struct {
         const offset = rows[first].offset + inset;
         var columns: std.ArrayList(m.Run) = .empty;
         var count: usize = 0;
-        for (self.items.items) |item| {
-            var run = item;
-            const pic = self.positioned(run);
-            const b = &run.bounds;
-            if (pic == null or !pic.?.fixed)
-                shift(b, if (vertical) offset else 0, if (vertical) 0 else -offset);
+        for (self.items.items, 0..) |*item, index| {
+            if (offset != 0) {
+                const pic = self.positioned(item.*);
+                if (pic == null or !pic.?.fixed)
+                    shift(&item.bounds, if (vertical) offset else 0, if (vertical) 0 else -offset);
+            }
+            const b = &item.bounds;
             if (b.bottom <= clip.top or b.top >= clip.bottom) continue;
-            if (vertical and run.picture == null) {
-                _ = try appendColumn(self.window.arena, &columns, clip, try selectFace(face, run.span), run.text, run.label, run.span, b.left, b.top, b.width());
+            if (vertical and item.picture == null) {
+                _ = try appendColumn(self.window.arena, &columns, clip, try selectFace(face, item.span), item.text, item.label, item.span, b.left, b.top, b.width());
             } else if (b.left < clip.right and b.right > clip.left and b.width() != 0) {
                 if (vertical) {
-                    try columns.append(self.window.arena, run);
+                    try columns.append(self.window.arena, item.*);
                 } else {
-                    self.items.items[count] = run;
+                    if (count != index) self.items.items[count] = item.*;
                     count += 1;
                 }
             }

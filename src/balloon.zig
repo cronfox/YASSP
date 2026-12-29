@@ -21,6 +21,10 @@ pub const flow = @import("balloon/flow.zig");
 const clusters = @import("balloon/clusters.zig");
 pub const Options = model.Options;
 pub const max_text = 64 * 1024;
+// Positioned graphics include a three-byte object marker per cursor move.
+// Ordinary dialogue, captions and editor drafts retain the smaller budget.
+pub const max_positioned_text = 384 * 1024;
+pub const max_spans = 128 * 1024;
 
 pub const slider = @import("balloon/slider.zig");
 pub const Buttons = struct {
@@ -65,7 +69,16 @@ fn validate(id: u32, opt: Options) !void {
     } else if (opt.pressed != null or opt.placeholder) return error.InvalidBalloonInput;
     if (opt.selected) |index| if (index >= opt.labels.len) return error.InvalidSelection;
     if (opt.font_height) |height| if (height == 0 or height > 512) return error.InvalidFontHeight;
+    if (opt.spans.len > max_spans) return error.TooManySpans;
     var remaining: usize = max_text;
+    if (!opt.input and opt.text.len > max_text) {
+        for (opt.spans) |*span| {
+            if (span.layout != null and span.layout.? == .position) {
+                remaining = max_positioned_text;
+                break;
+            }
+        }
+    }
     try checkText(opt.text, &remaining);
     if (opt.labels.len > 4096) return error.TooManyLabels;
     if (opt.spans.len == 0) {
@@ -76,7 +89,7 @@ fn validate(id: u32, opt: Options) !void {
     } else {
         // Inline labels are already part of opt.text. Only the font family
         // is additional text passed to a native backend.
-        for (opt.spans) |span| {
+        for (opt.spans) |*span| {
             const name = span.style.name orelse continue;
             if (std.mem.findAny(u8, name, "\r\n") != null) return error.InvalidText;
             var limit: usize = max_text;
@@ -222,6 +235,18 @@ const BodyMetrics = struct {
         const face = try self.fonts.get(self.fonts.font(self.span));
         return face.measure(text);
     }
+
+    // Links and decorated glyphs still need the native mask and marker path.
+    pub fn blockColor(self: BodyMetrics, index: ?u32) ?model.Color {
+        var font = self.fonts.font(index);
+        if (index) |i| {
+            const span = &self.fonts.spans[i];
+            if (span.label != null or span.style.baseline != .normal) return null;
+            span.style.effects.apply(&font, self.fonts.theme, false);
+        }
+        if (font.bold or font.italic or font.underline or font.strike or font.shadow != null or font.outline) return null;
+        return font.color;
+    }
 };
 
 fn layer(spans: []const t.Span, run: model.Run) u2 {
@@ -254,6 +279,10 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     for (page.runs) |run| {
+        if (run.block_color) |color| {
+            if (paint.intersect(run.bounds, clip)) |rect| paint.fill(dst, rect, color);
+            continue;
+        }
         const link = if (run.label) |i| styles.linkStyle(theme, opt.labels[i], opt.selected == i, if (run.span) |j| opt.spans[j].link_palette else null) else null;
         // A script-supplied fill belongs behind the label. An inherited
         // fill may rely on transforming both background and ink together.
@@ -583,7 +612,7 @@ fn renderPack(io: Io, arena: Allocator, dir: Bytes, requested: u32, options: Opt
         };
     }
     var geo = try geometry.resolve(&fields, dst.width, dst.height, if (opt.input and !fallback) id else null);
-    const disabled_used = opt.disabled or for (opt.spans) |span| {
+    const disabled_used = opt.disabled or for (opt.spans) |*span| {
         if (span.link_palette != null) break true;
         if (span.style.color) |color| if (color == .disable) break true;
     } else false;
@@ -780,6 +809,114 @@ pub fn beside(io: Io, arena: Allocator, output: Allocator, result: Result, dir: 
     paint.image(dst, character.bitmap, .{ .x = -left, .y = -top }, true);
     paint.image(dst, balloon, .{ .x = point.x - left, .y = point.y - top }, true);
     return .{ .bitmap = dst, .x = x, .y = y };
+}
+
+test "positioned full blocks overlap in script order, clip instead of wrapping and leave leading unpainted" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var geo = try geometry.resolve(&.{}, 24, 32, null);
+    geo.valid = .{ .left = 3, .top = 2, .right = 16, .bottom = 20 };
+    geo.origin = .{ .x = 4, .y = 3 };
+    geo.wrap = geo.origin.x;
+    const dst = try sm.Bitmap.init(a, 24, 32);
+    const clear = sm.Pixel{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    const red = sm.Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const blue = sm.Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    @memset(dst.pixels, clear);
+    const page = try drawBody(a, dst, geo, .{
+        .text = "\u{fffc}███\u{fffc}██\u{fffc}█",
+        .spans = &.{
+            .{ .start = 0, .end = 3, .layout = .{ .position = .{ .x = .{ .value = -2 }, .y = .{ .value = -2 } } } },
+            .{ .start = 3, .end = 12, .style = .{ .color = .{ .rgb = 0xff0000 } } },
+            .{ .start = 12, .end = 15, .layout = .{ .position = .{ .x = .{ .value = 4 }, .y = .{} } } },
+            .{ .start = 15, .end = 21, .style = .{ .color = .{ .rgb = 0x0000ff }, .height = 12 } },
+            .{ .start = 21, .end = 24, .layout = .{ .position = .{ .x = .{ .relative = true, .value = -10 }, .y = .{ .value = 14 } } } },
+        },
+    }, &.{ .body = .{ .name = "Missing test face", .height = 8, .color = .{ .r = 255 } } }, 0, "");
+    try std.testing.expectEqual(3, page.runs.len);
+    try std.testing.expectEqual(14, page.runs[0].bounds.right);
+    try std.testing.expectEqual(20, page.runs[1].bounds.right);
+    try std.testing.expectEqual(10, page.runs[2].bounds.left);
+    for (0..dst.height) |y| {
+        for (0..dst.width) |x| {
+            const expected = if (x >= 8 and x < 16 and y >= 3 and y < 15)
+                blue
+            else if ((x >= 3 and x < 14 and y >= 2 and y < 9) or (x >= 10 and x < 14 and y >= 17 and y < 20))
+                red
+            else
+                clear;
+            try std.testing.expectEqual(expected, dst.at(@intCast(x), @intCast(y)).*);
+        }
+    }
+}
+
+test "positioned full blocks preserve late color spans beyond the ordinary dialogue and editor limits" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const cell = "\u{fffc}█";
+    const count = 11000;
+    const text = try a.alloc(u8, count * cell.len);
+    const spans = try a.alloc(t.Span, count * 2);
+    for (0..count) |i| {
+        const off = i * cell.len;
+        @memcpy(text[off..][0..cell.len], cell);
+        spans[2 * i] = .{ .start = off, .end = off + 3, .layout = .{ .position = .{
+            .x = .{ .value = @floatFromInt(2 * (i % 100)) },
+            .y = .{ .value = @floatFromInt(i / 100) },
+        } } };
+        spans[2 * i + 1] = .{ .start = off + 3, .end = off + cell.len, .style = .{ .color = .{ .rgb = @intCast(i) } } };
+    }
+    try std.testing.expectError(error.TextTooLong, plain(a, 0, .{ .text = text }));
+    try std.testing.expectError(error.TextTooLong, plain(a, 0, .{ .input = true, .text = text, .spans = spans }));
+    const result = try plain(a, 0, .{ .text = text, .spans = spans, .font_height = 8 });
+    try std.testing.expectEqual(110, result.page.lines);
+    const origin = result.geometry.origin;
+    try std.testing.expectEqual(sm.Pixel{ .r = 0, .g = 42, .b = 247, .a = 255 }, result.canvas.bitmap.at(@intCast(origin.x + 198), @intCast(origin.y + 109)).*);
+}
+
+test "positioned full blocks keep decorated links and surrounding prose on the native path" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const geo = try geometry.resolve(&.{}, 180, 80, null);
+    const actual = try sm.Bitmap.init(a, 180, 80);
+    const expected = try sm.Bitmap.init(a, 180, 80);
+    const clear = sm.Pixel{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    @memset(actual.pixels, clear);
+    @memset(expected.pixels, clear);
+    const theme: model.Styles = .{ .selected = .{ .square = true, .brush = .{ .g = 200 } } };
+    const labels = &[_]model.Label{.{ .text = "█" }};
+    const page = drawBody(a, actual, geo, .{
+        .text = "\u{fffc}█\u{fffc}█\u{fffc}A█B",
+        .spans = &.{
+            .{ .start = 0, .end = 3, .layout = .{ .position = .{ .x = .{ .value = 80 } } } },
+            .{ .start = 6, .end = 9, .layout = .{ .position = .{ .x = .{} } } },
+            .{ .start = 9, .end = 12, .label = 0 },
+            .{ .start = 12, .end = 15, .layout = .{ .position = .{ .x = .{ .relative = true } } } },
+        },
+        .selected = 0,
+        .labels = labels,
+    }, &theme, 0, "") catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    const reference = try drawBody(a, expected, geo, .{
+        .text = "█A█B",
+        .spans = &.{.{ .start = 0, .end = 3, .label = 0 }},
+        .selected = 0,
+        .labels = labels,
+    }, &theme, 0, "");
+    try std.testing.expectEqual(0, page.runs[1].label);
+    try std.testing.expectEqual(reference.runs[0].bounds, page.runs[1].bounds);
+    try std.testing.expectEqual(reference.runs[1].bounds, page.runs[2].bounds);
+    const x: u32 = @intCast(geo.origin.x + 80);
+    try std.testing.expectEqual(255, actual.at(x, @intCast(geo.origin.y)).a);
+    for (0..actual.height) |y| {
+        const start = y * actual.width;
+        try std.testing.expectEqualSlices(sm.Pixel, expected.pixels[start..][0..x], actual.pixels[start..][0..x]);
+    }
 }
 
 test "script typography renders raised and lowered links, descriptor disable, relative heights and scoped colors" {

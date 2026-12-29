@@ -14,7 +14,7 @@ fn bounds(bitmap: sm.Bitmap) m.Rect {
     return .{ .left = 0, .top = 0, .right = @intCast(bitmap.width), .bottom = @intCast(bitmap.height) };
 }
 
-fn intersect(a: m.Rect, b: m.Rect) ?m.Rect {
+pub fn intersect(a: m.Rect, b: m.Rect) ?m.Rect {
     const rect = m.Rect{
         .left = @max(a.left, b.left),
         .top = @max(a.top, b.top),

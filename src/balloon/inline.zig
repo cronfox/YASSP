@@ -104,10 +104,10 @@ const Loader = struct {
 /// Results live in the frame arena and may share pixels. A failed optional
 /// picture leaves a hole at its span index, never shifting the following links.
 pub fn load(io: Io, a: Allocator, master: Bytes, spans: []const t.Span, embedded: *Budget) ![]const ?sm.Bitmap {
-    if (spans.len > 64 * 1024) return &.{};
-    const first = for (spans, 0..) |span, i| {
-        const layout = span.layout orelse continue;
-        if (layout == .picture and !layout.picture.balloon_marker) break i;
+    if (spans.len > @import("../balloon.zig").max_spans) return &.{};
+    const first = for (spans, 0..) |*span, i| {
+        const layout = if (span.layout) |*control| control else continue;
+        if (layout.* == .picture and !layout.picture.balloon_marker) break i;
     } else return &.{};
     const pictures = try a.alloc(?sm.Bitmap, spans.len);
     @memset(pictures, null);
@@ -115,9 +115,9 @@ pub fn load(io: Io, a: Allocator, master: Bytes, spans: []const t.Span, embedded
     defer if (loader.files) |*files| files.close();
     defer loader.sources.deinit(a);
     var attempts: usize = 0;
-    for (spans[first..], pictures[first..]) |span, *slot| {
-        const layout = span.layout orelse continue;
-        if (layout != .picture or layout.picture.balloon_marker) continue;
+    for (spans[first..], pictures[first..]) |*span, *slot| {
+        const layout = if (span.layout) |*control| control else continue;
+        if (layout.* != .picture or layout.picture.balloon_marker) continue;
         if (attempts == 256) break;
         attempts += 1;
         slot.* = loader.render(layout.picture) catch |err| switch (err) {

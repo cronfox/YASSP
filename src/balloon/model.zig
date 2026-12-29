@@ -147,6 +147,8 @@ pub const Run = struct {
     label: ?u32 = null,
     span: ?u32 = null,
     picture: ?u32 = null,
+    /// A positioned strip of full block cells; bounds exclude row leading.
+    block_color: ?Color = null,
 };
 pub const Page = struct {
     runs: []Run = &.{},
