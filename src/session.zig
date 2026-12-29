@@ -8301,7 +8301,7 @@ test "pointer resources prefer shell metadata, preserve literal replies and refr
                 try std.testing.expectEqualStrings("external", msg.get("SecurityLevel").?);
             } else return "SHIORI/3.0 204 No Content\r\n\r\n";
             try std.testing.expectEqualStrings("GET", msg.method.?);
-            return "SHIORI/3.0 200 OK\r\nValue: \\s[77]%username\r\n\r\n";
+            return "SHIORI/3.0 200 OK\r\nValue: ■更新■\\n次の行\\n\\n\\\\n\\s[77]%username\\\r\n\r\n";
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -8373,7 +8373,7 @@ test "pointer resources prefer shell metadata, preserve literal replies and refr
     var night = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
     defer night.memory.deinit();
     try std.testing.expectEqual(1, peer.shell_calls);
-    try std.testing.expectEqualStrings("\\s[77]%username", night.tip);
+    try std.testing.expectEqualStrings("■更新■\n次の行\n\n\\n\\s[77]%username\\", night.tip);
     try std.testing.expect(night.up.shape == .help and night.hover.shape == .arrow);
     try std.testing.expectEqualStrings("0", try translate.expand(a, "%property[" ++ tip ++ ".count]", try s.variables(a, false, null)));
 
@@ -8387,7 +8387,7 @@ test "pointer resources prefer shell metadata, preserve literal replies and refr
     try s.gesture(a, g);
     var choice = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
     defer choice.memory.deinit();
-    try std.testing.expectEqualStrings("\\s[77]%username", choice.tip);
+    try std.testing.expectEqualStrings("■更新■\n次の行\n\n\\n\\s[77]%username\\", choice.tip);
     try std.testing.expectEqual(1, peer.choices);
     try std.testing.expectEqual(g.generation, s.stage.generation);
 }

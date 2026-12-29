@@ -38,6 +38,25 @@ fn cursorRole(hit: t.Hit) Shape {
     };
 }
 
+// SHIORI header values cannot contain physical line breaks. Decode only
+// tooltip escapes when making the owned native string, never run a script.
+fn tooltipText(a: Allocator, raw: Bytes) ![:0]const u8 {
+    if (raw.len == 0 or raw.len > 65536 or std.mem.findScalar(u8, raw, 0) != null or !std.unicode.utf8ValidateSlice(raw)) return "";
+    const out = try a.allocSentinel(u8, raw.len, 0);
+    var src: usize = 0;
+    var dst: usize = 0;
+    while (src < raw.len) : (dst += 1) {
+        const c = raw[src];
+        src += 1;
+        if (c == '\\' and src < raw.len and (raw[src] == 'n' or raw[src] == '\\')) {
+            out[dst] = if (raw[src] == 'n') '\n' else '\\';
+            src += 1;
+        } else out[dst] = c;
+    }
+    out[dst] = 0;
+    return out[0..dst :0];
+}
+
 pub const Feedback = struct {
     memory: Arena,
     id: u64,
@@ -57,8 +76,7 @@ pub const Feedback = struct {
         var result: Feedback = .{ .memory = .init(gpa), .id = id };
         errdefer result.memory.deinit();
         const a = result.memory.allocator();
-        if (tip.len != 0 and tip.len <= 65536 and std.mem.findScalar(u8, tip, 0) == null and std.unicode.utf8ValidateSlice(tip))
-            result.tip = try a.dupeSentinel(u8, tip, 0);
+        result.tip = try tooltipText(a, tip);
         const speech = hit.part == .balloon;
         var scratch = Arena.init(gpa);
         defer scratch.deinit();
