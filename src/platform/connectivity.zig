@@ -142,14 +142,29 @@ fn linuxInterface(io: std.Io, sys: ?std.Io.Dir, name: t.Bytes, ip: [16]u8, resul
         .ethernet
     else
         .other;
-    var speed: u64 = 0;
-    if (sys) |dir| {
-        var data: [32]u8 = undefined;
-        const text = dir.readFile(io, "speed", &data) catch "";
-        const mbps = std.fmt.parseUnsigned(u32, std.mem.trim(u8, text, " \n"), 10) catch 0;
-        if (mbps != std.math.maxInt(u32)) speed = @as(u64, mbps) * 1_000_000;
-    }
-    result.prefer(link, speed);
+    result.prefer(link, if (sys) |dir| linkSpeed(io, dir) else 0);
+}
+
+fn linkSpeed(io: std.Io, dir: std.Io.Dir) u64 {
+    const file = dir.openFile(io, "speed", .{}) catch return 0;
+    defer file.close(io);
+    var data: [32]u8 = undefined;
+    // sysfs can return EINVAL for an interface without ethtool support.
+    // Zig's generic file readers treat that errno as a programming error.
+    const linux = std.os.linux;
+    const len = switch (@import("builtin").os.tag) {
+        .linux => while (true) {
+            const n = linux.read(file.handle, &data, data.len);
+            switch (linux.errno(n)) {
+                .SUCCESS => break n,
+                .INTR => continue,
+                else => return 0,
+            }
+        },
+        else => file.readStreaming(io, &.{&data}) catch return 0,
+    };
+    const mbps = std.fmt.parseUnsigned(u32, std.mem.trim(u8, data[0..len], " \n"), 10) catch return 0;
+    return if (mbps == std.math.maxInt(u32)) 0 else @as(u64, mbps) * 1_000_000;
 }
 
 fn exists(io: std.Io, dir: std.Io.Dir, name: t.Bytes) bool {
@@ -246,6 +261,32 @@ test "connectivity keeps addresses assigned to a Linux bridge without a sysfs de
     try std.testing.expectEqualStrings("192.0.2.30", event.refs[1].?);
     try std.testing.expectEqualStrings("ethernet", event.refs[2].?);
     try std.testing.expectEqualStrings("125", event.refs[3].?);
+}
+
+test "connectivity keeps an online interface when sysfs rejects the speed read with EINVAL" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // The kernel exposes a speed file even for loopback, which has no link
+    // speed. Use only that attribute, not any of the host's IP addresses.
+    const dir = std.Io.Dir.openDirAbsolute(io, "/sys/class/net/lo", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    const file = dir.openFile(io, "speed", .{}) catch return error.SkipZigTest;
+    defer file.close(io);
+    const linux = std.os.linux;
+    var buf: [32]u8 = undefined;
+    if (linux.errno(linux.read(file.handle, &buf, buf.len)) != .INVAL) return error.SkipZigTest;
+
+    var sample: Snapshot = .{};
+    linuxInterface(io, dir, "eth0", v4(.{ 192, 0, 2, 17 }), &sample);
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    var history: History = .{};
+    const event = (try history.update(pool.allocator(), sample, true)).?;
+    try std.testing.expectEqualStrings("online", event.refs[0].?);
+    try std.testing.expectEqualStrings("192.0.2.17", event.refs[1].?);
+    try std.testing.expectEqualStrings("ethernet", event.refs[2].?);
+    try std.testing.expectEqualStrings("0", event.refs[3].?);
+    try std.testing.expectEqualStrings("0", event.refs[4].?);
 }
 
 test "connectivity issues exactly one initial NOTIFY, then private GET on address, link and cost changes" {
