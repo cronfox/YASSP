@@ -349,6 +349,23 @@ K=zig-out/examples/kitsune/shell/master
 - `zig build test fuzz-test` 运行单元测试和输入语料测试；`zig build fuzz -- 10000 12345` 用指定轮次和种子运行。`zig build fixtures` 单独生成示例动态库。Linux 另有 `zig build wine`，用途见下文。
 - 普通构建和单元测试不下载示例。可选脚本需要 Python 3.9+。默认获取两套 [Shell](../tests/examples.json) 和四套 [Balloon](../tests/balloons.json)，也可指定单个名称。只提取 GitHub 固定提交归档中的清单文件，逐文件校验 SHA-256，复用通过校验的 `zig-out/examples/` 缓存。Shell 旁生成的 `ghost/master/descript.txt` 供 SSP 离线导出使用，**不含可启动的引擎或词典**。素材授权见 [README](../README.md#shell-credits) 和 [Balloon 指南](balloon.md)。Linux 画文字需要 PangoCairo 和系统字体。
 
+### 伺かDOOM 实测
+
+手动启动时，Ghost 可能按本体版本提示「SSP 2.9.45 未満」。这是 Ghost 的版本判断，YASSP 不伪报 SSP 版本。按 Esc 关闭提示，双击标题画面选择显示方式、章节和难度。点击游戏窗口获得焦点，按 Esc 暂停或继续。
+
+[可选压测脚本](../tests/doom_bench.py)只用你提供的 **SSP_DOOM 1.4 NAR** 和可选的原版 SSP ZIP。请使用可信来源的包，测试会实际运行其中的 SHIORI 和原版程序。Linux 需要 `bwrap`、`Xvfb`、Wine（能运行 x86 程序），以及装有 NumPy、psutil、python-xlib 的 `/usr/bin/python3`。
+
+```sh
+zig build wine -Doptimize=ReleaseFast
+python3 tests/doom_bench.py zig-out/bin/yassp /path/to/SSP_DOOM.nar \
+  --ssp-zip /path/to/ssp_2_9_53d.zip --seconds 6 --output /tmp/yassp-doom-results
+```
+
+- 去掉 `--ssp-zip` 只测 YASSP。默认分别测试 `tiles`、`tiles256`、`tiles320`、`tiles320_256`、`balloon` 和 `balloon320`，可用 `--mode balloon320` 单测一种。每项独立创建无网络的 X11 显示、配置目录和 Wine 前缀，不提取音频。不会操作当前桌面。
+- 进入 E1M1 后，检查 8×7 个瓦片窗口或气球与主窗口、状态栏是否对齐。先采样静止画面，再按住 D 转向，松开后按 Esc 检查暂停面板。`--output` 必须指向新目录，保存 `results.jsonl` 和各阶段的 PPM 截图。也可省略，只输出 JSON 行。布局错误、画面没有持续变化或暂停失败时返回非零状态。
+- `fps` 是 **56 个区域中较低中位数的每秒可见变化次数**，不是游戏逻辑帧率、完整帧率或 SHIORI 请求数。约每 2 毫秒采样一次，每 4 像素取一点；单区至少 5% 的采样点变色才记一次，12 毫秒内去重。清黑后重现同一画面不计数。`coverage` 是非黑采样点的比例，深色场景也会影响它。
+- `median_ms` 和 `p95_ms` 汇总各区域的变化间隔，`first_ms` 为按下 D 后各有变化区域第一次变色的中位时间。`cpu_cores` 只计两次采样都存在的进程，`process_churn` 标出进出数量；`endpoint_rss_mib` 是结束时进程 RSS 之和，含 Wine 辅助进程，可能重复计算共享页，不是峰值。Xvfb 数据不能外推为原生 Windows 或 Wayland 性能。
+
 ## 预览、换装与比图
 
 `SHELL` 指解包后含 `descript.txt`、`surfaces*.txt` 和 PNG/PNA 资源的目录，而非整个包。第二个参数是 surface 编号，例如狐風味的 `1` 是另一种表情，`10` 是兔子。
