@@ -273,8 +273,8 @@
 | E139 | [`OnSNTPBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPBegin) | 开始网络校时，报告服务器名 | 是 | Materia、CROW | 否 | 支持 | 用户选择时间服务并开始校对后，报告当前服务器 |
 | E140 | [`OnSNTPCompareEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCompareEx) | 连接后报告双方时间及带正负号的高精度时差 | 2.5.66 | — | 否 | 支持 | 返回服务地址、服务端和本地时刻及带符号时差，精确到毫秒；无脚本转旧接口 |
 | E141 | [`OnSNTPCompare`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCompare) | 连接后报告双方时间及时差绝对值 | 是 | Materia、CROW | 否 | 支持 | 精度为秒的旧接口；仍须在收到的比较回复中明确请求校时 |
-| E142 | [`OnSNTPCorrectEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCorrectEx) | 执行 `\6` 后报告高精度时差及是否实际调钟 | 2.5.66 | — | 否 | 部分 | 仅在本地有效比较后，由用户二次确认且系统确已许可改时时通知；先尝试毫秒接口，无脚本再发旧事件 |
-| E143 | [`OnSNTPCorrect`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCorrect) | 执行 `\6` 后报告整秒时差及是否实际调钟 | 是 | Materia、CROW | 否 | 部分 | 仅在本地有效比较后，由用户二次确认且系统确已许可改时时通知；先尝试毫秒接口，无脚本再发旧事件 |
+| E142 | [`OnSNTPCorrectEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCorrectEx) | 执行 `\6` 后报告高精度时差及是否实际调钟 | 2.5.66 | — | 否 | 部分 | Reference0–4 对应本次比时来源和带符号时差。Reference5 为 0 表示交给系统对时，不代表已同步；1 表示回退后本体直接调钟成功 |
+| E143 | [`OnSNTPCorrect`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPCorrect) | 执行 `\6` 后报告整秒时差及是否实际调钟 | 是 | Materia、CROW | 否 | 部分 | 仅在 Ex 未返回脚本时触发。保留带符号时差，Reference5 与 Ex 相同 |
 | E144 | [`OnSNTPFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSNTPFailure) | 网络校时失败，报告服务器名 | 是 | Materia、CROW | 否 | 支持 | 拒绝、报文错误、超时或系统权限不足时报告已知的原服务地址，不报告已校时 |
 
 ## 邮箱

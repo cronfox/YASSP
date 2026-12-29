@@ -246,7 +246,14 @@ playback=媒体通知
 {"ghost":"/home/me/.local/share/YASSP/ghost/demo","server":"192.0.2.123","port":123,"allow_correction":false}
 ```
 
-SNTP 不验证服务器身份。默认只比较，不改系统时间。校时另需 `allow_correction:true`、30 秒内的有效结果、时差不超过一天和已有系统权限。受限模式还会分别确认联网和校时。不要为了此功能以管理员或 root 身份启动 YASSP。
+「功能 → 校对时间」、`\7` 和 `\![executesntp]` 只与指定服务器比时，不修改系统时间。SNTP 不验证服务器身份。只有在比时回复中执行 `\6` 才能请求校时，且须设置 `"allow_correction":true`，结果未满 30 秒，时差不超过一天。受限模式分别确认联网和校时。
+
+YASSP 先请求系统按**系统配置的时间源**对时，不更改自动对时开关：
+
+- Windows：运行系统目录中的 `w32tm.exe /resync`。
+- Linux：通过本机控制套接字执行 `chronyc burst 1/2`。若不可用或失败，仅对正在运行的 `systemd-timesyncd` 执行 `systemctl --no-ask-password try-restart`，不会启动未运行的服务。
+
+系统受理后，YASSP 不再叠加比时所得的时差。命令不可用或明确失败时，YASSP 重新检查授权、结果时效和本机时钟，仍有效才尝试按原时差直接校时。请求超时（最多 8 秒）、应答丢失等情况下无法确认系统是否已受理，为避免重复调整，YASSP 报告失败，不再尝试改钟。两种方式都不会申请提权；不要为了校时以管理员或 root 身份启动 YASSP。
 
 检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 清空回收站保留系统确认；受限模式还要求本次启动显式传入 `--allow-empty-recycle-bin-once`，并通过本体确认。Linux 只读取统计。
 

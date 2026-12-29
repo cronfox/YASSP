@@ -39,7 +39,8 @@ pub fn confirmWeb(text: []const u8) !bool {
 }
 
 pub fn confirmSntp(text: []const u8, correction: bool) !bool {
-    return confirmOnce("YASSP - SNTP (×1)", if (correction) .sntp_correct else .sntp_query, text);
+    const prompt: lang.Key = if (!correction) .sntp_query else if (builtin.os.tag == .windows) .sntp_correct_windows else .sntp_correct_linux;
+    return confirmOnce("YASSP - SNTP (×1)", prompt, text);
 }
 
 pub fn confirmOnce(title: [:0]const u8, heading: lang.Key, text: []const u8) !bool {
