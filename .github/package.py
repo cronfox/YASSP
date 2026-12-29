@@ -49,7 +49,7 @@ def package(target, prefix, output):
         for path in ('README.md', 'CHANGELOGS.MD', 'LICENSE'):
             shutil.copy2(path, root)
         (root / 'docs').mkdir()
-        for guide in ('usage', 'compatibility', 'balloon', 'shiori3', 'shiori-events', 'taromati2'):
+        for guide in ('usage', 'compatibility', 'balloon', 'shiori3', 'shiori-events', 'taromati2', 'karikeiyaku'):
             shutil.copy2(Path('docs') / f'{guide}.md', root / 'docs')
         shutil.copytree(prefix / 'share/licenses', root / 'share/licenses')
         binary = prefix / 'bin'

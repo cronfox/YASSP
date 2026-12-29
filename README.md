@@ -17,8 +17,8 @@ manual package updates and NAR creation in [Explorer](docs/usage.md#管理器).
 
 Extract the entire release archive. Keep the desktop bridge and `i18n/`
 beside the executable. On Linux, keep `data/` too: it contains the
-[Karikeiyaku](docs/usage.md#karikeiyakuwine-下的-ghost-兼容补丁) patches
-for Ghost dictionaries under Wine. Official Linux builds link wxGTK statically into
+[Karikeiyaku](docs/karikeiyaku.md) patches for Ghost dictionaries under
+Wine. Official Linux builds link wxGTK statically into
 `libyassp-wx.so`; no system wxWidgets installation is needed. They target
 glibc 2.35 or newer and use the system's GTK 3.24, PangoCairo and fonts.
 Windows archives include wxMSW DLLs and require the matching

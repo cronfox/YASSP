@@ -566,6 +566,8 @@ Karikeiyaku（仮契約）是 YASSP 的辞书热补丁机制。Linux 使用 Wine
 
 #### 添加或试用规则
 
+首次使用请跟着 [Karikeiyaku 示例：修改启动问候](karikeiyaku.md) 操作。示例从零创建测试 Ghost，对照启用和禁用补丁的 `OnBoot` 回复，最后校验原辞书。
+
 Linux 版在启动 Wine 引擎时读取**可执行文件旁**的 `data/karikeiyaku.txt` 和同目录的 `.diff`。源码位于 `src/karikeiyaku/data/`。改动不需要重新编译。试用时建议复制整套文件，用**绝对路径**指定自己的索引，避免升级时被覆盖：
 
 ```sh
@@ -574,15 +576,7 @@ YASSP_KARIKEIYAKU_FILE="$HOME/yassp-patches/karikeiyaku.txt" zig-out/bin/yassp
 
 外部索引替换默认索引，不合并。取消该变量即恢复默认。禁用开关优先。索引或所需补丁不可用时使用原辞书，不回退到其他规则。**只使用可信补丁**：新增内容会交给辞书引擎执行。不会从 Ghost 包或当前工作目录自动加载规则。
 
-1. 将原函数单独保存为 `before.dic`，从 `函数名{` 开始到独立结束行 `}` 为止。去掉 BOM 和最后的换行，统一使用 LF。`sha256sum before.dic` 得到原函数指纹。
-2. 在 `after.dic` 编辑这个函数，使用 GNU `diff -u` 生成标准补丁。补丁行号相对于该函数；可有多处修改。不分发第三方辞书原文；只有新增行时可用 `-U0` 去掉上下文。`diff` 返回 1 表示发现差异。
-
-   ```sh
-   LC_ALL=C diff -U0 --label OnExample --label OnExample before.dic after.dic > example.diff
-   ```
-
-3. 在 UTF-8 索引里追加一行，以 Tab 分隔：Ghost 全名、逗号分隔的包 UUID、函数名（不带 `{`）、小写 SHA-256、同目录的 `.diff` 文件名、可选英文说明。`//` 开头是注释。UUID 栏留空只匹配没有独立 UUID 的包，不是通配符。
-4. 重启 Ghost。每条补丁只改已核对的函数段，不按 diff 头里的路径打开文件，也不模糊匹配。索引最多 256 KiB，每个 Ghost 最多 32 个不同函数；单份补丁最多 4 MiB、总计 32 MiB。不接受符号链接。运行时无需安装 `diff` 或 `patch`。
+索引用 UTF-8 编码，每行依次填写 Ghost 全名、包 UUID、函数名、原函数 SHA-256、同目录的 `.diff` 文件名和可选英文说明，列之间用 Tab 分隔。只修改已核对的函数段，不按 diff 头里的路径打开文件，也不模糊匹配。索引最多 256 KiB，每个 Ghost 最多 32 个不同函数；单份补丁最多 4 MiB、总计 32 MiB。不接受符号链接。运行时无需安装 `diff` 或 `patch`。
 
 ## Socket SSTP 与 HTTP
 
