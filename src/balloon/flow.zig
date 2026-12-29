@@ -339,12 +339,10 @@ const Rich = struct {
         return result;
     }
 
-    // A strip of U+2588 after an explicit cursor move is a row of solid
-    // half-em cells, not a paragraph. Clip overhang at the viewport rather
-    // than wrapping it into a later row. Keep each style's run in document
-    // order: later moves can intentionally overpaint only part of a cell.
+    // A positioned strip of U+2588 uses the font's actual advance but
+    // solid ink. Clip instead of wrapping; later moves may overpaint it.
     fn blocks(self: *Rich, face: anytype, cursor: *Cursor, stop: usize) !void {
-        if (!@hasDecl(faceType(@TypeOf(face)), "blockColor")) return;
+        if (!@hasDecl(faceType(@TypeOf(face)), "blockRun")) return;
         if (self.window.vertical or self.opt.input or cursor.index == 0) return;
         const previous = &self.opt.spans[cursor.index - 1];
         if (previous.layout == null or previous.layout.? != .position) return;
@@ -358,13 +356,13 @@ const Rich = struct {
             if (!std.mem.eql(u8, strip[off..][0..glyph.len], glyph)) return;
         }
         while (cursor.offset < stop) {
-            const part = cursor.next(self.window, stop, face.line_height);
-            const color = face.blockColor(part.span) orelse return;
+            // Bound native shaping even for a long offscreen suffix at 512px.
+            const end = cursor.offset + @min(stop - cursor.offset, 1024 * glyph.len);
+            const part = cursor.next(self.window, end, face.line_height);
             const piece = self.opt.text[cursor.offset..part.end];
-            const em = emSize(part.step);
-            const width = piece.len / glyph.len * @max(1, em / 2);
-            if (width > 1 << 29) return error.InvalidBalloonCoordinate;
-            try self.place(part.span, null, piece, self.pen, @intCast(width), @intCast(em), color);
+            const block = try face.blockRun(part.span, piece) orelse return;
+            if (block.width > 1 << 29) return error.InvalidBalloonCoordinate;
+            try self.place(part.span, null, piece, self.pen, @intCast(block.width), @intCast(emSize(part.step)), block.color);
             cursor.offset = part.end;
         }
     }

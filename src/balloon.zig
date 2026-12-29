@@ -169,7 +169,21 @@ const BodyFonts = struct {
     entries: [8]?Entry = @splat(null),
     next: usize = 0,
 
-    const Entry = struct { font: model.Font, face: Face };
+    const Entry = struct {
+        font: model.Font,
+        face: Face,
+        // Solid strips repeat one glyph. Cache the shaped width by length
+        // on the resolved face, independent of the strip's color.
+        block_widths: [32]?u32 = @splat(null),
+
+        fn blockWidth(self: *Entry, text: Bytes) !u32 {
+            const count = text.len / "█".len;
+            if (count > self.block_widths.len) return self.face.measure(text);
+            const cached = &self.block_widths[count - 1];
+            if (cached.* == null) cached.* = try self.face.measure(text);
+            return cached.*.?;
+        }
+    };
 
     fn deinit(self: *BodyFonts) void {
         for (&self.entries) |*slot| if (slot.*) |*entry| entry.face.deinit();
@@ -196,7 +210,7 @@ const BodyFonts = struct {
         return result;
     }
 
-    fn get(self: *BodyFonts, spec: model.Font) !*Face {
+    fn get(self: *BodyFonts, spec: model.Font) !*Entry {
         var shape = spec;
         shape.vertical = self.vertical;
         if (self.vertical) shape.underline = false;
@@ -205,7 +219,7 @@ const BodyFonts = struct {
             const key = entry.font;
             if (key.files == shape.files and key.height == shape.height and key.bold == shape.bold and key.italic == shape.italic and
                 key.underline == shape.underline and key.strike == shape.strike and std.mem.eql(u8, key.name, shape.name))
-                return &entry.face;
+                return entry;
         }
         var spec_with_fallback = shape;
         if (shape.files) |files|
@@ -216,7 +230,7 @@ const BodyFonts = struct {
         if (slot.*) |*old| old.face.deinit();
         slot.* = .{ .font = shape, .face = face };
         self.next = (self.next + 1) % self.entries.len;
-        return &slot.*.?.face;
+        return &slot.*.?;
     }
 };
 
@@ -232,12 +246,14 @@ const BodyMetrics = struct {
     }
 
     pub fn measure(self: BodyMetrics, text: Bytes) !u32 {
-        const face = try self.fonts.get(self.fonts.font(self.span));
-        return face.measure(text);
+        const entry = try self.fonts.get(self.fonts.font(self.span));
+        return entry.face.measure(text);
     }
 
+    const Block = struct { color: model.Color, width: u32 };
+
     // Links and decorated glyphs still need the native mask and marker path.
-    pub fn blockColor(self: BodyMetrics, index: ?u32) ?model.Color {
+    pub fn blockRun(self: BodyMetrics, index: ?u32, text: Bytes) !?Block {
         var font = self.fonts.font(index);
         if (index) |i| {
             const span = &self.fonts.spans[i];
@@ -245,7 +261,8 @@ const BodyMetrics = struct {
             span.style.effects.apply(&font, self.fonts.theme, false);
         }
         if (font.bold or font.italic or font.underline or font.strike or font.shadow != null or font.outline) return null;
-        return font.color;
+        const entry = try self.fonts.get(font);
+        return .{ .color = font.color, .width = try entry.blockWidth(text) };
     }
 };
 
@@ -297,7 +314,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         }
         defer _ = scratch.reset(.retain_capacity);
         var font = fonts.font(run.span);
-        const face = try fonts.get(font);
+        const face = &(try fonts.get(font)).face;
         const dy = @divTrunc(@as(i32, font.height) - @as(i32, @intCast(face.line_height)), 2);
         const pos = model.Point{ .x = run.bounds.left, .y = run.bounds.top + dy };
         const mask = try face.paint(scratch.allocator(), run.text);
@@ -320,7 +337,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
         const last = page.runs[page.runs.len - 1].bounds;
         const x = last.right + 3;
         if (x < clip.right) {
-            const face = try fonts.get(spec);
+            const face = &(try fonts.get(spec)).face;
             const preview = try flow.fitSpan(face, completion, @intCast(clip.right - x), false);
             const dy = @divTrunc(@as(i32, spec.height) - @as(i32, @intCast(face.line_height)), 2);
             spec.color = theme.placeholder;
@@ -832,6 +849,32 @@ pub fn beside(io: Io, arena: Allocator, output: Allocator, result: Result, dir: 
     return .{ .bitmap = dst, .x = x, .y = y };
 }
 
+test "positioned full blocks advance like native text across odd heights and font switches" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var p = @import("player.zig").Player.init(std.testing.allocator, 0, null);
+    defer p.deinit();
+    const strip = "\\f[name,monospace]\\f[color,255,0,0]██\\f[name,Noto Sans CJK JP]██\\f[color,0,0,255]███";
+    // A relative move ends the solid strip. Without it the trailing X
+    // makes the second row ordinary text, shaped by the same native fonts.
+    try p.start("\\_q\\f[height,13]\\_l[0,0]" ++ strip ++ "\\_l[@0,]X\\n\\_l[0,24]" ++ strip ++ "\\f[color,default]X", false, 0);
+    try std.testing.expect((try p.step(0)).? == .finished);
+    const actor = (try p.actors(a))[0];
+    const result = plain(a, 0, .{ .text = actor.text, .spans = actor.spans }) catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    const runs = result.page.runs;
+    try std.testing.expectEqual(8, runs.len);
+    for (runs[0..4], runs[4..]) |solid, native| {
+        try std.testing.expectEqual(native.bounds.left, solid.bounds.left);
+        try std.testing.expectEqual(native.bounds.right, solid.bounds.right);
+    }
+    const last = runs[2].bounds;
+    try std.testing.expectEqual(sm.Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 }, result.canvas.bitmap.at(@intCast(last.right - 1), @intCast(last.top)).*);
+}
+
 test "positioned full blocks overlap in script order, clip instead of wrapping and leave leading unpainted" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
@@ -845,25 +888,28 @@ test "positioned full blocks overlap in script order, clip instead of wrapping a
     const red = sm.Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 };
     const blue = sm.Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 };
     @memset(dst.pixels, clear);
-    const page = try drawBody(a, dst, geo, .{
-        .text = "\u{fffc}███\u{fffc}██\u{fffc}█",
+    // Cover the clip even with a narrow system fallback font.
+    const row = "\u{fffc}████████████████";
+    const n = row.len;
+    const page = drawBody(a, dst, geo, .{
+        .text = row ++ row ++ row,
         .spans = &.{
             .{ .start = 0, .end = 3, .layout = .{ .position = .{ .x = .{ .value = -2 }, .y = .{ .value = -2 } } } },
-            .{ .start = 3, .end = 12, .style = .{ .color = .{ .rgb = 0xff0000 } } },
-            .{ .start = 12, .end = 15, .layout = .{ .position = .{ .x = .{ .value = 4 }, .y = .{} } } },
-            .{ .start = 15, .end = 21, .style = .{ .color = .{ .rgb = 0x0000ff }, .height = 12 } },
-            .{ .start = 21, .end = 24, .layout = .{ .position = .{ .x = .{ .relative = true, .value = -10 }, .y = .{ .value = 14 } } } },
+            .{ .start = n, .end = n + 3, .layout = .{ .position = .{ .x = .{ .value = 4 }, .y = .{} } } },
+            .{ .start = n + 3, .end = 2 * n, .style = .{ .color = .{ .rgb = 0x0000ff }, .height = 12 } },
+            .{ .start = 2 * n, .end = 2 * n + 3, .layout = .{ .position = .{ .x = .{ .value = 6 }, .y = .{ .value = 14 } } } },
         },
-    }, &.{ .body = .{ .name = "Missing test face", .height = 8, .color = .{ .r = 255 } } }, 0, "");
+    }, &.{ .body = .{ .name = "Missing test face", .height = 8, .color = .{ .r = 255 } } }, 0, "") catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
     try std.testing.expectEqual(3, page.runs.len);
-    try std.testing.expectEqual(14, page.runs[0].bounds.right);
-    try std.testing.expectEqual(20, page.runs[1].bounds.right);
-    try std.testing.expectEqual(10, page.runs[2].bounds.left);
+    try std.testing.expect(page.runs[1].bounds.right > geo.valid.right);
     for (0..dst.height) |y| {
         for (0..dst.width) |x| {
             const expected = if (x >= 8 and x < 16 and y >= 3 and y < 15)
                 blue
-            else if ((x >= 3 and x < 14 and y >= 2 and y < 9) or (x >= 10 and x < 14 and y >= 17 and y < 20))
+            else if ((x >= 3 and x < 16 and y >= 2 and y < 9) or (x >= 10 and x < 16 and y >= 17 and y < 20))
                 red
             else
                 clear;
@@ -891,7 +937,10 @@ test "positioned full blocks preserve late color spans beyond the ordinary dialo
     }
     try std.testing.expectError(error.TextTooLong, plain(a, 0, .{ .text = text }));
     try std.testing.expectError(error.TextTooLong, plain(a, 0, .{ .input = true, .text = text, .spans = spans }));
-    const result = try plain(a, 0, .{ .text = text, .spans = spans, .font_height = 8 });
+    const result = plain(a, 0, .{ .text = text, .spans = spans, .font_height = 8 }) catch |err| switch (@as(anyerror, err)) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
     try std.testing.expectEqual(110, result.page.lines);
     const origin = result.geometry.origin;
     try std.testing.expectEqual(sm.Pixel{ .r = 0, .g = 42, .b = 247, .a = 255 }, result.canvas.bitmap.at(@intCast(origin.x + 198), @intCast(origin.y + 109)).*);
