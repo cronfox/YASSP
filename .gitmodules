@@ -7,3 +7,8 @@
 [submodule "vendor/encoding"]
 	path = vendor/encoding
 	url = https://github.com/baskingspot/encoding.git
+[submodule "vendor/wxWidgets"]
+	path = vendor/wxWidgets
+	url = https://github.com/wxWidgets/wxWidgets.git
+	shallow = true
+	update = none

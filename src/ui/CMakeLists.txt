@@ -1,13 +1,14 @@
 cmake_minimum_required(VERSION 3.18)
+option(YASSP_WX_STATIC "Link the pinned wxGTK into the Linux desktop bridge" OFF)
 
 # Zig invokes this file in script mode at build time. Keep compiler discovery
 # out of the host/test graph and let CMake own incremental C++ builds.
 if(CMAKE_SCRIPT_MODE_FILE)
     if(NOT DEFINED YASSP_BRIDGE)
         # A configured tree cannot change generator or compiler in place.
-        set(key "${CMAKE_CURRENT_LIST_DIR};${CMAKE_VERSION};${YASSP_ARCH};${YASSP_OS}")
+        set(key "${CMAKE_CURRENT_LIST_DIR};${CMAKE_VERSION};${YASSP_ARCH};${YASSP_OS};${YASSP_WX_STATIC}")
         foreach(var CMAKE_GENERATOR CMAKE_GENERATOR_PLATFORM CMAKE_GENERATOR_TOOLSET
-                    CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH CXX CXXFLAGS LDFLAGS PATH
+                    CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH CC CFLAGS CXX CXXFLAGS LDFLAGS PATH
                     WX_CONFIG PKG_CONFIG_PATH wxWidgets_ROOT_DIR wxWidgets_LIB_DIR)
             string(APPEND key ";${var}=$ENV{${var}}")
         endforeach()
@@ -22,8 +23,17 @@ if(CMAKE_SCRIPT_MODE_FILE)
             endif()
         endfunction()
         run_cmake(-S "${CMAKE_CURRENT_LIST_DIR}" -B "${tree}" -DCMAKE_BUILD_TYPE=Release
+            "-DYASSP_WX_STATIC=${YASSP_WX_STATIC}"
             "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=${tree}" "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE=${tree}")
-        run_cmake(--build "${tree}" --config Release --parallel)
+        # Unbounded make -j would start hundreds of wxGTK compilations.
+        if(YASSP_WX_STATIC AND NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" MATCHES "^[1-9][0-9]*$")
+            set(ENV{CMAKE_BUILD_PARALLEL_LEVEL} 4)
+        endif()
+        if(YASSP_WX_STATIC)
+            run_cmake(--build "${tree}" --config Release --target yassp-wx)
+        else()
+            run_cmake(--build "${tree}" --config Release --parallel)
+        endif()
         set(YASSP_BRIDGE "${tree}/${YASSP_NAME}")
     endif()
 
@@ -107,6 +117,9 @@ if(CMAKE_SCRIPT_MODE_FILE)
 endif()
 
 project(yassp-wx LANGUAGES CXX)
+if(YASSP_WX_STATIC AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "YASSP_WX_STATIC is only available for Linux")
+endif()
 add_library(yassp-wx SHARED settings.cpp files.cpp dialogs.cpp menu.cpp menu_gtk.hpp menu_msw.hpp
     explorer.cpp calendar.cpp shortcuts.cpp ghost.cpp thumbnail.cpp thumbnail.hpp sound.cpp messenger.cpp wallpaper.cpp tray.cpp tray_gtk.hpp
     inspector.cpp inspector.h statistics.cpp statistics.h bridge.h explorer.h ghost.h private.hpp)
@@ -151,17 +164,47 @@ if(WIN32)
     endif()
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/wx-lib-dir.txt" "${wxWidgets_LIB_DIR}")
 else()
-    set(wxWidgets_CONFIG_OPTIONS --toolkit=gtk3)
-    set(wxWidgets_USE_UNICODE ON)
-    find_package(wxWidgets 3.2 MODULE REQUIRED COMPONENTS core base)
-    # Native GTK interop for the transparent windows and popup input grabs.
+    # The bridge and the transparent windows must use the same system GTK.
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+    pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0>=3.24)
     target_link_libraries(yassp-wx PRIVATE PkgConfig::GTK3 ${CMAKE_DL_LIBS})
     target_link_options(yassp-wx PRIVATE -Wl,-z,defs)
+    if(NOT YASSP_WX_STATIC)
+        set(wxWidgets_CONFIG_OPTIONS --toolkit=gtk3 --static=no)
+        set(wxWidgets_USE_STATIC OFF)
+        set(wxWidgets_USE_UNICODE ON)
+        find_package(wxWidgets 3.2 MODULE REQUIRED COMPONENTS core base)
+    endif()
 endif()
 
-if(TARGET wxWidgets::wxWidgets)
+if(YASSP_WX_STATIC)
+    set(wx_source "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/wxWidgets")
+    if(NOT EXISTS "${wx_source}/CMakeLists.txt")
+        message(FATAL_ERROR "Initialize vendor/wxWidgets with git submodule update --init --checkout vendor/wxWidgets (see docs/usage.md)")
+    endif()
+    set(wxBUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(wxBUILD_PIC ON CACHE BOOL "" FORCE)
+    set(wxBUILD_TOOLKIT gtk3 CACHE STRING "" FORCE)
+    set(wxBUILD_INSTALL OFF CACHE BOOL "" FORCE)
+    # Avoid distro-specific JPEG sonames, the optional PCRE2-32 runtime and
+    # libraries selected just because their SDK is present on the builder.
+    foreach(feature LIBJPEG REGEX NANOSVG)
+        set(wxUSE_${feature} builtin CACHE STRING "" FORCE)
+    endforeach()
+    # wxWidgets caches a fallback to builtin when development headers are
+    # missing. Retry the system lookup on the next configure.
+    foreach(feature EXPAT LIBPNG ZLIB)
+        set(wxUSE_${feature} sys CACHE STRING "" FORCE)
+    endforeach()
+    foreach(feature LIBTIFF LIBWEBP LIBSDL LIBNOTIFY APPINDICATOR LIBMSPACK
+                    LIBGNOMEVFS XTEST DETECT_SM SECRETSTORE SPELLCHECK WEBVIEW WEBREQUEST MEDIACTRL STC OPENGL)
+        set(wxUSE_${feature} OFF CACHE STRING "" FORCE)
+    endforeach()
+    add_subdirectory("${wx_source}" wxWidgets EXCLUDE_FROM_ALL)
+    # Link only core and base, not the SDK's aggregate wxWidgets target.
+    target_link_libraries(yassp-wx PRIVATE wx::core wx::base)
+    target_link_options(yassp-wx PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
+elseif(TARGET wxWidgets::wxWidgets)
     target_link_libraries(yassp-wx PRIVATE wxWidgets::wxWidgets)
 elseif(wxWidgets_FOUND)
     include(UsewxWidgets)

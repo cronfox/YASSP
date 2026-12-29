@@ -13,6 +13,11 @@ fn platform(mod: *Build.Module, target: Build.ResolvedTarget) void {
 fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     const bridge = b.option([]const u8, "wx-bridge", "Prebuilt wxWidgets bridge for the target (required when cross-compiling)");
     const runtime = b.option([]const u8, "wx-runtime-dir", "Directory containing the target wxMSW release DLLs");
+    const wx_static = b.option(bool, "wx-static", "Build the Linux bridge with the pinned static wxGTK instead of system wxGTK") orelse false;
+    if (wx_static and (target.os.tag != .linux or bridge != null)) {
+        b.getInstallStep().dependOn(&b.addFail("-Dwx-static builds wxGTK from source on Linux; do not combine it with -Dwx-bridge").step);
+        return;
+    }
     const native = b.graph.host.result;
     if (target.os.tag != .linux and target.os.tag != .windows) {
         b.getInstallStep().dependOn(&b.addFail("The desktop requires Windows or Linux").step);
@@ -33,6 +38,7 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
         b.fmt("-DYASSP_ARCH={t}", .{target.cpu.arch}),
         b.fmt("-DYASSP_MACHINE={x:0>4}", .{if (target.cpu.arch.endian() == .little) @byteSwap(machine) else machine}),
         b.fmt("-DYASSP_NAME={s}", .{name}),
+        if (wx_static) "-DYASSP_WX_STATIC=ON" else "-DYASSP_WX_STATIC=OFF",
     });
     // Re-evaluate the SDK and toolchain environment on each invocation. CMake
     // tracks the compiler's actual header dependencies and reuses its objects.
@@ -63,6 +69,11 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     install.step.dependOn(&package.step);
     b.getInstallStep().dependOn(&install.step);
     b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
+    if (wx_static) {
+        for ([_][]const u8{ "src/jpeg/README", "3rdparty/pcre/LICENCE.md", "3rdparty/nanosvg/LICENSE.txt" }) |notice| {
+            b.installFile(b.pathJoin(&.{ "vendor/wxWidgets", notice }), b.pathJoin(&.{ "share/licenses/yassp/wxWidgets", notice }));
+        }
+    }
 }
 
 // Resolve the source checkout, never a parent repository containing an

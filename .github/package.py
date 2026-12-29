@@ -1,6 +1,7 @@
 """Assemble one release archive from a clean CI desktop installation."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -10,28 +11,30 @@ import tempfile
 import zipfile
 
 
-def linux_libraries(bridge):
-    report = subprocess.check_output(['ldd', str(bridge)], text=True)
-    if 'not found' in report:
-        raise RuntimeError(report)
-    return {name: Path(path) for name, path in re.findall(r'^\s*(libwx_\S+) => (\S+) ', report, re.M)}
-
-
-def bundle_wxgtk(root):
-    # Keep the bridge and the exact wxGTK ABI together. GTK, Pango and the
-    # compositor libraries must still come from the user's desktop system.
-    bridge = root / 'libyassp-wx.so'
-    libs = linux_libraries(bridge)
-    for component in ('libwx_baseu-', 'libwx_gtk3u_core-'):
-        if not any(name.startswith(component) for name in libs):
-            raise RuntimeError(f'Missing required wxWidgets component: {component}')
-    dest = root / 'lib'
-    dest.mkdir()
-    for name, path in libs.items():
-        shutil.copy2(path, dest / name)
-    subprocess.run(['patchelf', '--force-rpath', '--set-rpath', '$ORIGIN/lib', bridge], check=True)
-    if linux_libraries(bridge) != {name: dest / name for name in libs}:
-        raise RuntimeError('The staged desktop still depends on an external wxWidgets installation')
+def check_linux_binary(path):
+    # Inspect the artifact itself, independent of the build machine's loader and SDK.
+    report = subprocess.check_output(
+        ['readelf', '--wide', '--dynamic', '--version-info', path],
+        env={**os.environ, 'LC_ALL': 'C'}, text=True)
+    needed = re.findall(r'\(NEEDED\)\s+Shared library: \[(.*)\]', report)
+    if not needed or re.search(r'\((?:RPATH|RUNPATH)\)', report):
+        raise RuntimeError(f'{path.name}: expected dynamic dependencies without RPATH or RUNPATH')
+    bridge = path.name == 'libyassp-wx.so'
+    for lib in needed:
+        if lib.startswith('libwx'):
+            raise RuntimeError(f'{path.name}: found {lib}; build Linux releases with -Dwx-static=true')
+        if '/' in lib or lib.startswith(('libyassp-wx', 'libstdc++', 'libc++')) or (bridge and lib.startswith('libgcc_s')):
+            raise RuntimeError(f'{path.name}: unexpected runtime dependency {lib}')
+    if ('libgtk-3.so.0' in needed) != bridge:
+        raise RuntimeError('Only the wxWidgets bridge must link against system GTK 3')
+    for version in re.findall(r'\bName: (\S+)', report):
+        if version.startswith(('GLIBCXX_', 'CXXABI_')):
+            raise RuntimeError(f'{path.name}: unexpected C++ runtime requirement {version}')
+        if version.startswith('GLIBC_'):
+            # Reject non-numeric requirements too, e.g. GLIBC_ABI_DT_RELR (2.36).
+            match = re.fullmatch(r'GLIBC_(\d+(?:\.\d+)+)', version)
+            if not match or tuple(map(int, match[1].split('.'))) > (2, 35):
+                raise RuntimeError(f'{path.name}: {version} is outside the glibc 2.35 baseline')
 
 
 def package(target, prefix, output):
@@ -52,9 +55,9 @@ def package(target, prefix, output):
         shutil.copytree(binary / 'i18n', root / 'i18n')
         shutil.copy2(binary / 'yassp-wrapper-i386.exe', root)
         if system == 'linux':
-            shutil.copy2(binary / 'yassp', root)
-            shutil.copy2(binary / 'libyassp-wx.so', root)
-            bundle_wxgtk(root)
+            for filename in ('yassp', 'libyassp-wx.so'):
+                shutil.copy2(binary / filename, root)
+                check_linux_binary(root / filename)
             path = output / f'{name}.tar.gz'
             with tarfile.open(path, 'w:gz') as archive:
                 archive.add(root, arcname=name)

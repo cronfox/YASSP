@@ -13,7 +13,10 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    # Keep the C++ bridge on the same glibc floor as the Zig host. Neither
+    # architecture should pick up wxGTK or a new ABI from the runner image.
+    container: ubuntu:22.04
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +31,10 @@ jobs:
             runner: ubuntu-26.04
             format: '^PE32[+] .*x86-64'
     steps:
+      - name: Prepare minimal build container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl file git xz-utils
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,11 +55,17 @@ jobs:
           echo "$sha  zig.tar.xz" | sha256sum -c -
           tar -xJf zig.tar.xz
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
-      - name: Install wxGTK development files
+      - name: Prepare the pinned wxGTK source and a display without system wxWidgets
         if: contains(matrix.target, 'linux')
-        run: &wxgtk |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libgtk-3-dev libwxgtk3.2-dev patchelf
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends build-essential cmake pkg-config libgtk-3-dev \
+            libpng-dev zlib1g-dev libexpat1-dev python3 xvfb xauth xdotool fonts-dejavu-core
+          # The mounted workspace belongs to the runner, not container root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --checkout --depth 1 -- vendor/wxWidgets
+          git -C vendor/wxWidgets submodule update --init --depth 1 --jobs 3 -- src/jpeg 3rdparty/pcre 3rdparty/nanosvg
       - name: Verify native desktop or cross-compiled Windows host architectures
         env:
           TARGET: ${{ matrix.target }}
@@ -63,11 +76,17 @@ jobs:
             file -b zig-out/bin/yassp.exe | grep -Ei "$FORMAT"
             file -b zig-out/bin/yassp-wrapper-i386.exe | grep -Ei '^PE32 .*Intel (i386|80386)'
           else
-            zig build wine -Dtarget="$TARGET" -Doptimize=ReleaseSafe
+            zig build wine -Dtarget="$TARGET.2.35" -Doptimize=ReleaseSafe -Dwx-static=true
             file -b zig-out/bin/yassp | grep -Ei "$FORMAT"
             file -b zig-out/bin/libyassp-wx.so | grep -Ei "$FORMAT"
             python3 .github/package.py "$TARGET"
           fi
+      - name: Open the Explorer from the extracted Linux archive
+        if: contains(matrix.target, 'linux')
+        run: |
+          mkdir extracted
+          tar -xzf dist/*.tar.gz -C extracted
+          xvfb-run -a python3 tests/linux_release_smoke.py extracted/YASSP-*
       - name: Upload Linux desktop
         if: github.ref == 'refs/heads/master' && contains(matrix.target, 'linux')
         uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -264,15 +283,18 @@ jobs:
     steps:
       - *checkout
       - *zig
-      - name: Install wxGTK development files
-        run: *wxgtk
-      - name: Install SDL3 input witness and display tools
+      - name: Install system wxGTK, SDL3 input witness and display tools
         run: |
-          sudo apt-get install -y --no-install-recommends 'libsdl3-0=3.4.*' imagemagick \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config \
+            libgtk-3-dev libwxgtk3.2-dev 'libsdl3-0=3.4.*' imagemagick \
             xvfb xauth xdotool x11-xserver-utils labwc grim wtype swaybg libpangocairo-1.0-0 fonts-noto-cjk \
             dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0 libayatana-appindicator3-1 \
             gir1.2-gtk-3.0 openbox x11-utils
-      - run: zig build
+      - name: Verify the distribution build uses shared wxGTK
+        run: |
+          zig build
+          readelf -d zig-out/bin/libyassp-wx.so | grep -F 'libwx_gtk3u_core-'
       - name: X11 on bare Xvfb
         if: matrix.backend == 'x11'
         run: |

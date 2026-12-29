@@ -300,15 +300,41 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 
 ### 本机构建
 
-桌面版需要 Zig 0.17.1、CMake 3.18 以上、C++17 编译器和目标平台的 wxWidgets 开发包。`zig build` 自动构建并安装界面库。不要只复制 `yassp` 或 `yassp.exe`：同目录的 `libyassp-wx.so` 或 `yassp-wx.dll` 必须匹配主程序。
+普通桌面构建需要 Zig 0.17.1、CMake 3.18 以上、C++17 编译器和目标平台的 wxWidgets 开发包。`zig build` 自动构建并安装界面库。不要只复制 `yassp` 或 `yassp.exe`：同目录的 `libyassp-wx.so` 或 `yassp-wx.dll` 必须匹配主程序。
 
 - **Arch Linux**：`sudo pacman -S --needed base-devel cmake wxwidgets-gtk3`
 - **Ubuntu**：`sudo apt install build-essential cmake pkg-config libgtk-3-dev libwxgtk3.2-dev`
 - **Windows**：安装 C++ 编译器和同架构的 wxMSW 3.4 Unicode Release SDK。将环境变量 `wxWidgets_ROOT_DIR` 指向含 `include/wx` 的目录，`wxWidgets_LIB_DIR` 指向含 `mswu/wx/setup.h`、导入库和运行时 DLL 的目录。不要混用不同编译器或不同架构的库。
 
-Linux 使用基于 GTK 3 的 wxGTK 3.2 或更新版本。用 `wx-config --version` 和 `wx-config --selected-config` 检查当前 SDK。使用桌面门户选择文件时，推荐 wxGTK 3.4；较早版本使用 GTK 文件选择窗口。自行构建时使用系统 wxGTK，GitHub 发布包在 `lib/` 下包含匹配的 wxGTK 运行库。两种方式都需要系统提供 GTK 3.24、PangoCairo 和相应字体。
+**Linux 发行版打包**使用默认的 `zig build` 或 `zig build wine`，动态链接系统 wxGTK 3.2 或更新版本，运行时依赖由发行版包管理器提供。`-Doptimize=ReleaseSafe` 不改变链接方式。用 `wx-config --version` 和 `wx-config --static=no --selected-config` 检查 SDK。使用桌面门户选择文件时，推荐 wxGTK 3.4；较早版本使用 GTK 文件选择窗口。
 
 只需要命令行诊断、`--install` 或 `--headless` 时，可在独立目录执行 `zig build host -p zig-out/host`，无需 wxWidgets SDK 或 CMake。Linux 如还要通过 Wine 运行 x86 DLL，使用 `zig build host wine-wrapper -p zig-out/host`。`zig build test` 也不构建桌面库。此构建方式不会替你安装图形界面，不能用来启动常驻桌面。
+
+### Linux 预编译包
+
+**官方 Linux 压缩包**将 wxGTK 3.4.0 和 C++ 运行库静态链接进 `libyassp-wx.so`，不需要系统 wxWidgets 或随包的 `libwx*.so`。主程序仍按需加载该桥接库，不是单文件程序。两种链接方式都使用系统 GTK 3.24、PangoCairo 和桌面字体，Wayland 的可选组件需求不变。
+
+官方包的目标为 glibc 2.35 及以上，不适用于纯 musl 环境。应在 Ubuntu 22.04 或等效的目标架构构建环境中编译整个包：只给 Zig 指定较低的 glibc 版本，不能降低 C++ 编译器和系统头文件引入的 ABI 要求。以下命令使用原生 x86-64 或 ARM64 的 GCC，无需安装 `libwxgtk*-dev`。
+
+```sh
+sudo apt install build-essential cmake pkg-config libgtk-3-dev libpng-dev zlib1g-dev libexpat1-dev python3
+git submodule update --init --recursive -- vendor/7zip vendor/encoding
+git submodule update --init --checkout --depth 1 -- vendor/wxWidgets
+git -C vendor/wxWidgets submodule update --init --depth 1 --jobs 3 -- src/jpeg 3rdparty/pcre 3rdparty/nanosvg
+target="$(uname -m)-linux-gnu"
+zig build wine -Dtarget="$target.2.35" -Doptimize=ReleaseSafe -Dwx-static=true -p zig-out/portable
+python3 .github/package.py "$target" --prefix zig-out/portable
+```
+
+`vendor/wxWidgets` 默认跳过，只有预编译构建需要显式初始化。`-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
+
+验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器：
+
+```sh
+mkdir extracted
+tar -xzf dist/YASSP-v*-linux-"$(uname -m)".tar.gz -C extracted
+xvfb-run -a python3 tests/linux_release_smoke.py extracted/YASSP-*
+```
 
 ### 交叉构建
 

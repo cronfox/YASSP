@@ -15,11 +15,16 @@ manual package updates and NAR creation in [Explorer](docs/usage.md#管理器).
 
 ## Start the desktop
 
-Extract the entire release archive. Keep the wxWidgets bridge, `i18n/`
-and the runtime libraries beside the executable. Linux archives include
-wxGTK in `lib/` and require system GTK 3.24 and PangoCairo. Windows
-archives require the [Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-for the target architecture.
+Extract the entire release archive. Keep the desktop bridge and `i18n/`
+beside the executable. Official Linux builds link wxGTK statically into
+`libyassp-wx.so`; no system wxWidgets installation is needed. They target
+glibc 2.35 or newer and use the system's GTK 3.24, PangoCairo and fonts.
+Windows archives include wxMSW DLLs and require the matching
+[Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+Linux distribution packages and normal source builds dynamically link the
+system wxGTK, even in Release mode. For the official prebuilt configuration
+see [Linux release builds](docs/usage.md#linux-预编译包).
 
 For the current source tree, install Zig 0.17.1, CMake 3.18+, a C++17
 compiler and [wxWidgets](docs/usage.md#wxwidgets-桌面依赖). On Arch Linux
@@ -336,6 +341,8 @@ Installed notices are in `share/licenses/yassp/`. The package includes
 for portions incorporated into source code). The ZIP-LZMA decoder comes
 from the public-domain [7-Zip LZMA SDK](https://www.7-zip.org/sdk.html).
 The desktop uses [wxWidgets under the wxWindows Library Licence](https://wxwidgets.org/about/licence/).
+The Linux prebuilt bridge also includes PCRE2, NanoSVG and JPEG support:
+this software is based in part on the work of the Independent JPEG Group.
 YASSP itself is distributed under the [BSD 3-Clause License](LICENSE).
 
 ## Developer reference
