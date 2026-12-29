@@ -4,16 +4,16 @@ const std = @import("std");
 const builtin = @import("builtin");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
-const screen = @import("screen.zig");
-const ghost_peers = @import("ghost_peers.zig");
-const peer_calls = @import("peer_calls.zig");
+const screen = @import("desktop/screen.zig");
+const ghost_peers = @import("ghost/peers.zig");
+const peer_calls = @import("ghost/peer_calls.zig");
 const library = @import("library.zig");
-const history = @import("history.zig");
-const Guard = @import("instance.zig").Guard;
+const history = @import("app/history.zig");
+const Guard = @import("app/instance.zig").Guard;
 const ghost = @import("ghost.zig");
 const ipc = @import("ipc.zig");
-const router = @import("router.zig");
-const Network = @import("roster_net.zig").Network;
+const router = @import("sstp/router.zig");
+const Network = @import("sstp/roster.zig").Network;
 const nar = @import("nar.zig");
 const n = @import("nar/types.zig");
 const mail = @import("nar/inbox.zig");
@@ -29,7 +29,7 @@ const InspectorWindow = @import("settings/inspector_window.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
-const vanish = @import("vanish.zig");
+const vanish = @import("ghost/vanish.zig");
 const advice = @import("balloon/recommend.zig");
 const jobs = @import("explorer/jobs.zig");
 const asset_request = @import("explorer/asset_request.zig");
@@ -42,13 +42,13 @@ const SettingsWindow = if (ui == void) void else ui.SettingsWindow;
 const settings_help = @import("settings/help.zig");
 const documents = @import("terms/documents.zig");
 const media = @import("media.zig");
-const statusfeed = @import("statusfeed.zig");
-const recycle = @import("recycle_bin.zig");
-const dialogs = @import("system_dialog.zig");
+const statusfeed = @import("app/statusfeed.zig");
+const recycle = @import("desktop/recycle_bin.zig");
+const dialogs = @import("desktop/dialog.zig");
 const chat = @import("ui/messenger.zig");
-const messenger = @import("messenger.zig");
-const upgrade = @import("baseware_update.zig");
-const desktop_action = @import("desktop_action.zig");
+const messenger = @import("session/messenger.zig");
+const upgrade = @import("app/update.zig");
+const desktop_action = @import("desktop/action.zig");
 const Tray = @import("ui/tray.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -910,7 +910,7 @@ test "property metadata survives an absolute launch, peer transfer and path-only
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var player = @import("player.zig").Player.init(gpa, 0, null);
     defer player.deinit();
-    var props: @import("runtime_properties.zig").Properties = .{};
+    var props: @import("session/properties.zig").Properties = .{};
     defer props.deinit(gpa);
     var info: t.Identity = .{ .name = "Away", .sakura = "A", .root = root, .id = "id", .shell = .{ .name = "", .path = "" }, .balloon = .{ .name = "", .path = "" } };
     for ([_]Bytes{ "Author", "Reloaded" }, 0..) |author, i| {
@@ -932,7 +932,7 @@ test "property metadata survives an absolute launch, peer transfer and path-only
             peer = try (try relay.decode(t.ActiveGhost, scratch, bytes)).copy(a);
         }
         const local = try props.variables(io, a, info, .{}, "", .{ .player = &player });
-        try std.testing.expectEqualStrings(author, try @import("translate.zig").expand(a, "%property[currentghost.craftmanw]", local));
+        try std.testing.expectEqualStrings(author, try @import("sakura/translate.zig").expand(a, "%property[currentghost.craftmanw]", local));
         var other = info;
         other.name = "Other";
         other.sakura = "Other";
@@ -940,7 +940,7 @@ test "property metadata survives an absolute launch, peer transfer and path-only
         other.metadata = null;
         other.active = &.{peer};
         const remote = try props.variables(io, a, other, .{}, "", .{ .player = &player });
-        try std.testing.expectEqualStrings(author, try @import("translate.zig").expand(a, "%property[activeghostlist.index(1).craftmanw]", remote));
+        try std.testing.expectEqualStrings(author, try @import("sakura/translate.zig").expand(a, "%property[activeghostlist.index(1).craftmanw]", remote));
     }
 }
 
@@ -1011,10 +1011,10 @@ test "live roster delivers installed author edits and public username changes to
     update.inventory.?.apply(&info);
     var player = @import("player.zig").Player.init(a, 0, null);
     defer player.deinit();
-    var props: @import("runtime_properties.zig").Properties = .{};
+    var props: @import("session/properties.zig").Properties = .{};
     defer props.deinit(a);
     const vars = try props.variables(io, a, info, .{}, "", .{ .player = &player });
-    try std.testing.expectEqualStrings("Changed", try @import("translate.zig").expand(a, "%property[activeghostlist(A).craftmanw]", vars));
+    try std.testing.expectEqualStrings("Changed", try @import("sakura/translate.zig").expand(a, "%property[activeghostlist(A).craftmanw]", vars));
     try std.testing.expect(try ipc.receive(io, a, inbox) == null);
     for ([_]Bytes{ "表", "" }) |name| {
         const msg = relay.Notice{ .kind = .public_username, .target = name };
@@ -1036,7 +1036,7 @@ test "live roster delivers installed author edits and public username changes to
     try std.testing.expect((try app.activeGhosts(a, &residents[1]))[0].username == null);
 }
 
-const property_metadata = @import("property_metadata.zig");
+const property_metadata = @import("library/metadata.zig");
 
 fn launchMetadata(io: Io, owner: Allocator, scratch: Allocator, catalog: []const t.Pack, pack: t.Pack, g: *const ghost.Ghost) !?*const property_metadata.Metadata {
     if (library.borrowsMetadata(catalog, g)) return null;
@@ -1486,7 +1486,7 @@ fn shutdownForExit(net: *Network, a: Allocator, msg: relay.Notice, residents: an
 
 test "dialogue mode protects a passive peer and the listener from ordinary Quit All but not emergency quit" {
     const Peer = struct {
-        mode: @import("dialogue_mode.zig").Mode,
+        mode: @import("session/dialogue_mode.zig").Mode,
         closing: bool = false,
         disconnected: bool = false,
 
@@ -1521,7 +1521,7 @@ const App = struct {
     guard: Guard,
     inbox: mail.Inbox,
     catalog: Arena,
-    last_installed: @import("appearance.zig").Installed = .{},
+    last_installed: @import("stage/appearance.zig").Installed = .{},
     inventory: t.Inventory,
     last_installed_ghost: Bytes = "",
     selected: ?t.Pack,
@@ -1762,7 +1762,7 @@ const App = struct {
         inst.g = g;
         inst.permission_mode = policy;
         inst.metadata = try launchMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
-        inst.id = @import("direct.zig").instanceId(self.io);
+        inst.id = @import("sstp/direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
         inst.playback = .{};
         inst.status_cursor = .{};
@@ -2168,7 +2168,7 @@ const App = struct {
         return true;
     }
 
-    fn readCatalog(self: *App, selection: @import("reload.zig").Selection) !bool {
+    fn readCatalog(self: *App, selection: @import("stage/reload.zig").Selection) !bool {
         var ghosts_changed = false;
         var fresh = Arena.init(self.gpa);
         defer fresh.deinit();
@@ -5092,7 +5092,7 @@ test "FMO refresh restores private Ninix discovery for live instances without re
     const testing = std.testing;
     const io = testing.io;
     const locator = @import("transport/ninix_locator.zig");
-    const socket = @import("socket.zig");
+    const socket = @import("sstp/socket.zig");
     const Unix = socket.Unix;
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();

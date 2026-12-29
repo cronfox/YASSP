@@ -471,7 +471,7 @@ fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descripto
     const override = !eql(ghost.@"name.allowoverride" orelse "1", "0");
     const no_move = ghost.@"disable.onmousemove" orelse ghost.@"don't need onmousemove" orelse "0";
     result.name = try displayName(a, ghost.name orelse return error.MissingGhostName);
-    result.package_uuid = @import("ghost_uuid.zig").compute(.{
+    result.package_uuid = @import("ghost/uuid.zig").compute(.{
         .name = result.name,
         .metainfo = ghost.metainfo,
         .githubrepo = ghost.githubrepo,

@@ -14,7 +14,7 @@ pub const Pack = struct {
     sakura: Bytes = "",
     kero: Bytes = "",
     plugin_id: Bytes = "",
-    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+    metadata: ?*const @import("library/metadata.zig").Metadata = null,
 };
 
 /// Separate from the public otherghostname wire records, which contain only
@@ -26,7 +26,7 @@ pub const ActiveGhost = struct {
     sakura: Bytes,
     kero: Bytes = "",
     username: ?Bytes = null,
-    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+    metadata: ?*const @import("library/metadata.zig").Metadata = null,
 
     pub fn same(self: ActiveGhost, other: ActiveGhost) bool {
         inline for (.{ "path", "ghost_dir", "name", "sakura", "kero" }) |key| {
@@ -249,7 +249,7 @@ pub const Link = struct {
     desktop_allowed: bool = false,
     wallpaper_script: bool = false,
 };
-pub const max_ghosts = @import("peer_calls.zig").max_peers;
+pub const max_ghosts = @import("ghost/peer_calls.zig").max_peers;
 // Slots are dense and append-only. A sparse character ID is never a bit index.
 pub const ScopeMask = u64;
 pub const max_scopes = @bitSizeOf(ScopeMask);
@@ -304,7 +304,7 @@ pub const Actor = struct {
     selection: ?ShellSelection = null,
     park_shell: bool = false,
     balloon_position: BalloonPosition = .{},
-    scaling: @import("scaling.zig").Axes = .{},
+    scaling: @import("desktop/scaling.zig").Axes = .{},
     desktop_alignment: ?DesktopAlignment = null,
     default_position: DefaultPosition = .{},
     // Byte offsets in the masked, display-only fallback text.
@@ -320,7 +320,7 @@ pub const Actor = struct {
         scroll: u32 = std.math.maxInt(u32),
         pressed: ?@import("balloon/model.zig").Pressed = null,
         mode_switch: bool = false,
-        slider: ?@import("prompt_value.zig").Slider.Display = null,
+        slider: ?@import("prompt/value.zig").Slider.Display = null,
     } = null,
     // UI-only automatic side preference, separate from script alignment.
     balloon_right: ?bool = null,
@@ -338,7 +338,7 @@ pub const Scene = struct {
     selection_epoch: u64 = 0,
     collision_mode: CollisionMode = .off,
     drag: DragPolicy = .{},
-    moves: []const @import("window_move.zig").Request = &.{},
+    moves: []const @import("desktop/window_move.zig").Request = &.{},
     ghost_descriptor: Bytes = "",
     master: Bytes = "",
     shell: Bytes,
@@ -480,14 +480,14 @@ pub const Input = struct {
     handles: []const WindowHandles = &.{},
     offscreen: bool = false,
     idle_ms: ?u64 = null,
-    geometry: ?@import("screen.zig").Snapshot = null,
+    geometry: ?@import("desktop/screen.zig").Snapshot = null,
     cursor: ?Point = null,
 };
 pub const Update = struct {
     // Full list, sorted Shell/Balloon pairs per scope. null means no change.
     // A position-only update reuses native backing stores without repainting.
     frames: ?[]const Frame = null,
-    zorder: ?*const @import("window_groups.zig").Table = null,
+    zorder: ?*const @import("desktop/window_groups.zig").Table = null,
     repaint: bool = false,
     done: bool = false,
     activate: bool = false,
@@ -608,7 +608,7 @@ pub const Control = struct {
         };
     }
 };
-pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("script_archive.zig").Request, desktop_action: @import("desktop_action.zig").Request, finished, close };
+pub const Effect = union(enum) { directive: Directive, control: Control, sync_wait: @import("session/sync_wait.zig").Request, sound: *const @import("sakura.zig").Token, script_archive: @import("session/script_archive.zig").Request, desktop_action: @import("desktop/action.zig").Request, finished, close };
 pub const Resource = struct { id: Bytes, value: Bytes };
 pub const GhostOrigin = struct {
     kind: enum { call, change },
@@ -642,7 +642,7 @@ pub const Identity = struct {
     others: []const Bytes = &.{},
     active: []const ActiveGhost = &.{},
     updates: []const @import("explorer/profile.zig").Result = &.{},
-    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+    metadata: ?*const @import("library/metadata.zig").Metadata = null,
     first: bool = false,
     vanish_count: u32 = 0,
     vanished: ?Vanished = null,

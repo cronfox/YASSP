@@ -4,7 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Io = std.Io;
 const Dir = Io.Dir;
-const Snapshot = @import("../recycle_bin.zig").Snapshot;
+const Snapshot = @import("../desktop/recycle_bin.zig").Snapshot;
 
 fn metadata(dir: Dir, name: [*:0]const u8) !linux.Statx {
     var st: linux.Statx = undefined;

@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lang = @import("../i18n.zig");
 const wx = @import("wx.zig");
-const dialogs = @import("../system_dialog.zig");
+const dialogs = @import("../desktop/dialog.zig");
 
 pub const Kind = enum { language, archive };
 

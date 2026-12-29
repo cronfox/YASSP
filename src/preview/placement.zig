@@ -3,7 +3,7 @@
 const std = @import("std");
 const t = @import("../live_types.zig");
 const relay = @import("../relay.zig");
-const move = @import("../window_move.zig");
+const move = @import("../desktop/window_move.zig");
 const common = @import("common.zig");
 const Point = t.Point;
 const Position = @import("../settings/personal.zig").Position;
@@ -271,7 +271,7 @@ pub const Layout = struct {
     completed: [t.max_scopes]move.Result = undefined,
     completed_count: usize = 0,
     pairs: [t.max_scopes]Pair = undefined,
-    sticky: @import("../window_groups.zig").Table = .{},
+    sticky: @import("../desktop/window_groups.zig").Table = .{},
     count: usize = 0,
     // Indexed by the bounded preferences list, not the numeric scope.
     pending_anchors: [t.max_scopes]bool = @splat(true),
@@ -1204,7 +1204,7 @@ test "sticky drags move both balloons and save only the grabbed group, with a co
     var bridge = testBridge();
     defer bridge.deinit();
     var layout = Layout{ .area = test_area, .bridge = &bridge };
-    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,12,0\nseriko.sticky-window,30,42").sticky;
+    layout.sticky = @import("../desktop/window_groups.zig").Groups.descriptor("seriko.sticky-window,12,0\nseriko.sticky-window,30,42").sticky;
     layout.sync(&frames, &.{}, false, false, 0);
     const before = frames;
     const id = frames[0].id;
@@ -1237,7 +1237,7 @@ test "sticky tweens follow cumulative displacement, standalone options and drag 
     var bridge = testBridge();
     defer bridge.deinit();
     var layout = Layout{ .area = test_area, .bridge = &bridge };
-    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    layout.sticky = @import("../desktop/window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
     layout.sync(&frames, &.{}, false, false, 0);
     const before = frames;
     var moves: move.Moves = .{};
@@ -1271,7 +1271,7 @@ test "sticky movement follows the tween, not a taller docked pose or a changed s
     var bridge = testBridge();
     defer bridge.deinit();
     var layout = Layout{ .area = test_area, .bridge = &bridge };
-    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    layout.sticky = @import("../desktop/window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
     const walk = [_]move.Request{.{ .scope = 0, .serial = 1, .base = .me, .duration = 100, .x = 80 }};
     layout.sync(&frames, &walk, false, false, 0);
     try testing.expect(layout.advance(&frames, 25));
@@ -1294,7 +1294,7 @@ test "simultaneous sticky and solo destinations remain exact through the final f
     var bridge = testBridge();
     defer bridge.deinit();
     var layout = Layout{ .area = test_area, .bridge = &bridge };
-    layout.sticky = @import("../window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
+    layout.sticky = @import("../desktop/window_groups.zig").Groups.descriptor("seriko.sticky-window,0,12").sticky;
     const requests = [_]move.Request{
         .{ .scope = 0, .serial = 1, .base = .me, .x = 20, .ignore_sticky = true },
         .{ .scope = 12, .serial = 2, .base = .me, .x = 40 },

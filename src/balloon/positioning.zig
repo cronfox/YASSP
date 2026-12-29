@@ -119,7 +119,7 @@ pub const Placement = struct {
 };
 
 pub const LiveOptions = struct {
-    const Base = struct { width: u32, height: u32, scale: @import("../scaling.zig").Axes };
+    const Base = struct { width: u32, height: u32, scale: @import("../desktop/scaling.zig").Axes };
     const Artwork = struct { bitmap: sm.Bitmap, geometry: m.Geometry };
     base: ?Base = null,
     alternate: ?Artwork = null,

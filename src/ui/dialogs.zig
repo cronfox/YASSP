@@ -60,7 +60,7 @@ pub fn installQuestion(heading: lang.Key, text: []const u8) !bool {
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }
 
-pub fn confirmRecycleBin(a: std.mem.Allocator, name: []const u8, snapshot: @import("../recycle_bin.zig").Snapshot) !bool {
+pub fn confirmRecycleBin(a: std.mem.Allocator, name: []const u8, snapshot: @import("../desktop/recycle_bin.zig").Snapshot) !bool {
     if (builtin.is_test or builtin.os.tag != .windows or name.len == 0 or name.len > 4096 or
         !std.unicode.utf8ValidateSlice(name)) return error.DialogUnavailable;
     var labels = try termsLabels(lang.bundledText(.decline), lang.bundledText(.bin_continue));

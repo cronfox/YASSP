@@ -8,7 +8,7 @@ const Kind = @FieldType(t.Control, "kind");
 const site_list = @import("menu/sites.zig");
 const Bytes = t.Bytes;
 const eq = std.mem.eql;
-const history = @import("history.zig");
+const history = @import("app/history.zig");
 const library = @import("library.zig");
 
 /// Snapshot only installed entries. Never open a history path as a directory
@@ -59,7 +59,7 @@ pub const Recent = struct {
     }
 };
 
-pub const Dress = @import("wardrobe.zig").Entry;
+pub const Dress = @import("stage/wardrobe.zig").Entry;
 pub const Options = struct {
     scope: u32,
     ghost: t.Pack,
@@ -71,7 +71,7 @@ pub const Options = struct {
     balloons: []const t.Pack,
     recent: Recent = .{},
     dress: []const Dress,
-    mail: @import("biff.zig").Aliases = .{},
+    mail: @import("session/biff.zig").Aliases = .{},
     resources: []const t.Resource,
     io: std.Io,
     language: lang.Code = .{},
@@ -86,7 +86,7 @@ pub const Options = struct {
     shell_scale: u32,
     balloon_scale: u32,
     topmost: bool,
-    dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
+    dialogue_mode: @import("session/dialogue_mode.zig").Mode = .normal,
     talk: t.TalkOptions = .{},
     drag: t.DragPolicy = .{},
     quiet: bool = false,

@@ -19,7 +19,7 @@ const List = struct {
 };
 
 fn lists(balloon: t.Pack) [2]List {
-    const data = balloon.metadata orelse &@import("../property_metadata.zig").Metadata{};
+    const data = balloon.metadata orelse &@import("../library/metadata.zig").Metadata{};
     return .{
         .{ .kind = .name, .items = std.mem.tokenizeScalar(u8, data.recommended_ghost orelse "", ',') },
         .{ .kind = .path, .items = std.mem.tokenizeScalar(u8, data.recommended_ghost_path orelse "", ',') },
@@ -45,7 +45,7 @@ fn uuidMatches(value: Bytes, ghost: t.Pack) bool {
     // from a name-only UUID. SSP selectors support both, without changing
     // any authorization state or treating a name match as proof of ownership.
     if (ghost.metadata) |data| if (data.package_uuid) |uuid| return std.mem.eql(u8, value, &uuid);
-    const fallback = @import("../ghost_uuid.zig").compute(.{ .name = ghost.name, .uuid_base = "" }).?;
+    const fallback = @import("../ghost/uuid.zig").compute(.{ .name = ghost.name, .uuid_base = "" }).?;
     return std.mem.eql(u8, value, &fallback);
 }
 

@@ -4,54 +4,54 @@
 const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
-const screen = @import("screen.zig");
+const screen = @import("desktop/screen.zig");
 const explorer = @import("explorer/live.zig");
 const calendar = @import("explorer/calendar/delivery.zig");
-const biff = @import("biff.zig");
-const assets = @import("assets.zig");
-const messenger = @import("messenger.zig");
-const sntp = @import("sntp.zig");
+const biff = @import("session/biff.zig");
+const assets = @import("app/assets.zig");
+const messenger = @import("session/messenger.zig");
+const sntp = @import("session/sntp.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
 const profile_data = @import("settings/user_info.zig");
 const DisplayRevision = @import("settings.zig").DisplayRevision;
 const ipc = @import("ipc.zig");
 const Channel = @import("worker.zig").Channel;
-const reloads = @import("reload.zig");
+const reloads = @import("stage/reload.zig");
 const Ghost = @import("ghost.zig").Ghost;
 const library = @import("library.zig");
-const history = @import("history.zig");
+const history = @import("app/history.zig");
 const surface = @import("surface.zig");
-const events = @import("events.zig");
-const lifecycle = @import("lifecycle.zig");
-const ghost_peers = @import("ghost_peers.zig");
-const upgrade = @import("baseware_update.zig");
-const directives = @import("directives.zig");
-const peer_calls = @import("peer_calls.zig");
-const translate = @import("translate.zig");
+const events = @import("shiori/events.zig");
+const lifecycle = @import("shiori/lifecycle.zig");
+const ghost_peers = @import("ghost/peers.zig");
+const upgrade = @import("app/update.zig");
+const directives = @import("sakura/directives.zig");
+const peer_calls = @import("ghost/peer_calls.zig");
+const translate = @import("sakura/translate.zig");
 const sakura = @import("sakura.zig");
-const interaction = @import("interaction.zig");
-const pointing = @import("pointer.zig");
-const drops = @import("drop.zig");
+const interaction = @import("input/interaction.zig");
+const pointing = @import("input/pointer.zig");
+const drops = @import("input/drop.zig");
 const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const voice = @import("voice.zig");
 const lang = @import("i18n.zig");
 const Stage = @import("stage.zig").Stage;
-const appearance = @import("appearance.zig");
+const appearance = @import("stage/appearance.zig");
 const advice = @import("balloon/recommend.zig");
-const scaling = @import("scaling.zig");
-const window_move = @import("window_move.zig");
-const Wallpaper = @import("wallpaper.zig").Request;
-const Plugins = @import("plugin_events.zig").Plugins;
-const Properties = @import("runtime_properties.zig").Properties;
+const scaling = @import("desktop/scaling.zig");
+const window_move = @import("desktop/window_move.zig");
+const Wallpaper = @import("desktop/wallpaper.zig").Request;
+const Plugins = @import("session/plugin_events.zig").Plugins;
+const Properties = @import("session/properties.zig").Properties;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply, restricted_link };
 const Authority = @import("permissions.zig").Source;
-const DialogueMode = @import("dialogue_mode.zig").Mode;
+const DialogueMode = @import("session/dialogue_mode.zig").Mode;
 
 // A retained link belongs to its original talk, not to a later \C continuation.
 // Do not change SHIORI security headers just to restrict this desktop effect.
@@ -2400,7 +2400,7 @@ test "resident tray confines peer replies, nested raises and ValueNotify and pre
     try session.advance(0);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 
-    var pending: @import("tray.zig").Notifications = .{};
+    var pending: @import("desktop/tray.zig").Notifications = .{};
     defer pending.clear();
     for ([_]?Bytes{ null, "2.5" }) |legacy| {
         session.client.legacy = legacy;
@@ -2415,7 +2415,7 @@ test "resident tray confines peer replies, nested raises and ValueNotify and pre
 }
 
 test "system dialogs deliver private path, custom On ID, RGB and close callbacks from local scripts only" {
-    const dialogs = @import("system_dialog.zig");
+    const dialogs = @import("desktop/dialog.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2703,7 +2703,7 @@ test "system dialogs stop recursive cancellation chains at the originating event
     var repeat: Repeat = .{};
     session.client.context = &repeat;
     session.client.call = Repeat.call;
-    var queue: @import("system_dialog.zig").Queue = .{};
+    var queue: @import("desktop/dialog.zig").Queue = .{};
     defer queue.deinit();
     _ = try session.fire(a, .{ .id = "OnBoot" }, .replace, max_depth - 2);
     for (0..3) |_| {
@@ -2743,7 +2743,7 @@ test "system dialogs send CP932 paths losslessly or cancel without invoking the 
     };
     var capture: Capture = .{};
     session.client = .{ .charset = "CP932", .context = &capture, .call = Capture.call };
-    var queue: @import("system_dialog.zig").Queue = .{};
+    var queue: @import("desktop/dialog.zig").Queue = .{};
     defer queue.deinit();
     const base = if (@import("builtin").os.tag == .windows) "C:\\tmp\\" else "/tmp/";
     for ([_]Bytes{ base ++ "表", base ++ "\u{1f600}" }) |path| {
@@ -3501,7 +3501,7 @@ test "appearance bind reports actual changed parts in order before the complete 
     try f.init(a, tmp.dir);
     defer f.deinit();
     const s = &f.session;
-    s.stage.outfit.wardrobe = try @import("wardrobe.zig").Wardrobe.init(a,
+    s.stage.outfit.wardrobe = try @import("stage/wardrobe.zig").Wardrobe.init(a,
         \\sakura.bindgroup2.name,Hat,Blue,blue.png
         \\sakura.bindgroup1.name,Hat,Red
     );
@@ -9383,7 +9383,7 @@ test "Ghost lifecycle reports a called startup only after its final page and nev
         r.fixture.session.client.context = r;
         r.fixture.session.client.call = Resident.exchange;
     }
-    const peers = @import("ghost_peers.zig");
+    const peers = @import("ghost/peers.zig");
     const s = &subject.fixture.session;
     s.stage.info.origin = .{ .kind = .call, .sakura = "Twin", .name = "Caller", .path = "/caller", .shell = "Night", .script = "bye" };
     try s.startup();
@@ -15030,7 +15030,7 @@ test "resident reload keeps the SHIORI-EXE PID, guards unloaded requests and rec
     while (messages.next()) |message| {
         const notice = try relay.decode(relay.Notice, a, message);
         if (notice.kind != .descriptors_changed) continue;
-        try std.testing.expectEqual(@import("ghost_uuid.zig").compute(.{ .name = "Changed", .uuid_base = "reloaded" }), notice.package_uuid);
+        try std.testing.expectEqual(@import("ghost/uuid.zig").compute(.{ .name = "Changed", .uuid_base = "reloaded" }), notice.package_uuid);
         break;
     } else return error.MissingDescriptorNotice;
     try std.testing.expectEqual(31, session.stage.player.surfaces()[0]);
@@ -15621,16 +15621,16 @@ const Session = struct {
     client: events.Client,
     stage: Stage,
     properties: Properties = .{},
-    status_events: @import("statusfeed.zig").Pending = .{},
+    status_events: @import("app/statusfeed.zig").Pending = .{},
     update_memory: ?Arena = null,
     plugins: Plugins = .{},
     inspector: inspector.State = .{},
     inspector_memory: ?Arena = null,
     timers: directives.Timers = .{},
-    archives: @import("script_archive.zig").Queue = .{},
+    archives: @import("session/script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
     sntp: sntp.Manager = .{},
-    pad: @import("gamepad.zig").Pad = .{},
+    pad: @import("input/gamepad.zig").Pad = .{},
     forwarded_keys: std.StaticBitSet(256) = .empty,
     web_root: ?u64 = null,
     bin_allowed: ?u64 = null,
@@ -15727,7 +15727,7 @@ const Session = struct {
     update_context: bool = false,
     restore_at: ?u64 = null,
     close_by: ?u64 = null,
-    vanish: @import("vanish.zig").Dialogue = .{},
+    vanish: @import("ghost/vanish.zig").Dialogue = .{},
     done: bool = false,
     reload: bool = false,
     // The synchronous nesting cap covers ValueNotify. The causal cap crosses
@@ -16635,7 +16635,7 @@ const Session = struct {
 
     fn tray(self: *Session, a: Allocator, args: []const Bytes, depth: u8) !void {
         if (self.bridge.config.headless or self.close_by != null or depth >= max_depth) return;
-        const cmd = try @import("tray.zig").parse(a, args) orelse return;
+        const cmd = try @import("desktop/tray.zig").parse(a, args) orelse return;
         if (cmd == .balloon) {
             // Do not show a notification whose references could not make the
             // round trip through this resident's negotiated charset.
@@ -16681,7 +16681,7 @@ const Session = struct {
         try self.directive(a, d, depth);
     }
 
-    fn pluginScript(self: *Session, a: Allocator, script: @import("plugin_events.zig").Script, depth: u8) !void {
+    fn pluginScript(self: *Session, a: Allocator, script: @import("session/plugin_events.zig").Script, depth: u8) !void {
         try self.play(a, .{
             .id = "",
             .sender = script.sender,
@@ -17674,7 +17674,7 @@ const Session = struct {
             },
             .system_dialog => {
                 if (stage.player.external or self.bridge.config.headless or self.close_by != null) return false;
-                var cmd = @import("system_dialog.zig").Command.parse(c.args) orelse return false;
+                var cmd = @import("desktop/dialog.zig").Command.parse(c.args) orelse return false;
                 if (cmd.kind != .close) {
                     if (self.depth >= max_depth) return false;
                     cmd.callback_depth = self.depth + 1;
@@ -17828,7 +17828,7 @@ const Session = struct {
 
     fn openPrompt(self: *Session, a: Allocator, c: t.Control, now: u64) !void {
         const prompt = &self.stage.prompt;
-        const kind = @import("prompt_value.zig").Kind.of(c);
+        const kind = @import("prompt/value.zig").Kind.of(c);
         const clock = switch (kind) {
             .dateinput, .timeinput => try self.variables(a, self.stage.player.external, null),
             else => t.Variables{},
@@ -18645,7 +18645,7 @@ const Session = struct {
             .vanish_accepted, .vanish_declined => try self.decideVanish(a, msg),
             .balloon_accept, .balloon_decline => try self.decideBalloon(a, msg),
             .other_ghost_vanished => if (self.close_by == null) {
-                try @import("vanish.zig").observe(a, self.dispatcher(), msg.vanished orelse return error.InvalidWorkerCommand, msg.target);
+                try @import("ghost/vanish.zig").observe(a, self.dispatcher(), msg.vanished orelse return error.InvalidWorkerCommand, msg.target);
             },
             .asset_ready, .asset_done => {
                 if (msg.scope >= assets.max_pending) return error.InvalidWorkerCommand;
@@ -19124,7 +19124,7 @@ const Session = struct {
 
     fn graphValue(self: *Session, a: Allocator, query: relay.GraphQuery) !Bytes {
         if (self.cached or self.close_by != null or self.bridge.stop.isSet() or self.bridge.config.headless) return error.GhostStopped;
-        const stats = @import("statistics.zig");
+        const stats = @import("session/statistics.zig");
         var buf: [3]u8 = undefined;
         const event: t.Event = if (query.index) |i| blk: {
             if (i > stats.max_graphs) return error.InvalidWorkerCommand;
@@ -19469,7 +19469,7 @@ const Session = struct {
             self.clock_second = second;
             const elapsed_minutes = @divFloor(second, 60) - @divFloor(previous, 60);
             // Local hours need not line up with UTC hours.
-            if (elapsed_minutes > 0 and elapsed_minutes > try @import("runtime_properties.zig").localMinute(second * 1000)) self.hour_pending = true;
+            if (elapsed_minutes > 0 and elapsed_minutes > try @import("session/properties.zig").localMinute(second * 1000)) self.hour_pending = true;
             if (self.close_by == null) {
                 if (self.status_events.take(self.canTalk())) |event| {
                     defer if (self.status_events.companions == 0 and self.status_events.refs == null) self.status_events.deinit();

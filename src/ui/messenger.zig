@@ -50,7 +50,7 @@ pub const Window = struct {
 
     pub fn open() !Window {
         const api = (try wx.get()).messenger;
-        const view = api.*.create.?(@import("../messenger.zig").max_input) orelse return error.DialogUnavailable;
+        const view = api.*.create.?(@import("../session/messenger.zig").max_input) orelse return error.DialogUnavailable;
         return .{ .api = api, .view = view };
     }
 

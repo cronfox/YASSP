@@ -2,7 +2,7 @@
 //! exact target shown in the consent view. No command line comes from a talk.
 const std = @import("std");
 const wx = @import("wx.zig");
-const action = @import("../desktop_action.zig");
+const action = @import("../desktop/action.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 

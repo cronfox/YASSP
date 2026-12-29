@@ -215,9 +215,9 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     var kero: ?Bytes = null;
     var plugin_id: Bytes = "";
     var declared_type: Bytes = "";
-    const uuid = @import("ghost_uuid.zig");
+    const uuid = @import("ghost/uuid.zig");
     var identity = uuid.Metadata{ .name = "" };
-    var metadata: @import("property_metadata.zig").Descriptor = .{ .data = .{ .balloon = is_balloon } };
+    var metadata: @import("library/metadata.zig").Descriptor = .{ .data = .{ .balloon = is_balloon } };
     while (lines.next()) |line| {
         const key, const raw = std.mem.cutScalar(u8, line, ',') orelse continue;
         const field = std.mem.trim(u8, key, " \t");
@@ -263,7 +263,7 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
         metadata.data.package_uuid = uuid.compute(identity);
     }
     // Detailed Explorer rows perform their own combined timestamp/inode probe.
-    if (properties) metadata.data.install_time = @import("package_time.zig").created(dir);
+    if (properties) metadata.data.install_time = @import("library/package_time.zig").created(dir);
     return .{
         .text = text,
         .pack = .{
@@ -468,8 +468,8 @@ pub fn borrowsMetadata(catalog: []const t.Pack, g: *const @import("ghost.zig").G
     return std.ascii.eqlIgnoreCase(path.basename(entry.ghost_dir), "master") and samePath(entry.ghost_dir, g.descriptorDir());
 }
 
-pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, ghost_dir: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("property_metadata.zig").Metadata {
-    var meta: @import("property_metadata.zig").Descriptor = .{};
+pub fn ghostMetadata(io: Io, owner: Allocator, scratch: Allocator, root: Bytes, ghost_dir: Bytes, text: Bytes, package_uuid: ?[24]u8) !?*const @import("library/metadata.zig").Metadata {
+    var meta: @import("library/metadata.zig").Descriptor = .{};
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |line| {
         const key, const value = std.mem.cutScalar(u8, line, ',') orelse continue;
@@ -516,7 +516,7 @@ pub fn inventory(io: Io, a: Allocator, base: Bytes) !t.Inventory {
     return scanInventory(io, a, base, null);
 }
 
-const Selection = @import("reload.zig").Selection;
+const Selection = @import("stage/reload.zig").Selection;
 
 /// A partial descriptor reload retires the previous arena too. Copy unselected
 /// packages (including metadata) and their storage roots without reopening them.

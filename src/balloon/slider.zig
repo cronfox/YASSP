@@ -4,7 +4,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const fill = @import("paint.zig").fill;
 const Bitmap = @import("../surface/model.zig").Bitmap;
-const Display = @import("../prompt_value.zig").Slider.Display;
+const Display = @import("../prompt/value.zig").Slider.Display;
 
 pub const height = 28;
 pub const min_width = 144;

@@ -127,7 +127,7 @@ python3 tests/ssp_compare.py zig-out/bin/yassp /path/to/ssp.exe
 
 手动复核时，固定 SSP 版本、同一份资源、Surface ID、scope、透明度、换装和启动状态。SSP 的 `--dump-bind` 使用类别与部件名，YASSP 用对应的 bind ID。`--dump-animation` 的输出序号不一定是 pattern ID，例如 `start` / `stop` 控制项不单独出图。确认状态对应后使用 `yassp render SHELL ID --compare REFERENCE.png`，必要时附加选帧参数。
 
-[比较规则](../src/compare.zig)：宽高必须相同；逐像素比较解码后的 RGBA，**只有双方 Alpha 都是 0 时忽略该像素的 RGB**。其余通道差 1 也算不同。`different` 是不同像素数，`max_delta` 是最大通道差，`first` 指出首个差异位置。`render --compare` 退出码 `0` 表示一致，`2` 表示尺寸或像素不同，`1` 表示命令出错。PNG 压缩方式、元数据和画布原点不参与比较。结论仅适用于所选样本和帧，不涵盖实时播放或桌面合成。
+[比较规则](../src/surface/compare.zig)：宽高必须相同；逐像素比较解码后的 RGBA，**只有双方 Alpha 都是 0 时忽略该像素的 RGB**。其余通道差 1 也算不同。`different` 是不同像素数，`max_delta` 是最大通道差，`first` 指出首个差异位置。`render --compare` 退出码 `0` 表示一致，`2` 表示尺寸或像素不同，`1` 表示命令出错。PNG 压缩方式、元数据和画布原点不参与比较。结论仅适用于所选样本和帧，不涵盖实时播放或桌面合成。
 
 ## v0.1.0 本地实测
 

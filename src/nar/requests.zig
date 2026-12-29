@@ -128,9 +128,9 @@ pub fn association(raw: Bytes) bool {
     return std.ascii.startsWithIgnoreCase(raw, "x-ukagaka-link:");
 }
 
-pub fn eventLink(a: Allocator, raw: Bytes) !@FieldType(@import("../discovery.zig").Link, "event") {
+pub fn eventLink(a: Allocator, raw: Bytes) !@FieldType(@import("../sstp/discovery.zig").Link, "event") {
     if (raw.len >= std.Io.Dir.max_path_bytes) return error.InvalidLink;
-    const link = try @import("../discovery.zig").parseLink(a, raw);
+    const link = try @import("../sstp/discovery.zig").parseLink(a, raw);
     if (link != .event or !displayable(link.event.ghost) or !displayable(link.event.info)) return error.InvalidLink;
     return link.event;
 }

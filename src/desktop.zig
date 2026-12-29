@@ -459,7 +459,7 @@ test "screen samples reach the interpreter before movement completion without wa
     Desktop.didPresent(&desktop);
     try testing.expect(bridge.next() == null);
     try testing.expectEqual(t.Point{ .x = -700, .y = 50 }, frames[0].position);
-    var observed: @import("screen.zig").Storage = .{};
+    var observed: @import("desktop/screen.zig").Storage = .{};
     observed.addWindow(.{ .scope = 0, .rect = .{ .x = -700, .y = 50, .w = 30, .h = 50 } }, 7);
     input.geometry = observed.view();
     try desktop.sync(input, &result);
@@ -570,7 +570,7 @@ test "selectmode captures outside motion, ignores an orphaned release and restor
 }
 
 test "desktop lifecycle restores the current z-order without waiting for a new script frame" {
-    const groups = @import("window_groups.zig");
+    const groups = @import("desktop/window_groups.zig");
     var bridge = relay.Bridge{
         .io = testing.io,
         .gpa = testing.allocator,
@@ -631,7 +631,7 @@ pub const Desktop = struct {
     view: scene.View = empty_view,
     layout: Layout,
     screen: t.Point = .{},
-    geometry: @import("screen.zig").Storage = .{},
+    geometry: @import("desktop/screen.zig").Storage = .{},
     movement_presented: bool = false,
     cursor: ?t.Point = null,
     handles: [t.max_scopes]t.WindowHandles = undefined,
@@ -1100,7 +1100,7 @@ pub const Desktop = struct {
             if (result.repaint) try self.rehit(now, &result);
             return result;
         }
-        if (@import("interaction.zig").shortcut(&input)) |cmd| {
+        if (@import("input/interaction.zig").shortcut(&input)) |cmd| {
             const vk = std.math.cast(u8, if (input.physical_vk != 0) input.physical_vk else input.vk);
             const peer_bound = if (vk) |key| bridge.peerAssigned(key) else false;
             // If only a peer bound this key, Session forwards its edge and
@@ -1212,7 +1212,7 @@ pub const Desktop = struct {
                 .point = input.point,
                 .button = input.button,
                 .generation = generation,
-                .stroke = @import("pointer.zig").captures(input, hit),
+                .stroke = @import("input/pointer.zig").captures(input, hit),
             };
             self.press.?.hit.region.name = self.press_name.items;
         } else if (input.kind == .drag_start or input.kind == .drag_end) {

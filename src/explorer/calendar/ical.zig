@@ -25,7 +25,7 @@ pub fn buildEvent(a: Allocator, id: Bytes, fields: []const Bytes) !ShioriEvent {
         const part = raw[0..end];
         if (std.mem.findAny(u8, part, "\\%\r\n\x00") != null) {
             var escaped: std.ArrayList(u8) = .empty;
-            try @import("../../translate.zig").appendText(a, &escaped, part);
+            try @import("../../sakura/translate.zig").appendText(a, &escaped, part);
             ref.* = escaped.items;
         } else ref.* = part;
     }

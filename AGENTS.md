@@ -13,6 +13,8 @@ YASSP（Yet Another SakuraScript Player）是用 Zig 实现的伺か桌面本体
 
 ## Key Directories
 
+- `src/app/` 放主进程服务，`src/session/` 放单个 Ghost 的会话逻辑，`src/stage/` 管理外观和动画。输入事件在 `src/input/` 转换，窗口行为在 `src/desktop/` 处理。
+- `src/shiori/` 管理与引擎的事件和回复，`src/sstp/` 管理外部发现、路由和传输；`src/sakura/` 解析脚本指令。移动实现时保持 `src/root.zig` 的公共名称和测试导入。
 - `src/surface/` 处理 Shell、合成和碰撞，`src/balloon/` 处理气球布局、字体和绘制。修改共享渲染时同时考虑静态导出和常驻窗口。
 - `src/preview/`、`src/platform/` 放平台适配，公共行为留在 Zig 层。设置、菜单和管理器用 `src/ui/` 的 wxWidgets 桥接，不另写一套平台 UI。
 - `src/nar/` 负责归档验证和安装；`src/explorer/` 负责包管理。Wine 专用兼容处理放在 `src/ghost-special-patch/`，按 Ghost 名和辞书段指纹匹配，拒绝冲突 UUID，不改原始辞书。

@@ -16,7 +16,7 @@
 | 标头和结束符 | 每行 `名称: 值`，换行用 CRLF，最后一个标头后以 `\r\n\r\n` 结束 | 支持。单条 SHIORI 报文不带正文；缺空行、裸 LF 或末尾多余数据均不作为完整单条报文接受 | 未标注 |
 | 扩展能力通知 | 初始化时以 [`capability`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#capability) 通知，每个 `ReferenceN` 放一个 `request.` 或 `response.` 加小写标头名 | 支持。`OnInitialize` 后发 `NOTIFY`，依次声明 `request.sendertype`、`request.securitylevel`、`request.status`、`request.baseid`、`response.valuenotify`。声明不表示所有子项都可用 | 否（SSP 扩展） |
 
-[报文解析](../src/protocol.zig)保留标头原拼写、顺序、重复项和空值，查单值时忽略名称大小写并取首项。[方法识别](../src/shiori/wire.zig)和[字段解析](../src/messages.zig)不执行脚本；`parse-message` 能读出标头，不表示本体会生成或使用它。[常驻收发](../src/events.zig)另做编码转换、来源处理和响应分类。
+[报文解析](../src/protocol.zig)保留标头原拼写、顺序、重复项和空值，查单值时忽略名称大小写并取首项。[方法识别](../src/shiori/wire.zig)和[字段解析](../src/protocol/messages.zig)不执行脚本；`parse-message` 能读出标头，不表示本体会生成或使用它。[常驻收发](../src/shiori/events.zig)另做编码转换、来源处理和响应分类。
 
 ## 请求
 
@@ -37,7 +37,7 @@
 | `Reference*` | `Reference` 加十进制序号；条数只受可用内存约束 | 部分。生成时按位置编号，跳过缺项、保留空串。解析器保留原序号和重复项；常驻入口还原参数时只接受 `0`–`65535`，同号取首项。进程间单帧上限 16 MiB | 未标注 |
 | `X-SSTP-PassThru-*`（2.5.05 起） | 仅 SSTP 事件转交此前缀加任意后缀的请求头 | 支持。SSTP 转事件时按原名称和值逐项写入，普通内部事件不生成；按目标编码转码 | 否（SSP 扩展） |
 
-依据：[事件默认值](../src/live_types.zig)、[请求编排](../src/lifecycle.zig)、[收发与编号](../src/events.zig)、[字符编码](../src/charset.zig)、[进程间报文](../src/ipc.zig)、[翻译](../src/translate.zig)、[SSTP 路由](../src/router.zig)。SSTP 的 `SEND` 和 `NOTIFY` 方法本身不决定 SHIORI 方法；这两种请求带 `Option: notify` 时才改发 SHIORI `NOTIFY`。
+依据：[事件默认值](../src/live_types.zig)、[请求编排](../src/shiori/lifecycle.zig)、[收发与编号](../src/shiori/events.zig)、[字符编码](../src/charset.zig)、[进程间报文](../src/ipc.zig)、[翻译](../src/sakura/translate.zig)、[SSTP 路由](../src/sstp/router.zig)。SSTP 的 `SEND` 和 `NOTIFY` 方法本身不决定 SHIORI 方法；这两种请求带 `Option: notify` 时才改发 SHIORI `NOTIFY`。
 
 ### SenderType 子项
 
@@ -53,7 +53,7 @@
 | `sstp` | SSTP 引发 | 支持。SSTP 事件为 `external,sstp`，可再加 `communicate` | 否（SSP 扩展） |
 | `communicate` | 通信协议引发 | 部分。跨 Ghost 通信以及 SSTP `COMMUNICATE`、`GIVE` 文档带此标记；用户通信框提交的 `OnCommunicate` 为 `internal` | 否（SSP 扩展） |
 
-来源分配见[会话派发](../src/session.zig)、[插件回调](../src/plugin_events.zig)、[属性回调](../src/runtime_properties.zig)、[输入框](../src/prompt.zig)和 [SSTP 事件构造](../src/router.zig)。
+来源分配见[会话派发](../src/session.zig)、[插件回调](../src/session/plugin_events.zig)、[属性回调](../src/session/properties.zig)、[输入框](../src/prompt.zig)和 [SSTP 事件构造](../src/sstp/router.zig)。
 
 ### Status 子项
 
@@ -88,7 +88,7 @@
 | `400 Bad Request` | SHIORI 无法解释请求 | 支持。保留失败码，不播放返回脚本；SSTP 路由回 `400` | 未标注 |
 | `500 Internal Server Error` | SHIORI 内部错误 | 支持。保留失败码，不播放返回脚本；SSTP 路由回 `500` | 未标注 |
 
-`311`、`312` 与旧版 `TEACH` 对应。外部转发的 `OnTeach` 不会替调用者开启本地教学流程。SSTP 返回的是[路由器](../src/router.zig)按脚本和后备脚本决定的结果，并非照抄 SHIORI 状态行。
+`311`、`312` 与旧版 `TEACH` 对应。外部转发的 `OnTeach` 不会替调用者开启本地教学流程。SSTP 返回的是[路由器](../src/sstp/router.zig)按脚本和后备脚本决定的结果，并非照抄 SHIORI 状态行。
 
 ### 返回值、安全与显示
 
@@ -104,11 +104,11 @@
 | `Marker` | 在本方气球下方显示附加文字 | 支持。按气球设置绘制发送者和图片，文字不执行脚本；无台词的回复不产生新气球 | 否（SSP 扩展） |
 | `BalloonOffset` | 以 `X,Y` 指定气球偏移 | 仅解析。保留字符串，不据此调整气球坐标 | 否（SSP 扩展） |
 
-依据：[编码](../src/charset.zig)、[字段解析](../src/messages.zig)、[响应处理](../src/events.zig)、[资源与脚本分类](../src/shiori/reply.zig)、[会话执行](../src/session.zig)和[播放器](../src/player.zig)。
+依据：[编码](../src/charset.zig)、[字段解析](../src/protocol/messages.zig)、[响应处理](../src/shiori/events.zig)、[资源与脚本分类](../src/shiori/reply.zig)、[会话执行](../src/session.zig)和[播放器](../src/player.zig)。
 
 ### ValueNotify 白名单
 
-表中为指令前缀，省略具体参数。YASSP 的[白名单判断](../src/directives.zig)能识别以下全部 16 项，但只有[受限执行路径](../src/session.zig)实际派发的指令才会生效。单条受限脚本上限 256 KiB，嵌套事件还受会话深度和调用次数限制。
+表中为指令前缀，省略具体参数。YASSP 的[白名单判断](../src/sakura/directives.zig)能识别以下全部 16 项，但只有[受限执行路径](../src/session.zig)实际派发的指令才会生效。单条受限脚本上限 256 KiB，嵌套事件还受会话深度和调用次数限制。
 
 | 指令 | SSP 允许的操作 | YASSP | 核心 |
 | --- | --- | --- | --- |
@@ -129,7 +129,7 @@
 | `\![gamepad,keyunassign]` | 解除手柄按键分配（2.9.45 起） | 支持。按键名解除同名按键，或按虚拟键码单独解除 | 否（SSP 扩展） |
 | `\![gamepad,keyclear]` | 清空手柄按键分配（2.9.45 起） | 支持。仅清空当前 Ghost 的键盘映射，释放按键并通知断开 | 否（SSP 扩展） |
 
-跨 Ghost 目标由[本体实例表](../src/app.zig)解析；插件和属性分别见[插件事件](../src/plugin_events.zig)与[属性系统](../src/runtime_properties.zig)。普通脚本可用的 `embed`、本地 `timerraise` 和 `timernotify` 等不在这份白名单中。
+跨 Ghost 目标由[本体实例表](../src/app.zig)解析；插件和属性分别见[插件事件](../src/session/plugin_events.zig)与[属性系统](../src/session/properties.zig)。普通脚本可用的 `embed`、本地 `timerraise` 和 `timernotify` 等不在这份白名单中。
 
 ### 错误报告
 
@@ -143,7 +143,7 @@
 | `critical` | 严重错误，需要立即处理 | 仅解析。不触发等级通知 | 否（SSP 扩展） |
 | `ErrorDescription` | 仅与 `ErrorLevel` 同时出现才有效；多项也用 `0x01` 分隔，数量必须与级别一致 | 仅解析。独立拆分说明，不检查是否有级别或两边数量是否相等 | 否（SSP 扩展） |
 
-[诊断字段解析](../src/messages.zig)与[响应状态处理](../src/events.zig)是两件事；收到 `ErrorLevel: error` 不等于收到 `500`。
+[诊断字段解析](../src/protocol/messages.zig)与[响应状态处理](../src/shiori/events.zig)是两件事；收到 `ErrorLevel: error` 不等于收到 `500`。
 
 ### 通信与 SSTP 回传
 
@@ -155,4 +155,4 @@
 | `MarkerSend` | 希望对方显示的气球标记，以 SSTP `Marker` 发送 | 部分。转给本进程内接收 `OnCommunicate` 的 Ghost，按文字显示；不对外建立 SSTP 连接 | 否（SSP 扩展） |
 | `X-SSTP-PassThru-*`（2.5.03 起） | 仅 SSTP 触发时回传；多项应使用不同名称。旧前缀 `X-SSTP-Return-` 预定废弃 | 支持。SSTP 路由逐项回写新前缀标头，不强制名称唯一；不回传旧前缀。普通会话不使用这些标头 | 否（SSP 扩展） |
 
-依据：[响应目标与附加参数](../src/events.zig)、[通信事件构造](../src/session.zig)、[实例投递](../src/app.zig)、[SSTP 请求与响应](../src/router.zig)。
+依据：[响应目标与附加参数](../src/shiori/events.zig)、[通信事件构造](../src/session.zig)、[实例投递](../src/app.zig)、[SSTP 请求与响应](../src/sstp/router.zig)。

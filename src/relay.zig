@@ -3,15 +3,15 @@
 const std = @import("std");
 const ipc = @import("ipc.zig");
 const t = @import("live_types.zig");
-const dialogs = @import("system_dialog.zig");
-const screen = @import("screen.zig");
-const messenger = @import("messenger.zig");
+const dialogs = @import("desktop/dialog.zig");
+const screen = @import("desktop/screen.zig");
+const messenger = @import("session/messenger.zig");
 const Menu = @import("menu.zig");
 const lang = @import("i18n.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
-const history = @import("history.zig");
-const MoveResult = @import("window_move.zig").Result;
+const history = @import("app/history.zig");
+const MoveResult = @import("desktop/window_move.zig").Result;
 const Feedback = @import("preview/feedback.zig").Feedback;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -22,8 +22,8 @@ const Bytes = t.Bytes;
 pub const tray_route = "tray";
 
 pub const Config = struct {
-    bin_snapshot: ?@import("recycle_bin.zig").Snapshot = null,
-    last_installed: @import("appearance.zig").Installed = .{},
+    bin_snapshot: ?@import("desktop/recycle_bin.zig").Snapshot = null,
+    last_installed: @import("stage/appearance.zig").Installed = .{},
     activity: history.View = .{},
     settings: Settings = .{},
     personal: personal.Personal = .{},
@@ -83,10 +83,10 @@ pub const Notice = struct {
     chat_request: ?messenger.Request = null,
     chat_reply: ?messenger.Reply = null,
     sntp_allowed: ?bool = null,
-    desktop: ?@import("desktop_action.zig").Request = null,
+    desktop: ?@import("desktop/action.zig").Request = null,
     desktop_generation: ?u64 = null,
-    wallpaper: ?@import("wallpaper.zig").Request = null,
-    tray: ?@import("tray.zig").Command = null,
+    wallpaper: ?@import("desktop/wallpaper.zig").Request = null,
+    tray: ?@import("desktop/tray.zig").Command = null,
     dialog: ?dialogs.Command = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
@@ -103,9 +103,9 @@ pub const Notice = struct {
     balloon_ticket: ?u64 = null,
     vanish_id: ?u64 = null,
     vanished: ?t.Vanished = null,
-    descriptors: ?@import("reload.zig").Selection = null,
+    descriptors: ?@import("stage/reload.zig").Selection = null,
     cache_enabled: ?bool = null,
-    metadata: ?*const @import("property_metadata.zig").Metadata = null,
+    metadata: ?*const @import("library/metadata.zig").Metadata = null,
     origin: ?t.GhostOrigin = null,
     activity: ?history.View = null,
     used: ?history.Used = null,
@@ -235,7 +235,7 @@ pub const Input = struct {
     memory: Arena,
     value: Gesture,
     release_after: bool = false,
-    movement_peers: []const @import("window_move.zig").Peer = &.{},
+    movement_peers: []const @import("desktop/window_move.zig").Peer = &.{},
 
     fn copy(memory: Arena, gesture: Gesture) !Input {
         var result = Input{ .memory = memory, .value = gesture };
@@ -342,7 +342,7 @@ test "inspector reset survives developer mode being re-enabled before the interp
 pub const Snapshot = struct {
     memory: Arena,
     scene: t.Scene,
-    groups: @import("window_groups.zig").Groups = .{},
+    groups: @import("desktop/window_groups.zig").Groups = .{},
     shell: t.Pack,
     balloon: t.Pack,
     generation: u64,
@@ -356,7 +356,7 @@ pub const Snapshot = struct {
         point: t.Point,
         scope: u32,
         ghost_menu: bool,
-        dialogue_mode: @import("dialogue_mode.zig").Mode,
+        dialogue_mode: @import("session/dialogue_mode.zig").Mode,
         serial: u64 = 0,
         developer: bool = false,
         quiet: bool,
@@ -374,7 +374,7 @@ pub const Snapshot = struct {
     ghosts: []const t.Pack = &.{},
     balloons: []const t.Pack = &.{},
     dress: []const Menu.Dress = &.{},
-    mail: @import("biff.zig").Aliases = .{},
+    mail: @import("session/biff.zig").Aliases = .{},
     show_taskbar: bool = false,
     reset: bool = false,
     reset_balloons: bool = false,
@@ -1018,7 +1018,7 @@ pub const Bridge = struct {
         return false;
     }
 
-    pub fn updateAssignments(self: *Bridge, pad: *const @import("gamepad.zig").Pad, resuming: bool) void {
+    pub fn updateAssignments(self: *Bridge, pad: *const @import("input/gamepad.zig").Pad, resuming: bool) void {
         var report: [4]u64 = @splat(0);
         var changed = false;
         for (&self.pad_keys, &report, 0..) |*word, *mask, i| {
@@ -1616,7 +1616,7 @@ test "gamepad bindings precede boot reports but do not steal an editor's close c
     };
     defer bridge.deinit();
     defer bridge.finish();
-    var pad: @import("gamepad.zig").Pad = .{};
+    var pad: @import("input/gamepad.zig").Pad = .{};
     pad.configure(&.{ "gamepad", "keyassign", "w", "A" });
     try bridge.signal(a, .{ .kind = .peer_boot });
     bridge.updateAssignments(&pad, false);
@@ -1695,7 +1695,7 @@ test "dialogue mode emergency exit outranks a queued quit even when gesture slot
     try bridge.post(.{ .input = .{ .kind = .down } });
     try bridge.post(.{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } });
     const key: t.Input = .{ .kind = .key, .ctrl = true, .shift = true, .vk = 'Q', .window = .{ .scope = 3 } };
-    try bridge.post(.{ .input = .{ .kind = .tick }, .control = @import("interaction.zig").shortcut(&key).? });
+    try bridge.post(.{ .input = .{ .kind = .tick }, .control = @import("input/interaction.zig").shortcut(&key).? });
     try bridge.post(.{ .input = .{ .kind = .close } });
     try bridge.post(.{ .input = .{ .kind = .key, .ctrl = true, .vk = 'Q' } });
     const action = (bridge.next() orelse return error.MissingExit).exit.control();

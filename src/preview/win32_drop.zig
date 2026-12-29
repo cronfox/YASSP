@@ -2,7 +2,7 @@
 //! during a COM call: retain owned data here and let the outer pump post it.
 const std = @import("std");
 const t = @import("../live_types.zig");
-const drops = @import("../drop.zig");
+const drops = @import("../input/drop.zig");
 const Allocator = std.mem.Allocator;
 const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 const Point = extern struct { x: i32, y: i32 };

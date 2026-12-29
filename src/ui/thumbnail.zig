@@ -65,7 +65,7 @@ pub const Provider = struct {
         const bytes = input.bytes;
         defer gpa.free(bytes);
         const size = if (input.format == .jpeg)
-            try @import("../wallpaper.zig").jpegSize(bytes)
+            try @import("../desktop/wallpaper.zig").jpegSize(bytes)
         else if (bytes.len >= @sizeOf(png.Header))
             try png.headerSize(bytes[0..@sizeOf(png.Header)])
         else

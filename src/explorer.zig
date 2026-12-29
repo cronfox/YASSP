@@ -89,7 +89,7 @@ fn confirmNetwork(a: Allocator, job: *jobs.Job, action: Action, selected: Select
 }
 
 pub fn confirmPlugin(io: Io, a: Allocator, base: Bytes, root: Bytes, key: t.RecentKey, view: anytype) !?live.Command {
-    const plugin = @import("plugin_events.zig");
+    const plugin = @import("session/plugin_events.zig");
     const image = try plugin.menuImage(io, a, base, root, key) orelse return null;
     if (!try view.confirm(a, .ex_confirm_plugin, image.dll)) return null;
     const current = try plugin.menuImage(io, a, base, root, key) orelse return null;

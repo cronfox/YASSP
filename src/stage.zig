@@ -4,24 +4,24 @@ const std = @import("std");
 const t = @import("live_types.zig");
 const relay = @import("relay.zig");
 const Menu = @import("menu.zig");
-const biff = @import("biff.zig");
+const biff = @import("session/biff.zig");
 const Player = @import("player.zig").Player;
-const Wardrobe = @import("wardrobe.zig").Wardrobe;
-const Characters = @import("property_metadata.zig").Characters;
+const Wardrobe = @import("stage/wardrobe.zig").Wardrobe;
+const Characters = @import("library/metadata.zig").Characters;
 const Settings = @import("settings.zig");
 const preferences = @import("settings/personal.zig");
 const Dress = preferences.Dress;
-const Motion = @import("motion.zig").Motion;
-const Moves = @import("window_move.zig").Moves;
-const Groups = @import("window_groups.zig").Groups;
+const Motion = @import("stage/motion.zig").Motion;
+const Moves = @import("desktop/window_move.zig").Moves;
+const Groups = @import("desktop/window_groups.zig").Groups;
 const Prompt = @import("prompt.zig").Prompt;
 const ghost = @import("ghost.zig");
 const Ghost = ghost.Ghost;
-const Selection = @import("reload.zig").Selection;
+const Selection = @import("stage/reload.zig").Selection;
 const sm = @import("surface/model.zig");
 const pointer = @import("surface/pointer.zig");
 const surface = @import("surface.zig");
-const lists = @import("surface_lists.zig");
+const lists = @import("surface/lists.zig");
 const charset = @import("charset.zig");
 const lang = @import("i18n.zig");
 const library = @import("library.zig");
@@ -243,7 +243,7 @@ test "disabling Ghost menus shows hidden shells and clothes without clearing Gho
     defer bridge.deinit();
     var stage = try Stage.init(&bridge, &g);
     defer stage.deinit();
-    var props: @import("runtime_properties.zig").Properties = .{};
+    var props: @import("session/properties.zig").Properties = .{};
     defer props.deinit(gpa);
     const vars = try props.variables(io, a, stage.info, .{}, "", .{ .player = &stage.player });
     for ([_]Bytes{ "currentghost.shelllist(Day).menu", "currentghost.sakura.bind.menu" }) |key| {
@@ -275,7 +275,7 @@ pub const Stage = struct {
     g: *const Ghost,
     info: t.Identity,
     catalog: Arena,
-    last_installed: @import("appearance.zig").Installed,
+    last_installed: @import("stage/appearance.zig").Installed,
     appearance_pool: ?Arena = null,
     dress_pool: Arena,
     dress: std.ArrayList(Dress) = .empty,
@@ -915,7 +915,7 @@ pub const Stage = struct {
         return !self.bridge.config.headless and (self.show_taskbar or self.bridge.tray_available.load(.acquire));
     }
 
-    pub fn publish(self: *Stage, properties: *const @import("runtime_properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
+    pub fn publish(self: *Stage, properties: *const @import("session/properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
         if (self.bridge.config.headless or (!self.dirty and popup == null)) return;
         var data = relay.Snapshot{
             .memory = .init(self.bridge.gpa),

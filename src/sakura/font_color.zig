@@ -1,7 +1,7 @@
 //! Script color names that refer to a Balloon palette stay symbolic until paint.
 const std = @import("std");
 const m = @import("../balloon/model.zig");
-const named = @import("../css_colors.zig").named;
+const named = @import("css_colors.zig").named;
 
 pub const Color = union(enum) {
     rgb: u32,

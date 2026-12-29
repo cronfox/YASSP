@@ -26,7 +26,7 @@
 
 ## 启动与切换
 
-代码：[app](../src/app.zig)、[library](../src/library.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[wardrobe](../src/wardrobe.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)。
+代码：[app](../src/app.zig)、[library](../src/library.zig)、[lifecycle](../src/shiori/lifecycle.zig)、[session](../src/session.zig)、[wardrobe](../src/stage/wardrobe.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -89,7 +89,7 @@
 
 ## 时钟
 
-代码：[session](../src/session.zig)、[lifecycle](../src/lifecycle.zig)、[live_types](../src/live_types.zig)。
+代码：[session](../src/session.zig)、[lifecycle](../src/shiori/lifecycle.zig)、[live_types](../src/live_types.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -110,7 +110,7 @@
 
 ## 选项与锚点
 
-代码：[interaction](../src/interaction.zig)、[session](../src/session.zig)、[player](../src/player.zig)。
+代码：[interaction](../src/input/interaction.zig)、[session](../src/session.zig)、[player](../src/player.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -126,7 +126,7 @@
 
 ## 表面
 
-代码：[session](../src/session.zig)、[lifecycle](../src/lifecycle.zig)、[stage](../src/stage.zig)、[player](../src/player.zig)、[app](../src/app.zig)。
+代码：[session](../src/session.zig)、[lifecycle](../src/shiori/lifecycle.zig)、[stage](../src/stage.zig)、[player](../src/player.zig)、[app](../src/app.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -137,7 +137,7 @@
 
 ## 鼠标
 
-代码：[session](../src/session.zig)、[interaction](../src/interaction.zig)、[desktop](../src/desktop.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[scene](../src/scene.zig)。
+代码：[session](../src/session.zig)、[interaction](../src/input/interaction.zig)、[desktop](../src/desktop.zig)、[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[scene](../src/scene.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -385,7 +385,7 @@
 
 ## 系统状态
 
-代码：[app](../src/app.zig)、[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[live_types](../src/live_types.zig)、[preview/win32](../src/preview/win32.zig)、[translate](../src/translate.zig)、[preview/gtk](../src/preview/gtk.zig)、[desktop](../src/desktop.zig)、[player](../src/player.zig)、[sakura/catalog](../src/sakura/catalog.zig)。
+代码：[app](../src/app.zig)、[lifecycle](../src/shiori/lifecycle.zig)、[session](../src/session.zig)、[live_types](../src/live_types.zig)、[preview/win32](../src/preview/win32.zig)、[translate](../src/sakura/translate.zig)、[preview/gtk](../src/preview/gtk.zig)、[desktop](../src/desktop.zig)、[player](../src/player.zig)、[sakura/catalog](../src/sakura/catalog.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -436,7 +436,7 @@
 
 ## 语音
 
-代码：[stage](../src/stage.zig)、[session](../src/session.zig)、[shiori/reply](../src/shiori/reply.zig)、[lifecycle](../src/lifecycle.zig)。
+代码：[stage](../src/stage.zig)、[session](../src/session.zig)、[shiori/reply](../src/shiori/reply.zig)、[lifecycle](../src/shiori/lifecycle.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -448,7 +448,7 @@
 
 [播放器设置与验证](compatibility.md#播放器通知) · [原生事件](../src/media.zig) · [MPRIS](../src/media/linux.zig) · [GSMTC](../src/media/windows.zig)
 
-代码：[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[session](../src/session.zig)、[interaction](../src/interaction.zig)、[translate](../src/translate.zig)、[router](../src/router.zig)、[player](../src/player.zig)、[app](../src/app.zig)、[runtime_properties](../src/runtime_properties.zig)。
+代码：[preview/gtk](../src/preview/gtk.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[session](../src/session.zig)、[interaction](../src/input/interaction.zig)、[translate](../src/sakura/translate.zig)、[router](../src/sstp/router.zig)、[player](../src/player.zig)、[app](../src/app.zig)、[runtime_properties](../src/session/properties.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
@@ -482,7 +482,7 @@
 
 ## 启动与状态通知
 
-代码：[lifecycle](../src/lifecycle.zig)、[session](../src/session.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[app](../src/app.zig)、[router](../src/router.zig)、[events](../src/events.zig)、[library](../src/library.zig)、[stage](../src/stage.zig)、[wardrobe](../src/wardrobe.zig)。
+代码：[lifecycle](../src/shiori/lifecycle.zig)、[session](../src/session.zig)、[preview/win32](../src/preview/win32.zig)、[desktop](../src/desktop.zig)、[app](../src/app.zig)、[router](../src/sstp/router.zig)、[events](../src/shiori/events.zig)、[library](../src/library.zig)、[stage](../src/stage.zig)、[wardrobe](../src/stage/wardrobe.zig)。
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |

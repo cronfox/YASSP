@@ -339,7 +339,7 @@ pub fn load(io: std.Io, a: Allocator, master: t.Bytes, shell: t.Bytes, resources
     return style;
 }
 
-const named_colors = @import("../css_colors.zig").named;
+const named_colors = @import("../sakura/css_colors.zig").named;
 
 const testing = std.testing;
 

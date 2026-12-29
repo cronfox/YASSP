@@ -9,7 +9,7 @@ const image = @import("surface/image.zig");
 const overlay = @import("surface/overlay.zig");
 const collision = @import("surface/collision.zig");
 const Engine = @import("gpu.zig").Engine;
-const Axes = @import("scaling.zig").Axes;
+const Axes = @import("desktop/scaling.zig").Axes;
 const balloon = @import("balloon.zig");
 const artwork = @import("balloon/inline.zig");
 const positioning = @import("balloon/positioning.zig");
@@ -1346,7 +1346,7 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         .alpha = "full",
         .ghost_descriptor = "sakura.defaultx,99\nsakura.defaulty,20\n",
     };
-    const rt = @import("runtime_properties.zig");
+    const rt = @import("session/properties.zig");
     var props: rt.Properties = .{};
     defer props.deinit(testing.allocator);
     const identity = t.Identity{ .name = "Test", .sakura = "A", .id = "A", .shell = .{ .name = "Shell", .path = scene.shell }, .balloon = .{ .name = "", .path = "" } };
@@ -1362,7 +1362,7 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
             scene.shell_descriptor_revision = 1;
         }
         const view = try renderer.draw(io, testing.allocator, a, scene);
-        var sample: @import("screen.zig").Storage = .{};
+        var sample: @import("desktop/screen.zig").Storage = .{};
         for ([_]usize{ 0, 2 }) |idx| {
             const frame = view.frames[idx];
             const bitmap = frame.bitmap.?;
@@ -1373,7 +1373,7 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         defer player.deinit();
         const vars = try props.variables(io, a, identity, .{}, "", .{ .player = &player });
         const script = "%property[currentghost.scope(0).x],%property[currentghost.scope(0).y]/%property[currentghost.scope(12).x],%property[currentghost.scope(12).y]/%property[currentghost.scope(0).rect]";
-        try testing.expectEqualStrings(case.expected, try @import("translate.zig").expand(a, script, vars));
+        try testing.expectEqualStrings(case.expected, try @import("sakura/translate.zig").expand(a, script, vars));
     }
 
     // Selection owns the displayed pose even after the repaint lock is lifted.

@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Bytes = n.Bytes;
 const path = std.fs.path;
 const testing = std.testing;
-const package_time = @import("../package_time.zig");
+const package_time = @import("../library/package_time.zig");
 
 // Installation is the creation of the currently installed package directory.
 // A filesystem without birth times can only report its status-change time.

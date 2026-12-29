@@ -2,8 +2,8 @@ const std = @import("std");
 const lang = @import("../i18n.zig");
 const model = @import("../surface/model.zig");
 const t = @import("../live_types.zig");
-const geometry = @import("../screen.zig");
-const drops = @import("../drop.zig");
+const geometry = @import("../desktop/screen.zig");
+const drops = @import("../input/drop.zig");
 const Bitmap = model.Bitmap;
 
 const gtk = @import("../platform/gtk.zig");
@@ -13,7 +13,7 @@ const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
 const common = @import("common.zig");
 const feedback = @import("feedback.zig");
-const groups = @import("../window_groups.zig");
+const groups = @import("../desktop/window_groups.zig");
 const Point = common.Point;
 const Rect = common.Rect;
 const Size = common.Size;
@@ -391,7 +391,7 @@ const KeyState = struct {
         var input = event;
         input.vk = self.vk;
         input.physical_vk = self.physical_vk;
-        input.key = @import("../interaction.zig").keyName(self.vk);
+        input.key = @import("../input/interaction.zig").keyName(self.vk);
         input.key_up = !pressed;
         if (pressed) {
             self.repeat +|= 1;
@@ -413,7 +413,7 @@ fn offerToIme(input: *const t.Input) bool {
     // Plain Return can confirm an in-progress composition. Ctrl+Return
     // is an editor command, not text for the IM to commit.
     if (input.ctrl and input.vk == 13) return false;
-    return @import("../interaction.zig").shortcut(input) == null;
+    return @import("../input/interaction.zig").shortcut(input) == null;
 }
 
 // GDK scales the window's logical coordinates when it paints our Cairo

@@ -3,7 +3,7 @@
 //! leave only the job's owned copy alive beyond the dialog.
 const std = @import("std");
 const t = @import("../live_types.zig");
-const assets = @import("../assets.zig");
+const assets = @import("../app/assets.zig");
 const library = @import("../library.zig");
 const model = @import("model.zig");
 const Job = @import("jobs.zig").Job;

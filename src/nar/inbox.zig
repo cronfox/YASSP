@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const Guard = @import("../instance.zig").Guard;
-const Lease = @import("../instance.zig").Lease;
+const Guard = @import("../app/instance.zig").Guard;
+const Lease = @import("../app/instance.zig").Lease;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;

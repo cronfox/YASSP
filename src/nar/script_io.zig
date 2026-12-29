@@ -179,7 +179,7 @@ fn cleanup(io: Io, parent: Dir, stage: Bytes, work: Dir) !void {
     try parent.deleteTree(io, stage);
 }
 
-pub fn execute(io: Io, gpa: Allocator, root: Bytes, master: Bytes, r: @import("../script_archive.zig").Request, cancel: *const Io.Event) !Stats {
+pub fn execute(io: Io, gpa: Allocator, root: Bytes, master: Bytes, r: @import("../session/script_archive.zig").Request, cancel: *const Io.Event) !Stats {
     if (cancel.isSet()) return error.Canceled;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();

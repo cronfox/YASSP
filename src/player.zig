@@ -3,10 +3,10 @@ const t = @import("live_types.zig");
 const sakura = @import("sakura.zig");
 const markup = @import("sakura/inline.zig");
 const characters = @import("sakura/characters.zig");
-const sync_object = @import("sync_wait.zig");
+const sync_object = @import("session/sync_wait.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
-const directives = @import("directives.zig");
+const directives = @import("sakura/directives.zig");
 const Settings = @import("settings.zig");
 const Shell = @import("surface/model.zig").Shell;
 const BalloonCaptions = @import("balloon/captions.zig");
@@ -259,7 +259,7 @@ const Scope = struct {
     balloon_fallbacks: std.ArrayList(u32) = .empty,
     fallback_revision: u64 = 0,
     balloon_position: t.BalloonPosition = .{},
-    scaling: @import("scaling.zig").Transition = .{},
+    scaling: @import("desktop/scaling.zig").Transition = .{},
     desktop_alignment: ?t.DesktopAlignment = null,
     default_position: t.DefaultPosition = .{},
     alpha: u8 = 255,
@@ -766,7 +766,7 @@ pub const Player = struct {
     waiting: bool = false,
     critical: bool = false,
     no_break: bool = false,
-    dialogue_mode: @import("dialogue_mode.zig").Mode = .normal,
+    dialogue_mode: @import("session/dialogue_mode.zig").Mode = .normal,
     online_mode: bool = false,
     traffic: @import("balloon/traffic.zig") = .{},
     header_id: u64 = 0,
@@ -1400,7 +1400,7 @@ pub const Player = struct {
                 return .close;
             }
             if (is(name, "j") and args.len == 1) {
-                if (@import("desktop_action.zig").Request.jump(first)) |request| return .{ .desktop_action = request };
+                if (@import("desktop/action.zig").Request.jump(first)) |request| return .{ .desktop_action = request };
             }
             if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
             if (is(name, "+") or is(name, "_+")) {
@@ -1474,8 +1474,8 @@ pub const Player = struct {
                 return .{ .control = .{ .kind = .gamepad, .args = args } };
             if (is(verb, "wait") and is(subject, "syncobject"))
                 return .{ .sync_wait = sync_object.Request.parse(args[2..]) orelse return null };
-            if (@import("script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };
-            if (@import("desktop_action.zig").Request.parse(args)) |request| return .{ .desktop_action = request };
+            if (@import("session/script_archive.zig").Request.parse(args)) |r| return .{ .script_archive = r };
+            if (@import("desktop/action.zig").Request.parse(args)) |request| return .{ .desktop_action = request };
             if (is(verb, "set") and is(subject, "serikotalk")) {
                 p.seriko_talk = boolean(value) orelse p.seriko_talk;
                 return null;
@@ -1533,7 +1533,7 @@ pub const Player = struct {
     }
 
     const Frame = struct {
-        motion: *@import("motion.zig").Motion,
+        motion: *@import("stage/motion.zig").Motion,
         dirty: *bool,
         speech_revision: u64,
         motion_now: u64,
@@ -1649,7 +1649,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     const subject = arg(args, 1);
     const value = arg(args, 2);
     var c: t.Control = .{ .kind = .none, .args = args, .scope = scope, .value = value };
-    if (is(verb, "vanishbymyself")) return @import("vanish.zig").parse(args, scope);
+    if (is(verb, "vanishbymyself")) return @import("ghost/vanish.zig").parse(args, scope);
     if (is(verb, "move") or is(verb, "moveasync")) {
         c.kind = .move;
     } else if ((is(verb, "set") or is(verb, "reset")) and (is(subject, "zorder") or is(subject, "sticky-window"))) {
@@ -1669,7 +1669,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
     } else if (is(verb, "close") and (is(subject, "inputbox") or is(subject, "textareabox") or is(subject, "teachbox") or is(subject, "communicatebox"))) {
         c.kind = .close_input;
     } else if (is(verb, "open")) {
-        if (std.meta.stringToEnum(@import("prompt_value.zig").Kind, subject)) |kind| c.kind = switch (kind) {
+        if (std.meta.stringToEnum(@import("prompt/value.zig").Kind, subject)) |kind| c.kind = switch (kind) {
             .communicatebox => .communicate,
             .teachbox => .teach,
             else => .input,
@@ -1731,7 +1731,7 @@ fn control(args: []const Bytes, scope: u32) ?t.Control {
         c.kind = .sense_headline;
     } else if (is(verb, "execute") and is(subject, "emptyrecyclebin") and args.len == 2) {
         c.kind = .empty_recycle_bin;
-    } else if (is(verb, "execute") and @import("web_request.zig").handles(subject)) {
+    } else if (is(verb, "execute") and @import("web/request.zig").handles(subject)) {
         c.kind = .web_request;
     } else if (is(verb, "execute") and is(subject, "install")) {
         c.kind = .script_install;
@@ -1800,7 +1800,7 @@ test "player skips malformed character references without truncation or extra wa
 test "player leaves decoded commands and both kinds of literal regions inert through expansion" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const script = try @import("translate.zig").expand(arena.allocator(),
+    const script = try @import("sakura/translate.zig").expand(arena.allocator(),
         \\\_q\_m[92]![raise,Bad]\&[bsol]e\_u[37]username\_?\1\&[amp]\n%username\_?\_!\s2\e\_m[65]\_!%username
     , .{ .username = "End" });
     var p = Player.init(testing.allocator, 0, null);

@@ -77,7 +77,7 @@ pub fn prepare(a: Allocator, raw: Bytes, reply_to: ?u32) !?Delivery {
 
 /// Call only from the isolated delivery callback, never during DLL dispatch.
 pub fn send(io: Io, a: Allocator, item: Delivery) !void {
-    const direct = @import("../direct.zig");
+    const direct = @import("../sstp/direct.zig");
     const protocol = @import("../protocol.zig");
     // Decimal destinations bypass Direct's name lookup. Check live FMO state
     // here, not before playback when the target can still disappear.

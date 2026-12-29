@@ -1,6 +1,6 @@
 //! The Shell owns both the aggregate and the destructive confirmation. Never
 //! enumerate individual recycle items or suppress the Shell's own UI.
-const Snapshot = @import("../recycle_bin.zig").Snapshot;
+const Snapshot = @import("../desktop/recycle_bin.zig").Snapshot;
 const Info = extern struct {
     size: u32 = @sizeOf(Info),
     bytes: i64 align(if (@sizeOf(usize) == 4) 1 else 8) = -1,

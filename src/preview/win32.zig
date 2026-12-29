@@ -1,9 +1,9 @@
 //! Native per-pixel-alpha Surface preview and resident Shell/Balloon windows.
 const std = @import("std");
 const t = @import("../live_types.zig");
-const geometry = @import("../screen.zig");
+const geometry = @import("../desktop/screen.zig");
 const lang = @import("../i18n.zig");
-const interaction = @import("../interaction.zig");
+const interaction = @import("../input/interaction.zig");
 const model = @import("../surface/model.zig");
 const win = std.os.windows;
 const user = @import("../platform/win32.zig");
@@ -15,7 +15,7 @@ const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
 const common = @import("common.zig");
 const feedback = @import("feedback.zig");
-const groups = @import("../window_groups.zig");
+const groups = @import("../desktop/window_groups.zig");
 const Size = common.Size;
 const Point = common.Point;
 const Zoom = common.Zoom;

@@ -32,7 +32,7 @@ pub const Action = union(enum) {
     check,
     update,
     create: struct { mode: publish.Mode, output: Bytes },
-    dump: @import("../assets.zig").Dump,
+    dump: @import("../app/assets.zig").Dump,
     headline: headline.Sensor,
     calendar: struct { url: Bytes, name: Bytes },
 };
@@ -420,7 +420,7 @@ test "asset publication keeps the selected Unicode NAR path when a legacy reside
     defer job.destroy();
     job.action = .{ .create = .{ .mode = .nar, .output = output } };
     var sent: usize = 0;
-    var recipient: @import("../events.zig").Client = .{ .charset = "Shift_JIS", .legacy = "2.5", .context = &sent, .call = struct {
+    var recipient: @import("../shiori/events.zig").Client = .{ .charset = "Shift_JIS", .legacy = "2.5", .context = &sent, .call = struct {
         fn receive(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
             const count: *usize = @ptrCast(@alignCast(ctx));
             try testing.expect(std.mem.find(u8, frame, if (count.* == 0) "Event: OnNarCreating\r\n" else "Event: OnNarCreated\r\n") != null);

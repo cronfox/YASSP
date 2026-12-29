@@ -4,12 +4,12 @@ const model = @import("surface/model.zig");
 const surface = @import("surface.zig");
 const balloon = @import("balloon.zig");
 const png = @import("surface/png.zig");
-const compare = @import("compare.zig");
+const compare = @import("surface/compare.zig");
 const host = @import("host.zig");
-const inspect = @import("inspect.zig");
+const inspect = @import("cli/inspect.zig");
 const ipc = @import("ipc.zig");
-const socket = @import("socket.zig");
-const direct = @import("direct.zig");
+const socket = @import("sstp/socket.zig");
+const direct = @import("sstp/direct.zig");
 const Bytes = []const u8;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -377,7 +377,7 @@ pub fn run(io: Io, gpa: Allocator, arena: Allocator, argv: []const Bytes, out: *
             if (args.len < 4) return error.MissingArgument;
             if (args.len > 4) return error.UnexpectedArgument;
             const ghost = try @import("ghost.zig").load(io, arena, args[0]);
-            try @import("biff.zig").writeConfig(io, &ghost, args[1], args[2], args[3], out);
+            try @import("session/biff.zig").writeConfig(io, &ghost, args[1], args[2], args[3], out);
         },
         .@"wine-prefixes" => {
             if (builtin.os.tag != .linux) return error.UnsupportedPlatform;

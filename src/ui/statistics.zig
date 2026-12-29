@@ -1,6 +1,6 @@
 const std = @import("std");
 const t = @import("../live_types.zig");
-const stats = @import("../statistics.zig");
+const stats = @import("../session/statistics.zig");
 const relay = @import("../relay.zig");
 const lang = @import("../i18n.zig");
 const wx = @import("wx.zig");
@@ -155,7 +155,7 @@ pub fn pumpAi(self: *Window, gpa: Allocator, a: Allocator, name: t.Bytes) !?rela
     return null;
 }
 
-pub fn pumpUsage(self: *Window, a: Allocator, kind: t.GraphAction, activity: *const @import("../history.zig").Store, io: std.Io) !void {
+pub fn pumpUsage(self: *Window, a: Allocator, kind: t.GraphAction, activity: *const @import("../app/history.zig").Store, io: std.Io) !void {
     const raise = self.open_depth != null;
     _ = self.consume(try self.poll()) orelse return;
     const history = activity.view();
