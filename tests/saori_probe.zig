@@ -26,6 +26,21 @@ fn block(ptr: [*]u8, len: c_long) !Bytes {
     return ptr[0..@intCast(len)];
 }
 
+const Phase = enum { version, startup, event, unload };
+
+// Wrapper stderr is normally discarded. Preserve the first failing exchange
+// in the disposable package's profile, which also survives view teardown.
+fn evidence(a: Allocator, phase: Phase, key: Bytes, raw: Bytes) !void {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    const path = try std.fs.path.join(a, &.{ directory.?, "profile", "probe-error.bin" });
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, try a.print("{t} {s}\r\n", .{ phase, key }));
+    try file.writeStreamingAll(io, raw);
+}
+
 const Reply = struct {
     ptr: [*]u8,
     message: protocol.Message,
@@ -61,31 +76,44 @@ const Module = struct {
             _ = deinit();
         };
         const module: Module = .{ .library = lib, .finish = finish, .execute = execute };
-        const version = try module.call(a, "GET Version SAORI/1.0\r\n" ++ common ++ "\r\n");
-        defer version.release();
-        if (version.message.status != 200 and version.message.status != 204) return error.IncompatibleSaori;
+        (try module.query(a, .version, "GET Version")).release();
         return module;
     }
 
-    fn call(self: Module, a: Allocator, input: Bytes) !Reply {
-        var len: c_long = @intCast(input.len);
-        const ptr = self.execute(try transfer(input), &len) orelse return error.NullReply;
-        errdefer _ = GlobalFree(ptr);
-        const raw = try block(ptr, len);
-        errdefer std.debug.print("CPUID probe: {s} -> {x}\n", .{ input, raw });
+    fn query(self: Module, a: Allocator, comptime phase: Phase, comptime key: Bytes) !Reply {
+        const input = if (phase == .version)
+            "GET Version SAORI/1.0\r\n" ++ common ++ "\r\n"
+        else
+            "EXECUTE SAORI/1.0\r\n" ++ common ++ "Argument0: " ++ key ++ "\r\n\r\n";
+        var len: c_long = input.len;
+        const result = self.execute(try transfer(input), &len);
+        errdefer if (result) |ptr| {
+            _ = GlobalFree(ptr);
+        };
+        var raw: Bytes = "";
+        errdefer evidence(a, phase, key, raw) catch |failure|
+            std.debug.print("CPUID probe diagnostics: {t}\n", .{failure});
+        const ptr = result orelse return error.NullReply;
+        raw = try block(ptr, len);
         const message = try protocol.parse(a, raw);
         if (message.protocol != .saori or message.status == null) return error.InvalidReply;
+        const value = message.get("Result") orelse "";
+        switch (phase) {
+            .version => if (message.status != 200 and message.status != 204) return error.IncompatibleSaori,
+            .startup => {
+                if (message.status != 200 or (std.fmt.parseUnsigned(u32, value, 10) catch 0) == 0)
+                    return error.InvalidCpuCount;
+            },
+            .event, .unload => if (comptime std.mem.eql(u8, key, "platform")) {
+                if (message.status != 200 or value.len == 0) return error.MissingPlatform;
+                if (platform) |previous| {
+                    if (!std.mem.eql(u8, previous, value)) return error.PlatformChanged;
+                } else if (phase == .event) {
+                    platform = try gpa.dupe(u8, value);
+                }
+            },
+        }
         return .{ .ptr = ptr, .message = message };
-    }
-
-    fn query(self: Module, a: Allocator, comptime key: Bytes) !Reply {
-        return self.call(a, "EXECUTE SAORI/1.0\r\n" ++ common ++ "Argument0: " ++ key ++ "\r\n\r\n");
-    }
-
-    fn check(self: Module, a: Allocator, comptime key: Bytes) !void {
-        const reply = try self.query(a, key);
-        defer reply.release();
-        if (reply.message.status != 200 and reply.message.status != 204) return error.QueryFailed;
     }
 
     fn close(self: Module) !void {
@@ -97,21 +125,24 @@ const Module = struct {
 
 var directory: ?Bytes = null;
 var saori: ?Module = null;
+var platform: ?Bytes = null;
 
 fn initialize(a: Allocator, dir: Bytes) !void {
     if (directory != null or !std.fs.path.isAbsolute(dir) or dir[dir.len - 1] != '\\') return error.InvalidDirectory;
     const path = try std.fs.path.join(a, &.{ dir, "late.flag" });
     const flag = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
-    const saved = try gpa.dupe(u8, dir);
-    errdefer gpa.free(saved);
+    directory = try gpa.dupe(u8, dir);
+    errdefer {
+        gpa.free(directory.?);
+        directory = null;
+    }
     if (GetFileAttributesW(flag.ptr) == 0xffffffff) {
         if (std.os.windows.GetLastError() != .FILE_NOT_FOUND) return error.FlagLookupFailed;
         const module = try Module.open(a, dir);
         errdefer module.close() catch {};
-        try module.check(a, "cpu.num");
+        (try module.query(a, .startup, "cpu.num")).release();
         saori = module;
     }
-    directory = saved;
 }
 
 export fn loadu(ptr: [*]u8, len: c_long) callconv(.c) c_int {
@@ -136,7 +167,7 @@ fn answer(a: Allocator, dir: Bytes, input: Bytes) !Bytes {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, ok ++ "Value: probe\r\n");
     inline for (.{ "cpu.num", "cpu.vender", "cpu.name", "os.name", "platform" }) |key| {
-        const reply = try saori.?.query(a, key);
+        const reply = try saori.?.query(a, .event, key);
         defer reply.release();
         const m = reply.message;
         const prefix = "X-Probe-" ++ key;
@@ -161,14 +192,22 @@ export fn request(ptr: [*]u8, len: *c_long) callconv(.c) ?[*]u8 {
 }
 
 export fn unload() callconv(.c) c_int {
-    gpa.free(directory orelse return 0);
-    directory = null;
+    const dir = directory orelse return 0;
+    defer {
+        gpa.free(dir);
+        directory = null;
+        if (platform) |previous| gpa.free(previous);
+        platform = null;
+    }
     const module = saori orelse return 1;
     saori = null;
     var pool = std.heap.ArenaAllocator.init(gpa);
     defer pool.deinit();
-    const result = module.check(pool.allocator(), "platform");
+    const reply = module.query(pool.allocator(), .unload, "platform") catch {
+        module.close() catch {};
+        return 0;
+    };
+    reply.release();
     module.close() catch return 0;
-    result catch return 0;
     return 1;
 }

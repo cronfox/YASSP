@@ -126,8 +126,11 @@ def machine():
             if fields.get("PRETTY_NAME"):
                 name = fields["PRETTY_NAME"].strip("\"'")
                 break
-    with open("/proc/cpuinfo", encoding="utf-8") as stream:
-        first = stream.read(8192).partition("\n\n")[0]
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as stream:
+            first = stream.read(8192).partition("\n\n")[0]
+    except (FileNotFoundError, PermissionError):
+        first = ""
     cpu = {k.strip(): v.strip() for k, v in (line.split(":", 1) for line in first.splitlines() if ":" in line)}
     return {
         "cpu.num": str(os.sysconf("SC_NPROCESSORS_ONLN")),
@@ -185,10 +188,17 @@ def cli(exe, base, env, boot, expected):
     return results(raw, expected)
 
 
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("YSP1 deadline expired")
+    return left
+
+
 def read_exact(stream, n, deadline):
     data = bytearray()
     while len(data) < n:
-        if not select.select([stream], [], [], max(0, deadline - time.monotonic()))[0]:
+        if not select.select([stream], [], [], remaining(deadline))[0]:
             raise TimeoutError(f"YSP1 read: {len(data)}/{n} bytes")
         chunk = os.read(stream.fileno(), n - len(data))
         if not chunk:
@@ -197,8 +207,7 @@ def read_exact(stream, n, deadline):
     return bytes(data)
 
 
-def receive(proc, expected, timeout=TIMEOUT):
-    deadline = time.monotonic() + timeout
+def receive(proc, expected, deadline):
     magic, kind, size = HEADER.unpack(read_exact(proc.stdout, HEADER.size, deadline))
     expect("YSP1 magic", magic, b"YSP1")
     if kind in (21, 22) or size > 16 * 1024 * 1024:
@@ -210,42 +219,46 @@ def receive(proc, expected, timeout=TIMEOUT):
 
 
 def send(proc, kind, body=b""):
+    deadline = time.monotonic() + TIMEOUT
     frame = HEADER.pack(b"YSP1", kind, len(body)) + body
-    if not select.select([], [proc.stdin], [], TIMEOUT)[1]:
+    if not select.select([], [proc.stdin], [], remaining(deadline))[1]:
         raise TimeoutError("YSP1 write")
     # The two commands are shorter than PIPE_BUF and there is a single writer.
     expect("YSP1 write", os.write(proc.stdin.fileno(), frame), len(frame))
+    return deadline
 
 
 def parallel(exe, packages, env, expected):
     with ExitStack() as stack:
-        peers = [stack.enter_context(launch([exe, "__ghost", base], env, base.parent)) for base in packages]
+        peers, deadlines = [], []
+        for base in packages:
+            deadlines.append(time.monotonic() + STARTUP)
+            peers.append(stack.enter_context(launch([exe, "__ghost", base], env, base.parent)))
         early, late = peers
-        results(receive(early[0], 1, STARTUP), expected)
-        expect("late ready", receive(late[0], 1, STARTUP),
+        results(receive(early[0], 1, deadlines[0]), expected)
+        expect("late ready", receive(late[0], 1, deadlines[1]),
                b"SHIORI/3.0 200 OK\r\nCharset: UTF-8\r\nValue: deferred\r\n\r\n")
         keys = [EARLY.copy(), []]
         for (proc, log), seen in zip(peers, keys):
             trace(log(), proc.pid, seen)
         for _ in range(2):
-            for proc, _log in peers:
-                send(proc, 2, EVENT)
-            for (proc, log), seen in zip(peers, keys):
-                results(receive(proc, 3), expected)
+            deadlines = [send(proc, 2, EVENT) for proc, _log in peers]
+            for (proc, log), seen, deadline in zip(peers, keys, deadlines):
+                results(receive(proc, 3, deadline), expected)
                 if not seen:
                     seen.append("version")
                 seen.extend(KEYS)
                 trace(log(), proc.pid, seen)
         for (proc, log), seen in zip(peers, keys):
-            send(proc, 5)
-            expect("Ghost exit", proc.wait(timeout=TIMEOUT), 0)
-            expect("no outer callbacks after shutdown", read_exact_or_eof(proc.stdout), b"")
+            deadline = send(proc, 5)
+            expect("Ghost exit", proc.wait(timeout=remaining(deadline)), 0)
+            expect("no outer callbacks after shutdown", read_exact_or_eof(proc.stdout, deadline), b"")
             trace(log(), proc.pid, seen + ["platform"], closed=True)
             print(f"Ghost pid={proc.pid} callbacks={len(seen) + 1} closed")
 
 
-def read_exact_or_eof(stream):
-    if not select.select([stream], [], [], TIMEOUT)[0]:
+def read_exact_or_eof(stream, deadline):
+    if not select.select([stream], [], [], remaining(deadline))[0]:
         raise TimeoutError("Ghost stdout still open")
     return os.read(stream.fileno(), HEADER.size)
 
@@ -286,7 +299,12 @@ def main():
         parser.error(f"missing offline Shell cache: {EXAMPLES / 'kitsune/shell'}")
     dll = original(args.zip)
     with tempfile.TemporaryDirectory(prefix="yassp-cpuid-", dir="/tmp") as tmp:
-        exercise(args.prefix.resolve(strict=True), dll, Path(tmp))
+        try:
+            exercise(args.prefix.resolve(strict=True), dll, Path(tmp))
+        except BaseException:
+            for path in Path(tmp).glob("*/ghost/master/profile/probe-error.bin"):
+                print(f"{path}: {path.read_bytes()!r}", file=sys.stderr)
+            raise
 
 
 if __name__ == "__main__":
