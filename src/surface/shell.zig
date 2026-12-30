@@ -4,6 +4,7 @@ const collision = @import("collision.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const testing = std.testing;
+const eq = std.ascii.eqlIgnoreCase;
 
 /// Files are already decoded and in filename order. The model borrows their
 /// strings and shares immutable slices between surfaces with identical blocks.
@@ -43,8 +44,8 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
         }
         blocks = .{ .text = text };
         while (blocks.next()) |block| {
-            const suffix = std.mem.cutPrefix(u8, block.header, "surface") orelse continue;
-            const append = std.mem.cutPrefix(u8, suffix, ".append");
+            const suffix = cutKeyword(block.header, "surface") orelse continue;
+            const append = cutKeyword(suffix, ".append");
             const selector = trim(append orelse suffix);
             if (selector.len == 0 or (!std.ascii.isDigit(selector[0]) and selector[0] != '!')) continue;
             const patch = try temp.create(Patch);
@@ -89,8 +90,8 @@ pub fn parse(allocator: Allocator, files: []const model.File, image_ids: []const
 /// Apply the same selector grammar as a surface block, restricted to the
 /// installed shell's IDs. An explicit empty selection never implies "all".
 pub fn exportIds(a: Allocator, shell: *const model.Shell, selector: Bytes) ![]u32 {
-    const all = eq(selector, "__system_surface_all__");
-    const defined = eq(selector, "__system_surface_defined__");
+    const all = std.mem.eql(u8, selector, "__system_surface_all__");
+    const defined = std.mem.eql(u8, selector, "__system_surface_defined__");
     var ids: std.ArrayList(u32) = .empty;
     var surfaces = shell.surfaces.valueIterator();
     if (all or defined) {
@@ -112,11 +113,9 @@ pub fn exportIds(a: Allocator, shell: *const model.Shell, selector: Bytes) ![]u3
 }
 
 fn scopeOf(prefix: Bytes) ?u32 {
-    const is = std.ascii.eqlIgnoreCase;
-    if (is(prefix, "sakura")) return 0;
-    if (is(prefix, "kero")) return 1;
-    if (!std.ascii.startsWithIgnoreCase(prefix, "char")) return null;
-    const digits = prefix["char".len..];
+    if (eq(prefix, "sakura")) return 0;
+    if (eq(prefix, "kero")) return 1;
+    const digits = cutKeyword(prefix, "char") orelse return null;
     for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
     return number(u32, digits) catch null;
 }
@@ -128,8 +127,8 @@ fn readOptions(arena: Allocator, shell: *model.Shell, scope: u32, body: Bytes) !
         const field = trim(key);
         const name = trim(value);
         if (name.len == 0) continue;
-        const drag = std.mem.cutPrefix(u8, field, "nodrag");
-        const digits = drag orelse std.mem.cutPrefix(u8, field, "nocontextmenu") orelse continue;
+        const drag = cutKeyword(field, "nodrag");
+        const digits = drag orelse cutKeyword(field, "nocontextmenu") orelse continue;
         try shell.collision_options.put(arena, .{
             .scope = scope,
             .id = number(u32, digits) catch continue,
@@ -138,8 +137,11 @@ fn readOptions(arena: Allocator, shell: *model.Shell, scope: u32, body: Bytes) !
     }
 }
 
-fn eq(a: Bytes, b: Bytes) bool {
-    return std.mem.eql(u8, a, b);
+// Shell keywords are ASCII case-insensitive. Keep names, paths and other
+// data as borrowed slices of the original spelling.
+fn cutKeyword(text: Bytes, keyword: Bytes) ?Bytes {
+    if (!std.ascii.startsWithIgnoreCase(text, keyword)) return null;
+    return text[keyword.len..];
 }
 
 fn trim(text: Bytes) Bytes {
@@ -196,7 +198,8 @@ const Settings = struct {
             } else if (eq(trim(key), "animation-sort")) {
                 self.ascend = eq(trim(value), "ascend");
             } else if (eq(trim(key), "collision-sort")) {
-                self.collision_order = std.meta.stringToEnum(model.Collision.Order, trim(value)) orelse .none;
+                const Order = std.StaticStringMapWithEql(model.Collision.Order, eq);
+                self.collision_order = Order.initEnum().get(trim(value)) orelse .none;
             }
         }
     }
@@ -264,7 +267,7 @@ const Index = struct {
         while (tokens.next()) |token| {
             const negative = std.mem.cutPrefix(u8, trim(token), "!");
             const value = trim(negative orelse token);
-            const ids = std.mem.cutPrefix(u8, value, "surface") orelse value;
+            const ids = cutKeyword(value, "surface") orelse value;
             const range = std.mem.cutScalar(u8, ids, '-');
             const lo = try number(u32, trim(if (range) |r| r[0] else ids));
             const hi = if (range) |r| try number(u32, trim(r[1])) else lo;
@@ -342,7 +345,7 @@ const Animations = struct {
                     if (last != null and last.? >= anim.id) grouped = false;
                     last = anim.id;
                     count += 1;
-                } else if (!std.mem.startsWith(u8, anim.field, "collision")) {
+                } else if (!std.ascii.startsWithIgnoreCase(anim.field, "collision")) {
                     if (last != anim.id) grouped = false;
                     if (anim.pattern_id != null) patterns += 1;
                 }
@@ -443,17 +446,17 @@ const Draft = struct {
                     surface.base_x = number(i32, value) catch continue;
                 } else if (eq(key, "point.basepos.y")) {
                     surface.base_y = number(i32, value) catch continue;
-                } else if (std.mem.cutPrefix(u8, key, "element")) |suffix| {
+                } else if (cutKeyword(key, "element")) |suffix| {
                     const id = number(u32, suffix) catch continue;
                     try elements.append(self.allocator, try element(id, value));
-                } else if (std.mem.startsWith(u8, key, "collision")) {
-                    try hits.add(self.allocator, self.temp, key, value, patch.settings.collision_order);
+                } else if (cutKeyword(key, "collision")) |suffix| {
+                    try hits.addSuffix(self.allocator, self.temp, suffix, value, patch.settings.collision_order);
                 } else if (animationKey(key)) |anim| {
                     // Collision extensions can precede the interval or arrive
                     // in a separate append; never invent an animation for one.
-                    if (std.mem.startsWith(u8, anim.field, "collision")) {
+                    if (cutKeyword(anim.field, "collision")) |suffix| {
                         const draft = (try self.animation_hits.getOrPutValue(self.temp, anim.id, .{})).value_ptr;
-                        try draft.add(self.allocator, self.temp, anim.field, value, patch.settings.collision_order);
+                        try draft.addSuffix(self.allocator, self.temp, suffix, value, patch.settings.collision_order);
                         continue;
                     }
                     if (anim.modern != patch.settings.modern) return error.SerikoVersionMismatch;
@@ -510,7 +513,7 @@ fn orderedUnique(comptime T: type, items: []T) bool {
 const AnimationKey = struct { id: u32, field: Bytes, modern: bool, pattern_id: ?u32 = null };
 
 fn animationKey(key: Bytes) ?AnimationKey {
-    const modern = std.mem.cutPrefix(u8, key, "animation");
+    const modern = cutKeyword(key, "animation");
     const rest = modern orelse key;
     var n: usize = 0;
     while (n < rest.len and std.ascii.isDigit(rest[n])) n += 1;
@@ -521,10 +524,10 @@ fn animationKey(key: Bytes) ?AnimationKey {
         .field = field,
         .modern = modern != null,
     };
-    if (std.mem.cutPrefix(u8, field, "pattern")) |suffix| {
+    if (cutKeyword(field, "pattern")) |suffix| {
         result.pattern_id = number(u32, suffix) catch return null;
     } else if (!eq(field, "name") and !eq(field, "option") and !eq(field, "interval") and
-        !std.mem.startsWith(u8, field, "collision"))
+        !std.ascii.startsWithIgnoreCase(field, "collision"))
     {
         return null;
     }
@@ -539,17 +542,14 @@ pub const BalloonField = struct {
 
     pub fn parse(key: Bytes) ?BalloonField {
         const prefix, const rest = std.mem.cutScalar(u8, key, '.') orelse return null;
-        const is = std.ascii.eqlIgnoreCase;
-        if (is(prefix, "balloon")) return .{ .scope = null, .name = rest };
-        if (is(prefix, "offset")) return .{ .scope = null, .name = key };
-        if (!std.ascii.startsWithIgnoreCase(rest, "balloon.")) return null;
-        const scope = scopeOf(prefix) orelse return null;
-        return .{ .scope = scope, .name = rest["balloon.".len..] };
+        if (eq(prefix, "balloon")) return .{ .scope = null, .name = rest };
+        if (eq(prefix, "offset")) return .{ .scope = null, .name = key };
+        const name = cutKeyword(rest, "balloon.") orelse return null;
+        return .{ .scope = scopeOf(prefix) orelse return null, .name = name };
     }
 
     pub fn offset(self: BalloonField, value: Bytes) ?model.BalloonOffset {
-        if (!std.ascii.startsWithIgnoreCase(self.name, "offset")) return null;
-        const rest = self.name["offset".len..];
+        const rest = cutKeyword(self.name, "offset") orelse return null;
         const suffix = std.mem.cutPrefix(u8, rest, ".") orelse rest;
         if (suffix.len == 0 or suffix.len > 2) return null;
         return .{

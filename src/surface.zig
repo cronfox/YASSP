@@ -1140,6 +1140,47 @@ test "shell loader orders definitions case insensitively and decodes each charse
     try testing.expectEqual(220, canvas.bitmap.at(1, 0).r);
 }
 
+test "mixed-case surface blocks dress the selected poses and retain the original hit names" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Body.png", .data = try swatch(a, 30, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface4.png", .data = try swatch(a, 90, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\DESCRIPT
+        \\{
+        \\Version,1
+        \\}
+        \\Surface0,SuRfAcE2
+        \\{
+        \\Element0,base,Body.png,0,0
+        \\Collision0,0,0,1,1,Head
+        \\}
+        \\SURFACE.Append0-2,!Surface2
+        \\{
+        \\Animation51.Interval,bind
+        \\Animation51.Pattern0,bind,4,2,0,0
+        \\Animation51.CollisionEx0,HatPin,rect,0,0,1,1
+        \\}
+    });
+    var meta: Metadata = .{};
+    const settings: Settings = .{ .metadata = &meta, .alpha = "full" };
+    const worn: model.Selection = .{ .binds = &.{51} };
+    const dressed = try renderWithOptions(io, a, root, 0, worn, settings);
+    try testing.expectEqual(90, dressed.bitmap.at(0, 0).r);
+    try testing.expectEqualStrings("HatPin", meta.hit(0, 0).name);
+    const bare = try renderWithOptions(io, a, root, 0, .{}, settings);
+    try testing.expectEqual(30, bare.bitmap.at(0, 0).r);
+    try testing.expectEqualStrings("Head", meta.hit(0, 0).name);
+    const excluded = try renderWithOptions(io, a, root, 2, worn, settings);
+    try testing.expectEqual(30, excluded.bitmap.at(0, 0).r);
+    try testing.expectError(error.SurfaceNotFound, renderWithOptions(io, a, root, 1, worn, settings));
+}
+
 test "shell loader renders scoped dress defaults, nested parts and explicit snapshot overrides" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

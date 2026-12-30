@@ -12,11 +12,10 @@ pub const Draft = struct {
     slots: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     items: std.ArrayList(Collision) = .empty,
 
-    pub fn add(self: *Draft, arena: Allocator, temp: Allocator, key: Bytes, value: Bytes, order: Collision.Order) !void {
-        const suffix = std.mem.cutPrefix(u8, key, "collision") orelse return;
-        const extended = std.mem.cutPrefix(u8, suffix, "ex");
-        const id = number(u32, extended orelse suffix) orelse return;
-        var region = try parse(arena, id, extended != null, value) orelse return;
+    pub fn addSuffix(self: *Draft, arena: Allocator, temp: Allocator, suffix: Bytes, value: Bytes, order: Collision.Order) !void {
+        const extended = std.ascii.startsWithIgnoreCase(suffix, "ex");
+        const id = number(u32, if (extended) suffix["ex".len..] else suffix) orelse return;
+        var region = try parse(arena, id, extended, value) orelse return;
         region.order = order;
         const slot = try self.slots.getOrPut(temp, id);
         if (slot.found_existing) {
