@@ -3616,9 +3616,11 @@ test "menu minimize requires a restore route and reports user through native res
     try session.stage.publish(&session.properties, null, 0, &.{});
     try std.testing.expect((try MenuDesktop.update(&ui, menu_tick)).minimize);
     try std.testing.expect(!session.minimized);
+    fixture.ghost.icon_minimize = "away.ico";
     _ = try MenuDesktop.update(&ui, .{ .kind = .minimize });
     try drainGestures(a, session);
     try std.testing.expect(session.minimized);
+    try std.testing.expect((try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).tray.?.minimized);
     // Hand off to the tray without forcing a restore. Losing the panel
     // must still recover the group, even if no new frame is published.
     fixture.bridge.tray_available.store(true, .release);
@@ -3633,6 +3635,7 @@ test "menu minimize requires a restore route and reports user through native res
     _ = try MenuDesktop.update(&ui, .{ .kind = .restore });
     try drainGestures(a, session);
     try std.testing.expect(!session.minimized);
+    try std.testing.expect(!(try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).tray.?.minimized);
     try std.testing.expectEqual(2, events_seen.frames.items.len);
     for (events_seen.frames.items, [_]Bytes{ "OnWindowStateMinimize", "OnWindowStateRestore" }) |frame, id| {
         const event = try @import("protocol.zig").parse(a, frame);
@@ -3723,6 +3726,7 @@ test "desktop lifecycle keeps script native and forced minimize acknowledgements
     const bridge = &fixture.bridge;
     bridge.jobs = .initBuffer(&.{});
     var os_history: @import("platform/os_events.zig").History = .{};
+    fixture.ghost.icon_minimize = "away.ico";
     for ([_]bool{ false, true }) |restore_during_fullscreen| {
         try session.stage.start("\\![set,windowstate,minimize]", false, 0);
         try session.advance(0);
@@ -3733,15 +3737,19 @@ test "desktop lifecycle keeps script native and forced minimize acknowledgements
         const hide = os_history.observe(.{ .fullscreen = true }, false).?;
         const show = os_history.observe(.{ .fullscreen = false }, false).?;
         try bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &hide });
+        try drainGestures(a, session);
+        try std.testing.expect((try relay.decode(relay.Notice, a, try bridge.poll(a))).tray.?.minimized);
         try bridge.post(.{ .input = .{ .kind = .minimize } });
         if (restore_during_fullscreen) try bridge.post(.{ .input = .{ .kind = .restore } });
         try bridge.post(.{ .input = .{ .kind = .tick }, .os_event = &show });
         try drainGestures(a, session);
         try std.testing.expectEqual(!restore_during_fullscreen, session.minimized);
         if (!restore_during_fullscreen) {
+            try std.testing.expectEqualStrings("", try bridge.poll(a));
             try bridge.post(.{ .input = .{ .kind = .restore } });
             try drainGestures(a, session);
         }
+        try std.testing.expect(!(try relay.decode(relay.Notice, a, try bridge.poll(a))).tray.?.minimized);
     }
     try bridge.post(.{ .input = .{ .kind = .minimize } });
     try bridge.post(.{ .input = .{ .kind = .restore } });
@@ -17132,6 +17140,11 @@ const Session = struct {
 
     const MinimizeReason = enum { system, script, user };
 
+    fn syncTrayIcon(self: *Session) void {
+        if (self.stage.g.icon_minimize != null and !self.bridge.config.headless)
+            self.bridge.reportTrayMinimized(self.minimized);
+    }
+
     fn requestMinimize(self: *Session, reason: MinimizeReason) bool {
         if (self.minimized or self.minimize_reason != .system or self.bridge.config.headless) return false;
         // Native menus can outlive the settings snapshot used to build them.
@@ -18178,6 +18191,8 @@ const Session = struct {
         }
         if (g.os_event) |event| {
             if (self.close_by != null or self.done) return;
+            const was_minimized = self.minimized;
+            defer if (self.minimized != was_minimized) self.syncTrayIcon();
             defer if (self.minimized) self.cancelPointer();
             try event.dispatch(a, self.dispatcher(), &self.minimized, &self.os_window, self.client.charset);
             return;
@@ -18306,6 +18321,7 @@ const Session = struct {
                 const reason = @tagName(self.minimize_reason);
                 if (input.kind == .restore) self.minimize_reason = .system;
                 if (!self.os_window.manualChanged(input.kind == .minimize, &self.minimized)) return;
+                self.syncTrayIcon();
                 if (self.minimized) self.cancelPointer();
                 _ = try self.send(a, .{
                     .id = if (self.minimized) "OnWindowStateMinimize" else "OnWindowStateRestore",
@@ -18814,6 +18830,7 @@ const Session = struct {
                 try self.replaceUpdates(msg);
                 self.stage.manager_proxy = msg.manager_proxy;
                 self.cached = false;
+                if (self.minimized) self.syncTrayIcon();
                 self.bridge.updateAssignments(&self.pad, true);
                 self.stage.player.reading.enabled = self.synthesis != null;
                 self.stage.temporary = msg.temporary;

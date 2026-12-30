@@ -43,13 +43,25 @@ fn label(action: c.YasspWxTrayAction) callconv(.c) [*c]const u8 {
     }).ptr;
 }
 
+fn descriptorIcon(io: std.Io, a: Allocator, master: []const u8, path: ?[]const u8) ?c.YasspWxIcon {
+    const file = path orelse return null;
+    const images = model.frames(io, a, null, master, .{ .path = file }) catch |err| {
+        std.log.warn("Ghost tray icon: {t}", .{err});
+        return null;
+    };
+    return .{ .data = images[0].ptr, .length = images[0].len };
+}
+
 pub fn open(io: std.Io, gpa: Allocator, g: *const Ghost) ?Tray {
     const api: *const c.YasspWxTrayApi = (wx.get() catch return null).tray orelse return null;
-    const caption = gpa.printSentinel("YASSP/{s}", .{g.name}, 0) catch return null;
-    defer gpa.free(caption);
-    var self: Tray = .{ .api = api, .view = api.open.?(caption.ptr, label) orelse return null };
-    if (g.icon) |path| self.setIcon(io, gpa, null, g.master, .{ .path = path }) catch |err| std.log.warn("Ghost tray icon: {t}", .{err});
-    return self;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const caption = a.printSentinel("YASSP/{s}", .{g.name}, 0) catch return null;
+    const normal = descriptorIcon(io, a, g.master, g.icon);
+    const minimized = descriptorIcon(io, a, g.master, g.icon_minimize);
+    const view = api.open.?(caption.ptr, label, if (normal) |*file| file else null, if (minimized) |*file| file else null) orelse return null;
+    return .{ .api = api, .view = view };
 }
 
 pub fn deinit(self: *Tray) void {
@@ -57,11 +69,11 @@ pub fn deinit(self: *Tray) void {
     self.notes.clear();
 }
 
-fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, script_root: ?[]const u8, master: []const u8, icon: model.Icon) !void {
+fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, g: *const Ghost, icon: model.Icon) !void {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const images = try model.frames(io, a, script_root, master, icon);
+    const images = try model.frames(io, a, g.root, g.master, icon);
     var files: [model.max_frames]c.YasspWxIcon = undefined;
     for (images, files[0..images.len]) |data, *file| file.* = .{ .data = data.ptr, .length = data.len };
     const tip = if (icon.tip.len == 0) null else (try a.dupeSentinel(u8, icon.tip, 0)).ptr;
@@ -75,16 +87,18 @@ fn setIcon(self: *Tray, io: std.Io, gpa: Allocator, script_root: ?[]const u8, ma
 
 pub fn apply(self: *Tray, io: std.Io, gpa: Allocator, g: *const Ghost, cmd: model.Command, depth: u8) !void {
     const now = relay.time(io);
-    // Bound decoding, window creation and notification churn even for a
-    // rapid sequence of independent scripts or ValueNotify headers.
-    if (now >= self.window) {
-        self.window = now +| 1000;
-        self.requests = 0;
+    // Throttle script commands, never an actual minimize or restore.
+    if (cmd != .minimized) {
+        if (now >= self.window) {
+            self.window = now +| 1000;
+            self.requests = 0;
+        }
+        if (self.requests == 8) return;
+        self.requests += 1;
     }
-    if (self.requests == 8) return;
-    self.requests += 1;
     switch (cmd) {
-        .icon => |icon| try self.setIcon(io, gpa, g.root, g.master, icon),
+        .minimized => |down| if (self.api.minimize.?(self.view, @intFromBool(down)) == 0) return error.IconUnavailable,
+        .icon => |icon| try self.setIcon(io, gpa, g, icon),
         .balloon => |note| {
             if (self.notes.len == self.notes.ready.len) return error.NotificationQueueFull;
             self.capture(now);

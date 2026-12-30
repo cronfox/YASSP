@@ -10,6 +10,10 @@
 
 - Linux x86-64 和 ARM64 新增[单文件 AppImage](docs/usage.md#linux-预编译包)，内置 GTK 3.24、PangoCairo 和 Ayatana 托盘支持，保留原有压缩包。AppImage 不含 Wine；运行 Windows x86 SHIORI DLL 时仍需另装 Wine
 
+### Fixed
+
+- 修复 Ghost 最小化后托盘图标不切换的问题。优先使用 `icon.minimize`，不可用时依次回退到正常图标和本体默认图标；还原后恢复正常图标
+
 ## 0.4.0
 
 ### Added

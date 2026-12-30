@@ -58,7 +58,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
     endfunction()
 
     check_machine("${YASSP_BRIDGE}")
-    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v6$" LIMIT_COUNT 1)
+    file(STRINGS "${YASSP_BRIDGE}" api REGEX "^yassp_wx_api_v7$" LIMIT_COUNT 1)
     file(STRINGS "${YASSP_BRIDGE}" picker REGEX "^yassp_wx_system_dialog_v1$" LIMIT_COUNT 1)
     if(NOT api OR NOT picker)
         message(FATAL_ERROR "Incompatible YASSP wxWidgets bridge: ${YASSP_BRIDGE}")

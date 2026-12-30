@@ -21,7 +21,7 @@ pub const Balloon = struct {
     timeout: u8 = 10,
 };
 
-pub const Command = union(enum) { icon: Icon, balloon: Balloon };
+pub const Command = union(enum) { icon: Icon, balloon: Balloon, minimized: bool };
 
 fn is(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);

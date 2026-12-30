@@ -78,12 +78,12 @@ def exercise(release, home):
 
     if app is not None:
         # Bare Xvfb has no XEmbed manager, so the same D-Bus tray fallback
-        # used on Wayland must register and serve both generated Ghosts.
+        # used on Wayland must register and serve the generated Ghosts.
         from tray_smoke import run_on_bus
         # The panel is a host process and needs its own MIME data and PNG loaders.
         del env['XDG_DATA_DIRS']
         run_on_bus(launcher, dict(env, NO_AT_BRIDGE='1'))
-        print('AppImage: bundled tray libraries, Ghost icons, menu actions and panel restart passed')
+        print('AppImage: bundled tray libraries, minimized icon fallback, menu actions and panel restart passed')
 
 
 def main():

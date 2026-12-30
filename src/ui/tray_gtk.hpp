@@ -196,8 +196,8 @@ public:
         return true;
     }
 
-    bool replace(const std::vector<wxBitmapBundle>& icons, const wxString& tip) {
-        if (icons.empty()) return false;
+    bool replace(const std::vector<wxBitmapBundle>& icons, const wxString& tip, size_t selected = 0) {
+        if (selected >= icons.size()) return false;
         auto next = std::make_unique<Frames>();
         if (!next->directory) return false;
         next->tip = tip.ToStdString(wxConvUTF8);
@@ -213,7 +213,7 @@ public:
         }
 
         frames.swap(next);
-        current = 0;
+        current = selected;
         if (item) publish();
         return true;
     }

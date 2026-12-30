@@ -113,8 +113,10 @@ private:
 struct TrayView {
     wxString name, tip;
     YasspWxTrayLabel label;
+    // The optional last frame is not part of the normal animation.
     std::vector<wxBitmapBundle> frames;
     size_t index = 0;
+    bool hasMinimizedIcon = false, minimized = false;
     std::shared_ptr<wxTaskBarIcon> icon;
     // A panel can export the menu for its entire lifetime. Native popups
     // use the same items, handlers and translation updates.
@@ -134,7 +136,7 @@ struct TrayView {
 
     std::shared_ptr<wxTaskBarIcon> install() {
         auto next = std::make_shared<wxTaskBarIcon>();
-        if (!next->IsOk() || !next->SetIcon(frames[index], tip)) return {};
+        if (!next->IsOk() || !next->SetIcon(minimized ? frames.back() : frames[index], tip)) return {};
         next->Bind(wxEVT_TASKBAR_LEFT_DOWN, [this](wxTaskBarIconEvent&) { command = YWX_TRAY_ACTIVATE; });
         // A foreign modal dialog can be servicing resident exits. Don't open
         // another native loop until the outer supervisor pump polls us.
@@ -178,10 +180,18 @@ struct TrayView {
         if (timer.cancelled) command = YWX_TRAY_IDLE;
     }
 
-    void start() {
-        auto stock = wxArtProvider::GetBitmapBundle(wxART_INFORMATION, wxART_OTHER, wxSize(16, 16));
-        if (!stock.IsOk()) return;
-        frames.push_back(stock);
+    void start(const YasspWxIcon *normal, const YasspWxIcon *away) {
+        auto base = normal ? decode(*normal) : wxBitmapBundle{};
+        if (!base.IsOk()) base = wxArtProvider::GetBitmapBundle(wxART_INFORMATION, wxART_OTHER, wxSize(16, 16));
+        if (!base.IsOk()) return;
+        frames.push_back(std::move(base));
+        if (away) {
+            auto image = decode(*away);
+            if (image.IsOk()) {
+                frames.push_back(std::move(image));
+                hasMinimizedIcon = true;
+            }
+        }
         // wxGTK's optional AppIndicator implementation uses one application
         // ID for every icon. Publish each Ghost separately instead.
 #if !defined(__WXGTK3__) || !wxUSE_APPINDICATOR
@@ -198,30 +208,48 @@ struct TrayView {
     int icons(const YasspWxIcon *files, size_t count, const char *tooltip) {
         if (!count) return YWX_ICON_INVALID;
         std::vector<wxBitmapBundle> next;
-        next.reserve(count);
+        next.reserve(count + hasMinimizedIcon);
         for (size_t i = 0; i < count; ++i) {
             auto image = decode(files[i]);
             if (!image.IsOk()) return YWX_ICON_INVALID;
             next.push_back(std::move(image));
         }
+        if (hasMinimizedIcon) next.push_back(frames.back());
+        const size_t visible = minimized ? count : 0;
         auto text = tooltip ? wxString::FromUTF8(tooltip) : name;
 #ifdef __WXGTK3__
-        if (indicator) return indicator->replace(next, text) ? YWX_ICON_SET : YWX_ICON_FAILED;
+        if (indicator) {
+            if (!indicator->replace(next, text, visible)) return YWX_ICON_FAILED;
+        } else
 #endif
-        if (!icon) return YWX_ICON_NO_PROVIDER;
-        if (!icon->SetIcon(next[0], text)) return YWX_ICON_FAILED;
+        {
+            if (!icon) return YWX_ICON_NO_PROVIDER;
+            if (!icon->SetIcon(next[visible], text)) return YWX_ICON_FAILED;
+        }
         frames.swap(next);
         tip = std::move(text);
         index = 0;
         return YWX_ICON_SET;
     }
 
-    int frame(size_t i) {
+    bool showFrame(size_t i) {
 #ifdef __WXGTK3__
         if (indicator) return indicator->frame(i);
 #endif
-        if (!icon || i >= frames.size() || !icon->SetIcon(frames[i], tip)) return 0;
+        return icon && icon->SetIcon(frames[i], tip);
+    }
+
+    int frame(size_t i) {
+        if (i >= frames.size() - hasMinimizedIcon) return 0;
+        if (!minimized && !showFrame(i)) return 0;
         index = i;
+        return 1;
+    }
+
+    int minimize(int down) {
+        if (!hasMinimizedIcon || minimized == bool(down)) return 1;
+        if (!showFrame(down ? frames.size() - 1 : index)) return 0;
+        minimized = down != 0;
         return 1;
     }
 
@@ -296,7 +324,8 @@ struct YasspWxTray {
 };
 
 namespace {
-YasspWxTray *openTray(const char *name, YasspWxTrayLabel label) noexcept {
+YasspWxTray *openTray(const char *name, YasspWxTrayLabel label,
+                      const YasspWxIcon *normal, const YasspWxIcon *minimized) noexcept {
     try {
 #ifdef __WXMSW__
         yassp::DialogDpi dpi;
@@ -304,7 +333,7 @@ YasspWxTray *openTray(const char *name, YasspWxTrayLabel label) noexcept {
         auto view = std::make_shared<TrayView>();
         view->name = view->tip = wxString::FromUTF8(name);
         view->label = label;
-        view->start();
+        view->start(normal, minimized);
         return new YasspWxTray{std::move(view)};
     } catch (...) { return nullptr; }
 }
@@ -332,7 +361,7 @@ Result invoke(YasspWxTray *view, Args... args) noexcept {
 const YasspWxTrayApi *yassp::trayApi() noexcept {
 #if wxUSE_TASKBARICON
     static const YasspWxTrayApi api{
-        openTray, destroyTray, invoke<&TrayView::icons>, invoke<&TrayView::frame>,
+        openTray, destroyTray, invoke<&TrayView::icons>, invoke<&TrayView::frame>, invoke<&TrayView::minimize>,
         invoke<&TrayView::notify>, invoke<&TrayView::hide>, invoke<&TrayView::takeResult>, invoke<&TrayView::input>,
         invoke<&TrayView::available>,
     };

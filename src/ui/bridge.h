@@ -106,11 +106,14 @@ typedef enum { YWX_TRAY_INFO, YWX_TRAY_WARNING, YWX_TRAY_ERROR, YWX_TRAY_NONE } 
 enum { YWX_ICON_INVALID = -1, YWX_ICON_FAILED = 0, YWX_ICON_SET = 1, YWX_ICON_NO_PROVIDER = 2 };
 typedef const char *(*YasspWxTrayLabel)(YasspWxTrayAction);
 typedef struct {
-    YasspWxTray *(*open)(const char *caption, YasspWxTrayLabel label);
+    // Both ICOs are optional and borrowed only during open.
+    YasspWxTray *(*open)(const char *caption, YasspWxTrayLabel label,
+                        const YasspWxIcon *normal, const YasspWxIcon *minimized);
     void (*destroy)(YasspWxTray *);
     // YWX_ICON_*: install the whole sequence or none. Input is borrowed for this call only.
     int (*icons)(YasspWxTray *, const YasspWxIcon *, size_t count, const char *tip);
     int (*frame)(YasspWxTray *, size_t index);
+    int (*minimize)(YasspWxTray *, int down);
     int (*notify)(YasspWxTray *, uint64_t token, const char *title, const char *text,
                   YasspWxTraySymbol symbol, unsigned seconds);
     void (*hide)(YasspWxTray *);
@@ -189,7 +192,7 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v6(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v7(void);
 
 // Optional capabilities. The v6 inspector predates the script log page.
 YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2(void);

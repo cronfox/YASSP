@@ -174,7 +174,9 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 Linux 上没有传统托盘时（包括原生 Wayland），YASSP 通过 Ayatana AppIndicator 把菜单交给支持 StatusNotifierItem 的桌面面板。[AppImage](#linux-预编译包) 已含 Ayatana 和 D-Bus 菜单库，无需另装。压缩包和源码构建需要系统提供 `libayatana-appindicator3.so.1`（Arch：`libayatana-appindicator`；Ubuntu：`libayatana-appindicator3-1`）。每个运行中的 Ghost 对应一个托盘图标，仅打开启动管理器时不显示。面板恢复时会重新注册各 Ghost 的图标。
 
-`descript.txt` 中的 `icon` 只相对于该文件所在目录。例如 `ghost/master/descript.txt` 中的 `icon,./img/ico/face.ico` 指向 `ghost/master/img/ico/face.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
+最小化时，托盘优先显示 Ghost 的 [`icon.minimize`](https://ukatech.shillest.net/ukadoc-spec/descript_ghost.html#icon.minimize)。未指定、文件缺失或无法读取时，继续显示正常图标；正常图标也不可用时显示本体默认图标。还原后恢复正常图标，包括脚本设置的图标和连号动画。
+
+`descript.txt` 中的 `icon` 和 `icon.minimize` 都使用相对于该文件所在目录的 ICO 路径。例如 `ghost/master/descript.txt` 中的 `icon.minimize,./img/ico/away.ico` 指向 `ghost/master/img/ico/away.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
 
 ### Ghost 私有设置和本地消息
 
@@ -356,7 +358,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable --appimage-runtim
 
 `-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
 
-验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器。AppImage 的托盘测试另需 `dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0`，会在独立会话中启动两个测试 Ghost，检查图标、菜单、激活和面板重启：
+验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器。AppImage 的托盘测试另需 `dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0`，会在独立会话中启动多个测试 Ghost，检查最小化图标与回退、菜单、激活和面板重启：
 
 ```sh
 mkdir extracted

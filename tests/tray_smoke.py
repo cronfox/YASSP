@@ -26,7 +26,10 @@ from loop_smoke import check, read_events
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
-COLORS = {"YASSP/Loop": bytes.fromhex("36b481"), "YASSP/Second": bytes.fromhex("cb427e")}
+COLORS = {"YASSP/Loop": bytes.fromhex("36b481"), "YASSP/Second": bytes.fromhex("cb427e"),
+          "YASSP/Normal": bytes.fromhex("457bc8"), "YASSP/Stock": None, "YASSP/MinOnly": None}
+MINIMIZED = bytes.fromhex("ec920d")
+SCRIPT_FINAL = bytes.fromhex("973ace")
 
 
 class Watcher(dbus.service.Object):
@@ -61,25 +64,51 @@ class Watcher(dbus.service.Object):
         self.items.add((sender, path))
 
 
+def write_icon(path, rgb):
+    # One opaque 16x16 BGRA DIB, followed by a DWORD-aligned AND mask.
+    dib = struct.pack("<IiiHH6I", 40, 16, 32, 1, 32, 0, 1024, 0, 0, 0, 0)
+    dib += (rgb[::-1] + b"\xff") * 256 + bytes(64)
+    header = struct.pack("<3H4B2H2I", 0, 1, 1, 16, 16, 0, 0, 1, 32, len(dib), 22)
+    path.write_bytes(header + dib)
+
+
 def install(home):
     first = fixture(home, False)  # generated Shell, Balloon and executable SHIORI peer
-    second = home / "ghost/second/ghost/master"
-    shutil.copytree(first.parents[1], second.parents[1])
-    for master, (title, rgb) in zip((first, second), COLORS.items()):
-        desc = master / "descript.txt"
-        desc.write_text(desc.read_text().replace("Loop", title.split("/")[1]) + "icon,./face.ico\n")
-        # One opaque 16x16 BGRA DIB, followed by a DWORD-aligned AND mask.
-        dib = struct.pack("<IiiHH6I", 40, 16, 32, 1, 32, 0, 1024, 0, 0, 0, 0)
-        dib += (rgb[::-1] + b"\xff") * 256 + bytes(64)
-        header = struct.pack("<3H4B2H2I", 0, 1, 1, 16, 16, 0, 0, 1, 32, len(dib), 22)
-        (master / "face.ico").write_bytes(header + dib)
-    # The other item's Close action gives us a deterministic point to minimize.
+    masters = {"Loop": first}
+    for title in COLORS:
+        name = title.split("/")[1]
+        if name == "Loop":
+            continue
+        master = home / f"ghost/{name.lower()}/ghost/master"
+        shutil.copytree(first.parents[1], master.parents[1])
+        masters[name] = master
+
+    # Closing Second minimizes the others only after the panel has registered.
     minimize = r"\![set,windowstate,minimize]\e"
-    (first / "replies.json").write_text(json.dumps({
-        "OnOtherGhostClosed": minimize,
-        "OnWindowStateRestore": [minimize, minimize],
-    }))
-    return first, second
+    for name, master in masters.items():
+        desc = master / "descript.txt"
+        text = desc.read_text().replace("Loop", name)
+        rgb = COLORS[f"YASSP/{name}"]
+        if rgb is not None:
+            text += "icon,./face.ico\n"
+            write_icon(master / "face.ico", rgb)
+        if name != "Second":
+            text += "icon.minimize,./away.ico\n"
+            # A descriptor must never pick up the package-root copy.
+            write_icon(master.parents[1] / "away.ico", COLORS["YASSP/Second"])
+        if name in ("Loop", "MinOnly"):
+            write_icon(master / "away.ICO", MINIMIZED)
+        elif name == "Normal":
+            (master / "away.ico").write_bytes(b"broken")
+        desc.write_text(text)
+        replies = {"OnOtherGhostClosed": minimize}
+        if name == "Loop":
+            write_icon(master / "cycle00.ico", rgb)
+            write_icon(master / "cycle01.ico", SCRIPT_FINAL)
+            animation = r"\![set,tasktrayicon,cycle.ico,--duration=40,--runcount=1]"
+            replies["OnWindowStateRestore"] = [animation + minimize, minimize]
+        (master / "replies.json").write_text(json.dumps(replies))
+    return masters
 
 
 def wait(proc, what, probe):
@@ -93,25 +122,39 @@ def wait(proc, what, probe):
     raise RuntimeError(f"waiting for {what}, exit={proc.poll()}")
 
 
+def icon_path(props):
+    name = props["IconName"]
+    if not name or "/" in name or name.endswith(".png"):
+        raise AssertionError(f"not an icon theme name: {name!r}")
+    return Path(props["IconThemePath"]) / (name + ".png")
+
+
+def pixels(icon):
+    image = GdkPixbuf.Pixbuf.new_from_file(str(icon))
+    channels = image.get_n_channels()
+    center = image.get_height() // 2 * image.get_rowstride() + image.get_width() // 2 * channels
+    return image.get_pixels()[center:center + channels]
+
+
+def current_icon(item):
+    return icon_path(item.GetAll(ITEM, dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT))
+
+
 def panel(proc, bus):
     watcher = Watcher(bus)
     wait(proc, "watcher discovery without a panel", lambda: watcher.queried)
     watcher.set_host(True)
-    wait(proc, "both tray registrations", lambda: len(watcher.items) == 2)
+    wait(proc, "all tray registrations", lambda: len(watcher.items) == len(COLORS))
     items = {}
     for sender, path in watcher.items:
         item = bus.get_object(sender, path, introspect=False)
         props = item.GetAll(ITEM, dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT)
         title = props["Title"]
         expect(title, props["Status"], "Active")
-        name = props["IconName"]
-        if not name or "/" in name or name.endswith(".png"):
-            raise AssertionError(f"not an icon theme name: {name!r}")
-        icon = Path(props["IconThemePath"]) / (name + ".png")
-        image = GdkPixbuf.Pixbuf.new_from_file(str(icon))
-        channels = image.get_n_channels()
-        center = image.get_height() // 2 * image.get_rowstride() + image.get_width() // 2 * channels
-        expect(f"{title} icon", image.get_pixels()[center:center + channels], (COLORS[title] + b"\xff")[:channels])
+        icon = icon_path(props)
+        color = pixels(icon)
+        if COLORS[title] is not None:
+            expect(f"{title} icon", color, (COLORS[title] + b"\xff")[:len(color)])
         menu = dbus.Interface(bus.get_object(sender, props["Menu"], introspect=False), "com.canonical.dbusmenu")
         items[title] = (item, menu, icon)
     expect("tray owners", set(items), set(COLORS))
@@ -127,11 +170,12 @@ def click(menu, label):
     menu.Event(actions[label], "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0), timeout=TIMEOUT)
 
 
-def exercise(proc, first, second):
+def exercise(proc, masters):
     def seen(master, name):
         return sum(e["ID"] == name for e in read_events(master))
 
-    wait(proc, "boot without a host", lambda: seen(first, "OnBoot") and seen(second, "OnBoot"))
+    first, second = masters["Loop"], masters["Second"]
+    wait(proc, "boot without a host", lambda: all(seen(m, "OnBoot") for m in masters.values()))
     address = os.environ["DBUS_SESSION_BUS_ADDRESS"]
     with closing(dbus.bus.BusConnection(address)) as bus:
         panel(proc, bus)
@@ -149,14 +193,26 @@ def exercise(proc, first, second):
         watcher, items = panel(proc, bus)
         item, menu, icon = items["YASSP/Loop"]
         old, other, other_icon = items["YASSP/Second"]
+        original = {title: path.read_bytes() for title, (_, _, path) in items.items()}
+        expect("stock fallback before minimize", original["YASSP/MinOnly"], original["YASSP/Stock"])
         click(other, "Close")
         wait(proc, "Second cleanup", lambda: seen(second, "unload") and not other_icon.exists())
         check(read_events(second), "OnClose", Reference0="user")
         # A panel may fetch Status after the PNG and resident are gone.
         expect("retired tray item", old.Get(ITEM, "Status", dbus_interface=dbus.PROPERTIES_IFACE,
                                              timeout=TIMEOUT), "Passive")
-        wait(proc, "Loop minimized", lambda: seen(first, "OnWindowStateMinimize"))
+        wait(proc, "remaining Ghosts minimized", lambda: all(
+            seen(m, "OnWindowStateMinimize") for name, m in masters.items() if name != "Second"))
+        for title in ("YASSP/Loop", "YASSP/MinOnly"):
+            target = items[title][0]
+            wait(proc, f"{title} minimized icon", lambda: pixels(current_icon(target))[:3] == MINIMIZED)
+        for title in ("YASSP/Normal", "YASSP/Stock"):
+            expect(f"{title} minimize fallback", current_icon(items[title][0]).read_bytes(), original[title])
         expect("premature restore", seen(first, "OnWindowStateRestore"), 0)
+        # Restoring the Ghost without a normal ICO must remove its away icon.
+        mini, mini_menu, _ = items["YASSP/MinOnly"]
+        click(mini_menu, "YASSP/MinOnly")
+        wait(proc, "stock on restore", lambda: current_icon(mini).read_bytes() == original["YASSP/MinOnly"])
         # Older Ayatana versions expose activation only as the first menu entry.
         xml = item.Introspect(dbus_interface=dbus.INTROSPECTABLE_IFACE, timeout=TIMEOUT)
         if ElementTree.fromstring(xml).find(f"./interface[@name='{ITEM}']/method[@name='Activate']") is not None:
@@ -166,17 +222,30 @@ def exercise(proc, first, second):
         wait(proc, "tray activation", lambda: seen(first, "OnWindowStateMinimize") == 2)
         item.SecondaryActivate(0, 0, dbus_interface=ITEM, timeout=TIMEOUT)
         wait(proc, "middle-click activation", lambda: seen(first, "OnWindowStateMinimize") == 3)
+        wait(proc, "minimized icon over animation", lambda: pixels(current_icon(item))[:3] == MINIMIZED)
         # The watcher can outlive the actual panel. Losing the last restore
         # route must bring the Ghost back without a click.
         watcher.set_host(False)
-        wait(proc, "restore on panel loss", lambda: seen(first, "OnWindowStateRestore") == 3)
+        wait(proc, "restore on panel loss", lambda: all(
+            seen(m, "OnWindowStateRestore") == (3 if name == "Loop" else 1)
+            for name, m in masters.items() if name != "Second"))
         watcher.items.clear()
         watcher.set_host(True)
-        wait(proc, "new panel", lambda: len(watcher.items) == 1)
-        sender, path = next(iter(watcher.items))
-        item = bus.get_object(sender, path, introspect=False)
-        path = item.Get(ITEM, "Menu", dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT)
-        click(dbus.Interface(bus.get_object(sender, path, introspect=False), "com.canonical.dbusmenu"), "Quit all")
+        wait(proc, "new panel", lambda: len(watcher.items) == len(COLORS) - 1)
+        restored = {}
+        for sender, path in watcher.items:
+            live = bus.get_object(sender, path, introspect=False)
+            props = live.GetAll(ITEM, dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT)
+            title = props["Title"]
+            if title == "YASSP/Loop":
+                wait(proc, "restored script animation", lambda: pixels(current_icon(live))[:3] == SCRIPT_FINAL)
+                icon = current_icon(live)
+            else:
+                wait(proc, f"{title} restored icon", lambda: current_icon(live).read_bytes() == original[title])
+            restored[title] = dbus.Interface(bus.get_object(sender, props["Menu"], introspect=False),
+                                             "com.canonical.dbusmenu")
+        expect("restored tray owners", set(restored), set(COLORS) - {"YASSP/Second"})
+        click(restored["YASSP/Loop"], "Quit all")
         expect("desktop exit", proc.wait(timeout=TIMEOUT), 0)
         check(read_events(first), "OnCloseAll", Reference0="user")
         expect("icon cleanup", icon.exists(), False)
@@ -185,12 +254,12 @@ def exercise(proc, first, second):
 def run():
     DBusGMainLoop(set_as_default=True)
     home = Path(os.environ["HOME"]) / "data"
-    first, second = install(home)
-    cmd = [sys.argv[1], "--profile", home, "--sstp-listen", "none", "--ghost", "loop", "second"]
+    masters = install(home)
+    cmd = [sys.argv[1], "--profile", home, "--sstp-listen", "none", "--ghost", *map(str.lower, masters)]
     with tempfile.TemporaryFile() as log, subprocess.Popen(
             cmd, cwd=home.parent, start_new_session=True, stderr=log) as proc:
         try:
-            exercise(proc, first, second)
+            exercise(proc, masters)
         except BaseException:
             stop_session(proc)
             raise
@@ -224,4 +293,4 @@ if __name__ == "__main__":
         for key in ("DISPLAY", "WAYLAND_SOCKET", "YASSP_HOME", "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(key, None)
         run_on_bus(exe, env)
-    print("wayland: late tray host, restart, Ghost pixels, Close, primary/secondary activation, panel loss and Quit all passed")
+    print("wayland: tray restart, minimized icons and fallbacks, activation, panel loss, restore and Quit all passed")

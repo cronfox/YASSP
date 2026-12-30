@@ -735,7 +735,7 @@ extern "C" YWX_EXPORT int yassp_wx_choice_v1(YasspWxView *view, const char *id, 
     return invoke<&YasspWxView::setChoices, int>(view, id, names, count, selected);
 }
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v6() {
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v7() {
     // The first UI in a process can be a popup, installation terms or a
     // Wine prefix choice, with no settings window open.
     try {

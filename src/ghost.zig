@@ -28,6 +28,7 @@ pub const Ghost = struct {
     partner_surface: ?u32 = null,
     preferred_balloon: ?Bytes = null,
     icon: ?Bytes = null,
+    icon_minimize: ?Bytes = null,
     balloon_descriptor: Bytes = "",
     profile_descriptor: ?Bytes = null,
     legacy: ?Bytes = null,
@@ -68,6 +69,7 @@ const Descriptor = struct {
     @"kero.seriko.defaultsurface": ?Bytes = null,
     balloon: ?Bytes = null,
     icon: ?Bytes = null,
+    @"icon.minimize": ?Bytes = null,
     @"shiori.version": ?Bytes = null,
     @"shiori.cache": ?Bytes = null,
     makoto: ?Bytes = null,
@@ -558,6 +560,7 @@ pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghos
         .alpha = undefined,
         .preferred_balloon = ghost.balloon,
         .icon = ghost.icon,
+        .icon_minimize = ghost.@"icon.minimize",
         .balloon_descriptor = decoded.display,
         .profile_descriptor = decoded.profile(),
         .legacy = if (legacy) version else null,
@@ -922,7 +925,7 @@ test "ghost: escaped display names do not change path separators" {
     try tmp.dir.createDirPath(io, "ghost/master/bin");
     try tmp.dir.createDirPath(io, "shell/master");
     try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/bin/%Moon.dll", .data = "" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,\\%Pair\nsakura.name,\\%Moon\nshiori,bin\\%Moon.dll\nicon,images\\moon.ico\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,\\%Pair\nsakura.name,\\%Moon\nshiori,bin\\%Moon.dll\nicon,images\\moon.ico\nICON.MINIMIZE,images\\night.ico\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "shell/master/descript.txt", .data = "name,Day\\\\Night\nkero.name,\\\\Sun\\%2\n" });
     const g = try load(io, a, try tmp.dir.realPathFileAlloc(io, ".", a));
     try testing.expectEqualStrings("%Pair", g.name);
@@ -931,6 +934,7 @@ test "ghost: escaped display names do not change path separators" {
     try testing.expectEqualStrings("Day\\Night", g.shell_name);
     try testing.expectEqualStrings("%Moon.dll", path.basename(g.dll));
     try testing.expectEqualStrings("images\\moon.ico", g.icon.?);
+    try testing.expectEqualStrings("images\\night.ico", g.icon_minimize.?);
 }
 
 test "ghost: Unicode case-folded paths prefer exact names and reject ambiguity" {

@@ -560,6 +560,7 @@ pub const Bridge = struct {
     window_minimized: bool = false,
     window_changes: u64 = 0,
     window_delivered: u64 = 0,
+    tray_report: ?bool = null,
     os_events: @import("platform/os_events.zig").Pending = .{},
     pending_relations: ?Input = null,
     cursor: ?t.Point = null,
@@ -807,6 +808,14 @@ pub const Bridge = struct {
         return self.cursor;
     }
 
+    // SHIORI needs every transition, but the tray only needs the latest
+    // accepted state. Keep it pending if this poll's outbox is full.
+    pub fn reportTrayMinimized(self: *Bridge, minimized: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.tray_report = minimized;
+    }
+
     pub fn reportWindows(self: *Bridge, windows: []const screen.Window) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -859,6 +868,10 @@ pub const Bridge = struct {
         // graph reply to the next poll without losing either payload.
         if (self.release_peers) {
             if (try self.appendNotice("{\"kind\":\"pad_button\"}")) self.release_peers = false;
+        }
+        if (self.tray_report) |minimized| {
+            const state = try encode(a, Notice{ .kind = .tray, .tray = .{ .minimized = minimized } });
+            if (try self.appendNotice(state)) self.tray_report = null;
         }
         if (self.graph_result) |result| {
             if (try self.appendNotice(result)) {
