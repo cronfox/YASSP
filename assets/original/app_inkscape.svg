@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="32"
+   height="32"
+   viewBox="0 0 32 32"
+   version="1.1"
+   id="svg1"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   sodipodi:docname="yassp_app.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview1"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:document-units="px"
+     inkscape:lockguides="false"
+     showguides="true"
+     inkscape:zoom="16"
+     inkscape:cx="36.0625"
+     inkscape:cy="21.1875"
+     inkscape:window-width="1920"
+     inkscape:window-height="1012"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="layer1">
+    <sodipodi:guide
+       position="2,30"
+       orientation="0,1"
+       id="guide6"
+       inkscape:locked="false"
+       inkscape:label=""
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="0,32"
+       orientation="0,32"
+       id="guide7"
+       inkscape:locked="false" />
+    <sodipodi:guide
+       position="32,32"
+       orientation="32,0"
+       id="guide8"
+       inkscape:locked="false" />
+    <sodipodi:guide
+       position="32,0"
+       orientation="0,-32"
+       id="guide9"
+       inkscape:locked="false" />
+    <sodipodi:guide
+       position="0,0"
+       orientation="-32,0"
+       id="guide10"
+       inkscape:locked="false" />
+    <sodipodi:guide
+       position="2,0"
+       orientation="-1,0"
+       id="guide11"
+       inkscape:label=""
+       inkscape:locked="false"
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="30,32"
+       orientation="-1,0"
+       id="guide12"
+       inkscape:label=""
+       inkscape:locked="false"
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="41.4375,1.9375001"
+       orientation="0,1"
+       id="guide13"
+       inkscape:label=""
+       inkscape:locked="false"
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="16,16"
+       orientation="0.70710678,-0.70710678"
+       id="guide14"
+       inkscape:locked="false"
+       inkscape:label=""
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="27,30"
+       orientation="-1,0"
+       id="guide15"
+       inkscape:locked="false"
+       inkscape:label=""
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="15.026019,5.0692822"
+       orientation="0,1"
+       id="guide16"
+       inkscape:locked="false"
+       inkscape:label=""
+       inkscape:color="rgb(0,134,229)" />
+    <sodipodi:guide
+       position="27,30"
+       orientation="0.70710678,-0.70710678"
+       id="guide17"
+       inkscape:locked="false"
+       inkscape:label=""
+       inkscape:color="rgb(0,134,229)" />
+  </sodipodi:namedview>
+  <defs
+     id="defs1">
+    <inkscape:path-effect
+       effect="fillet_chamfer"
+       id="path-effect17"
+       is_visible="true"
+       lpeversion="1"
+       nodesatellites_param="F,0,0,1,0,4.8808359,0,1 @ F,0,0,1,0,4.2812177,0,2 @ F,0,0,1,0,0,0,1 @ F,0,0,1,0,0,0,1 @ F,0,0,1,0,0,0,1 @ F,0,0,1,0,5.0314765,0,1"
+       radius="0"
+       unit="px"
+       method="auto"
+       mode="F"
+       chamfer_steps="1"
+       flexible="false"
+       use_knot_distance="true"
+       apply_no_radius="true"
+       apply_with_radius="true"
+       only_selected="false"
+       hide_knots="false" />
+    <rect
+       x="5.32"
+       y="7.72"
+       width="19.770337"
+       height="22.696997"
+       id="rect14" />
+  </defs>
+  <g
+     inkscape:label="图层 1"
+     inkscape:groupmode="layer"
+     id="layer1">
+    <path
+       id="path14"
+       style="fill:none;stroke:#000000;stroke-linecap:round;stroke-linejoin:miter;stroke-opacity:1"
+       d="m 2.499557,7.380146 -7.592e-4,14.777475 a 4.282212,4.282212 45.009597 0 0 4.2809975,4.282432 l 16.1694267,0.0046 c 0.674492,1.92e-4 2.272714,-0.01372 6.303767,2.966336 1.142345,0.844508 -2.744704,-4.735567 -2.745286,-7.548229 L 26.50473,7.5195813 A 5.0301707,5.0301707 44.980689 0 0 21.472211,2.4904536 L 7.3806432,2.4970317 A 4.8833657,4.8833657 134.9881 0 0 2.499557,7.380146 Z"
+       sodipodi:nodetypes="ccssscc"
+       inkscape:path-effect="#path-effect17"
+       inkscape:original-d="m 2.4998078,2.4993101 -0.00123,23.9395289 20.4506442,0.0058 c 0.674492,1.92e-4 2.272714,-0.01372 6.303767,2.966336 1.142345,0.844508 -2.744704,-4.735567 -2.745286,-7.548229 l -0.004,-19.3746411 z" />
+    <text
+       xml:space="preserve"
+       style="font-style:normal;font-variant:normal;font-weight:normal;font-stretch:normal;font-size:16px;font-family:Unifont;-inkscape-font-specification:'Unifont, Normal';font-variant-ligatures:normal;font-variant-caps:normal;font-variant-numeric:normal;font-variant-east-asian:normal;writing-mode:lr-tb;direction:ltr;fill:#000000;fill-opacity:1;stroke:none;stroke-linecap:round;stroke-linejoin:miter;stroke-opacity:1"
+       x="7"
+       y="20"
+       id="text15"><tspan
+         sodipodi:role="line"
+         id="tspan15"
+         x="7"
+         y="20"
+         style="font-size:16px;fill:#000000;fill-opacity:1;stroke:none">\e</tspan></text>
+  </g>
+</svg>
