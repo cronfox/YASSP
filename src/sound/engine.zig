@@ -1,8 +1,9 @@
-//! Resident-local effects. Package decoding, output and optional CD playback
+//! Resident-local sound. File decoding, output and optional CD playback
 //! each own their devices on a worker. None holds the lock across I/O.
 const std = @import("std");
 const pcm = @import("clip.zig");
-const Assets = @import("../balloon/inline/assets.zig");
+const Access = @import("access.zig");
+const Source = @import("source.zig");
 const sakura = @import("../sakura.zig");
 const Event = @import("../live_types.zig").Event;
 const platform = if (@import("builtin").os.tag == .windows) @import("windows.zig") else @import("linux.zig");
@@ -11,10 +12,10 @@ const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const eql = std.mem.eql;
 pub const capacity = 8;
-// Once a full batch awaits dispatch, reserve the other batch for every
-// existing track to finish, even during a synchronous SHIORI request.
-pub const max_events = 2 * capacity;
-const Paths = struct { master: Bytes, root: Bytes };
+// Once a batch awaits dispatch, each live track may still finish and its
+// deferred preload may fail while the interpreter is inside SHIORI.
+pub const max_events = 3 * capacity;
+const Paths = Source.Paths;
 const Context = struct {
     io: Io,
     gpa: Allocator,
@@ -22,70 +23,104 @@ const Context = struct {
     paths: Paths,
     depth: u8 = 0,
     confidential: bool = false,
+    access: ?*const Access = null,
+    selected_only: bool = false,
+
+    fn scope(self: Context) Scope {
+        if (self.selected_only) return .selected;
+        return if (self.access == null) .package else .all;
+    }
 };
 
-fn load(io: Io, a: Allocator, paths: Paths, name: Bytes, legacy: bool) !pcm.Clip {
-    var base = if (legacy) paths.root else paths.master;
-    var relative = name;
-    if (std.fs.path.isAbsolute(name)) {
-        // Absolute paths are acceptable only within the enrolled package.
-        // Strip a complete path component; never open the absolute input.
-        base = paths.root;
-        if (base.len == 0 or name.len <= base.len or !std.fs.path.isSep(name[base.len]) or
-            !eql(u8, name[0..base.len], base)) return error.UnsafePath;
-        relative = name[base.len + 1 ..];
-    }
-    if (base.len == 0) return error.UnsafePath;
-    var assets = try Assets.open(io, base);
-    defer assets.close();
-    const data = try assets.readSound(a, relative);
-    defer a.free(data);
-    if (std.ascii.endsWithIgnoreCase(name, ".wav") or std.ascii.endsWithIgnoreCase(name, ".wave"))
-        return pcm.wave(a, data);
-    if (legacy) return error.UnsafePath;
-    // Both adapters consume only a selected audio stream (--sound-only);
-    // never delegate a playlist, URL, or file probe to the platform.
-    const container: pcm.Container = if (std.mem.startsWith(u8, data, "ID3") or (data.len >= 2 and data[0] == 0xff and data[1] & 0xe0 == 0xe0))
-        .mp3
-    else if (std.mem.startsWith(u8, data, "\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"))
-        .asf
-    else if (data.len >= 12 and eql(u8, data[4..8], "ftyp"))
-        .mp4
-    else
-        return error.InvalidAudio;
-    return platform.decode(io, a, data, container);
-}
+// The selection table is interpreter-owned. Workers only receive the
+// authorization decision for the exact track and a copy of its name.
+const Worker = struct { io: Io, gpa: Allocator, wake: *Io.Event, paths: Paths };
+const Scope = enum {
+    package,
+    selected,
+    all,
 
+    fn includes(self: Scope, granted: bool) bool {
+        return self == .all or (self == .selected) == granted;
+    }
+};
+
+pub const Wait = struct { serial: u64, scope: Scope };
 const Result = union(enum) { end, close, missing, failure: anyerror };
-const Completion = struct { event: Event, depth: u8 };
-const Notification = struct { result: Result, name: Bytes, depth: u8, confidential: bool };
+const Completion = struct { event: Event, depth: u8, granted: bool };
+const Notification = struct { result: Result, name: Bytes, depth: u8, confidential: bool, granted: bool };
 const Track = struct {
     id: u64,
     asset: u64,
     name: Bytes,
     legacy: bool,
+    granted: bool,
     depth: u8,
     confidential: bool,
     playing: bool,
     loop: bool,
     options: pcm.Options = .{},
     paused: bool = false,
-    cursor: u64 = 0,
-    seek_to: u16 = 0,
-    clip: ?pcm.Clip = null,
+    seek_to: ?u16 = null,
+    clip: ?*pcm.Clip = null, // borrowed from the decoder worker under the lock
     final_frame: ?u64 = null,
     // A load during playback reserves this same clip for the next play.
-    preload: ?struct { name: Bytes, options: pcm.Options = .{} } = null,
+    preload: ?struct { name: Bytes, depth: u8, confidential: bool, options: pcm.Options = .{} } = null,
 
     fn release(self: Track, a: Allocator) void {
         a.free(self.name);
         if (self.preload) |next| a.free(next.name);
-        if (self.clip) |clip| a.free(clip.frames);
     }
 
-    fn active(self: Track) bool {
-        return self.playing and !self.paused and self.clip != null;
+    fn active(self: *const Track) bool {
+        const clip = self.clip orelse return false;
+        return self.playing and !self.paused and self.final_frame == null and self.seek_to == null and clip.ready(self.options);
     }
+
+    fn matches(self: *const Track, name: Bytes) bool {
+        if (!self.granted) return std.ascii.eqlIgnoreCase(self.name, name);
+        var left: [4096]u8 = undefined;
+        var right: [4096]u8 = undefined;
+        const a = Access.nativePath(self.name, &left);
+        const b = Access.nativePath(name, &right);
+        if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(a, b);
+        return eql(u8, a, b);
+    }
+};
+
+// The decoder owns both allocations until the track is detached. Stopping,
+// changing a track, or closing a window never waits for a read or a device.
+const Decoder = struct {
+    asset: u64,
+    source: ?Source,
+    clip: pcm.Clip,
+
+    fn init(ctx: Worker, asset: u64, name: Bytes, legacy: bool, granted: bool) !Decoder {
+        var source = try Source.open(ctx.io, ctx.gpa, ctx.paths, name, legacy, granted);
+        errdefer source.close(ctx.io);
+        return .{ .asset = asset, .clip = try source.newClip(ctx.gpa), .source = source };
+    }
+
+    fn deinit(self: *Decoder, ctx: Worker) void {
+        if (self.source) |*source| source.close(ctx.io);
+        ctx.gpa.free(self.clip.frames);
+    }
+
+    const Request = struct {
+        seek: ?u64,
+        frames: []pcm.Frame,
+        repeat: bool,
+
+        fn read(self: Request, source: *Source, io: Io) !usize {
+            if (self.seek) |frame| try source.seek(io, frame);
+            const n = try source.read(io, self.frames);
+            if (n != 0 or !self.repeat) return n;
+            try source.seek(io, 0);
+            const first = try source.read(io, self.frames);
+            if (first == 0) return error.InvalidAudio;
+            return first;
+        }
+    };
 };
 
 pub fn failureEvent(a: Allocator, name: Bytes, err: anyerror, confidential: bool) !Event {
@@ -101,6 +136,11 @@ pub fn failureEvent(a: Allocator, name: Bytes, err: anyerror, confidential: bool
         .confidential = confidential,
     };
 }
+
+// Capture contributors before unlocking for a device call. A replacement
+// may occupy the same slot before a failed open, write or drain returns.
+const Pending = [capacity]struct { id: u64 = 0, through: u64 = 0 };
+const MixState = enum { write, drain, idle };
 
 pub const View = struct { id: u64, position: u16 };
 pub const Engine = struct {
@@ -142,21 +182,26 @@ pub const Engine = struct {
         item.* = null;
         defer self.updateVisible();
         defer wake.set(io);
+        defer self.decode_wake.set(io);
         if (result == .missing) return track.release(self.allocator);
         std.debug.assert(self.queued_events < self.events.len);
         self.events[(self.first + self.queued_events) % self.events.len] = .{
             .name = track.name,
             .depth = track.depth,
             .confidential = track.confidential,
+            .granted = track.granted,
             .result = result,
         };
         self.queued_events += 1;
         if (result == .end and track.preload != null) {
             const next = track.preload.?;
             track.name = next.name;
+            track.depth = next.depth;
+            track.confidential = next.confidential;
             track.options = next.options;
             track.preload = null;
             track.playing = false;
+            track.seek_to = 0;
             track.final_frame = null;
             item.* = track;
         } else {
@@ -189,7 +234,7 @@ pub const Engine = struct {
         for (self.tracks, &views) |item, *view| {
             const t = item orelse continue;
             if (!t.options.window or !t.playing or t.confidential) continue;
-            view.* = .{ .id = t.id, .position = if (t.clip) |clip| @intCast(@min(1000, t.cursor * 1000 / clip.duration())) else t.seek_to };
+            view.* = .{ .id = t.id, .position = t.seek_to orelse if (t.clip) |clip| clip.position(t.loop) else 0 };
         }
         return views;
     }
@@ -201,8 +246,8 @@ pub const Engine = struct {
             const t = if (item.*) |*entry| entry else continue;
             if (t.id != id or !t.playing) continue;
             t.seek_to = @min(999, position);
-            if (t.clip) |clip| t.cursor = clip.duration() * t.seek_to / 1000;
             t.final_frame = null;
+            self.decode_wake.set(io);
             self.mix_wake.set(io);
         }
     }
@@ -240,6 +285,7 @@ pub const Engine = struct {
             item.* = null;
         };
         self.updateVisible();
+        self.decode_wake.set(io);
         self.mix_wake.set(io);
     }
 
@@ -293,22 +339,22 @@ pub const Engine = struct {
         }
     }
 
-    pub fn waiting(self: *Engine, io: Io, serial: u64) bool {
+    pub fn waiting(self: *Engine, io: Io, wait: Wait) bool {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.pending(serial);
+        return self.pending(wait);
     }
 
-    fn pending(self: *Engine, serial: u64) bool {
+    fn pending(self: *Engine, wait: Wait) bool {
         for (&self.tracks) |*item| if (item.*) |*t| {
-            if (t.id <= serial and t.playing and !t.loop) return true;
+            if (t.id <= wait.serial and t.playing and !t.loop and wait.scope.includes(t.granted)) return true;
         };
         return false;
     }
 
-    /// Only trusted script and ValueNotify reach this boundary. A wait is a
-    /// snapshot: a later independent play cannot prolong this program's wait.
-    pub fn command(self: *Engine, ctx: Context, token: *const sakura.Token) !?u64 {
+    /// A wait snapshots both the caller's scope and the last started track.
+    /// A later independent play cannot prolong this program's wait.
+    pub fn command(self: *Engine, ctx: Context, token: *const sakura.Token) !?Wait {
         const bang = eql(u8, token.name, "!");
         const args = token.args;
         if (bang and args.len < 2) return null;
@@ -316,11 +362,18 @@ pub const Engine = struct {
         const index: usize = if (bang) 2 else 0;
         const name = if (index < args.len) args[index] else "";
         if (name.len > 4096 or std.mem.findAny(u8, name, "\x00\r\n") != null) return null;
+        const legacy = eql(u8, token.name, "8");
+        const granted = !legacy and name.len != 0 and ctx.access != null and ctx.access.?.allows(name);
+        if (ctx.selected_only and (ctx.access == null or (name.len != 0 and !granted))) return null;
+        const scope = ctx.scope();
         self.mutex.lockUncancelable(ctx.io);
         defer self.mutex.unlock(ctx.io);
-        if (eql(u8, cmd, "wait")) return if (self.pending(self.serial)) self.serial else null;
+        if (eql(u8, cmd, "wait")) {
+            const wait: Wait = .{ .serial = self.serial, .scope = scope };
+            return if (self.pending(wait)) wait else null;
+        }
         if (eql(u8, cmd, "cdplay")) {
-            if (!self.disc_allowed or self.disc_track != 0 or args.len != 3) return null;
+            if (ctx.selected_only or !self.disc_allowed or self.disc_track != 0 or args.len != 3) return null;
             if (std.mem.findNone(u8, name, "0123456789") != null) return null;
             const number = std.fmt.parseUnsigned(u8, name, 10) catch return null;
             if (number == 0 or number > 99) return null;
@@ -331,28 +384,30 @@ pub const Engine = struct {
             self.disc_wake.set(ctx.io);
             return null;
         }
-        if (name.len == 0 and eql(u8, cmd, "stop")) {
-            self.stopLocked(ctx.io, ctx.gpa);
-            return null;
-        }
+        if (name.len == 0 and eql(u8, cmd, "stop") and !ctx.selected_only) self.stopDiscLocked(ctx.io);
         const loop = eql(u8, cmd, "loop");
         const preload = eql(u8, cmd, "load");
         const start = loop or preload or eql(u8, cmd, "play");
-        const legacy = eql(u8, token.name, "8");
         if (start and name.len == 0) return null;
         var slot: ?*?Track = null;
         defer self.updateVisible();
         defer self.mix_wake.set(ctx.io);
+        defer self.decode_wake.set(ctx.io);
         for (&self.tracks) |*item| {
             const t = if (item.*) |*entry| entry else {
                 if (slot == null) slot = item;
                 continue;
             };
-            if (name.len != 0 and !std.ascii.eqlIgnoreCase(t.name, name)) continue;
+            if (!scope.includes(t.granted)) continue;
+            if (name.len != 0 and (t.granted != granted or !t.matches(name))) continue;
             if (start) {
                 if (legacy != t.legacy) continue;
                 if (preload and t.playing) {
-                    if (t.preload == null) t.preload = .{ .name = try ctx.gpa.dupe(u8, name) };
+                    if (t.preload == null) t.preload = .{
+                        .name = try ctx.gpa.dupe(u8, name),
+                        .depth = ctx.depth,
+                        .confidential = ctx.confidential or granted,
+                    };
                     if (args.len > 3) t.preload.?.options.apply(args[3..]);
                     return null;
                 }
@@ -371,11 +426,12 @@ pub const Engine = struct {
         if (!start) return null;
         const dst = slot orelse return error.SoundLimit;
         if (self.queued_events >= capacity) return error.SoundLimit;
+        const worker: Worker = .{ .io = ctx.io, .gpa = ctx.gpa, .wake = ctx.wake, .paths = ctx.paths };
         if (self.decoder == null) {
             self.allocator = ctx.gpa;
-            self.decoder = try std.Thread.spawn(.{}, decodeWorker, .{ self, ctx });
+            self.decoder = try std.Thread.spawn(.{}, decodeWorker, .{ self, worker });
         }
-        if (!preload and self.output == null) self.output = try std.Thread.spawn(.{}, outputWorker, .{ self, ctx });
+        if (!preload and self.output == null) self.output = try std.Thread.spawn(.{}, outputWorker, .{ self, worker });
         self.serial += 1;
         var track: Track = .{
             .name = try ctx.gpa.dupe(u8, name),
@@ -384,13 +440,19 @@ pub const Engine = struct {
             .playing = !preload,
             .loop = loop,
             .legacy = legacy,
-            .confidential = ctx.confidential,
+            .granted = granted,
+            .confidential = granted or ctx.confidential,
             .depth = ctx.depth,
         };
         if (dst.*) |old| {
             ctx.gpa.free(old.name);
-            track.clip = old.clip;
-            track.asset = old.asset;
+            // A live stream may have read ahead into another loop. Only a
+            // preload or a complete, immutable cache can be reused as-is.
+            if (!old.playing or (old.clip != null and old.clip.?.cached())) {
+                track.clip = old.clip;
+                track.asset = old.asset;
+                track.seek_to = 0;
+            }
             if (old.preload) |next| {
                 ctx.gpa.free(next.name);
                 track.options = next.options;
@@ -398,7 +460,6 @@ pub const Engine = struct {
         }
         if (args.len > 3) track.options.apply(args[3..]);
         dst.* = track;
-        if (track.clip == null) self.decode_wake.set(ctx.io);
         return null;
     }
 
@@ -417,66 +478,196 @@ pub const Engine = struct {
                 .refs = try a.dupe(?Bytes, &.{ try a.dupe(u8, note.name), if (note.result == .end) "end" else "close" }),
                 .confidential = note.confidential,
             };
-        return .{ .event = event, .depth = note.depth };
+        return .{ .event = event, .depth = note.depth, .granted = note.granted };
     }
 
-    fn decodeWorker(self: *Engine, ctx: Context) void {
-        var buffer: [4096]u8 = undefined;
-        while (!self.stopping.isSet()) {
-            self.decode_wake.reset();
-            if (self.stopping.isSet()) return;
+    fn decodeWorker(self: *Engine, ctx: Worker) void {
+        var slots: [capacity]?Decoder = @splat(null);
+        defer {
             self.mutex.lockUncancelable(ctx.io);
-            const request = for (self.tracks) |item| {
-                const t = item orelse continue;
-                if (t.clip != null) continue;
-                @memcpy(buffer[0..t.name.len], t.name);
-                break t;
-            } else {
-                self.mutex.unlock(ctx.io);
-                self.decode_wake.waitUncancelable(ctx.io);
-                continue;
+            for (&self.tracks) |*item| if (item.*) |*t| {
+                t.clip = null;
             };
             self.mutex.unlock(ctx.io);
-            const decoded = load(ctx.io, ctx.gpa, ctx.paths, buffer[0..request.name.len], request.legacy);
-            self.mutex.lockUncancelable(ctx.io);
-            defer self.mutex.unlock(ctx.io);
-            for (&self.tracks) |*item| {
-                const t = if (item.*) |*entry| entry else continue;
-                if (t.asset != request.asset) continue;
-                if (decoded) |clip| {
-                    t.clip = clip;
-                    t.cursor = clip.duration() * t.seek_to / 1000;
-                    if (t.playing) self.mix_wake.set(ctx.io);
-                } else |err| self.finish(ctx.io, ctx.wake, item, if (err == error.FileNotFound) .missing else .{ .failure = err });
-                break;
-            } else if (decoded) |clip| ctx.gpa.free(clip.frames) else |_| {}
+            for (&slots) |*slot| if (slot.*) |*d| d.deinit(ctx);
+        }
+        var next: usize = 0;
+        while (true) {
+            self.decode_wake.reset();
+            if (self.stopping.isSet()) return;
+            // One bounded read per turn. Even a fast or looping song cannot
+            // starve another track that is opening, seeking or stopping.
+            for (0..capacity) |_| {
+                const i = next;
+                next = (next + 1) % capacity;
+                if (self.pump(ctx, &slots[i], &self.tracks[i])) break;
+            } else self.decode_wake.waitUncancelable(ctx.io);
         }
     }
 
-    fn outputWorker(self: *Engine, ctx: Context) void {
+    fn pump(self: *Engine, ctx: Worker, slot: *?Decoder, item: *?Track) bool {
+        self.mutex.lockUncancelable(ctx.io);
+        if (slot.*) |*d| {
+            if (item.* == null or item.*.?.asset != d.asset) {
+                self.mutex.unlock(ctx.io);
+                d.deinit(ctx);
+                slot.* = null;
+                return true;
+            }
+        }
+        const t = if (item.*) |*entry| entry else {
+            self.mutex.unlock(ctx.io);
+            return false;
+        };
+        if (slot.* == null) {
+            var buffer: [4096]u8 = undefined;
+            const name = buffer[0..t.name.len];
+            @memcpy(name, t.name);
+            const asset = t.asset;
+            const id = t.id;
+            const legacy = t.legacy;
+            const granted = t.granted;
+            self.mutex.unlock(ctx.io);
+            const opened = Decoder.init(ctx, asset, name, legacy, granted);
+            self.mutex.lockUncancelable(ctx.io);
+            defer self.mutex.unlock(ctx.io);
+            if (opened) |decoder| {
+                slot.* = decoder;
+                if (item.* != null and item.*.?.asset == asset) item.*.?.clip = &slot.*.?.clip;
+            } else |err| {
+                if (item.* != null and item.*.?.id == id)
+                    self.finish(ctx.io, ctx.wake, item, if (err == error.FileNotFound and !granted) .missing else .{ .failure = err });
+            }
+            return true;
+        }
+        const decoder = &slot.*.?;
+        const clip = &decoder.clip;
+        // A seek can supersede the rewind of a deferred preload. Keep a
+        // retained tail readable, but append the next pass before it runs out.
+        if (t.loop and clip.first != 0) clip.eof = false;
+        var target: ?u64 = null;
+        if (t.seek_to) |pos| {
+            // The smaller PCM allocation holds the complete track, not a
+            // streaming window. Fill it from zero even on an early seek.
+            const priming = !clip.eof and clip.first == 0 and clip.end < clip.frames.len and
+                clip.total_frames != null and clip.total_frames.? < clip.frames.len;
+            if (pos == 0 or !priming) {
+                t.seek_to = null;
+                target = clip.reposition(pos);
+                if (t.active()) self.mix_wake.set(ctx.io);
+            }
+        }
+        const dest = clip.writable();
+        if (dest.len == 0) {
+            self.mutex.unlock(ctx.io);
+            return false;
+        }
+        const id = t.id;
+        const requested = t.seek_to;
+        const request: Decoder.Request = .{
+            .seek = target,
+            .frames = dest[0..@min(dest.len, 8192)],
+            .repeat = t.loop and clip.first != 0,
+        };
+        self.mutex.unlock(ctx.io);
+        self.publish(ctx, slot, item, id, requested, request.read(&decoder.source.?, ctx.io));
+        return true;
+    }
+
+    fn publish(self: *Engine, ctx: Worker, slot: *?Decoder, item: *?Track, id: u64, requested: ?u16, result: anyerror!usize) void {
+        const decoder = &slot.*.?;
+        const clip = &decoder.clip;
+        const source = &decoder.source.?;
+        self.mutex.lockUncancelable(ctx.io);
+        if (item.* == null or item.*.?.asset != decoder.asset) {
+            self.mutex.unlock(ctx.io);
+            return;
+        }
+        const current = &item.*.?;
+        const was_active = current.active();
+        const n = result catch |err| {
+            if (current.id != id or current.seek_to != requested) {
+                // A failed operation can leave the codec unusable. Discard
+                // the obsolete result and reopen for the newer request.
+                current.clip = null;
+                self.mutex.unlock(ctx.io);
+                decoder.deinit(ctx);
+                slot.* = null;
+            } else {
+                self.finish(ctx.io, ctx.wake, item, .{ .failure = err });
+                self.mutex.unlock(ctx.io);
+            }
+            return;
+        };
+        clip.end += n;
+        clip.eof = n == 0;
+        const cached = clip.cached();
+        clip.total_frames = if (cached) clip.end else source.totalFrames() orelse clip.total_frames;
+        if (clip.eof and clip.end == clip.cursor and current.seek_to == null) {
+            self.finish(ctx.io, ctx.wake, item, .{ .failure = error.InvalidAudio });
+        } else if (!was_active and current.active()) self.mix_wake.set(ctx.io);
+        self.mutex.unlock(ctx.io);
+        if (cached) {
+            source.close(ctx.io);
+            decoder.source = null;
+        }
+    }
+
+    fn outputWorker(self: *Engine, ctx: Worker) void {
         while (!self.stopping.isSet()) {
             self.mix_wake.reset();
             if (self.stopping.isSet()) return;
             self.mutex.lockUncancelable(ctx.io);
-            const active = for (self.tracks) |item| {
-                if (item) |t| if (t.active()) break true;
-            } else false;
+            var pending_output: Pending = @splat(.{});
+            var active = false;
+            for (&self.tracks, &pending_output) |*item, *part| if (item.*) |*t| {
+                if (t.active()) {
+                    part.id = t.id;
+                    active = true;
+                }
+            };
             self.mutex.unlock(ctx.io);
             if (!active) {
                 self.mix_wake.waitUncancelable(ctx.io);
                 continue;
             }
-            self.stream(ctx) catch |err| {
-                self.mutex.lockUncancelable(ctx.io);
-                defer self.mutex.unlock(ctx.io);
-                for (&self.tracks) |*item| if (item.*) |*t| {
-                    if (t.active()) self.finish(ctx.io, ctx.wake, item, .{ .failure = err });
-                };
-            };
+            self.stream(ctx, &pending_output) catch |err| self.outputFailure(ctx, pending_output, err);
         }
     }
 
-    fn stream(self: *Engine, ctx: Context) !void {
+    fn outputFailure(self: *Engine, ctx: Worker, participants: Pending, err: anyerror) void {
+        self.mutex.lockUncancelable(ctx.io);
+        defer self.mutex.unlock(ctx.io);
+        for (&self.tracks, participants) |*item, part| if (item.*) |*t| {
+            if (part.id == t.id) self.finish(ctx.io, ctx.wake, item, .{ .failure = err });
+        };
+    }
+
+    fn mixBlock(self: *Engine, ctx: Worker, participants: *Pending, mix: *[pcm.block][2]i32, submitted: u64, queued: u64) MixState {
+        const heard = submitted -| queued;
+        self.mutex.lockUncancelable(ctx.io);
+        defer self.mutex.unlock(ctx.io);
+        var state: MixState = .idle;
+        for (&self.tracks, participants) |*item, *part| {
+            const t = if (item.*) |*entry| entry else continue;
+            if (part.id != t.id or part.through <= heard) part.* = .{};
+            // Drain what was submitted before pause. Closing WinMM here
+            // would drop the queue even though the cursor already advanced.
+            if (part.id != 0 and state == .idle) state = .drain;
+            if (t.final_frame) |end| {
+                if (end <= heard) self.finish(ctx.io, ctx.wake, item, .end);
+            } else if (t.active() and queued <= pcm.block) {
+                state = .write;
+                part.* = .{ .id = t.id, .through = submitted + pcm.block };
+                const clip = t.clip.?;
+                if (clip.mix(mix, t.options, t.loop)) t.final_frame = part.through;
+                if (!clip.eof and clip.end - clip.cursor <= clip.frames.len / 2) self.decode_wake.set(ctx.io);
+            }
+        }
+        return state;
+    }
+
+    fn stream(self: *Engine, ctx: Worker, participants: *Pending) !void {
         var device = try platform.Output.open();
         defer device.close();
         var submitted: u64 = 0;
@@ -492,25 +683,8 @@ pub const Engine = struct {
                 progress = now;
             } else if (now - progress > 2000) return error.DeviceFailure;
             var mix: [pcm.block][2]i32 = @splat(@splat(0));
-            var writing = false;
-            var draining = false;
-            {
-                self.mutex.lockUncancelable(ctx.io);
-                defer self.mutex.unlock(ctx.io);
-                for (&self.tracks) |*item| {
-                    const t = if (item.*) |*entry| entry else continue;
-                    if (t.final_frame) |end| {
-                        if (end <= heard) self.finish(ctx.io, ctx.wake, item, .end) else draining = true;
-                    } else if (t.active()) {
-                        if (queued > pcm.block) {
-                            draining = true;
-                            continue;
-                        }
-                        writing = true;
-                        if (t.clip.?.mix(&mix, &t.cursor, t.options, t.loop)) t.final_frame = submitted + pcm.block;
-                    }
-                }
-            }
+            const state = self.mixBlock(ctx, participants, &mix, submitted, queued);
+            const writing = state == .write;
             if (writing) {
                 var out: [pcm.block]pcm.Frame = undefined;
                 for (&out, mix) |*pair, level| {
@@ -518,7 +692,7 @@ pub const Engine = struct {
                 }
                 try device.write(ctx.io, &out);
                 submitted += pcm.block;
-            } else if (!draining) return;
+            } else if (state == .idle) return;
             // A configured null PCM consumes every write immediately.
             if (!writing or (submitted > pcm.block and queued == 0))
                 self.mix_wake.waitTimeout(ctx.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(if (writing) 10 else 3) } }) catch {};
@@ -657,10 +831,11 @@ test "package sound confines both absolute and relative playback and handles clo
     defer gpa.free(outside);
     const paths: Paths = .{ .master = master, .root = root };
     for ([_]Bytes{ outside, "../escape.wav", "file:///file.wav", "https://host/a.mp3", "\\\\host\\a.wav", "C:track.wav", "song.m3u" }) |path| {
-        try std.testing.expectError(error.UnsafePath, load(io, gpa, paths, path, false));
+        try std.testing.expectError(error.UnsafePath, Source.open(io, gpa, paths, path, false, false));
     }
-    const clip = try load(io, gpa, paths, inside, false);
-    defer gpa.free(clip.frames);
+    var source = try Source.open(io, gpa, paths, inside, false, false);
+    defer source.close(io);
+    try std.testing.expectEqual(800, source.totalFrames().?);
     var wake: Io.Event = .unset;
     var engine: Engine = .{};
     defer engine.deinit(io, gpa);
@@ -683,6 +858,301 @@ test "package sound confines both absolute and relative playback and handles clo
     const end = (try engine.take(io, gpa, arena.allocator())).?;
     try std.testing.expectEqualStrings("OnSoundStop", end.event.id);
     try std.testing.expectEqualStrings("close", end.event.refs[1].?);
-    try std.testing.expect(!engine.waiting(io, view.id));
+    try std.testing.expect(!engine.waiting(io, .{ .serial = view.id, .scope = .all }));
     try std.testing.expect(try engine.take(io, gpa, arena.allocator()) == null);
+}
+
+test "streamed sound seeks past both old size limits and finishes only the replacement track" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const frames = 5 * 1024 * 1024;
+    {
+        const file = try tmp.dir.createFile(io, "long.bin", .{});
+        defer file.close(io);
+        var header = pcm.silence[0..44].*;
+        std.mem.writeInt(u32, header[4..8], 36 + frames * 2, .little);
+        std.mem.writeInt(u32, header[40..44], frames * 2, .little);
+        try file.writePositionalAll(io, &header, 0);
+        try file.writePositionalAll(io, "\x12\x34", 44 + 2 * (frames - 1));
+    }
+    var wake: Io.Event = .unset;
+    var engine: Engine = .{};
+    defer engine.deinit(io, a);
+    const ctx: Context = .{ .io = io, .gpa = a, .paths = .{ .master = root, .root = root }, .wake = &wake };
+    var source = try Source.open(io, a, ctx.paths, "long.bin", false, false);
+    defer source.close(io);
+    try source.seek(io, frames - 1);
+    var pair: [2]pcm.Frame = undefined;
+    try std.testing.expectEqual(1, try source.read(io, &pair));
+    try std.testing.expectEqual(pcm.Frame{ 0x3412, 0x3412 }, pair[0]);
+    try std.testing.expectEqual(0, try source.read(io, &pair));
+    var cmd: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "play", "long.bin", "--window=true", "--rate=1" } };
+    _ = try engine.command(ctx, &cmd);
+    const first = engine.windows(io)[0].?;
+    cmd.args = &.{ "sound", "wait" };
+    const first_wait = (try engine.command(ctx, &cmd)).?;
+    cmd.args = &.{ "sound", "play", "long.bin", "--rate=10000" };
+    _ = try engine.command(ctx, &cmd);
+    try std.testing.expect(!engine.waiting(io, first_wait));
+    const second = engine.windows(io)[0].?;
+    cmd.args = &.{ "sound", "pause" };
+    _ = try engine.command(ctx, &cmd);
+    engine.seek(io, second.id, 950);
+    engine.seek(io, first.id, 0);
+    try std.testing.expectEqual(950, engine.windows(io)[0].?.position);
+    cmd.args = &.{ "sound", "resume" };
+    _ = try engine.command(ctx, &cmd);
+    try wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const note = (try engine.take(io, a, arena.allocator())).?;
+    try std.testing.expectEqualStrings("OnSoundStop", note.event.id);
+    try std.testing.expectEqualStrings("long.bin", note.event.refs[0].?);
+    try std.testing.expectEqualStrings("end", note.event.refs[1].?);
+    try std.testing.expect(try engine.take(io, a, arena.allocator()) == null);
+}
+
+test "early seek into a short loop primes its beginning even at maximum speed" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var data = pcm.silence.*;
+    std.mem.writeInt(i16, data[44..46], 300, .little);
+    std.mem.writeInt(i16, data[844..846], 700, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop.wav", .data = &data });
+    var wake: Io.Event = .unset;
+    const worker: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = .{ .root = root, .master = root } };
+    var engine: Engine = .{ .allocator = a };
+    defer engine.deinit(io, a);
+    var slot: ?Decoder = null;
+    defer if (slot) |*decoder| decoder.deinit(worker);
+    const item = &engine.tracks[0];
+    item.* = .{
+        .id = 1,
+        .asset = 1,
+        .name = try a.dupe(u8, "loop.wav"),
+        .legacy = false,
+        .granted = false,
+        .confidential = false,
+        .depth = 0,
+        .playing = true,
+        .loop = true,
+        .options = .{ .speed = 10000 },
+    };
+    engine.seek(io, 1, 500);
+    while (engine.pump(worker, &slot, item)) {}
+    var samples: [pcm.block][2]i32 = @splat(@splat(0));
+    var pending: Pending = @splat(.{});
+    try std.testing.expectEqual(.write, engine.mixBlock(worker, &pending, &samples, 0, 0));
+    try std.testing.expectEqual([2]i32{ 700, 700 }, samples[0]);
+    try std.testing.expectEqual([2]i32{ 300, 300 }, samples[24]);
+    item.*.?.paused = true;
+    try std.testing.expectEqual(.drain, engine.mixBlock(worker, &pending, &samples, pcm.block, pcm.block));
+    try std.testing.expectEqual(.idle, engine.mixBlock(worker, &pending, &samples, pcm.block, 0));
+}
+
+test "a retained streamed tail rewinds for preload and refills across an early loop seek" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const n = 32000;
+    {
+        const file = try tmp.dir.createFile(io, "long.wav", .{});
+        defer file.close(io);
+        var header = pcm.silence[0..46].*;
+        std.mem.writeInt(u32, header[4..8], 36 + n * 2, .little);
+        std.mem.writeInt(u32, header[40..44], n * 2, .little);
+        std.mem.writeInt(i16, header[44..46], 123, .little);
+        try file.writePositionalAll(io, &header, 0);
+        try file.writePositionalAll(io, "\x00\x00", 44 + n * 2 - 2);
+    }
+    var wake: Io.Event = .unset;
+    const worker: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = .{ .root = root, .master = root } };
+    for ([_]bool{ false, true }) |early_replay| {
+        var engine: Engine = .{ .allocator = a };
+        defer engine.deinit(io, a);
+        var slot: ?Decoder = null;
+        defer if (slot) |*decoder| decoder.deinit(worker);
+        const item = &engine.tracks[0];
+        item.* = .{
+            .id = 1,
+            .asset = 1,
+            .name = try a.dupe(u8, "long.wav"),
+            .legacy = false,
+            .granted = false,
+            .confidential = false,
+            .depth = 0,
+            .playing = true,
+            .loop = false,
+        };
+        const ctx: Context = .{ .io = io, .gpa = a, .wake = &wake, .paths = worker.paths };
+        _ = try engine.command(ctx, &.{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "load", "long.wav" } });
+        engine.seek(io, 1, 950);
+        while (engine.pump(worker, &slot, item)) {}
+        const clip = item.*.?.clip.?;
+        var samples: [pcm.block][2]i32 = @splat(@splat(0));
+        try std.testing.expect(clip.mix(&samples, .{ .speed = 10000 }, false));
+        engine.finish(io, &wake, item, .end);
+        if (early_replay) {
+            item.*.?.playing = true;
+            item.*.?.loop = true;
+            engine.seek(io, 1, 990);
+        }
+        while (engine.pump(worker, &slot, item)) {}
+        samples = @splat(@splat(0));
+        try std.testing.expect(!clip.mix(&samples, .{}, early_replay));
+        if (early_replay) {
+            for (0..4) |_| {
+                samples = @splat(@splat(0));
+                try std.testing.expect(!clip.mix(&samples, .{}, true));
+            }
+        }
+        try std.testing.expectEqual([2]i32{ 123, 123 }, samples[0]);
+    }
+}
+
+test "a failed read cannot end playback after a newer seek" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample", .data = pcm.silence });
+    var wake: Io.Event = .unset;
+    const worker: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = .{ .root = root, .master = root } };
+    var engine: Engine = .{ .allocator = a };
+    defer engine.deinit(io, a);
+    var slot: ?Decoder = null;
+    defer if (slot) |*decoder| decoder.deinit(worker);
+    const item = &engine.tracks[0];
+    item.* = .{
+        .id = 1,
+        .asset = 1,
+        .name = try a.dupe(u8, "sample"),
+        .legacy = false,
+        .granted = false,
+        .confidential = false,
+        .depth = 0,
+        .playing = true,
+        .loop = false,
+    };
+    try std.testing.expect(engine.pump(worker, &slot, item));
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample", .data = "" });
+    const result = slot.?.source.?.read(io, slot.?.clip.writable());
+    try std.testing.expectError(error.InvalidWave, result);
+    // Interleave the user's seek between the read and its publication.
+    var signal = pcm.silence.*;
+    std.mem.writeInt(i16, signal[844..846], -200, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample", .data = &signal });
+    engine.seek(io, 1, 500);
+    engine.publish(worker, &slot, item, 1, null, result);
+    while (engine.pump(worker, &slot, item)) {}
+    try std.testing.expect(try engine.take(io, a, a) == null);
+    var samples: [pcm.block][2]i32 = @splat(@splat(0));
+    var pending: Pending = @splat(.{});
+    try std.testing.expectEqual(.write, engine.mixBlock(worker, &pending, &samples, 0, 0));
+    try std.testing.expectEqual([2]i32{ -200, -200 }, samples[0]);
+}
+
+test "failed writes belong to submitted tracks, not their replacements or the next ready track" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var engine: Engine = .{ .allocator = a };
+    defer engine.deinit(io, a);
+    var wake: Io.Event = .unset;
+    const ctx: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = .{ .master = "", .root = "" } };
+    var frames: [600]pcm.Frame = @splat(@splat(0));
+    var clips: [2]pcm.Clip = @splat(.{ .frames = &frames, .hz = pcm.rate, .end = 600, .total_frames = null });
+    for (&clips, 0..) |*clip, i| engine.tracks[i] = .{
+        .id = 1 + i,
+        .asset = 1 + i,
+        .name = try a.dupe(u8, if (i == 0) "first" else "second"),
+        .legacy = false,
+        .granted = false,
+        .confidential = false,
+        .depth = 0,
+        .playing = true,
+        .loop = false,
+        .clip = clip,
+    };
+    var samples: [pcm.block][2]i32 = @splat(@splat(0));
+    var pending: Pending = @splat(.{});
+    try std.testing.expectEqual(.write, engine.mixBlock(ctx, &pending, &samples, 0, 0));
+    engine.tracks[1].?.id = 3;
+    clips[1].cursor = 0;
+    engine.outputFailure(ctx, pending, error.DeviceFailure);
+    var pool = std.heap.ArenaAllocator.init(a);
+    defer pool.deinit();
+    const note = (try engine.take(io, a, pool.allocator())).?;
+    try std.testing.expectEqualStrings("OnSoundError", note.event.id);
+    try std.testing.expectEqualStrings("first", note.event.refs[2].?);
+    try std.testing.expect(try engine.take(io, a, pool.allocator()) == null);
+    try std.testing.expect(engine.tracks[1].?.active());
+}
+
+test "selected playback and global controls do not cross private and package scopes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/test", .data = pcm.silence });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.wav", .data = pcm.silence });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, "pkg", arena.allocator());
+    const path = try tmp.dir.realPathFileAlloc(io, "outside.wav", arena.allocator());
+    const alias = try Access.winePath(arena.allocator(), path, .file);
+    var access: Access = .{};
+    defer access.revoke(a);
+    try std.testing.expect(try access.grant(a, path, .file));
+    var wake: Io.Event = .unset;
+    var engine: Engine = .{};
+    defer engine.deinit(io, a);
+    const local: Context = .{ .io = io, .gpa = a, .paths = .{ .master = root, .root = root }, .wake = &wake };
+    var selected = local;
+    selected.access = &access;
+    selected.selected_only = true;
+    var cmd: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "play", "test", "--rate=1", "--window=true" } };
+    _ = try engine.command(local, &cmd);
+    cmd.args = &.{ "sound", "play", alias, "--rate=1", "--window=true" };
+    _ = try engine.command(selected, &cmd);
+    cmd.args = &.{ "sound", "pause" };
+    _ = try engine.command(selected, &cmd);
+    cmd.args = &.{ "sound", "wait" };
+    const wait_private = (try engine.command(selected, &cmd)).?;
+    const wait_public = (try engine.command(local, &cmd)).?;
+    cmd.args = &.{ "sound", "stop" };
+    _ = try engine.command(local, &cmd);
+    try std.testing.expect(!engine.visible.load(.acquire));
+    try std.testing.expect(!engine.waiting(io, wait_public));
+    try std.testing.expect(engine.waiting(io, wait_private));
+    cmd.args = &.{ "sound", "option", path, "--rate=100" };
+    _ = try engine.command(selected, &cmd);
+    cmd.args = &.{ "sound", "resume", path };
+    _ = try engine.command(selected, &cmd);
+    try wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const note = (try engine.take(io, a, arena.allocator())).?;
+    try std.testing.expect(note.granted and note.event.confidential);
+    try std.testing.expectEqualStrings("OnSoundStop", note.event.id);
+    try std.testing.expectEqualStrings(alias, note.event.refs[0].?);
+    try std.testing.expect(!engine.waiting(io, wait_private));
 }

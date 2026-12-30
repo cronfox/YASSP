@@ -242,6 +242,9 @@ pub const Span = struct {
     link_palette: ?*const @import("sakura/link_style.zig").Palette = null,
     layout: ?Inline = null,
 };
+/// Host-side playback remains private and restricted. Only a real local
+/// selection can retain the original SHIORI wire level across a choice.
+pub const AudioReceipt = struct { epoch: u64, local_origin: bool };
 pub const Link = struct {
     label: Bytes,
     id: Bytes,
@@ -258,6 +261,10 @@ pub const Link = struct {
     voice_generation: ?u64 = null,
     desktop_allowed: bool = false,
     wallpaper_script: bool = false,
+    // A retained choice belongs to its creating program, even across \C.
+    authority: @import("permissions.zig").Source = .ghost,
+    profile_only: bool = false,
+    selected_audio: ?AudioReceipt = null,
 };
 pub const max_ghosts = @import("ghost/peer_calls.zig").max_peers;
 // Slots are dense and append-only. A sparse character ID is never a bit index.

@@ -1,14 +1,13 @@
-//! Stereo signed PCM. A frame cursor is measured in output-rate hundredths
+//! Stereo signed PCM. Keep the fractional cursor in output-rate hundredths
 //! so a rate of 1% never rounds down to a zero increment, even at 8 kHz.
 const std = @import("std");
 const sakura = @import("../sakura.zig");
 const Bytes = []const u8;
 pub const rate = 48000;
 pub const Frame = [2]i16;
-pub const Container = enum { mp3, asf, mp4 };
 pub const block = 480;
-pub const max_frames = (8 << 20) / @sizeOf(Frame);
 const ticks = rate * 100;
+const max_speed = 10000;
 
 pub const Options = struct {
     volume: i32 = 100,
@@ -28,7 +27,7 @@ pub const Options = struct {
             const n = std.fmt.parseInt(i32, value, 10) catch continue;
             if (std.mem.eql(u8, opt.name, "volume") and n >= 0 and n <= 100) self.volume = n;
             if (std.mem.eql(u8, opt.name, "balance") and n >= -100 and n <= 100) self.balance = n;
-            if (std.mem.eql(u8, opt.name, "rate") and n >= 1 and n <= 10000) self.speed = @intCast(n);
+            if (std.mem.eql(u8, opt.name, "rate") and n >= 1 and n <= max_speed) self.speed = @intCast(n);
         }
     }
 
@@ -37,105 +36,122 @@ pub const Options = struct {
     }
 };
 
+/// Absolute frame numbers identify the readable interval [first, end).
+/// Only the decoder writes the unused interval, publishing it under the
+/// engine lock. A short effect fits entirely and never evicts its beginning.
 pub const Clip = struct {
     frames: []Frame,
     hz: u32,
+    total_frames: ?u64,
+    first: u64 = 0,
+    end: u64 = 0,
+    eof: bool = false,
+    cursor: u64 = 0,
+    fraction: u64 = 0,
 
-    pub fn duration(self: Clip) u64 {
-        return @as(u64, self.frames.len) * ticks;
+    pub fn capacity(hz: u32) usize {
+        // Two blocks at maximum speed plus the interpolation lookahead.
+        const per_block = std.math.divCeil(u64, @as(u64, hz) * max_speed * block, ticks) catch unreachable;
+        return @intCast(@max(16384, 2 * per_block) + 2);
     }
 
-    pub fn mix(self: Clip, samples: [][2]i32, cursor: *u64, opts: Options, loop: bool) bool {
+    pub fn cached(self: *const Clip) bool {
+        return self.eof and self.first == 0;
+    }
+
+    pub fn writable(self: *Clip) []Frame {
+        if (self.eof) return &.{};
+        if (self.end - self.first == self.frames.len) self.first = self.cursor;
+        const left = self.frames.len - @as(usize, @intCast(self.end - self.first));
+        const dest = self.frames[@intCast(self.end % self.frames.len)..];
+        return dest[0..@min(left, dest.len)];
+    }
+
+    pub fn position(self: *const Clip, loop: bool) u16 {
+        const count = self.total_frames orelse return 0;
+        if (count == 0) return 0;
+        const frame = if (loop) self.cursor % count else @min(self.cursor, count);
+        return @intCast(@as(u128, frame) * 1000 / count);
+    }
+
+    /// Seek within the ring synchronously. Otherwise invalidate the old
+    /// interval before the decoder unlocks and repositions the source.
+    pub fn reposition(self: *Clip, permille: u16) ?u64 {
+        const count = self.total_frames orelse if (permille == 0) @as(u64, 0) else return null;
+        const at: u64 = @intCast(@as(u128, count) * permille / 1000);
+        self.cursor = at;
+        self.fraction = 0;
+        if (at >= self.first and (at < self.end or (at == self.end and !self.eof))) return null;
+        self.first = at;
+        self.end = at;
+        self.eof = false;
+        return at;
+    }
+
+    pub fn ready(self: *const Clip, opts: Options) bool {
+        if (self.eof) return self.end > self.cursor;
+        const advance = @as(u64, self.hz) * opts.speed * block;
+        return self.end - self.cursor > (advance + self.fraction) / ticks + 1;
+    }
+
+    pub fn mix(self: *Clip, samples: [][2]i32, opts: Options, loop: bool) bool {
         const gain = opts.gains();
-        const end = self.duration();
         const increment = @as(u64, self.hz) * opts.speed;
         for (samples) |*output| {
-            const i: usize = @intCast(cursor.* / ticks);
-            const next = if (i + 1 < self.frames.len) i + 1 else if (loop) 0 else i;
-            const fraction: i64 = @intCast(cursor.* % ticks);
+            const i = self.cursor;
+            const next = if (i + 1 < self.end) i + 1 else if (loop) 0 else i;
+            const first_frame = self.frames[@intCast(i % self.frames.len)];
+            const second_frame = self.frames[@intCast(next % self.frames.len)];
+            const fraction: i64 = @intCast(self.fraction);
             inline for (0..2) |ch| {
-                const first: i64 = self.frames[i][ch];
-                const second: i64 = self.frames[next][ch];
+                const first: i64 = first_frame[ch];
+                const second: i64 = second_frame[ch];
                 const level = first + @divTrunc((second - first) * fraction, ticks);
                 output[ch] += @intCast(@divTrunc(level * gain[ch], 10000));
             }
-            cursor.* += increment;
-            if (cursor.* >= end) {
+            self.fraction += increment;
+            self.cursor += self.fraction / ticks;
+            self.fraction %= ticks;
+            if (self.cursor >= self.end) {
                 if (!loop) return true;
-                cursor.* %= end;
+                // Only a fully cached loop wraps here. The decoder appends
+                // the next pass of a longer loop before the mixer reaches it.
+                std.debug.assert(self.eof and self.first == 0);
+                self.cursor %= self.end;
             }
         }
         return false;
     }
 };
 
-fn num(comptime T: type, b: Bytes) T {
-    return std.mem.readInt(T, b[0..@sizeOf(T)], .little);
-}
-
-fn sample(b: Bytes, bits: u16) i16 {
-    return switch (bits) {
-        8 => (@as(i16, b[0]) - 128) * 256,
-        16 => num(i16, b),
-        24 => num(i16, b[1..]),
-        32 => num(i16, b[2..]),
-        else => unreachable,
-    };
-}
-
-/// Common package effects need no codec plug-ins. Check chunk lengths and
-/// stride before accessing samples, including the pad after odd-length chunks.
-pub fn wave(a: std.mem.Allocator, bytes: Bytes) !Clip {
-    if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE")) return error.InvalidWave;
-    const size = num(u32, bytes[4..]);
-    if (size < 4 or size > bytes.len - 8) return error.InvalidWave;
-    var chunks = bytes[12 .. 8 + @as(usize, size)];
-    var format: Bytes = "";
-    var data: Bytes = "";
-    while (chunks.len >= 8) {
-        const len: usize = num(u32, chunks[4..]);
-        if (len > chunks.len - 8) return error.InvalidWave;
-        const payload = chunks[8..][0..len];
-        if (std.mem.eql(u8, chunks[0..4], "fmt ")) format = payload;
-        if (std.mem.eql(u8, chunks[0..4], "data")) data = payload;
-        chunks = chunks[8 + len ..];
-        if (len % 2 == 1 and chunks.len != 0) chunks = chunks[1..];
-    }
-    if (format.len < 16 or data.len == 0) return error.InvalidWave;
-    const channels = num(u16, format[2..]);
-    const hz = num(u32, format[4..]);
-    const stride = num(u16, format[12..]);
-    const bits = num(u16, format[14..]);
-    if (num(u16, format) != 1 or channels < 1 or channels > 2 or hz < 1000 or hz > 384000 or
-        bits < 8 or bits > 32 or bits % 8 != 0 or stride != channels * (bits / 8) or data.len % stride != 0) return error.InvalidWave;
-    const count = data.len / stride;
-    if (count > max_frames) return error.FileTooBig;
-    const frames = try a.alloc(Frame, count);
-    for (frames) |*pair| {
-        pair[0] = sample(data, bits);
-        pair[1] = if (channels == 1) pair[0] else sample(data[bits / 8 ..], bits);
-        data = data[stride..];
-    }
-    return .{ .frames = frames, .hz = hz };
-}
-
 pub const silence = "RIFF\x64\x06\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x40\x06\x00\x00" ++ @as([1600]u8, @splat(0));
 
-test "package sound mixer uses fractional rate, wraps loops, and rejects truncated WAV" {
-    const a = std.testing.allocator;
-    try std.testing.expectError(error.InvalidWave, wave(a, silence[0 .. silence.len - 1]));
-    const clip = try wave(a, silence);
-    defer a.free(clip.frames);
+test "package sound mixer uses fractional rate and wraps short loops without reloading" {
+    var frames: [800]Frame = @splat(@splat(0));
+    var clip: Clip = .{ .frames = &frames, .hz = 8000, .end = frames.len, .total_frames = frames.len, .eof = true };
     var buffer: [480][2]i32 = @splat(@splat(0));
-    var cursor: u64 = 0;
     var settings: Options = .{};
     settings.apply(&.{ "--rate=25", "--balance=-100", "--volume=10" });
     try std.testing.expectEqual([2]i32{ 1000, 0 }, settings.gains());
-    try std.testing.expect(!clip.mix(&buffer, &cursor, settings, false));
-    try std.testing.expectEqual(20 * ticks, cursor);
+    try std.testing.expect(!clip.mix(&buffer, settings, false));
+    try std.testing.expectEqual(20, clip.cursor);
     settings.apply(&.{ "--rate=10000", "--balance=100", "--volume=101" });
     try std.testing.expectEqual([2]i32{ 0, 1000 }, settings.gains());
-    try std.testing.expect(!clip.mix(&buffer, &cursor, settings, true));
-    try std.testing.expectEqual(20 * ticks, cursor);
-    try std.testing.expect(clip.mix(&buffer, &cursor, settings, false));
+    try std.testing.expect(!clip.mix(&buffer, settings, true));
+    try std.testing.expectEqual(20, clip.cursor);
+    try std.testing.expect(clip.mix(&buffer, settings, false));
+}
+
+test "streaming mixer interpolates across the ring and never consumes unpublished samples" {
+    var frames: [4]Frame = .{ .{ 400, -400 }, .{ 500, -500 }, .{ 200, -200 }, .{ 300, -300 } };
+    var clip: Clip = .{ .frames = &frames, .hz = 24000, .first = 2, .cursor = 3, .end = 6, .total_frames = 6 };
+    var mix: [6][2]i32 = @splat(@splat(0));
+    try std.testing.expect(!clip.ready(.{}));
+    clip.eof = true;
+    try std.testing.expect(clip.ready(.{}));
+    try std.testing.expect(clip.mix(&mix, .{}, false));
+    const want = [_][2]i32{ .{ 300, -300 }, .{ 350, -350 }, .{ 400, -400 }, .{ 450, -450 }, .{ 500, -500 }, .{ 500, -500 } };
+    try std.testing.expectEqualSlices([2]i32, &want, &mix);
+    try std.testing.expectEqual(0, clip.reposition(0).?);
+    try std.testing.expect(!clip.ready(.{}));
 }

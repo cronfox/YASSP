@@ -136,6 +136,9 @@ const Program = struct {
     // to the last event that happened to run.
     event_depth: u8 = 0,
     direct_local: bool = false,
+    // Only Session can attach a live selection epoch. It checks the name
+    // again at command time; all unrelated external restrictions still apply.
+    selected_audio: ?t.AudioReceipt = null,
     // The owner's profile forbids publication, but did not supply the
     // script or a private argument to the internal event.
     profile_only: bool = false,
@@ -755,6 +758,8 @@ pub const Player = struct {
     autoscroll: bool = true,
     // Links may outlive the talk that created them through a \C continuation.
     confidential: bool = false,
+    // A local script may contain a selected name without being external.
+    private_audio: bool = false,
     clock_access: enum { none, query, compare, restricted } = .none,
     desktop_allowed: bool = false,
     wallpaper_script: bool = false,
@@ -1146,6 +1151,7 @@ pub const Player = struct {
         p.biff = false;
         p.suppress_log = false;
         p.confidential = false;
+        p.private_audio = false;
         p.voice_generation = null;
         p.desktop_allowed = false;
         p.wallpaper_script = false;
@@ -1241,6 +1247,10 @@ pub const Player = struct {
                 link_item.external = link_item.external or p.external;
                 link_item.desktop_allowed = link_item.desktop_allowed and p.desktop_allowed;
                 link_item.wallpaper_script = link_item.wallpaper_script and p.wallpaper_script;
+                const program = &p.programs[p.depth - 1];
+                if (!std.meta.eql(link_item.selected_audio, program.selected_audio)) link_item.selected_audio = null;
+                link_item.profile_only = link_item.profile_only and program.profile_only;
+                if (link_item.authority != p.authority) link_item.authority = .external;
             }
             try s.append(p.gpa, bytes, layout, false, p.speech, !p.external and p.sync == 0);
             if (layoutTag(layout) != .position) try p.markSpeaker(s);
@@ -1292,6 +1302,9 @@ pub const Player = struct {
                 .voice_generation = p.voice_generation,
                 .desktop_allowed = p.desktop_allowed and !p.external,
                 .wallpaper_script = p.wallpaper_script,
+                .profile_only = p.programs[p.depth - 1].profile_only,
+                .selected_audio = p.programs[p.depth - 1].selected_audio,
+                .authority = p.authority,
             });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
@@ -1386,8 +1399,10 @@ pub const Player = struct {
             p.complete();
             return .finished;
         } else if (is(name, "!")) {
-            if (!p.external and is(first, "sound")) return .{ .sound = token };
+            if (is(first, "sound") and (!p.external or p.programs[p.depth - 1].selected_audio != null)) return .{ .sound = token };
             return p.bang(args);
+        } else if ((is(name, "_v") or is(name, "_V")) and (!p.external or p.programs[p.depth - 1].selected_audio != null)) {
+            return .{ .sound = token };
         } else if (is(name, "a")) {
             return .{ .directive = .{ .kind = .raise, .id = "OnAITalk", .external = p.external } };
         } else if (is(name, "6") and (!p.external or p.clock_access == .compare)) {
@@ -1402,7 +1417,7 @@ pub const Player = struct {
             if (is(name, "j") and args.len == 1) {
                 if (@import("desktop/action.zig").Request.jump(first)) |request| return .{ .desktop_action = request };
             }
-            if (is(name, "_v") or is(name, "_V") or is(name, "8")) return .{ .sound = token };
+            if (is(name, "8")) return .{ .sound = token };
             if (is(name, "+") or is(name, "_+")) {
                 return .{ .control = .{ .kind = .switch_ghost, .scope = s.id, .value = if (name.len == 1) "random" else "sequential" } };
             }

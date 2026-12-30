@@ -21,21 +21,25 @@ fn directory(io: Io, parent: Io.Dir, name: Bytes, iterate: bool) !Io.Dir {
 }
 
 pub fn open(io: Io, master: Bytes) !Assets {
-    // master is the absolute host-approved path, not a script argument. Walk
-    // it too, so swapping an intermediate directory for a link cannot redirect it.
+    return .{ .io = io, .root = try openDirectory(io, master, true) };
+}
+
+// Walk the approved absolute path too: swapping an intermediate directory
+// for a link must not redirect either package data or a user selection.
+fn openDirectory(io: Io, master: Bytes, iterate: bool) !Io.Dir {
     var parts = std.fs.path.componentIterator(master);
     const root = parts.root() orelse return error.UnsafePath;
     if (windows and (root.len != 3 or !std.ascii.isAlphabetic(root[0]) or root[1] != ':')) return error.UnsafePath;
-    if (parts.peekNext() == null) return error.UnsafePath;
+    if (iterate and parts.peekNext() == null) return error.UnsafePath;
     var dir = try directory(io, .cwd(), root, false);
     errdefer dir.close(io);
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part.name, "..") or std.mem.findScalar(u8, part.name, 0) != null) return error.UnsafePath;
-        const next = try directory(io, dir, part.name, parts.peekNext() == null);
+        const next = try directory(io, dir, part.name, iterate and parts.peekNext() == null);
         dir.close(io);
         dir = next;
     }
-    return .{ .io = io, .root = dir };
+    return dir;
 }
 
 pub fn close(self: *Assets) void {
@@ -151,16 +155,26 @@ pub fn readIcon(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     return self.readValidated(a, path);
 }
 
-/// The decoder receives bytes, not a filename or URI.
-pub fn readSound(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+pub const LocalFile = struct { file: Io.File, size: u64 };
+
+/// Return an owned handle, not a URI or a copy of the whole track.
+pub fn openSound(self: *Assets, path: Bytes) !LocalFile {
     try validateRelative(path);
-    for ([_]Bytes{ ".wav", ".wave", ".mp3", ".wma", ".mp4", ".m4a" }) |ext| {
-        if (std.ascii.endsWithIgnoreCase(path, ext)) return self.readValidated(a, path);
-    }
-    return error.UnsafePath;
+    return self.openValidated(path);
 }
 
-fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+/// A picker grant names one native path. Never search for a case-folded
+/// sibling if the selected file has since been renamed or removed.
+pub fn openSelected(io: Io, path: Bytes) !LocalFile {
+    const parent = std.fs.path.dirname(path) orelse return error.UnsafePath;
+    const dir = try openDirectory(io, parent, false);
+    defer dir.close(io);
+    const name = std.fs.path.basename(path);
+    if ((try dir.statFile(io, name, .{ .follow_symlinks = false })).kind != .file) return error.UnsafePath;
+    return regularFile(io, dir, name);
+}
+
+fn openValidated(self: *Assets, path: Bytes) !LocalFile {
     var dir = self.root;
     defer if (dir.handle != self.root.handle) dir.close(self.io);
     var parts = std.mem.tokenizeAny(u8, path, "/\\");
@@ -173,12 +187,26 @@ fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
         dir = child;
     }
     const actual = try self.lookup(dir, name, .file, &buf);
-    const file = try dir.openFile(self.io, actual, .{ .follow_symlinks = false, .resolve_beneath = true });
-    defer file.close(self.io);
-    const stat = try file.stat(self.io);
+    return regularFile(self.io, dir, actual);
+}
+
+fn regularFile(io: Io, dir: Io.Dir, name: Bytes) !LocalFile {
+    const file: Io.File = if (@import("builtin").os.tag == .linux) .{
+        .handle = try std.posix.openat(dir.handle, name, .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0),
+        .flags = .{ .nonblocking = true },
+    } else try dir.openFile(io, name, .{ .follow_symlinks = false, .resolve_beneath = true });
+    errdefer file.close(io);
+    const stat = try file.stat(io);
     if (stat.kind != .file or stat.nlink > 1) return error.UnsafePath;
-    if (stat.size > @min(self.bytes_left, 8 << 20)) return error.FileTooBig;
-    const bytes = try a.alloc(u8, @intCast(stat.size));
+    return .{ .file = file, .size = stat.size };
+}
+
+fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
+    const local = try self.openValidated(path);
+    const file = local.file;
+    defer file.close(self.io);
+    if (local.size > @min(self.bytes_left, 8 << 20)) return error.FileTooBig;
+    const bytes = try a.alloc(u8, @intCast(local.size));
     errdefer a.free(bytes);
     self.bytes_left -= bytes.len;
     if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.UnexpectedEndOfFile;

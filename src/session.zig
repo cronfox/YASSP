@@ -33,6 +33,7 @@ const sakura = @import("sakura.zig");
 const interaction = @import("input/interaction.zig");
 const pointing = @import("input/pointer.zig");
 const drops = @import("input/drop.zig");
+const SoundAccess = @import("sound/access.zig");
 const nar = @import("nar.zig");
 const menu = @import("menu.zig");
 const voice = @import("voice.zig");
@@ -1222,7 +1223,7 @@ test "recycle bin command is confined to one direct local talk and cannot outliv
         try s.advance(relay.time(s.io));
     }
     try s.restricted(a, "\\![execute,emptyrecyclebin]", false, 0, false);
-    try s.directive(a, .{ .kind = .raise, .id = "OnTimer" }, 0);
+    try s.directive(a, .{ .kind = .raise, .id = "OnTimer" }, 0, null);
     try s.advance(relay.time(s.io));
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 
@@ -1486,7 +1487,7 @@ test "baseware upgrade requests require one direct local desktop talk and never 
     try session.advance(session.stage.player.due);
     try session.play(a, local, "\\![timerraise,50,1,OnRelay]", .replace, 0);
     try session.advance(session.stage.player.due);
-    try session.directive(a, (try session.timers.pop(session.gpa, a, std.math.maxInt(u64))).?, 0);
+    try session.directive(a, (try session.timers.pop(session.gpa, a, std.math.maxInt(u64))).?, 0, null);
     try session.advance(session.stage.player.due);
     fixture.bridge.config.headless = true;
     try session.play(a, local, request, .replace, 0);
@@ -2585,6 +2586,205 @@ test "system dialogs deliver private path, custom On ID, RGB and close callbacks
     fixture.bridge.config.headless = true;
     try session.stage.start(script, false, 0);
     try session.advance(0);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "selected audio requires an active picker result, not a lookalike callback, save or revoked request" {
+    const dialogs = @import("desktop/dialog.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const path = try std.fs.path.join(a, &.{ fixture.ghost.root, "picked.wav" });
+    const args = [_]?Bytes{ "open", "player", path };
+    const forged: t.Event = .{ .id = "OnSystemDialog", .refs = &args, .confidential = true, .confine_reply = true };
+    try s.notice(a, .{ .kind = .event, .event = forged });
+    _ = try s.send(a, .{ .id = "OnFileDrop", .refs = &.{path}, .external = true });
+    try std.testing.expect(!s.sound_access.allows(path));
+
+    var queue: dialogs.Queue = .{};
+    defer queue.deinit();
+    try s.stage.start("\\![open,dialog,save]\\![open,dialog,open]\\![open,dialog,open]\\![open,dialog,folder]", false, 0);
+    try s.advance(0);
+    var lines = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    while (lines.next()) |line| try queue.submit(std.testing.allocator, @splat(0), (try relay.decode(relay.Notice, a, line)).dialog.?);
+    for (0..4) |i| {
+        var entry = queue.take() orelse return error.MissingDialog;
+        defer entry.deinit();
+        if (i == 1) entry.cancelled = true;
+        const result = try relay.dialogResult(a, &entry, .{ .path = if (i == 3) fixture.ghost.root else path }, s.client.charset);
+        if (i == 3) {
+            try tmp.dir.writeFile(s.io, .{ .sub_path = "descript.txt", .data = "name,Test\nsakura.name,A\n" });
+            _ = try s.resourceControl(a, .ghost, relay.time(s.io));
+            try std.testing.expect(!s.sound_access.allows(path));
+        }
+        const msg = try relay.decode(relay.Notice, a, try relay.encode(a, result));
+        _ = try s.handle(a, .{ .signal = &msg });
+        try std.testing.expectEqual(i == 2, s.sound_access.allows(path));
+    }
+}
+
+test "selected audio keeps Wine choices and local raises private without enabling arbitrary external playback" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const dialogs = @import("desktop/dialog.zig");
+    const Wire = struct {
+        const row = "\\__q[OnSelectMusic,0,\"Z:\\music\\a.mp3\"]Play\\__q";
+        const launch = "\\![raise,OnRestore]\\![timerraise,50,1,OnLater,Z:\\music\\a.mp3]\\![raise,OnPlayCmd,play,\"Z:\\music\\a.mp3\"]";
+        const ok = "SHIORI/3.0 200 OK\r\nValue: ";
+        const silent = "SHIORI/3.0 204 No Content\r\n\r\n";
+        downgrade: enum { none, reply, translation } = .none,
+        local: bool = true,
+        translation_lost_origin: bool = false,
+
+        fn call(ctx: *anyopaque, arena: Allocator, frame: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(arena, frame);
+            const id = msg.get("ID").?;
+            const local = is(msg.get("SecurityLevel").?, "local");
+            if (is(id, "OnTranslate")) {
+                const source = msg.get("Reference2") orelse "";
+                if (self.downgrade == .none and self.local != local) self.translation_lost_origin = true;
+                if (self.downgrade == .translation and is(source, "OnSelectMusic"))
+                    return "SHIORI/3.0 204 No Content\r\nSecurityLevel: external\r\n\r\n";
+                return silent;
+            }
+            if (is(id, "OnSystemDialog")) {
+                try std.testing.expect(local);
+                try std.testing.expectEqualStrings("Z:\\music\\a.mp3", msg.get("Reference2").?);
+                return ok ++ row ++ "\r\n\r\n";
+            }
+            if (is(id, "OnFileDropEx")) {
+                try std.testing.expect(!local);
+                return ok ++ row ++ "\r\n\r\n";
+            }
+            if (is(id, "OnSelectMusic")) {
+                try std.testing.expectEqual(self.local, local);
+                try std.testing.expectEqualStrings("Z:\\music\\a.mp3", msg.get("Reference1").?);
+                if (self.downgrade == .reply)
+                    return ok ++ launch ++ "\r\nSecurityLevel: external\r\n\r\n";
+                return ok ++ launch ++ "\r\n\r\n";
+            }
+            if (is(id, "OnRestore") or is(id, "OnLater")) {
+                try std.testing.expect(!local);
+                return silent;
+            }
+            if (is(id, "OnNext") or is(id, "OnSoundStop")) {
+                try std.testing.expect(local);
+                return ok ++ launch ++ "\r\n\r\n";
+            }
+            if (is(id, "OnPlayCmd")) {
+                try std.testing.expectEqual(self.local and self.downgrade == .none, local);
+                return ok ++ "\\![open,dialog,open]\\q[Pause,OnControl,pause]\\q[Resume,OnControl,resume]\\q[Stop,OnControl,stop]\\q[Next,OnNext]\\x[noclear]\\![sound,play,Z:\\music\\a.mp3]\r\n\r\n";
+            }
+            if (is(id, "OnControl")) {
+                try std.testing.expect(local);
+                return arena.print(ok ++ "\\C\\x[noclear]\\![sound,{s}]\r\n\r\n", .{msg.get("Reference0").?});
+            }
+            return error.UnexpectedRequest;
+        }
+
+        fn click(s: *Session, a: Allocator, index: u32) !void {
+            const p = &s.stage.player;
+            const link = p.link(0, index) orelse return error.MissingLink;
+            try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = .{
+                .part = .balloon,
+                .label = index,
+                .link_revision = p.linkRevision(0),
+                .choice_revision = link.revision,
+            }, .generation = s.stage.generation });
+        }
+
+        // Stop at a page boundary before playback would open a device.
+        fn command(s: *Session, expected: ?Bytes) !void {
+            const p = &s.stage.player;
+            try s.advance(p.due);
+            try s.advance(p.due);
+            try std.testing.expect(p.external and p.confidential and p.waiting);
+            p.advance(p.due);
+            const effect = (try p.step(p.due)).?;
+            if (expected) |cmd| {
+                try std.testing.expect(effect == .sound);
+                try std.testing.expectEqualStrings(cmd, effect.sound.args[1]);
+                if (is(cmd, "play")) try std.testing.expect(s.sound_access.allows(effect.sound.args[2]));
+            } else try std.testing.expect(effect == .finished);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    fixture.bridge.config.wine_shiori = true;
+    const s = &fixture.session;
+    var wire: Wire = .{};
+    s.client = .{ .charset = "UTF-8", .context = &wire, .call = Wire.call };
+    s.stage.info.others = &.{"Listener"};
+    try s.stage.start("\\![open,dialog,open,--id=musicfile]", false, 0);
+    try s.advance(0);
+    const cmd = (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).dialog.?;
+    var queue: dialogs.Queue = .{};
+    defer queue.deinit();
+    try queue.submit(std.testing.allocator, @splat(0), cmd);
+    var entry = queue.take().?;
+    defer entry.deinit();
+    try s.notice(a, try relay.dialogResult(a, &entry, .{ .path = "/music/a.mp3" }, s.client.charset));
+    const p = &s.stage.player;
+    try s.advance(p.due);
+    try Wire.click(s, a, 0);
+    try Wire.command(s, "play");
+    const timer = try s.timers.pop(s.gpa, a, std.math.maxInt(u64)) orelse return error.MissingTimer;
+    try s.directive(a, timer, 0, null);
+    for ([_]Bytes{ "pause", "resume", "stop", "play" }, 0..) |cmd_name, i| {
+        try Wire.click(s, a, @intCast(i));
+        try Wire.command(s, cmd_name);
+    }
+    try std.testing.expect(!wire.translation_lost_origin);
+    try std.testing.expectEqualStrings("", s.publicScript());
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+
+    const stop: t.Event = .{ .id = "OnSoundStop", .refs = &.{ "Z:\\music\\a.mp3", "end" }, .confidential = true };
+    try s.soundCompletion(a, stop, 1, true);
+    try Wire.command(s, "play");
+    // A local playlist opened later must derive scope only from the real
+    // clicked row's authorized reference, and respect either downgrade.
+    for ([_]@FieldType(Wire, "downgrade"){ .none, .none, .reply, .translation }, 0..) |downgrade, i| {
+        s.private_username = i == 1;
+        wire.downgrade = downgrade;
+        try s.play(a, .{ .id = "OnMenu" }, Wire.row, .replace, 0);
+        try s.advance(p.due);
+        try Wire.click(s, a, 0);
+        try Wire.command(s, if (downgrade == .none) "play" else null);
+    }
+    try std.testing.expect(!wire.translation_lost_origin);
+    wire = .{ .local = false };
+    _ = try s.send(a, stop);
+    try Wire.command(s, null);
+    const body = try relay.encode(a, relay.ExternalScript{ .text = Wire.row, .sender = "other" });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script, .payload = body } });
+    try s.advance(p.due);
+    try Wire.click(s, a, 0);
+    try Wire.command(s, null);
+    // The native drop can play approved tracks but never acquires a
+    // local wire origin, including a retained choice and its raise.
+    try tmp.dir.writeFile(s.io, .{ .sub_path = "dropped.mp3", .data = "" });
+    try s.gesture(a, .{ .input = .{ .kind = .drop, .text = try tmp.dir.realPathFileAlloc(s.io, "dropped.mp3", a) } });
+    try s.advance(p.due);
+    try Wire.click(s, a, 0);
+    try Wire.command(s, "play");
+    try std.testing.expect(!wire.translation_lost_origin);
+    wire = .{};
+    // A later local menu can use the already selected file. Its literal
+    // command still must not be recorded or sent to a listening peer.
+    try s.play(a, .{ .id = "OnMenu" }, "\\![sound,play,Z:\\music\\a.mp3]", .replace, 0);
+    try std.testing.expectEqualStrings("", s.publicScript());
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
@@ -11046,6 +11246,7 @@ test "native drop through the input queue partitions packages and directories an
     const window: t.WindowId = .{ .scope = 42, .part = .balloon };
     try fixture.bridge.post(.{ .input = .{ .kind = .drop, .window = window, .text = files[1], .drop_enter = true } });
     try drainGestures(a, &fixture.session);
+    try std.testing.expect(!fixture.session.sound_access.allows(files[1]));
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     const mixed = try std.mem.join(a, "\x01", &.{ files[0], files[1], directory, files[2], files[3] });
     for ([_]Bytes{ mixed, combined, combined }) |paths|
@@ -11053,6 +11254,10 @@ test "native drop through the input queue partitions packages and directories an
     @memset(mixed, 0);
     try drainGestures(a, &fixture.session);
     try std.testing.expectEqual(0, wire.expected.len);
+    try std.testing.expect(fixture.session.sound_access.allows(files[0]));
+    try std.testing.expect(fixture.session.sound_access.allows(files[3]));
+    try std.testing.expect(fixture.session.sound_access.allows(try std.fs.path.join(a, &.{ directory, "child.wav" })));
+    try std.testing.expect(!fixture.session.sound_access.allows(files[1]));
     const install = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
     try std.testing.expectEqual(.install, install.kind);
     try std.testing.expectEqual(2, install.others.len);
@@ -11360,6 +11565,8 @@ test "native drop queued commit waits for every entry event and its reply" {
     try session.advance(now);
     try std.testing.expectEqual(1, wire.count);
     try std.testing.expectEqualStrings("OnFileDropping", (try session.stage.player.actors(a))[0].text);
+    const dropped = try tmp.dir.realPathFileAlloc(std.testing.io, "descript.txt", a);
+    try std.testing.expect(!session.sound_access.allows(dropped));
     try session.scheduled(a, now + 1000);
     try session.advance(now + 1000);
     try std.testing.expectEqual(2, wire.count);
@@ -11368,6 +11575,7 @@ test "native drop queued commit waits for every entry event and its reply" {
     try session.scheduled(a, now + 2000);
     try session.advance(now + 2000);
     try std.testing.expectEqual(4, wire.count);
+    try std.testing.expect(session.sound_access.allows(dropped));
     const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
     try std.testing.expectEqual(.request_install, notice.kind);
     try std.testing.expectEqual(12, notice.scope);
@@ -11872,6 +12080,7 @@ test "native drop keeps multiline text and URLs external and never installs type
         try drainGestures(a, &fixture.session);
     }
     try std.testing.expectEqual(Wire.fields.len, wire.index);
+    try std.testing.expect(!fixture.session.sound_access.allows("/tmp/one.nar"));
     const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
     try std.testing.expectEqual(.request_install, msg.kind);
     try std.testing.expectEqual(3, msg.scope);
@@ -15804,6 +16013,8 @@ const Session = struct {
     calendar_speaking: bool = false,
     calendar_resume: ?u64 = null,
     pending_drop: ?drops.Pending = null,
+    sound_access: SoundAccess = .{},
+    selected_audio: ?t.AudioReceipt = null,
     install_feedback: std.Deque(Bytes) = .empty,
     install_feedback_bytes: usize = 0,
     install_feedback_at: ?u64 = null,
@@ -15893,6 +16104,7 @@ const Session = struct {
         self.inspector.clearScripts();
         self.deferred_display.deinit(self.gpa);
         self.bridge.sound.stop(self.io, self.gpa);
+        self.sound_access.revoke(self.gpa);
         self.archives.deinit();
         self.web.deinit();
         self.vanish.reset(self.gpa);
@@ -15952,6 +16164,59 @@ const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const input = if (event.base != null and is(event.base.?, "OnBoot")) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
         return self.fire(a, input, .replace, self.cause);
+    }
+
+    fn dropRecipient(self: *Session) drops.Recipient {
+        return .{ .events = self.dispatcher(), .selected = selectedDrop };
+    }
+
+    fn selectedDrop(ctx: *anyopaque, a: Allocator, event: t.Event, kind: SoundAccess.Kind) anyerror!t.Answer {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.selectedPaths(a, event, kind, 0, self.cause);
+    }
+
+    // Only the native drop adapter and the supervisor's private picker
+    // receipt enter here. An event ID (even a custom On... ID) is just data.
+    fn selectedPaths(self: *Session, a: Allocator, event: t.Event, kind: SoundAccess.Kind, comptime index: usize, depth: u8) !t.Answer {
+        if (!self.online() or self.done or self.close_by != null) return .{};
+        const path = event.refs[index].?;
+        var incoming = event;
+        var granted = false;
+        if (index == 0 and std.mem.findScalar(u8, path, 1) != null) {
+            // Only the validated native file list has a delimiter. A single
+            // dialog filename containing SOH must never mint two grants.
+            var names = std.mem.splitScalar(u8, path, 1);
+            var files: [drops.max_items]Bytes = undefined;
+            var count: usize = 0;
+            while (names.next()) |name| {
+                if (try self.sound_access.grant(self.gpa, name, kind)) granted = true;
+                if (self.bridge.config.wine_shiori) files[count] = try SoundAccess.winePath(a, name, kind);
+                count += 1;
+            }
+            if (self.bridge.config.wine_shiori)
+                incoming.refs = try a.dupe(?Bytes, &.{ try std.mem.join(a, "\x01", files[0..count]), event.refs[1] });
+        } else {
+            granted = try self.sound_access.grant(self.gpa, path, kind);
+            if (self.bridge.config.wine_shiori) {
+                const values = try a.dupe(?Bytes, event.refs);
+                values[index] = try SoundAccess.winePath(a, path, kind);
+                incoming.refs = values;
+            }
+        }
+        return self.fireScoped(a, incoming, .replace, depth, if (granted) .{
+            .epoch = self.sound_access.epoch,
+            .local_origin = index == 2, // Picker result, never a native drop.
+        } else null);
+    }
+
+    fn currentAudio(self: *const Session, selected: ?t.AudioReceipt) ?t.AudioReceipt {
+        const receipt = selected orelse return null;
+        return if (receipt.epoch == self.sound_access.epoch) receipt else null;
+    }
+
+    fn hasSelectedPath(self: *const Session, args: []const Bytes) bool {
+        for (args) |arg| if (self.sound_access.allows(arg)) return true;
+        return false;
     }
 
     fn clockHost(self: *Session) sntp.Host {
@@ -16074,6 +16339,8 @@ const Session = struct {
         // Even after a full Ghost reset, OnDestroy can issue more sound
         // commands. Retire those before handing callbacks to a new engine.
         self.bridge.sound.beginShutdown(self.io, self.gpa);
+        self.sound_access.revoke(self.gpa);
+        drops.cancel(&self.pending_drop);
         if (channel.loaded) {
             try channel.unload(a, self.stage.g);
             try self.releasePeers(a);
@@ -16149,6 +16416,7 @@ const Session = struct {
             self.web_root = null;
             self.archives.cancel();
             self.bridge.sound.beginShutdown(self.io, self.gpa);
+            self.sound_access.revoke(self.gpa);
             self.cancelPointer();
             self.listen_talk = .disabled;
             self.listen_surface = false;
@@ -16185,7 +16453,7 @@ const Session = struct {
 
     fn publicScript(self: *const Session) Bytes {
         const player = &self.stage.player;
-        if (player.confidential or player.external or std.mem.findAny(u8, player.source, "\r\n\x00") != null) return "";
+        if (player.confidential or player.private_audio or player.external or std.mem.findAny(u8, player.source, "\r\n\x00") != null) return "";
         return player.source;
     }
 
@@ -16462,6 +16730,10 @@ const Session = struct {
     }
 
     fn fire(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8) anyerror!t.Answer {
+        return self.fireScoped(a, event, mode, depth, null);
+    }
+
+    fn fireScoped(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8, selected: ?t.AudioReceipt) anyerror!t.Answer {
         if (inspector.reserved(event.id)) return error.DeveloperOnly;
         // The supervisor's update outlives a SHIORI unload/reload cycle.
         if (event.update_started) self.stage.clearBalloonCaption(.number);
@@ -16474,8 +16746,9 @@ const Session = struct {
         self.cause = depth + 1;
         defer self.cause = old_cause;
         var ev = event;
+        ev.confidential = ev.confidential or selected != null;
         const parent = self.authority;
-        self.authority = parent.event(event.sender_type, event.external);
+        self.authority = parent.event(event.sender_type, event.external or selected != null);
         defer self.authority = parent;
         const old_suppression = self.suppress_log;
         // Legacy requests may originate outside the balloon editor. Keep
@@ -16491,11 +16764,24 @@ const Session = struct {
         const prior_private = self.confidential_context;
         const private_args = privateReferences(ev.refs);
         const private_input = ev.confidential or prior_private or private_args;
+        if (!private_input and self.sound_access.entries.items.len != 0) for (ev.refs) |ref| {
+            if (self.sound_access.allows(ref orelse continue)) {
+                ev.confine_reply = true;
+                break;
+            }
+        };
         ev.confidential = private_input or ev.confine_reply;
         self.confidential_context = ev.confidential;
         defer self.confidential_context = prior_private;
         ev.status = try self.status(a);
-        const answer = try self.exchange(a, ev, mode);
+        // SecurityLevel identifies the origin to SHIORI (some engines use
+        // a separate event namespace). It is not host playback authority.
+        var request = ev;
+        if (selected) |receipt| request.external = !receipt.local_origin;
+        const answer = try self.exchange(a, request, mode);
+        const prior_audio = self.selected_audio;
+        self.selected_audio = if (!request.external and answer.external) null else selected;
+        defer self.selected_audio = prior_audio;
         if (answer.marker) |marker| ev.marker = marker;
         // Both calls are data-only. A profile echo in a ValueNotify must not
         // become a nested request, a timer or a peer communication.
@@ -16504,7 +16790,7 @@ const Session = struct {
         // A profile-only continuation still cannot publish to peers. Actual
         // private input and the SHIORI's own downgrade always win.
         const local_continuation = mode == .restart and !private_args and self.profileContinuation();
-        ev.external = ev.external or answer.external or (private_input and !local_continuation);
+        ev.external = ev.external or answer.external or selected != null or (private_input and !local_continuation);
         // Provider grants name one Ghost, never a communication target
         // or a second script submitted through ValueNotify.
         const confined = biff.privateEvent(ev) or mode == .sntp_reply;
@@ -16512,7 +16798,7 @@ const Session = struct {
         if (mode != .menu_resource and speaks(answer) and !self.done) {
             const script = answer.script.?;
             if (answer.target) |target| if (!confined and target.len != 0 and !ev.confidential and !privateScript(script) and
-                !privateScript(target) and !privateReferences(answer.extras))
+                !privateScript(target) and !privateReferences(answer.extras) and !self.sound_access.mentions(script))
             {
                 const args = try a.alloc(?Bytes, 2 + answer.extras.len);
                 args[0] = self.stage.info.sakura;
@@ -16581,9 +16867,10 @@ const Session = struct {
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             var request = event;
-            request.external = self.external;
+            request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external;
             request.confidential = self.confidential or self.owner.private_username;
             const response = try self.owner.client.request(a, request);
+            if (!request.external and response.external) self.owner.selected_audio = null;
             self.external = self.external or response.external;
             for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, request.confidential);
             return response;
@@ -16604,6 +16891,8 @@ const Session = struct {
         defer self.suppress_log = old_suppression;
         const prior_private = self.confidential_context;
         const sensitive = privateScript(text) or privateReferences(ev.refs);
+        const named_audio = !ev.confidential and self.sound_access.mentions(text);
+        self.suppress_log = self.suppress_log or named_audio;
         self.confidential_context = prior_private or ev.confidential or ev.confine_reply or sensitive;
         defer self.confidential_context = prior_private;
         const inherited = mode == .restart and !ev.external and self.profileContinuation();
@@ -16617,7 +16906,8 @@ const Session = struct {
                     script = try state.expand(a, ev, translated);
             }
         }
-        if (self.translators.active() and !state.external and !state.confidential and !self.private_username and !privateScript(script) and !ev.notranslate)
+        const private_audio = named_audio or (!ev.confidential and script.ptr != text.ptr and self.sound_access.mentions(script));
+        if (self.translators.active() and !state.external and !state.confidential and !private_audio and !self.private_username and !privateScript(script) and !ev.notranslate)
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
         // Profile owners can interpolate a saved name even in plain text.
         // Keep that broadcast restriction distinct from untrusted input.
@@ -16626,7 +16916,7 @@ const Session = struct {
         const profile_only = self.private_username and !sensitive_reply and !state.external;
         // Retain only the original local reply, not the expansion of user
         // variables, references, inspector input, or a remote script.
-        if (self.inspector.unlocked and self.close_by == null and !private and !self.suppress_log and !state.external and ev.id.len != 0)
+        if (self.inspector.unlocked and self.close_by == null and !private and !private_audio and !self.suppress_log and !state.external and ev.id.len != 0)
             try self.inspector.record(self.gpa, text);
         if (mode == .replace or mode == .restricted_link or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
@@ -16644,6 +16934,8 @@ const Session = struct {
                 .script = script,
                 .external = state.external,
                 .profile_only = profile_only,
+                .selected_audio = self.selected_audio,
+                .private_audio = private_audio,
                 .depth = depth,
                 .voice_generation = self.voice_origin,
                 .kind = switch (mode) {
@@ -16668,6 +16960,8 @@ const Session = struct {
         if (!player.busy or script.len == 0) return;
         const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
+        player.programs[player.depth - 1].selected_audio = self.selected_audio;
+        player.private_audio = player.private_audio or private_audio;
         if (mode == .restart) player.programs[0].profile_only = profile_only;
         if (ev.marker) |marker| try player.attribute(null, marker);
         if (mode == .restart) {
@@ -16700,6 +16994,8 @@ const Session = struct {
         script: Bytes,
         external: bool,
         profile_only: bool = false,
+        selected_audio: ?t.AudioReceipt = null,
+        private_audio: bool = false,
         depth: u8 = 0,
         voice_generation: ?u64 = null,
         kind: enum { dialogue, restricted_link, web, sntp } = .dialogue,
@@ -16723,6 +17019,8 @@ const Session = struct {
         try self.stage.start(talk.script, talk.external or talk.kind == .sntp, relay.time(self.io));
         self.stage.player.programs[0].event_depth = talk.depth;
         self.stage.player.programs[0].profile_only = talk.profile_only;
+        self.stage.player.programs[0].selected_audio = talk.selected_audio;
+        self.stage.player.private_audio = talk.private_audio;
         self.temporary_since = null;
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
@@ -16755,7 +17053,7 @@ const Session = struct {
             self.stage.player.speech.updating = ev.update_talk;
             self.sstp_talk = is(ev.sender_type, "external,sstp") or is(ev.sender_type, "external,sstp,communicate");
             if (!ev.nodescript) try self.stage.player.attribute(if (self.sstp_talk) ev.sender else null, ev.marker);
-            if (!confidential and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
+            if (!confidential and !talk.private_audio and self.stage.info.others.len > 0) try self.observe(a, ev, talk.script, talk.external, talk.depth);
         }
         self.depth = talk.depth;
         self.playing_install = self.capturing_install;
@@ -16803,12 +17101,18 @@ const Session = struct {
         try self.bridge.signal(a, .{ .kind = .talk_after, .event = event, .depth = self.depth + 1 });
     }
 
-    fn sound(self: *Session, a: Allocator, token: *const sakura.Token, depth: u8, confidential: bool) anyerror!?u64 {
+    fn sound(self: *Session, a: Allocator, token: *const sakura.Token, depth: u8, confidential: bool) anyerror!?@import("sound/engine.zig").Wait {
         // Includes ValueNotify and both forms of wait. No decoder, output
         // device or playback window should be opened for a muted Ghost.
         if (self.stage.quiet) return null;
         if (self.close_by != null and token.args.len >= 2 and is(token.args[1], "cdplay")) return null;
+        // Ordinary Ghost programs can use both package and selected tracks.
+        // A private continuation gets only selected tracks; peer and SSTP
+        // programs never borrow the Ghost's selection, even at local level.
+        const access = self.selected_audio != null or self.authority == .ghost;
         return self.bridge.sound.command(.{
+            .access = if (access) &self.sound_access else null,
+            .selected_only = self.selected_audio != null,
             .io = self.io,
             .gpa = self.gpa,
             .paths = .{ .root = self.stage.g.root, .master = self.stage.g.master },
@@ -16818,7 +17122,8 @@ const Session = struct {
         }, token) catch |err| {
             if (err == error.OutOfMemory) return err;
             const name = token.args[if (is(token.name, "!")) @as(usize, 2) else 0];
-            const event = try @import("sound/engine.zig").failureEvent(a, name, err, confidential);
+            const private = confidential or self.sound_access.allows(name);
+            const event = try @import("sound/engine.zig").failureEvent(a, name, err, private);
             _ = try self.fire(a, event, .replace, depth + 1);
             return null;
         };
@@ -16850,7 +17155,7 @@ const Session = struct {
                 try self.tray(a, token.args, depth);
             } else if (!external and is(token.args[0], "gamepad")) {
                 self.configurePad(token.args);
-            } else if (!external and is(token.args[0], "sound")) {
+            } else if ((!external or self.selected_audio != null) and is(token.args[0], "sound")) {
                 _ = try self.sound(a, &token, depth, confidential);
             } else if (!external and token.args.len >= 4 and is(token.args[1], "property")) {
                 try self.property(a, .{ .kind = if (is(token.args[0], "get")) .get_property else .set_property, .args = token.args, .value = token.args[2] }, depth);
@@ -16869,7 +17174,13 @@ const Session = struct {
         // timer, including timers raised through a retained private link.
         if (d.confidential and self.voice_origin != null and d.delay != null) return;
         if (d.delay != null) return self.timers.set(self.gpa, relay.time(self.io), d);
-        try self.directive(a, d, depth);
+        // Only the immediate same-Ghost raise carrying an authorized path
+        // inherits a selection. Timers never store a receipt.
+        const selected = if (self.selected_audio != null and d.kind == .raise and d.target == null and self.hasSelectedPath(d.refs))
+            self.selected_audio
+        else
+            null;
+        try self.directive(a, d, depth, selected);
     }
 
     fn pluginScript(self: *Session, a: Allocator, script: @import("session/plugin_events.zig").Script, depth: u8) !void {
@@ -16882,7 +17193,7 @@ const Session = struct {
         }, script.text, .replace, depth);
     }
 
-    fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8) anyerror!void {
+    fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8, selected: ?t.AudioReceipt) anyerror!void {
         if (depth >= max_depth) return error.EventChainLimit;
         const parent = self.authority;
         self.authority = d.authority;
@@ -16921,11 +17232,11 @@ const Session = struct {
         if (d.target) |name| {
             try self.bridge.signal(a, .{ .kind = .other_call, .target = name, .event = event, .depth = depth + 1 });
         } else {
-            _ = try self.fire(a, try detached(a, event), switch (d.kind) {
+            _ = try self.fireScoped(a, try detached(a, event), switch (d.kind) {
                 .embed => .embed,
                 .embedrestart => .restart,
                 else => .replace,
-            }, depth + 1);
+            }, depth + 1, selected);
         }
     }
 
@@ -17874,6 +18185,8 @@ const Session = struct {
                 if (cmd.kind != .close) {
                     if (self.depth >= max_depth) return false;
                     cmd.callback_depth = self.depth + 1;
+                    if (self.authority == .ghost and (cmd.kind == .open or cmd.kind == .folder))
+                        cmd.selection_epoch = self.sound_access.epoch;
                 }
                 try self.bridge.signal(a, .{ .kind = .system_dialog, .dialog = cmd });
                 return true;
@@ -18014,7 +18327,7 @@ const Session = struct {
         if (self.bridge.config.headless or self.close_by != null or self.done) return;
         const url = std.mem.trim(u8, raw, " \t");
         _ = @import("nar/requests.zig").parse(&.{ "url", url }) catch return;
-        try drops.dispatch(a, self.bridge, self.dispatcher(), .{
+        try drops.dispatch(a, self.bridge, self.dropRecipient(), .{
             .kind = .drop,
             .drop_kind = .text,
             .window = .{ .scope = scope },
@@ -18138,6 +18451,9 @@ const Session = struct {
 
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link, g: relay.Gesture) !bool {
         const confidential = link.confidential;
+        const parent = self.authority;
+        if (parent == .ghost) self.authority = link.authority;
+        defer self.authority = parent;
         // A public \C continuation can leave a private choice on the page.
         const blocked = self.desktop_blocked;
         self.desktop_blocked = blocked or !link.desktop_allowed;
@@ -18148,10 +18464,20 @@ const Session = struct {
             try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), mode, 0);
             return true;
         }
+        // A later, locally opened playlist has no picker callback on its
+        // stack. Only a physical choice with an already enrolled reference
+        // can resume that chain. Never infer authority from the event ID.
+        var selected = self.currentAudio(link.selected_audio);
+        if (link.selected_audio == null and self.authority == .ghost and !link.external and
+            (!confidential or link.profile_only) and !private and link.voice_generation == null and
+            !self.confidential_context and self.hasSelectedPath(link.refs))
+        {
+            selected = .{ .epoch = self.sound_access.epoch, .local_origin = true };
+        }
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
             var event = try detached(a, candidate orelse continue);
             event.confidential = confidential;
-            if (speaks(try self.fire(a, biff.protect(event, private), mode, self.cause)) or !self.currentBalloon(g)) return true;
+            if (speaks(try self.fireScoped(a, biff.protect(event, private), mode, self.cause, selected)) or !self.currentBalloon(g)) return true;
         }
         return false;
     }
@@ -18546,7 +18872,7 @@ const Session = struct {
                     try self.asset_requests.submit(a, self.bridge, .{ .dropped = input.text }, null, "", 0);
                     return;
                 }
-                try drops.dispatch(a, self.bridge, self.dispatcher(), input, self.client.charset, &self.pending_drop);
+                try drops.dispatch(a, self.bridge, self.dropRecipient(), input, self.client.charset, &self.pending_drop);
             },
             .move, .leave, .focus_lost => {
                 if (input.kind != .move or player.critical) {
@@ -18991,6 +19317,13 @@ const Session = struct {
                 if (msg.kind == .talk_after and self.listen_talk != .after) return;
                 if (msg.kind == .surface and !self.listen_surface) return;
                 if (msg.event) |event| {
+                    if (msg.picked) |picked| {
+                        if (picked.epoch != self.sound_access.epoch) return;
+                        if (msg.kind != .event or !event.confidential or !event.confine_reply or event.external or
+                            event.refs.len != 3 or event.refs[2] == null) return error.InvalidWorkerCommand;
+                        _ = try self.selectedPaths(a, event, picked.kind, 2, msg.depth);
+                        return;
+                    }
                     // A peer's local script is not local authority here. Mark
                     // it before dispatch so nested raises and ValueNotify
                     // inherit the same boundary as the visible reply.
@@ -19060,6 +19393,7 @@ const Session = struct {
         self.cancelInstallation();
         errdefer self.close_by = null;
         self.bridge.sound.beginShutdown(self.io, self.gpa);
+        self.sound_access.revoke(self.gpa);
         self.archives.cancel();
         self.web.deinit();
         self.inspector.reset(a, self.inspectorDispatcher());
@@ -19418,6 +19752,9 @@ const Session = struct {
             .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => self.bridge.config.permissions() == .ssp,
             else => false,
         };
+        const parent = self.authority;
+        self.authority = if (local) .local_sstp else .external;
+        defer self.authority = parent;
         switch (frame.kind) {
             .request, .request_untranslated, .local_request, .local_request_untranslated => {
                 if (!self.online()) return error.ShioriUnloaded;
@@ -19646,7 +19983,7 @@ const Session = struct {
             }
         }
         try self.resumeHeadlines(a, now);
-        try drops.resumeDue(a, self.bridge, self.dispatcher(), &self.pending_drop, now);
+        try drops.resumeDue(a, self.bridge, self.dropRecipient(), &self.pending_drop, now);
         try self.resumeInstallation(a, now);
         try self.resumeVoice(a, now);
         try self.resumeBiff(a, now);
@@ -19691,7 +20028,7 @@ const Session = struct {
         // Bound any one pass even if several hundred timers expire together.
         for (0..16) |_| {
             const d = try self.timers.pop(self.gpa, a, now) orelse break;
-            try self.directive(a, d, 0);
+            try self.directive(a, d, 0, null);
         }
     }
 
@@ -19713,6 +20050,14 @@ const Session = struct {
             !self.stage.player.external and !self.done and self.close_by == null and !self.bridge.stop.isSet();
     }
 
+    fn soundCompletion(self: *Session, a: Allocator, event: t.Event, depth: u8, granted: bool) !void {
+        const selected = granted and is(event.id, "OnSoundStop") and self.sound_access.allows(event.refs[0].?);
+        _ = try self.fireScoped(a, event, .replace, depth, if (selected) .{
+            .epoch = self.sound_access.epoch,
+            .local_origin = !event.external,
+        } else null);
+    }
+
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
         const entered = relay.time(self.io);
@@ -19725,7 +20070,7 @@ const Session = struct {
         defer scratch.deinit();
         for (0..@import("sound/engine.zig").max_events) |_| {
             const completion = try self.bridge.sound.take(self.io, self.gpa, scratch.allocator()) orelse break;
-            _ = try self.fire(scratch.allocator(), completion.event, .replace, completion.depth);
+            try self.soundCompletion(scratch.allocator(), completion.event, completion.depth, completion.granted);
         }
         // A detached callback may belong to a long-finished talk. Don't
         // route its errors through playback cancellation. The loop still
@@ -19760,6 +20105,9 @@ const Session = struct {
             const prior_authority = self.authority;
             self.authority = stage.player.authority;
             defer self.authority = prior_authority;
+            const prior_audio = self.selected_audio;
+            self.selected_audio = if (stage.player.busy) self.currentAudio(stage.player.programs[stage.player.depth - 1].selected_audio) else null;
+            defer self.selected_audio = prior_audio;
             const prior_private = self.confidential_context;
             self.confidential_context = stage.player.confidential;
             defer self.confidential_context = prior_private;
@@ -19811,7 +20159,8 @@ const Session = struct {
                     self.done = if (self.vanish.playing()) try self.vanish.complete(self.bridge, a) else true;
                 },
                 .sound => |token| {
-                    if (try self.sound(a, token, self.depth, stage.player.confidential)) |serial| stage.waiting = .{ .sound = serial };
+                    if (stage.player.external and self.selected_audio == null) continue;
+                    if (try self.sound(a, token, self.depth, stage.player.confidential)) |snapshot| stage.waiting = .{ .sound = snapshot };
                 },
                 .directive => |d| if (!stage.player.biff and stage.player.clock_access != .compare and stage.player.clock_access != .restricted) {
                     self.voice_origin = stage.player.voice_generation;

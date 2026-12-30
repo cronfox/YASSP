@@ -40,6 +40,9 @@ pub const Command = struct {
     kind: enum { open, save, folder, color, close },
     // Captured when opening: a later close may come from an unrelated talk.
     callback_depth: u8 = 0,
+    // Private interpreter generation. Neither --id nor a script callback
+    // can turn a stale dialog into a grant for a reloaded Ghost.
+    selection_epoch: ?u64 = null,
     id: Bytes = "",
     title: Bytes = "",
     dir: Bytes = "",
@@ -114,7 +117,12 @@ pub const Entry = struct {
         const cmd = self.command;
         const value: ?Bytes = if (self.cancelled) null else switch (selection) {
             .cancel => null,
-            .path => |path| if (safe(path) and std.fs.path.isAbsolute(path)) try cmd.withExtension(a, path) else null,
+            .path => |path| if (!safe(path) or !std.fs.path.isAbsolute(path))
+                null
+            else if (cmd.kind == .save)
+                try cmd.withExtension(a, path)
+            else
+                path,
             .rgb => |c| try std.fmt.allocPrint(a, "{d},{d},{d}", .{ c >> 16, (c >> 8) & 255, c & 255 }),
         };
         const refs = try a.alloc(?Bytes, if (value != null) 3 else 2);

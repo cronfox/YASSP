@@ -1,4 +1,4 @@
-//! Optional system codecs for in-memory audio and a nonblocking ALSA sink.
+//! Optional system codecs for local audio and a nonblocking ALSA sink.
 const std = @import("std");
 const pcm = @import("clip.zig");
 const Io = std.Io;
@@ -76,38 +76,50 @@ pub const Output = struct {
     }
 };
 
-const Gst = struct {
-    gst_init_check: *const fn (?*c_int, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
-    gst_parse_launch: *const fn (Z, ?*anyopaque) callconv(.c) ?Handle,
-    gst_bin_get_by_name: *const fn (Handle, Z) callconv(.c) ?Handle,
-    gst_element_set_state: *const fn (Handle, c_int) callconv(.c) c_int,
-    gst_object_unref: *const fn (Handle) callconv(.c) void,
-    gst_buffer_new_allocate: *const fn (?Handle, usize, ?Handle) callconv(.c) ?Handle,
-    gst_buffer_fill: *const fn (Handle, usize, [*]const u8, usize) callconv(.c) usize,
-    gst_buffer_get_size: *const fn (Handle) callconv(.c) usize,
-    gst_buffer_extract: *const fn (Handle, usize, [*]u8, usize) callconv(.c) usize,
-    gst_app_src_push_buffer: *const fn (Handle, Handle) callconv(.c) c_int,
-    gst_app_src_end_of_stream: *const fn (Handle) callconv(.c) c_int,
-    gst_app_sink_try_pull_sample: *const fn (Handle, u64) callconv(.c) ?Handle,
-    gst_app_sink_is_eos: *const fn (Handle) callconv(.c) c_int,
-    gst_sample_get_buffer: *const fn (Handle) callconv(.c) ?Handle,
-    gst_sample_unref: *const fn (Handle) callconv(.c) void,
-};
+const Gst = @import("gstreamer.zig");
+const Ffmpeg = @import("ffmpeg.zig");
 
-// The registry and its native plug-ins are process-global. Never dlclose a
-// successfully initialized GStreamer while its worker pool is still alive.
-threadlocal var codecs: ?Gst = null;
-fn codecApi() !Gst {
-    if (codecs) |api| return api;
-    var lib = std.DynLib.open("libgstapp-1.0.so.0") catch return error.CodecUnavailable;
-    const api = bind(Gst, &lib) catch {
-        lib.close();
-        return error.CodecUnavailable;
-    };
-    if (api.gst_init_check(null, null, null) == 0) return error.CodecUnavailable;
-    codecs = api;
-    return api;
-}
+pub const Stream = struct {
+    hz: u32 = pcm.rate,
+    total_frames: ?u64,
+    decoder: union(enum) { gst: Gst, ffmpeg: Ffmpeg },
+
+    pub fn open(io: Io, a: std.mem.Allocator, file: Io.File, size: u64) !Stream {
+        const gst = Gst.open(io, a, file, size) catch |err| switch (err) {
+            error.CodecUnavailable, error.InvalidAudio, error.CodecTimeout => {
+                const ff = Ffmpeg.open(io, a, file) catch |fallback| switch (fallback) {
+                    error.FileNotFound, error.AccessDenied => return err,
+                    else => return fallback,
+                };
+                return .{ .total_frames = ff.total_frames, .decoder = .{ .ffmpeg = ff } };
+            },
+            else => return err,
+        };
+        return .{ .total_frames = gst.total_frames, .decoder = .{ .gst = gst } };
+    }
+
+    pub fn read(self: *Stream, io: Io, frames: []pcm.Frame) !usize {
+        switch (self.decoder) {
+            inline else => |*decoder| {
+                const n = try decoder.read(io, frames);
+                self.total_frames = decoder.total_frames;
+                return n;
+            },
+        }
+    }
+
+    pub fn seek(self: *Stream, io: Io, frame: u64) !void {
+        switch (self.decoder) {
+            inline else => |*decoder| try decoder.seek(io, frame),
+        }
+    }
+
+    pub fn close(self: *Stream, io: Io) void {
+        switch (self.decoder) {
+            inline else => |*decoder| decoder.close(io),
+        }
+    }
+};
 
 const DiscApi = struct {
     gst_init_check: *const fn (?*c_int, ?*anyopaque, ?*anyopaque) callconv(.c) c_int,
@@ -119,8 +131,8 @@ const DiscApi = struct {
     gst_object_unref: *const fn (Handle) callconv(.c) void,
 };
 
-// As with codecApi, keep the system registry resident. The drive provider
-// doesn't require libgstapp or any of the package decoder plug-ins.
+// Keep the system registry resident. The drive provider doesn't require
+// libgstapp or any of the local decoder plug-ins.
 threadlocal var disc_api: ?DiscApi = null;
 fn discApi() !DiscApi {
     if (disc_api) |api| return api;
@@ -189,44 +201,3 @@ pub const Disc = struct {
         _ = linux.close(self.fd);
     }
 };
-
-/// Deliberately no playbin, URI source, file source or generic container
-/// probing. Only audio pads from the selected local demuxer reach decodebin.
-pub fn decode(io: Io, a: std.mem.Allocator, bytes: []const u8, container: pcm.Container) !pcm.Clip {
-    const start = "appsrc name=input ! ";
-    const end = " ! decodebin ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=2,rate=48000 ! appsink name=output max-buffers=4 sync=false";
-    const pipeline: Z = switch (container) {
-        .mp3 => start ++ "mpegaudioparse" ++ end,
-        .asf => start ++ "asfdemux ! audio/x-wma" ++ end,
-        .mp4 => start ++ "qtdemux ! audio/mpeg" ++ end,
-    };
-    const api = try codecApi();
-    const graph = api.gst_parse_launch(pipeline, null) orelse return error.CodecUnavailable;
-    defer api.gst_object_unref(graph);
-    const src = api.gst_bin_get_by_name(graph, "input") orelse return error.CodecUnavailable;
-    defer api.gst_object_unref(src);
-    const sink = api.gst_bin_get_by_name(graph, "output") orelse return error.CodecUnavailable;
-    defer api.gst_object_unref(sink);
-    defer _ = api.gst_element_set_state(graph, 1); // NULL
-    if (api.gst_element_set_state(graph, 4) == 0) return error.CodecUnavailable; // PLAYING
-    const buffer = api.gst_buffer_new_allocate(null, bytes.len, null) orelse return error.OutOfMemory;
-    _ = api.gst_buffer_fill(buffer, 0, bytes.ptr, bytes.len);
-    if (api.gst_app_src_push_buffer(src, buffer) != 0 or api.gst_app_src_end_of_stream(src) != 0) return error.InvalidAudio;
-    var frames: std.ArrayList(pcm.Frame) = .empty;
-    errdefer frames.deinit(a);
-    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 2000;
-    while (Io.Clock.awake.now(io).toMilliseconds() < deadline) {
-        const sample = api.gst_app_sink_try_pull_sample(sink, 20 * std.time.ns_per_ms) orelse {
-            if (api.gst_app_sink_is_eos(sink) == 0) continue;
-            if (frames.items.len == 0) return error.InvalidAudio;
-            return .{ .frames = try frames.toOwnedSlice(a), .hz = pcm.rate };
-        };
-        defer api.gst_sample_unref(sample);
-        const buf = api.gst_sample_get_buffer(sample) orelse return error.InvalidAudio;
-        const size = api.gst_buffer_get_size(buf);
-        if (size % 4 != 0 or size / 4 > pcm.max_frames - frames.items.len) return error.FileTooBig;
-        const destination = try frames.addManyAsSlice(a, size / 4);
-        if (api.gst_buffer_extract(buf, 0, std.mem.sliceAsBytes(destination).ptr, size) != size) return error.InvalidAudio;
-    }
-    return error.CodecTimeout;
-}

@@ -1,0 +1,158 @@
+//! Only the host resolves paths. Decoders receive a seekable regular file,
+//! never a caller-supplied filename, device, playlist or network URI.
+const std = @import("std");
+const builtin = @import("builtin");
+const Access = @import("access.zig");
+const Assets = @import("../balloon/inline/assets.zig");
+const Wave = @import("wave.zig");
+const pcm = @import("clip.zig");
+const Stream = if (builtin.os.tag == .windows) @import("windows.zig").Stream else @import("linux.zig").Stream;
+const Io = std.Io;
+const Bytes = []const u8;
+const Source = @This();
+pub const Paths = struct { master: Bytes, root: Bytes };
+
+file: Io.File,
+decoder: union(enum) { wave: Wave, system: Stream },
+
+extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) c_uint;
+
+fn resolve(io: Io, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Assets.LocalFile {
+    var scratch: [4096]u8 = undefined;
+    const path = Access.nativePath(name, &scratch);
+    for ([_]Bytes{ ".m3u", ".m3u8", ".pls", ".asx", ".wpl", ".wax", ".wvx", ".xspf", ".mpd", ".smil", ".cue" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(path, ext)) return error.UnsafePath;
+    }
+    if (legacy and !std.ascii.endsWithIgnoreCase(path, ".wav") and !std.ascii.endsWithIgnoreCase(path, ".wave")) return error.UnsafePath;
+    if (granted) {
+        // Only names matched by Access.allows at enqueue reach this branch.
+        if (legacy or !std.fs.path.isAbsolute(path)) return error.UnsafePath;
+        if (builtin.os.tag == .windows) {
+            const root = [_:0]u16{ path[0], ':', '\\' };
+            switch (GetDriveTypeW(&root)) {
+                2, 3, 5, 6 => {},
+                else => return error.UnsafePath,
+            }
+        }
+        return Assets.openSelected(io, path);
+    }
+    var base = if (legacy) paths.root else paths.master;
+    var relative = path;
+    if (std.fs.path.isAbsolute(path)) {
+        base = paths.root;
+        if (base.len == 0 or path.len <= base.len or !std.fs.path.isSep(path[base.len]) or
+            !std.mem.eql(u8, path[0..base.len], base)) return error.UnsafePath;
+        relative = path[base.len + 1 ..];
+    }
+    if (base.len == 0) return error.UnsafePath;
+    var assets = try Assets.open(io, base);
+    defer assets.close();
+    return assets.openSound(relative);
+}
+
+fn binaryMedia(bytes: Bytes) bool {
+    if (bytes.len < 4) return false;
+    // FF FE doubles as an MPEG-1 Layer I header with a CRC. Validate the
+    // bitrate, sample-rate and minimum frame size before treating it as a BOM.
+    if (std.mem.startsWith(u8, bytes, "\xff\xfe")) {
+        const bitrate = bytes[2] >> 4;
+        const frequency = (bytes[2] >> 2) & 3;
+        if (bitrate == 15 or frequency == 3 or bytes[3] & 3 == 2) return false;
+        const rates = [_]usize{ 44100, 48000, 32000 };
+        if (bitrate == 0) return bytes.len >= 6; // free format
+        const length = (12 * @as(usize, bitrate) * 32000 / rates[frequency] + (bytes[2] >> 1 & 1)) * 4;
+        if (bytes.len < length) return false;
+        return bytes.len < length + 2 or (bytes[length] == 0xff and bytes[length + 1] & 0xfe == 0xfe);
+    }
+    for ([_]Bytes{ "MZ", "\x7fELF", "PK\x03\x04", "\xfe\xff" }) |magic|
+        if (std.mem.startsWith(u8, bytes, magic)) return false;
+    const prefix = std.mem.trimStart(u8, if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes, " \r\n\t");
+    for ([_]Bytes{ "#EXTM3U", "[playlist]", "<", "[Reference]", "ffconcat ", "file:", "http:", "https:" }) |marker|
+        if (std.ascii.startsWithIgnoreCase(prefix, marker)) return false;
+    for (bytes) |c| if (c < ' ' and !std.ascii.isWhitespace(c)) return true;
+    return !std.unicode.utf8ValidateSlice(bytes);
+}
+
+pub fn open(io: Io, a: std.mem.Allocator, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Source {
+    const local = try resolve(io, paths, name, legacy, granted);
+    const file = local.file;
+    errdefer file.close(io);
+    var buf: [1024]u8 = undefined; // includes the longest Layer I frame and the next sync
+    const bytes = buf[0..try file.readPositionalAll(io, &buf, 0)];
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WAVE")) {
+        if (Wave.open(io, file, local.size, bytes[0..12])) |wave| {
+            return .{ .file = file, .decoder = .{ .wave = wave } };
+        } else |err| switch (err) {
+            error.UnsupportedWave => if (legacy) return error.InvalidWave,
+            else => return err,
+        }
+    }
+    if (legacy) return error.InvalidWave;
+    if (!binaryMedia(bytes)) return error.InvalidAudio;
+    return .{ .file = file, .decoder = .{ .system = try Stream.open(io, a, file, local.size) } };
+}
+
+pub fn close(self: *Source, io: Io) void {
+    if (self.decoder == .system) self.decoder.system.close(io);
+    self.file.close(io);
+}
+
+pub fn totalFrames(self: *const Source) ?u64 {
+    return switch (self.decoder) {
+        inline else => |*s| s.total_frames,
+    };
+}
+
+pub fn newClip(self: *const Source, a: std.mem.Allocator) !pcm.Clip {
+    const hz = switch (self.decoder) {
+        inline else => |*s| s.hz,
+    };
+    // For PCM the length is exact; codec durations can be estimates. Keep
+    // one spare frame so even a preloaded effect can discover EOF.
+    const size = pcm.Clip.capacity(hz);
+    const n = if (self.decoder == .wave) @min(size, self.decoder.wave.total_frames + 1) else size;
+    return .{ .frames = try a.alloc(pcm.Frame, @intCast(n)), .hz = hz, .total_frames = self.totalFrames() };
+}
+
+pub fn read(self: *Source, io: Io, frames: []pcm.Frame) !usize {
+    return switch (self.decoder) {
+        inline else => |*s| s.read(io, frames),
+    };
+}
+
+pub fn seek(self: *Source, io: Io, frame: u64) !void {
+    switch (self.decoder) {
+        inline else => |*s| try s.seek(io, frame),
+    }
+}
+
+test "a protected MPEG-1 Layer I frame is not a UTF-16 playlist" {
+    // CRC present, 128 kbit/s, 48 kHz, one 128-byte frame.
+    var frame: [128]u8 = @splat(0);
+    frame[0..6].* = .{ 0xff, 0xfe, 0x44, 0xc0, 0x1b, 0x34 };
+    try std.testing.expect(binaryMedia(&frame));
+    try std.testing.expect(!binaryMedia("\xff\xfe#\x00E\x00X\x00T\x00M\x003\x00U\x00"));
+}
+
+test "local audio rejects disguised text playlists, executables and link substitutions" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const paths: Paths = .{ .master = root, .root = root };
+    for ([_]Bytes{ "\xef\xbb\xbf #EXTM3U\nhttps://example.invalid/track\n", "[playlist]\nFile1=file:///test", "<ASX><ref/></ASX>\x00", "MZ\x00\x00", "\x7fELF\x01\x01" }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "test.mp3", .data = data });
+        try std.testing.expectError(error.InvalidAudio, open(io, a, paths, "test.mp3", false, false));
+    }
+    if (builtin.os.tag != .linux) return;
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/a.wav", .data = pcm.silence });
+    try tmp.dir.symLink(io, "real", "alias", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "real/a.wav", "selected.wav", .{});
+    const swapped = try std.fs.path.join(a, &.{ root, "selected.wav" });
+    defer a.free(swapped);
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, swapped, false, true));
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "alias/a.wav", false, false));
+}

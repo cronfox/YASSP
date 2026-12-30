@@ -35,6 +35,8 @@ pub const Config = struct {
     reserved_packages: []const Bytes = &.{},
     base: Bytes,
     wine_prefix: ?Bytes = null,
+    // Native SHIORIs may also have a deferred Wine prefix for plug-ins.
+    wine_shiori: bool = false,
     identity: t.Identity,
     discover_inventory: bool = false,
     direct_enabled: bool = false,
@@ -88,6 +90,7 @@ pub const Notice = struct {
     wallpaper: ?@import("desktop/wallpaper.zig").Request = null,
     tray: ?@import("desktop/tray.zig").Command = null,
     dialog: ?dialogs.Command = null,
+    picked: ?struct { epoch: u64, kind: @import("sound/access.zig").Kind } = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
     calendar_cancelled: ?bool = null,
@@ -158,7 +161,15 @@ pub fn dialogResult(a: Allocator, item: *const dialogs.Entry, selection: dialogs
             else => return err,
         };
     }
-    return .{ .kind = .event, .event = event, .depth = item.command.callback_depth };
+    var notice: Notice = .{ .kind = .event, .event = event, .depth = item.command.callback_depth };
+    if (selection == .path and event.refs.len == 3) {
+        if (item.command.selection_epoch) |epoch| notice.picked = switch (item.command.kind) {
+            .open => .{ .epoch = epoch, .kind = .file },
+            .folder => .{ .epoch = epoch, .kind = .folder },
+            else => null,
+        };
+    }
+    return notice;
 }
 
 const json_options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };

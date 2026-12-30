@@ -10,6 +10,13 @@ const requests = @import("../nar/requests.zig");
 const Bytes = t.Bytes;
 const Allocator = std.mem.Allocator;
 
+/// Keep path provenance out of SHIORI event fields. Even a queued action
+/// can only call selected after a native commit and local stat below.
+pub const Recipient = struct {
+    events: t.Dispatcher,
+    selected: *const fn (*anyopaque, Allocator, t.Event, @import("../sound/access.zig").Kind) anyerror!t.Answer,
+};
+
 pub const max_bytes = 256 * 1024;
 // Leave room in the interpreter's exchange budget for both legacy fallbacks.
 pub const max_items = 60;
@@ -99,7 +106,7 @@ pub fn cancel(slot: *?Pending) void {
     slot.* = null;
 }
 
-pub fn resumeDue(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, slot: *?Pending, now: u64) !void {
+pub fn resumeDue(a: Allocator, bridge: *relay.Bridge, dispatcher: Recipient, slot: *?Pending, now: u64) !void {
     var pending = slot.* orelse return;
     if (now < (pending.due orelse return)) return;
     // Replacement playback cancels outstanding continuations. Detach the
@@ -127,12 +134,12 @@ pub fn resumeDue(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, 
 const Receiver = struct {
     a: Allocator,
     bridge: *relay.Bridge,
-    dispatcher: t.Dispatcher,
+    dispatcher: Recipient,
     scope_id: u32,
     scope: Bytes,
     entering: bool,
 
-    fn init(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, scope_id: u32, entering: bool) !Receiver {
+    fn init(a: Allocator, bridge: *relay.Bridge, dispatcher: Recipient, scope_id: u32, entering: bool) !Receiver {
         return .{
             .a = a,
             .bridge = bridge,
@@ -143,8 +150,12 @@ const Receiver = struct {
         };
     }
 
-    fn send(self: Receiver, id: Bytes, refs: []const ?Bytes) !bool {
-        const reply = self.dispatcher.send(self.a, .{ .id = id, .refs = refs, .external = true, .confidential = true }) catch |err| switch (err) {
+    fn send(self: Receiver, id: Bytes, refs: []const ?Bytes, kind: ?@import("../sound/access.zig").Kind) !bool {
+        const event: t.Event = .{ .id = id, .refs = refs, .external = true, .confidential = true };
+        const reply = (if (kind) |k|
+            self.dispatcher.selected(self.dispatcher.events.context, self.a, event, k)
+        else
+            self.dispatcher.events.send(self.a, event)) catch |err| switch (err) {
             error.UnrepresentableCharacter => return false,
             else => return err,
         };
@@ -157,11 +168,11 @@ const Receiver = struct {
             return false;
         }
         const uri = http.parse(value) catch return false;
-        if (self.entering) return self.send("OnURLDragDropping", &.{ value, self.scope });
+        if (self.entering) return self.send("OnURLDragDropping", &.{ value, self.scope }, null);
         // No MIME probe before consent. A speaking reply consumes the drop.
         const kind = requests.guess(uri);
         const action = if (kind) |k| @tagName(k) else "unknown";
-        if (try self.send("OnURLQuery", &.{ value, self.scope, "", action })) return true;
+        if (try self.send("OnURLQuery", &.{ value, self.scope, "", action }, null)) return true;
         if (kind != null) try self.bridge.signal(self.a, .{ .kind = .request_install, .scope = self.scope_id, .others = &.{ "url", value, action } });
         return false;
     }
@@ -191,16 +202,16 @@ const Receiver = struct {
             const refs: []const ?Bytes = &.{ action.value, self.scope };
             const spoke = switch (action.kind) {
                 .url => try self.url(action.value),
-                .text => try self.send("OnTextDrop", refs),
-                .directory => try self.send("OnDirectoryDrop", refs),
-                .hovering => try self.send("OnFileDropping", refs),
-                .objects => try self.send(if (self.entering) "OnOtherObjectDropping" else "OnOtherObjectDropped", &.{ self.scope, action.value, action.ids }),
+                .text => try self.send("OnTextDrop", refs, null),
+                .directory => try self.send("OnDirectoryDrop", refs, .folder),
+                .hovering => try self.send("OnFileDropping", refs, null),
+                .objects => try self.send(if (self.entering) "OnOtherObjectDropping" else "OnOtherObjectDropped", &.{ self.scope, action.value, action.ids }, null),
                 .files, .legacy => blk: {
                     if (action.image) |image| if (!image.encodable) break :blk false;
-                    if (action.kind == .files and (try self.send("OnFileDropEx", refs) or try self.send("OnFileDrop2", refs))) break :blk true;
+                    if (action.kind == .files and (try self.send("OnFileDropEx", refs, .file) or try self.send("OnFileDrop2", refs, .file))) break :blk true;
                     var names = std.mem.splitScalar(u8, action.value, 1);
                     while (names.next()) |name| {
-                        if (try self.send("OnFileDrop", &.{ name, self.scope }) or try self.send("OnFileDropped", &.{ name, self.scope })) {
+                        if (try self.send("OnFileDrop", &.{ name, self.scope }, .file) or try self.send("OnFileDropped", &.{ name, self.scope }, .file)) {
                             const tail = names.rest();
                             if (tail.len == 0) break :blk true;
                             action.* = .{ .kind = .legacy, .value = tail };
@@ -245,7 +256,7 @@ fn objects(a: Allocator, names: Bytes, ids: Bytes, encoding: Bytes) !?Action {
     return .{ .kind = .objects, .value = try std.mem.join(a, "\x01", kept_names.items), .ids = try std.mem.join(a, "\x01", kept_ids.items) };
 }
 
-pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, input: t.Input, encoding: Bytes, slot: *?Pending) !void {
+pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: Recipient, input: t.Input, encoding: Bytes, slot: *?Pending) !void {
     const text = input.text;
     if (text.len == 0 or (input.drop_kind != .archives and text.len > max_bytes)) return;
     // A new drag can start after a cancelled hover without an intervening
@@ -294,7 +305,7 @@ pub fn dispatch(a: Allocator, bridge: *relay.Bridge, dispatcher: t.Dispatcher, i
                 }
                 const stat = std.Io.Dir.cwd().statFile(bridge.io, path, .{ .follow_symlinks = false }) catch continue;
                 switch (stat.kind) {
-                    .directory => try actions.append(a, .{ .kind = .directory, .value = path }),
+                    .directory => if (try representable(path, encoding)) try actions.append(a, .{ .kind = .directory, .value = path }),
                     .file => if (nar.isArchive(path)) try packages.append(a, path) else try files.append(a, path),
                     else => continue,
                 }

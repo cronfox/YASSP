@@ -1,6 +1,6 @@
-//! Linux subprocesses with two private pipes. Zig 0.17.1's Threaded POSIX
-//! spawn loses both parent ends and the PID on exec failure. posix_spawn
-//! owns the child until successful exec; we own all four descriptors until then.
+//! Linux subprocesses with private pipes. Zig 0.17.1's Threaded POSIX spawn
+//! loses both parent ends and the PID on exec failure. posix_spawn owns the
+//! child until successful exec; we own all pipe descriptors until then.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -17,6 +17,8 @@ pub const Options = struct {
     search_path: bool = false,
     new_process_group: bool = false,
     inherit_stderr: bool = false,
+    /// Borrow a seekable file as stdin instead of creating an input pipe.
+    stdin_file: ?Io.File = null,
 };
 
 // Linux <spawn.h>, not the Darwin ABI exposed by std.c. glibc and musl
@@ -125,13 +127,14 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
         try check(chdir(&actions, (try a.dupeSentinel(u8, cwd, 0)).ptr));
     }
 
-    const input = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer Io.Threaded.closeFd(input[0]);
-    errdefer Io.Threaded.closeFd(input[1]);
+    const input = if (options.stdin_file == null) try Io.Threaded.pipe2(.{ .CLOEXEC = true }) else null;
+    defer if (input) |fds| Io.Threaded.closeFd(fds[0]);
+    errdefer if (input) |fds| Io.Threaded.closeFd(fds[1]);
     const output = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer Io.Threaded.closeFd(output[1]);
     errdefer Io.Threaded.closeFd(output[0]);
-    try check(posix_spawn_file_actions_adddup2(&actions, input[0], 0));
+    const stdin = if (input) |fds| fds[0] else options.stdin_file.?.handle;
+    try check(posix_spawn_file_actions_adddup2(&actions, stdin, 0));
     try check(posix_spawn_file_actions_adddup2(&actions, output[1], 1));
     if (!options.inherit_stderr)
         try check(posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", @bitCast(std.posix.O{ .ACCMODE = .WRONLY }), 0));
@@ -142,7 +145,7 @@ pub fn spawn(allocator: std.mem.Allocator, argv: []const Bytes, options: Options
     return .{
         .id = pid,
         .thread_handle = {},
-        .stdin = .{ .handle = input[1], .flags = .{ .nonblocking = false } },
+        .stdin = if (input) |fds| .{ .handle = fds[1], .flags = .{ .nonblocking = false } } else null,
         .stdout = .{ .handle = output[0], .flags = .{ .nonblocking = false } },
         .stderr = null,
         .request_resource_usage_statistics = false,

@@ -51,6 +51,9 @@ YASSP 通过 [Karikeiyaku](usage.md#karikeiyakuwine-下的-ghost-兼容补丁) �
 | 输入框、选择项和菜单 | 两种普通目录安装均通过 | 姓名和密码提示各点一次「跳过」，每次收到 `OnChoiceSelectEx` 并恢复空闲 `GET OnSecondChange`。双击后点菜单文字间的黑色背景，进入「休闲 → 话题」。F2 中文输入按回车后仅收到一次 `OnCommunicate`。密码遮蔽与按 ID 关闭另有原创回归用例 |
 | 退出与再启动 | 两种普通目录安装均通过 | 全退依次收到 `OnCloseAll`、`OnClose`、`OnDestroy`，退出后无残留窗口。相同数据目录再次启动收到 `OnBoot`，没有重复 `OnFirstBoot`。数据库、AI 和变量文件有写入，未核对 SQL、AI、MAGIC 的全部内容 |
 | 引擎内部扩展 | 部分通过 | 在独立的原引擎调用中观察到 `debeso.dll`、`lunar.dll` 和 `ChConverter.dll` 加载。已确认数据库文件创建，不把模块加载当作农历或转换结果正确的证明 |
+| Mini 音乐播放器 | 通过本地选曲检查 | 在隔离桌面的原版轻量包中用「添加文件」和「添加目录」选取包外的静音样本。实测 48 秒 MP3 的暂停、继续、停止和切歌，MP3 结束后可自动播放下一首 FLAC。使用空音频输出，未检查音箱音质或歌词同步 |
+
+播放器保存歌单不等于永久授权。重载 Ghost 或重新启动后，若旧歌单中的包外曲目不能播放，请在播放器中重新选择文件或其所在目录。可用格式见[本地音乐](usage.md#ghost-音效和本地音乐)。
 
 SSP 2.9.53 的事件对照使用原创 SHIORI 探针和本地安装包，不是第三方 Ghost 存档测试。`OnCloseAll` 返回 `400` 或 `204` 后均收到 `OnClose`；`OnInstallCompleteEx` 返回这两种状态后均收到 `OnInstallComplete`。单包成功拖放也收到 `OnInstallCompleteAll`。这些是特定事件的兼容行为，不能将其他事件的 `400` 当作成功或空响应。
 

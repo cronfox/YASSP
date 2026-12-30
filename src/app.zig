@@ -1827,7 +1827,8 @@ const App = struct {
         inst.pins = choices.pinned;
         inst.display_epoch = .{};
         inst.wine_prefix = null;
-        if (builtin.os.tag == .linux and g.transport == .dll and try @import("wrapper.zig").needsWine(self.io, g.dll)) {
+        const wine_shiori = builtin.os.tag == .linux and g.transport == .dll and try @import("wrapper.zig").needsWine(self.io, g.dll);
+        if (wine_shiori) {
             const prefix = @import("wine.zig").select(self.io, a, .{ .ghost = .{
                 .base = self.base,
                 .root = g.root,
@@ -1842,7 +1843,7 @@ const App = struct {
             if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
                 inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        var config = relay.Config{ .activity = self.activity.view(), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        var config = relay.Config{ .activity = self.activity.view(), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .wine_shiori = wine_shiori, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .ghost_dir = g.descriptorDir(),
             .selfname2 = g.selfname2,
@@ -2086,7 +2087,7 @@ const App = struct {
     fn deliver(self: *App, a: Allocator, source: *Instance, msg: relay.Notice) !void {
         if (msg.depth > 64) return;
         const event = msg.event orelse return;
-        if (event.confidential) return;
+        if (event.confidential or msg.picked != null) return;
         if (msg.kind == .other_call) {
             var recipients: [max_ghosts]peer_calls.Peer = undefined;
             var count: usize = 0;

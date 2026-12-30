@@ -462,7 +462,7 @@
 | E228 | [`OnSoundStop`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSoundStop) | 声音播放结束或播放窗口关闭 | 是 | — | 否 | 支持 | 本地音效自然结束或关闭播放窗口，传文件名与 `end` 或 `close`；普通 stop 不伪造自然结束 |
 | — | [`OnSoundLoop`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSoundLoop) | 循环播放即将进入下一轮 | 2.7.93 | — | 否 | 未实现 | — |
 | — | [`OnSoundSpectrum`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSoundSpectrum) | 播放时定期通知音量、频谱和进度 | 2.9.18 | — | 否 | 未实现 | — |
-| E229 | [`OnSoundError`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSoundError) | 声音播放失败时报告错误 | 是 | — | 否 | 支持 | 可定位的包内音效解码或播放失败时报告操作、错误码、文件名和错误说明 |
+| E229 | [`OnSoundError`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSoundError) | 声音播放失败时报告错误 | 是 | — | 否 | 支持 | 本地音频解码或播放失败时报告操作、错误码、文件名和错误说明；用户选择的路径只回传给当前 Ghost |
 | — | [`OnMusicPlayEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMusicPlayEx) | 通知播放器的曲名、艺人及扩展信息 | 2.7.55 | — | 否 | 部分 | 开启后监听 Linux MPRIS / Windows GSMTC；按可用字段附加专辑、专辑艺人、副标题、来源、时长和流派，无封面 |
 | — | [`OnVideoPlayEx`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnVideoPlayEx) | 通知播放器或浏览器正在播放的视频信息 | 2.7.59 | — | 否 | 部分 | 可单独开启。识别到的视频和浏览器播放只发此事件，来源不明时无法可靠分类 |
 | — | [`OnMusicPlay`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMusicPlay) | 扩展音乐事件无响应时通知曲名和艺人 | 2.7.55 | — | 否 | 支持 | 原生 `OnMusicPlayEx` 返回 `204` 后传标题与艺人，无艺人时保留空项；另有独立 SSTP `GIVE Song` 映射 |

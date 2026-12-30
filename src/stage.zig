@@ -316,7 +316,7 @@ pub const Stage = struct {
     revision: u64 = 0,
     shell_revision: u64 = 0,
     artwork_revision: u64 = 0,
-    waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: u64 } = null,
+    waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: @import("sound/engine.zig").Wait } = null,
 
     /// An implicit master Shell without a named descriptor can be used by
     /// its Ghost even though it isn't a selectable catalog item.
