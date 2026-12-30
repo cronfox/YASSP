@@ -1783,6 +1783,7 @@ test "SHIORI 3 expands the UKADOC sentence and nested dictionary words before an
             try std.testing.expectEqualStrings("GET", msg.method.?);
             try std.testing.expectEqualStrings("3.0", msg.version);
             try std.testing.expectEqualStrings("local", msg.get("SecurityLevel").?);
+            if (is(id, "username")) return "SHIORI/3.0 200 OK\r\nValue: Tea\r\n\r\n";
             if (is(id, "OnTranslate")) {
                 self.translations += 1;
                 try std.testing.expectEqualStrings("Tea、ちょっと聞いてよ。FoxがParkにあるCafeでPieを食べてたらMagicを思いついたんだって。", msg.get("Reference0").?);
@@ -1809,7 +1810,6 @@ test "SHIORI 3 expands the UKADOC sentence and nested dictionary words before an
     var peer: Peer = .{};
     const s = &fixture.session;
     s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
-    s.username = try s.gpa.dupe(u8, "Tea");
     try s.play(a, .{ .id = "OnTalk" }, "%username、ちょっと聞いてよ。%msが%mpにある%mhで%meを食べてたら%mtを思いついたんだって。", .replace, 0);
     try s.advance(s.stage.player.due);
     try std.testing.expectEqualStrings("Stone/Pack/Co/Any/with Rabbit", (try s.stage.player.actors(a))[0].text);
@@ -4935,7 +4935,7 @@ test "resident properties replace same-named peers and preserve private values a
     const line = "%property[activeghostlist.index(1).path]/%property[activeghostlist(Same).username]/%property[activeghostlist(/new).update_time]";
     try std.testing.expectEqualStrings("/new/Friend/500", try translate.expand(a, line, try s.variables(a, false, null)));
     const external = "%property[activeghostlist(Same).username]/%property[currentghost.ext.no]";
-    try std.testing.expectEqualStrings(external, try translate.expand(a, external, try s.variables(a, true, null)));
+    try std.testing.expectEqualStrings("/", try translate.expand(a, external, try s.variables(a, true, null)));
     try s.play(a, .{ .id = "OnTalk", .notranslate = true }, line, .replace, 0);
     try std.testing.expect(s.talk == null);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
@@ -5027,7 +5027,12 @@ test "offline voice protects property-derived links across an embed and a contin
     const s = &fixture.session;
     const player = &s.stage.player;
     player.reading.enabled = true;
-    s.username = try s.gpa.dupe(u8, "Private");
+    s.client.call = struct {
+        fn name(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
+            try std.testing.expect(std.mem.find(u8, frame, "\r\nID: username\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: Private\r\n\r\n";
+        }
+    }.name;
     const local = t.Event{ .id = "OnTalk", .notranslate = true };
     try s.play(a, local, "\\_q\\_a[hidden]%property[currentghost.username]\\_a", .replace, 0);
     try s.advance(player.due);
@@ -12889,6 +12894,43 @@ test "live roster publishes reloaded public usernames in UTF-8 and withdraws a m
     try std.testing.expect(std.mem.find(u8, try fixture.bridge.poll(a), "Secret") == null);
 }
 
+test "username substitution reads current names, uses only an authorized fallback and stops on revoke" {
+    const Peer = struct {
+        calls: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = (try @import("protocol.zig").parse(a, raw)).get("ID").?;
+            if (is(id, "OnNotifyUserInfo")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try std.testing.expectEqualStrings("username", id);
+            const names = [_]Bytes{ "%username", "%username", "Tea", "Tea-san", "%username" };
+            const value = names[self.calls];
+            self.calls += 1;
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\nValueNotify: \\![raise,OnBad]\r\n\r\n", .{value});
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: Peer = .{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    try std.testing.expectEqualStrings("<>", try translate.expand(a, "<%username>", try s.variables(a, false, null)));
+    const owner = try profile_data.Owner.current(std.testing.io, &fixture.ghost);
+    try s.notice(a, .{ .kind = .user_info, .user_info = .{ .owner = owner, .info = .{ .nickname = "Pat" } } });
+    const script = "%username/%property[currentghost.username]/%username";
+    try std.testing.expectEqualStrings("Tea/Tea-san/Pat", try translate.expand(a, script, try s.variables(a, false, null)));
+    try std.testing.expectEqualStrings("//", try translate.expand(a, script, try s.variables(a, true, null)));
+    try s.notice(a, .{ .kind = .user_info, .user_info = .{ .owner = owner } });
+    try std.testing.expectEqualStrings("//", try translate.expand(a, script, try s.variables(a, false, null)));
+    try std.testing.expectEqual(5, peer.calls);
+}
+
 test "user profile notifies before username and boot, remains private on edit and clears on revoke" {
     const Capture = struct {
         notices: usize = 0,
@@ -15557,8 +15599,8 @@ test "resident reload cache refreshes properties before restore and the first ca
             const vars = try self.session.variables(a, false, null);
             const path = "%property[activeghostlist.index(1).path]";
             const update = "%property[currentghost.update_result]/%property[currentghost.update_time]";
-            try std.testing.expectEqualStrings(if (self.called) "/caller" else path, try translate.expand(a, path, vars));
-            try std.testing.expectEqualStrings(if (self.called) update else "updated/750", try translate.expand(a, update, vars));
+            try std.testing.expectEqualStrings(if (self.called) "/caller" else "", try translate.expand(a, path, vars));
+            try std.testing.expectEqualStrings(if (self.called) "/" else "updated/750", try translate.expand(a, update, vars));
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
@@ -15597,7 +15639,7 @@ test "resident reload cache refreshes properties before restore and the first ca
         if (!called) {
             try s.notice(a, .{ .kind = .activity, .activity = .{}, .updates = &.{} });
             const update = "%property[currentghost.update_time]";
-            try std.testing.expectEqualStrings(update, try translate.expand(a, update, try s.variables(a, false, null)));
+            try std.testing.expectEqualStrings("", try translate.expand(a, update, try s.variables(a, false, null)));
         }
         try std.testing.expectEqualStrings(if (called) "OnCacheRestore OnGhostCalled OnBoot otherghostname " else "OnCacheRestore OnGhostChanged OnBoot otherghostname ", capture.events.items);
     }
@@ -16249,10 +16291,24 @@ const Session = struct {
         if (!self.stage.info.legacy or grant != null) _ = try self.send(a, event);
         const fallback = event.refs[0].?;
         if (self.private_username and fallback.len == 0) return;
-        const name = try self.send(a, .{ .id = "username", .confidential = self.private_username });
-        const value = if (name.status == 200 and !name.external) name.value orelse fallback else fallback;
-        if (value.len > 4096 or std.mem.findAny(u8, value, "\r\n\x00") != null) return;
-        self.username = try self.gpa.dupe(u8, value);
+        self.username = try self.gpa.dupe(u8, try self.queryUsername(a, fallback));
+    }
+
+    fn queryUsername(self: *Session, a: Allocator, fallback: Bytes) !Bytes {
+        // A name is data even when the Ghost attaches a ValueNotify.
+        const answer = try self.send(a, .{ .id = "username", .confidential = true });
+        if (answer.status != 200 or answer.external) return fallback;
+        const value = answer.value orelse return fallback;
+        // Some dictionaries initialize their name to the variable itself.
+        if (value.len == 0 or is(value, "%username") or value.len > 4096 or std.mem.findAny(u8, value, "\r\n\x00") != null) return fallback;
+        return value;
+    }
+
+    fn currentUsername(ctx: *anyopaque, a: Allocator) anyerror!Bytes {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.bridge.stop.isSet()) return "";
+        const info = if (self.user_grant) |grant| grant.info else null;
+        return self.queryUsername(a, if (info) |data| data.nickname else "");
     }
 
     fn languageChanged(self: *Session, a: Allocator, initial: bool) !void {
@@ -16322,6 +16378,10 @@ const Session = struct {
             .extensions = if (external) null else self.dispatcher(),
             .confidential = confidential,
         });
+        // The startup copy belongs to the roster. A 3.0 dictionary can
+        // change its form of address at any time, including during a talk.
+        if (!external and !self.stage.info.legacy and self.online() and (!self.private_username or self.username.len != 0))
+            vars.username_lookup = .{ .context = self, .call = currentUsername };
         vars.lastghostname = self.install_names.ghost;
         vars.lastobjectname = self.install_names.object;
         return vars;

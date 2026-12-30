@@ -10,6 +10,7 @@
 - 未设置别名时，`%selfname2` 使用 Ghost 的主角名；`%friendname` 读取朋友名。切换或重载外壳后按 Ghost 的名称覆盖设置重新取值
 - 修复桌面启动时 `%screenwidth`、`%screenheight` 在第一段对话中返回 0 的问题
 - SHIORI/3.0 的对话现在也会向 Ghost 查询 `%ms`、`%mp`、`%m?` 等十种[词语变量](docs/ssp-2025.md#s295-内置变量)，翻译返回的新台词也会展开变量
+- Ghost 更改称呼后，`%username` 和当前 Ghost 的 `username` 属性不再沿用启动时的旧称呼。缺失的 `%property[...]` 在翻译前替换为空串
 
 ## 0.4.1
 

@@ -23,7 +23,8 @@ const Variable = struct {
 
 fn valueOf(a: Allocator, variable: Variable, ctx: t.Variables, buf: *[32]u8) !?Bytes {
     const name = variable.name;
-    inline for (.{ "username", "selfname", "selfname2", "friendname", "keroname", "lastghostname", "lastobjectname" }) |key| {
+    if (eql(u8, name, "username")) return try ctx.currentUsername(a);
+    inline for (.{ "selfname", "selfname2", "friendname", "keroname", "lastghostname", "lastobjectname" }) |key| {
         if (eql(u8, name, key)) return @field(ctx, key);
     }
     inline for (.{ "month", "day", "hour", "minute", "second" }) |key| {
@@ -37,7 +38,7 @@ fn valueOf(a: Allocator, variable: Variable, ctx: t.Variables, buf: *[32]u8) !?B
     if (eql(u8, name, "et")) return std.fmt.bufPrint(buf, "{d}時間", .{ctx.elapsed_ms / std.time.ms_per_hour + 1}) catch unreachable;
 
     const key = variable.property orelse return null;
-    return @import("../session/properties.zig").expandValue(a, ctx, key, buf);
+    return try @import("../session/properties.zig").expandValue(a, ctx, key, buf) orelse "";
 }
 
 fn append(a: Allocator, out: *std.ArrayList(u8), bytes: Bytes) !void {

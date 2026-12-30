@@ -76,8 +76,8 @@ def properties(exe, root):
     username = r"雪\![notify,OnCheckForbidden]"
     master = install(root, {
         **SSTP_REPLIES,
-        "username": username,
-        "OnBoot": (r"\_q%username\p[7]\s[0]\![set,property,currentghost.shelllist.current.menu,hidden]"
+        "username": ["Before boot", "First", "Second", username],
+        "OnBoot": (r"\_q%username/%username/<%property[unknown.key]>\p[7]\s[0]\![set,property,currentghost.shelllist.current.menu,hidden]"
                    r"\![get,property,OnCheckRead,currentghost.scope(7).name,currentghost.scope(7).surface.num,"
                    r"currentghost.scope(6).surface.num,ghostlist.current.shelllist.current.menu,"
                    r"currentghost.username,currentghost.seriko.surfacelist.all,baseware.name]"),
@@ -94,6 +94,9 @@ def properties(exe, root):
     numbers = info["Reference2"].split(",")
     if "0" not in numbers or numbers != sorted(set(numbers), key=int):
         raise AssertionError(f"invalid Shell inventory: {numbers!r}")
+    boot = check(events, "OnTranslate", source="OnBoot")
+    if not boot.get("Reference0", "").startswith(r"\_qFirst/Second/<>\p[7]"):
+        raise AssertionError(f"stale username or unresolved property in initial talk: {boot!r}")
     result = check(events, "OnCheckRead", SenderType="internal,property", SecurityLevel="local",
                    Reference0="雪鳥", Reference1="0", Reference3="hidden", Reference4=username,
                    Reference5=info["Reference2"], Reference6="YASSP")

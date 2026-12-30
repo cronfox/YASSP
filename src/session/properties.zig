@@ -526,16 +526,22 @@ fn safe(text: Bytes) bool {
     return std.mem.findAny(u8, text, "\r\n\x00") == null;
 }
 
-fn readValue(vars: t.Variables, key: Bytes, buf: *[32]u8) ?Bytes {
+fn readValue(a: Allocator, vars: t.Variables, key: Bytes, buf: *[32]u8) !?Bytes {
     for (vars.properties) |p| if (is(key, p.name)) return p.value;
     if (vars.lookup) |get| if (vars.context) |ctx| {
-        if (get(ctx, key, buf)) |value| return value;
+        if (get(ctx, key, buf)) |value| {
+            if (vars.username_lookup != null and std.mem.endsWith(u8, key, ".username")) {
+                if (Snapshot.from(vars)) |s| if (is(s.localField(key) orelse "", "username"))
+                    return try vars.currentUsername(a);
+            }
+            return value;
+        }
     };
     inline for (.{ "year", "month", "day", "hour", "minute", "second" }) |field| {
         if (is(key, "system." ++ field)) return decimal(buf, @field(vars, field));
     }
     if (is(key, "system.os.uptime")) return decimal(buf, vars.elapsed_ms / std.time.ms_per_s);
-    if (is(key, "currentghost.username")) return vars.username;
+    if (is(key, "currentghost.username")) return try vars.currentUsername(a);
     if (is(key, "currentghost.scope(0).name")) return vars.selfname;
     if (is(key, "currentghost.scope(1).name")) return vars.keroname;
     return null;
@@ -551,7 +557,7 @@ fn extensionValue(d: t.Dispatcher, a: Allocator, name: Bytes, limit: usize) !?By
 /// Text expansion is a read, not permission to turn arbitrary property
 /// names into events. Only a trusted resident supplies the extension hook.
 pub fn expandValue(a: Allocator, vars: t.Variables, key: Bytes, buf: *[32]u8) !?Bytes {
-    if (readValue(vars, key, buf)) |value| return value;
+    if (try readValue(a, vars, key, buf)) |value| return value;
     const s = Snapshot.from(vars) orelse return null;
     if (s.live.external or key.len > 4096 or !safe(key)) return null;
     const d = s.live.extensions orelse return null;
@@ -707,7 +713,7 @@ pub const Properties = struct {
         for (args[3..], refs, 0..) |key, *out, i| {
             if (key.len == 0) continue;
             var buf: [32]u8 = undefined;
-            if (readValue(vars, key, &buf)) |value| {
+            if (try readValue(a, vars, key, &buf)) |value| {
                 if (value.len > remaining or !safe(value)) continue;
                 if (!std.ascii.eqlIgnoreCase(encoding, "UTF-8")) @import("../charset.zig").check(value, encoding) catch continue;
                 if (std.mem.endsWith(u8, key, ".username")) {
@@ -1185,7 +1191,7 @@ test "runtime properties round trip actual package descriptors and keep identica
     try testing.expectEqualStrings("Second/updated/Cloud", try expand(a, recent, v));
     const external = try p.variables(io, a, info, .{}, "Local", .{ .player = &player, .external = true });
     const hidden = "%property[history.ghost.index(0).path]/%property[history.balloon(Blue).path]/%property[history.ghost.index(0).icon]";
-    try testing.expectEqualStrings(hidden, try expand(a, hidden, external));
+    try testing.expectEqualStrings("//", try expand(a, hidden, external));
     const key = try std.fmt.allocPrint(a, "ghostlist({s}).craftmanw", .{ghosts[1].path});
     const result = (try p.command(testing.allocator, a, .{ .kind = .get_property, .args = &.{
         "get",                                "property",                    "OnMeta",                  "currentghost.craftmanw", key,                            "ghostlist.index(1).craftmanw",             "ghostlist.current.craftmanurl",  "activeghostlist.current.homeurl",

@@ -146,6 +146,10 @@ pub const Directive = struct {
 };
 pub const Variables = struct {
     username: Bytes = "",
+    username_lookup: ?struct {
+        context: *anyopaque,
+        call: *const fn (*anyopaque, Allocator) anyerror!Bytes,
+    } = null,
     selfname: Bytes = "",
     selfname2: Bytes = "",
     friendname: Bytes = "",
@@ -165,6 +169,11 @@ pub const Variables = struct {
     context: ?*const anyopaque = null,
     lookup: ?*const fn (*const anyopaque, Bytes, *[32]u8) ?Bytes = null,
     pub const Property = struct { name: Bytes, value: Bytes };
+
+    pub fn currentUsername(self: *const Variables, a: Allocator) !Bytes {
+        const source = self.username_lookup orelse return self.username;
+        return source.call(source.context, a);
+    }
 };
 pub const Style = struct {
     name: ?Bytes = null,
