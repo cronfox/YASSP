@@ -345,7 +345,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable
 只需压缩包时到此为止。要同时生成 AppImage，在同一个干净的 Ubuntu 22.04 环境中给打包命令传入对应架构的 [Type 2 运行时](https://github.com/AppImage/type2-runtime/releases/tag/20251108)。脚本校验 SHA-256，输出到 `dist/`。`zig build wine` 仅额外构建 YASSP 的包装器，不安装或打包 Wine。
 
 ```sh
-sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-bin librsvg2-common \
+sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common \
   adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin
 runtime="runtime-$(uname -m)"
 curl -fsSL "https://github.com/AppImage/type2-runtime/releases/download/20251108/$runtime" -o "zig-out/$runtime"

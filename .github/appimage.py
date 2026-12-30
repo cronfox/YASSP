@@ -110,15 +110,18 @@ def build_appimage(root, arch, runtime, output):
     root.rename(usr / 'bin')
     share = (usr / 'bin/share').rename(usr / 'share')
     bundle_data(share, bundle_libraries(usr, arch))
+    _pack_appdir(app, header, output)
+
+
+def _pack_appdir(app, header, output):
     shutil.copy2(ASSETS / 'AppRun', app)
     (app / 'AppRun').chmod(0o755)
     shutil.copy2(ASSETS / 'yassp.desktop', app)
     subprocess.run(['desktop-file-validate', app / 'yassp.desktop'], check=True)
-    icon = share / 'icons/hicolor/256x256/apps/yassp.png'
-    icon.parent.mkdir(parents=True)
-    subprocess.run(['rsvg-convert', '-o', icon, ASSETS / 'yassp.svg'], check=True)
-    for name in ('yassp.png', '.DirIcon'):
-        (app / name).symlink_to(icon.relative_to(app))
+    # AppDir requires an icon; use the bundled theme's generic executable.
+    icon = app / 'usr/share/icons/Adwaita/512x512/mimetypes/application-x-executable.png'
+    for name in (icon.name, '.DirIcon'):
+        os.link(icon, app / name)
 
     # Reserve the exact ELF prefix, then fill it only after SquashFS succeeds.
     subprocess.run(['mksquashfs', app, output, '-offset', str(len(header)), '-noappend',
