@@ -127,6 +127,57 @@ def words(exe, root):
         raise AssertionError("successful word lookup dispatched a fallback or notification")
 
 
+def update_after_replacement(exe, root):
+    """Both manifest requests must use the running host, not its replaced file."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from host_smoke import expect
+
+    running = root.parent / "yassp"
+    shutil.copy2(exe, running)
+    replacement = root.parent / "replacement"
+    replacement.write_bytes(b"not the running host")
+    requests = []
+
+    class Manifest(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            if self.path == "/updates2.dau":
+                # Atomic replacement leaves the old Linux image executable
+                # but the name returned by readlink now ends in " (deleted)".
+                replacement.replace(running)
+            available = self.path == "/updates.txt"
+            body = b"file,new.txt\x0122af645d1859cb5ca6da0c484f1f37ea\x01size=3\x01\r\n" if available else b""
+            self.send_response(200 if available else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Manifest) as server:
+        master = install(root, {
+            **SSTP_REPLIES,
+            "OnBoot": r"\![updatebymyself,checkonly]\e",
+            "OnUpdateCheckResult": r"\![notify,OnCheckReady]\e",
+            "OnCloseAll": FAREWELL,
+        })
+        with (master / "descript.txt").open("a", encoding="utf-8") as desc:
+            desc.write(f"homeurl,http://127.0.0.1:{server.server_port}/\n")
+        thread = Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            events = session(running, root, master)
+        finally:
+            server.shutdown()
+            thread.join()
+    expect("manifest fallback only", requests, ["/updates2.dau", "/updates.txt"])
+    check(events, "OnUpdateCheckComplete", Reference0="changed", Reference1="new.txt")
+    check(events, "OnUpdateCheckResult", Reference0="ghost\x01OK\x011")
+    expect("check did not install", (master.parents[1] / "new.txt").exists(), False)
+
+
 def mailbox(exe, root):
     """Only a reviewed template for this installation may release PIM counts."""
     from host_smoke import TIMEOUT, expect
@@ -411,7 +462,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, properties, words, mailbox, guarded, peers, cached_switch):
+        for case in (playback, properties, words, update_after_replacement, mailbox, guarded, peers, cached_switch):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")

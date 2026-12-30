@@ -157,9 +157,13 @@ fn exchange(io: Io, a: Allocator, url: Bytes, max_bytes: usize, done: *Io.Event,
             },
             else => return err,
         }
+    else if (builtin.os.tag == .linux)
+        // Execute the image itself. After an atomic upgrade, readlink would
+        // return a nonexistent "... (deleted)" path, not the running version.
+        "/proc/self/exe"
     else
         try std.process.executablePathAlloc(io, gpa);
-    defer gpa.free(exe);
+    defer if (builtin.is_test or builtin.os.tag != .linux) gpa.free(exe);
     var client = try ipc.Client.spawn(io, gpa, &.{ exe, "__http" });
     defer client.close(io);
 
