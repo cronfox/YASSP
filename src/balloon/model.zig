@@ -157,4 +157,11 @@ pub const Page = struct {
     lines: u32 = 0,
     first: u32 = 0,
     visible: u32 = 0,
+    choice_clip: ?Rect = null,
+
+    pub fn runClip(self: *const Page, run: Run, spans: []const t.Span, body: Rect) Rect {
+        const choice = self.choice_clip orelse return body;
+        const span = run.span orelse return body;
+        return if (spans[span].compact_choice) choice else body;
+    }
 };

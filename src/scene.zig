@@ -33,11 +33,11 @@ const Target = struct {
     label: u32,
     choice_revision: u64,
 
-    fn collect(a: Allocator, result: *const balloon.Result, links: []const t.Link) ![]const Target {
-        const clip = result.geometry.valid;
+    fn collect(a: Allocator, result: *const balloon.Result, actor: *const t.Actor) ![]const Target {
         var targets: std.ArrayList(Target) = .empty;
         for (result.page.runs) |run| {
             const label = run.label orelse continue;
+            const clip = result.page.runClip(run, actor.spans, result.geometry.valid);
             const cell = balloon.flow.labelCell(run, result.geometry.vertical);
             const bounds: balloon.model.Rect = .{
                 .left = @max(clip.left, cell.left),
@@ -46,7 +46,7 @@ const Target = struct {
                 .bottom = @min(clip.bottom, cell.bottom),
             };
             if (bounds.left < bounds.right and bounds.top < bounds.bottom)
-                try targets.append(a, .{ .bounds = bounds, .label = label, .choice_revision = links[label].revision });
+                try targets.append(a, .{ .bounds = bounds, .label = label, .choice_revision = actor.links[label].revision });
         }
         return targets.items;
     }
@@ -781,6 +781,7 @@ fn renderSpeech(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.Act
         const dx = -result.canvas.x;
         for (result.page.runs) |*run| translateRect(&run.bounds, dx, shift);
         translateRect(&result.geometry.valid, dx, shift);
+        if (result.page.choice_clip) |*clip| translateRect(clip, dx, shift);
         for (&result.buttons.arrows) |*arrow| if (arrow.*) |*rect| translateRect(rect, dx, shift);
     }
     result.canvas = .{ .bitmap = canvas };
@@ -1219,7 +1220,7 @@ pub const Renderer = struct {
                     .canvas_origin = .{ .x = b.canvas.x, .y = b.canvas.y },
                     .width = b.canvas.bitmap.width,
                     .height = b.canvas.bitmap.height,
-                    .targets = try Target.collect(speech_arena, &b, actor.links),
+                    .targets = try Target.collect(speech_arena, &b, actor),
                     .link_revision = actor.link_revision,
                     .buttons = b.buttons,
                     .editor_height = b.editor_height,
@@ -2190,7 +2191,8 @@ test "script link palette vertical hit targets cover wide glyphs and narrow mark
     page.page.runs = &runs;
     const dst = page.canvas.bitmap;
     const frame: t.Frame = .{ .id = .{ .part = .balloon }, .bitmap = dst };
-    const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page, &.{ .{ .label = "W", .id = "wide" }, .{ .label = "i", .id = "thin" } }) };
+    const actor: t.Actor = .{ .links = &.{ .{ .label = "W", .id = "wide" }, .{ .label = "i", .id = "thin" } } };
+    const map: HitMap = .{ .balloon_width = dst.width, .balloon_height = dst.height, .targets = try Target.collect(a, &page, &actor) };
     for ([_]i32{ 18, 31 }) |x| try testing.expectEqual(0, map.hit(&frame, .{ .x = x, .y = 25 }, false).label);
     for ([_]i32{ 20, 29 }) |x| try testing.expectEqual(1, map.hit(&frame, .{ .x = x, .y = 35 }, false).label);
     try testing.expectEqual(null, map.hit(&frame, .{ .x = 32, .y = 25 }, false).label);
@@ -2432,7 +2434,7 @@ test "script typography moves painted choice and hit target together during a wa
             else => return err,
         };
         const bitmap = result.canvas.bitmap;
-        views[i] = .{ .targets = try Target.collect(a, &result, actors[0].links), .balloon_width = bitmap.width, .balloon_height = bitmap.height };
+        views[i] = .{ .targets = try Target.collect(a, &result, &actors[0]), .balloon_width = bitmap.width, .balloon_height = bitmap.height };
         frames[i] = .{ .id = .{ .part = .balloon }, .bitmap = bitmap };
         const x = if (i == 0) result.geometry.origin.x else result.geometry.wrap - 1;
         const y = result.geometry.origin.y + 17;

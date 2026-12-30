@@ -72,7 +72,7 @@ pub fn layout(arena: Allocator, geo: m.Geometry, opt: m.Options, face: anytype, 
             if (height == 0 or height > 512) return error.InvalidFontHeight;
         }
         min_step = @min(min_step, span.style.lineStep(face.line_height, opt.disabled_height));
-        if (span.style.no_wrap or span.style.baseline != .normal) rich = true;
+        if (span.compact_choice or span.style.no_wrap or span.style.baseline != .normal) rich = true;
         if (span.layout) |*control| {
             const marker: Bytes = switch (control.*) {
                 .alignment => "",
@@ -282,7 +282,7 @@ const Rich = struct {
         self.along().* += @intCast(@min(indent, 1 << 20));
         var cursor: Cursor = .{};
         for (opt.spans, 0..) |*span, i| {
-            if (span.layout == null and !span.style.no_wrap) continue;
+            if (span.layout == null and !span.style.no_wrap and !span.compact_choice) continue;
             try self.text(face, cursor, span.start, false);
             cursor = .{ .offset = span.end, .index = i + 1 };
             const step: i32 = @intCast(span.style.lineStep(face.line_height, opt.disabled_height));
@@ -578,6 +578,15 @@ const Rich = struct {
         };
         const inset: i32 = if (first == 0) 0 else @intCast(viewport.full -| viewport.initial);
         const offset = rows[first].offset + inset;
+        // A \q title starts at the current pen even beyond wordwrappoint.
+        // Only its advance axis can extend past validrect; scrolling still
+        // clips rows/columns on the other axis.
+        var result = m.Page{ .first = first, .lines = lines, .visible = end - first };
+        if (vertical) {
+            result.choice_clip = .{ .left = clip.left, .right = clip.right, .top = 0, .bottom = @max(clip.bottom, self.opt.canvas.y) };
+        } else {
+            result.choice_clip = .{ .left = 0, .right = @max(clip.right, self.opt.canvas.x), .top = clip.top, .bottom = clip.bottom };
+        }
         var columns: std.ArrayList(m.Run) = .empty;
         var count: usize = 0;
         for (self.items.items, 0..) |*item, index| {
@@ -587,10 +596,11 @@ const Rich = struct {
                     shift(&item.bounds, if (vertical) offset else 0, if (vertical) 0 else -offset);
             }
             const b = &item.bounds;
-            if (b.bottom <= clip.top or b.top >= clip.bottom) continue;
+            const area = result.runClip(item.*, self.opt.spans, clip);
+            if (b.bottom <= area.top or b.top >= area.bottom) continue;
             if (vertical and item.picture == null) {
-                _ = try appendColumn(self.window.arena, &columns, clip, try selectFace(face, item.span), item.text, item.label, item.span, b.left, b.top, b.width());
-            } else if (b.left < clip.right and b.right > clip.left and b.width() != 0) {
+                _ = try appendColumn(self.window.arena, &columns, area, try selectFace(face, item.span), item.text, item.label, item.span, b.left, b.top, b.width());
+            } else if (b.left < area.right and b.right > area.left and b.width() != 0) {
                 if (vertical) {
                     try columns.append(self.window.arena, item.*);
                 } else {
@@ -599,7 +609,8 @@ const Rich = struct {
                 }
             }
         }
-        return .{ .runs = if (vertical) columns.items else self.items.items[0..count], .first = first, .lines = lines, .visible = end - first };
+        result.runs = if (vertical) columns.items else self.items.items[0..count];
+        return result;
     }
 };
 
@@ -641,30 +652,16 @@ const Window = struct {
         var remaining: u32 = @intCast(@max(0, limit));
         const margin = if (mode == .nowrap or limit < 0) 0 else self.margin;
         var width: ?u32 = null;
-        var protected: usize = 0;
         while (cursor.offset < end) {
             const part = cursor.next(self, end, face.line_height);
             const piece = text[cursor.offset..part.end];
-            const compact = mode != .nowrap and part.span != null and self.spans[part.span.?].compact_choice;
             const available = remaining + margin;
-            const point = if (compact) available else remaining;
             const fit = if (self.vertical)
-                columnFit(piece, emSize(part.step), point, available)
+                columnFit(piece, emSize(part.step), remaining, available)
             else
-                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), point, .{ .wrap = available - point });
+                try (Span{ .text = piece }).fitWidth(try selectFace(face, part.span), remaining, .{ .wrap = margin });
             const advance = fit.width.?;
             const occupied = mode == .occupied or cursor.offset != start.offset;
-            if (compact) {
-                if (fit.end == piece.len and advance <= available) {
-                    // A later word break must not backtrack into this title.
-                    protected = part.end - start.offset;
-                } else if (occupied or limit < self.extent) {
-                    // Retry from the origin. On a full, empty line the usual
-                    // bounded fit keeps even an oversized title scrollable.
-                    const count = cursor.offset - start.offset;
-                    return .{ .end = count, .next = count, .width = width };
-                }
-            }
             // Oversized first glyphs advance only on a fresh, unmarked line.
             if (advance > available and occupied) break;
             width = if (cursor.offset == start.offset) advance else null;
@@ -674,18 +671,8 @@ const Window = struct {
         }
         const count = cursor.offset - start.offset;
         if (mode == .nowrap) return .{ .end = count, .next = count, .width = width };
-        var br = wordBreak(text[start.offset..end], count, protected);
+        var br = wordBreak(text[start.offset..end], count);
         if (br.end == count) br.width = width;
-        // Skipping separators must stop before a quoted title's leading spaces.
-        if (br.next > count) {
-            for (self.spans[cursor.index..]) |*span| {
-                if (span.start >= start.offset + br.next) break;
-                if (span.compact_choice and span.start >= cursor.offset) {
-                    br.next = span.start - start.offset;
-                    break;
-                }
-            }
-        }
         return br;
     }
 
@@ -836,7 +823,7 @@ const Span = struct {
 
 const Break = struct { end: usize, next: usize, width: ?u32 = null };
 
-fn wordBreak(text: Bytes, fit: usize, protected: usize) Break {
+fn wordBreak(text: Bytes, fit: usize) Break {
     const hard: Break = .{ .end = fit, .next = fit };
     if (fit == 0 or fit == text.len) return hard;
     if (text[fit - 1] != ' ' and text[fit - 1] != '\t' and isCjk(text[fit..])) return hard;
@@ -845,12 +832,10 @@ fn wordBreak(text: Bytes, fit: usize, protected: usize) Break {
     // by scalar can back up into a hyphen or ideograph's combining sequence.
     var best = hard;
     var at: usize = 0;
-    var end = protected;
+    var end: usize = 0;
     while (clusters.next(text[0..fit], &at)) |cell| {
-        // A compact title can end at a legal break but cannot be split.
-        if (at < protected) continue;
         if (cell.len == 1 and (cell[0] == ' ' or cell[0] == '\t')) {
-            if (at > protected and end > 0) best = .{ .end = end, .next = at };
+            if (end > 0) best = .{ .end = end, .next = at };
         } else {
             end = at;
             if (cell[0] == '-' or isCjk(cell)) best = .{ .end = at, .next = at };
@@ -915,7 +900,7 @@ fn scriptPage(arena: Allocator, geo: m.Geometry, script: Bytes) !m.Page {
     var face: TestFace = .{};
     const labels = try arena.alloc(m.Label, actor.links.len);
     for (labels, actor.links) |*label, link| label.* = .{ .text = link.label };
-    return layout(arena, geo, .{ .text = actor.text, .spans = actor.spans, .labels = labels }, &face, 0);
+    return layout(arena, geo, .{ .text = actor.text, .spans = actor.spans, .labels = labels, .canvas = .{ .x = 60, .y = 100 } }, &face, 0);
 }
 
 test "wordwrappoint admits the glyph starting on the boundary, not a second glyph or a clipped one" {
@@ -965,7 +950,7 @@ test "wordwrappoint carries through styles, choices and hard breaks without leav
     try std.testing.expectEqual(25, marked.runs[2].bounds.top);
 }
 
-test "choice wrapping uses the shaped pixel boundary for a whole short title on plain and aligned rows" {
+test "compact choices keep their shaped advance on plain and aligned rows even across the text edge" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -977,12 +962,12 @@ test "choice wrapping uses the shaped pixel boundary for a whole short title on 
     try std.testing.expectEqual(m.Rect{ .left = 11, .top = 5, .right = 18, .bottom = 15 }, exact.runs[1].bounds);
     geo.wrap -= 1;
     geo.valid.right = geo.wrap;
-    for ([_]Bytes{ "\\_qXX\\q[AV,go]", "\\_qXX\\f[align,right]\\q[AV,go]" }, [_]i32{ 3, 10 }) |script, x| {
+    for ([_]Bytes{ "\\_qXX\\q[AV,go]", "\\_qXX\\f[align,right]\\q[AV,go]" }) |script| {
         const page = try scriptPage(a, geo, script);
-        try std.testing.expectEqual(2, page.runs.len);
+        try std.testing.expectEqual(1, page.lines);
         try std.testing.expectEqualStrings("AV", page.runs[1].text);
         try std.testing.expectEqual(0, page.runs[1].label);
-        try std.testing.expectEqual(m.Rect{ .left = x, .top = 15, .right = x + 7, .bottom = 25 }, page.runs[1].bounds);
+        try std.testing.expectEqual(m.Rect{ .left = 11, .top = 5, .right = 18, .bottom = 15 }, page.runs[1].bounds);
     }
 
     for ([_]Bytes{ "\\_qXX\\__q[go]AV\\__q", "\\_qXX\\_a[topic]AV\\_a" }) |script| {
@@ -997,30 +982,25 @@ test "choice wrapping uses the shaped pixel boundary for a whole short title on 
     }
 }
 
-test "choice wrapping allows a break after a compact CJK or hyphen title before an explicit choice" {
+test "a wrapping choice still uses the space after an indivisible CJK or hyphen title" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
-    // Two of the next choice's three letters fit, but the preceding title
-    // ends at a legal word boundary on both ordinary and aligned rows.
-    const Case = struct { script: Bytes, title: Bytes, left: i32, right: i32, next: i32 };
-    for ([_]Case{
-        .{ .script = "\\_q\\q[猫,go]\\__q[next]ABC\\__q", .title = "猫", .left = 3, .right = 13, .next = 3 },
-        .{ .script = "\\_q\\f[align,right]\\q[A-,go]\\__q[next]ABC\\__q", .title = "A-", .left = 13, .right = 21, .next = 9 },
-    }) |case| {
-        var geo = testGeometry();
-        geo.valid.right = geo.wrap;
-        const page = try scriptPage(pool.allocator(), geo, case.script);
-        try std.testing.expectEqual(2, page.runs.len);
-        try std.testing.expectEqualStrings(case.title, page.runs[0].text);
+    var geo = testGeometry();
+    geo.valid.right = geo.wrap;
+    for ([_]Bytes{ "\\_q\\q[猫,go]\\__q[next]ABC\\__q", "\\_q\\f[align,right]\\q[A-,go]\\__q[next]ABC\\__q" }) |script| {
+        const page = try scriptPage(pool.allocator(), geo, script);
+        try std.testing.expectEqual(3, page.runs.len);
         try std.testing.expectEqual(0, page.runs[0].label);
-        try std.testing.expectEqual(m.Rect{ .left = case.left, .top = 5, .right = case.right, .bottom = 15 }, page.runs[0].bounds);
-        try std.testing.expectEqualStrings("ABC", page.runs[1].text);
+        try std.testing.expectEqualStrings("AB", page.runs[1].text);
+        try std.testing.expectEqualStrings("C", page.runs[2].text);
         try std.testing.expectEqual(1, page.runs[1].label);
-        try std.testing.expectEqual(m.Rect{ .left = case.next, .top = 15, .right = case.next + 12, .bottom = 25 }, page.runs[1].bounds);
+        try std.testing.expectEqual(1, page.runs[2].label);
+        try std.testing.expectEqual(page.runs[0].bounds.right, page.runs[1].bounds.left);
+        try std.testing.expectEqual(15, page.runs[2].bounds.top);
     }
 }
 
-test "choice wrapping protects title spaces from later word breaks and keeps oversized UTF-8 titles readable" {
+test "compact choices preserve spaces and never split an oversized UTF-8 title" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -1031,17 +1011,45 @@ test "choice wrapping protects title spaces from later word breaks and keeps ove
     try std.testing.expectEqual(2, adjacent.runs.len);
     try std.testing.expectEqualStrings("AB ", adjacent.runs[0].text);
     try std.testing.expectEqualStrings(" CD", adjacent.runs[1].text);
-    try std.testing.expectEqual(13, adjacent.runs[1].bounds.right);
+    try std.testing.expectEqual(13, adjacent.runs[0].bounds.right);
+    try std.testing.expectEqual(1, adjacent.lines);
+    try std.testing.expectEqual(13, adjacent.runs[1].bounds.left);
     const page = try scriptPage(a, geo, "\\_q\\q[A B,first]Z\\q[𠮷甲乙,second]");
-    try std.testing.expectEqual(5, page.runs.len);
+    try std.testing.expectEqual(3, page.runs.len);
     try std.testing.expectEqualStrings("A B", page.runs[0].text);
     try std.testing.expectEqual(0, page.runs[0].label);
     try std.testing.expectEqual(null, page.runs[1].label);
-    for (page.runs[2..], [_]Bytes{ "𠮷", "甲", "乙" }, [_]i32{ 25, 35, 45 }) |run, glyph, top| {
-        try std.testing.expectEqualStrings(glyph, run.text);
-        try std.testing.expectEqual(1, run.label);
-        try std.testing.expectEqual(m.Rect{ .left = 3, .top = top, .right = 13, .bottom = top + 10 }, run.bounds);
-    }
+    try std.testing.expectEqualStrings("𠮷甲乙", page.runs[2].text);
+    try std.testing.expectEqual(1, page.runs[2].label);
+    try std.testing.expectEqual(m.Rect{ .left = 7, .top = 15, .right = 37, .bottom = 25 }, page.runs[2].bounds);
+}
+
+test "a second-column choice stays with its inline marker when the title overhangs by two pixels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var player = @import("../player.zig").Player.init(a, 0, null);
+    try player.start("\\_q\\q[占卜,First]\\_l[70,-]\\![*]\\q[拼圖遊戲,Second]\\nNext", false, 0);
+    try std.testing.expect((try player.step(0)).? == .finished);
+    const actor = (try player.actors(a))[0];
+    var geo = testGeometry();
+    geo.origin = .{ .x = 10, .y = 42 };
+    geo.valid = .{ .left = 10, .top = 42, .right = 129, .bottom = 100 };
+    geo.wrap = 119;
+    var face: TestFace = .{};
+    const page = try layout(a, geo, .{
+        .text = actor.text,
+        .spans = actor.spans,
+        .labels = &.{ .{ .text = "占卜" }, .{ .text = "拼圖遊戲" } },
+        .inline_marker = .{ .width = 9, .height = 9, .pixels = &.{} },
+        .canvas = .{ .x = 157, .y = 120 },
+    }, &face, 0);
+    try std.testing.expectEqual(2, page.lines);
+    try std.testing.expectEqual(4, page.runs.len);
+    try std.testing.expectEqual(80, page.runs[1].bounds.left);
+    try std.testing.expectEqual(1, page.runs[2].label);
+    try std.testing.expectEqual(m.Rect{ .left = 91, .top = 42, .right = 131, .bottom = 52 }, page.runs[2].bounds);
+    try std.testing.expectEqual(52, page.runs[3].bounds.top);
 }
 
 test "script typography empty moves preserve occupied rows, height and wrapped choice targets" {
@@ -1051,7 +1059,7 @@ test "script typography empty moves preserve occupied rows, height and wrapped c
     geo.wrap = 19;
     geo.valid.right = geo.wrap;
     const page = try scriptPage(pool.allocator(), geo,
-        \\\_q\f[height,18]ABCD\f[height,default]\_l[,]\q[E,OnE]
+        \\\_q\f[height,18]ABCD\f[height,default]\_l[,]\__q[OnE]E\__q
     );
     try std.testing.expectEqual(2, page.lines);
     try std.testing.expectEqual(2, page.runs.len);
@@ -1145,20 +1153,20 @@ test "script typography realigns the current row including links, resets on inte
     try std.testing.expectEqual(21, page.runs[5].bounds.right);
 }
 
-test "script typography no wrap clips overflow without eating a forced break or the next wrapped link" {
+test "script typography no wrap clips overflow without eating a forced break or the next compact link" {
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     var geo = testGeometry();
     geo.valid.right = geo.wrap;
     const page = try scriptPage(pool.allocator(), geo,
-        \\\_qA\_nBCDEFG\q[H,Hidden]\n[half]JKLMN\_n\q[Z,Visible]\n\f[align,right]12345
+        \\\_qA\_nBCDEFGHIJKLMNOP\q[H,Hidden]\n[half]JKLMN\_n\q[Z,Visible]\n\f[align,right]12345
     );
-    try std.testing.expectEqual(5, page.lines);
+    try std.testing.expectEqual(4, page.lines);
     try std.testing.expectEqual(6, page.runs.len);
     try std.testing.expectEqual(10, page.runs[2].bounds.top);
     try std.testing.expectEqualStrings("Z", page.runs[3].text);
     try std.testing.expectEqual(1, page.runs[3].label);
-    try std.testing.expectEqual(20, page.runs[3].bounds.top);
+    try std.testing.expectEqual(10, page.runs[3].bounds.top);
     try std.testing.expectEqual(21, page.runs[4].bounds.right);
     try std.testing.expectEqual(21, page.runs[5].bounds.right);
 }

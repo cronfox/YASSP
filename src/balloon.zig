@@ -292,10 +292,11 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     // The hit map consumes this same order: foreground wins, and later
     // elements within a layer win without reordering text during layout.
     if (opt.pictures.len != 0 or opt.inline_marker != null) std.mem.sort(model.Run, page.runs, opt.spans, below);
-    const clip = if (opt.input) geo.box else geo.valid;
+    const body_clip = if (opt.input) geo.box else geo.valid;
     var scratch = std.heap.ArenaAllocator.init(arena);
     defer scratch.deinit();
     for (page.runs) |run| {
+        const clip = page.runClip(run, opt.spans, body_clip);
         if (run.block_color) |color| {
             if (paint.intersect(run.bounds, clip)) |rect| paint.fill(dst, rect, color);
             continue;
@@ -334,6 +335,7 @@ fn drawBody(arena: Allocator, dst: sm.Bitmap, geo: model.Geometry, opt: Options,
     // A suggestion must never add a line to the editor or scroll the
     // caret offscreen. Use the actual shaped draft and post-button clip.
     if (completion.len != 0 and page.runs.len != 0) {
+        const clip = body_clip;
         const last = page.runs[page.runs.len - 1].bounds;
         const x = last.right + 3;
         if (x < clip.right) {

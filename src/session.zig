@@ -4941,7 +4941,7 @@ test "resident properties replace same-named peers and preserve private values a
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
-test "choice wrapping moves scaled vertical targets and sends the whole title through SHIORI selection" {
+test "a compact vertical choice stays clickable past validrect and sends its full title through SHIORI" {
     const Peer = struct {
         received_title: bool = false,
 
@@ -4998,15 +4998,15 @@ test "choice wrapping moves scaled vertical targets and sends the whole title th
     defer renderer.deinit(gpa);
     const view = try renderer.draw(io, gpa, a, snapshot.scene);
     const id = t.WindowId{ .part = .balloon };
-    // The anchor occupies the top cell of column one. The choice must
-    // leave its second cell empty and fill [51,78) x [12,60) at 150%.
+    // The anchor and choice share a column. At 150% the title occupies
+    // [78,105) x [36,84), including the part below validrect.bottom * 1.5.
     const anchor = view.hit(id, .{ .x = 90, .y = 12 });
     try std.testing.expectEqual(0, anchor.label);
-    try std.testing.expectEqual(null, view.hit(id, .{ .x = 78, .y = 42 }).label);
-    try std.testing.expectEqual(null, view.hit(id, .{ .x = 50, .y = 12 }).label);
-    try std.testing.expectEqual(1, view.hit(id, .{ .x = 51, .y = 12 }).label);
-    try std.testing.expectEqual(null, view.hit(id, .{ .x = 77, .y = 60 }).label);
-    const choice = view.hit(id, .{ .x = 77, .y = 59 });
+    try std.testing.expectEqual(1, view.hit(id, .{ .x = 78, .y = 36 }).label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 77, .y = 42 }).label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 105, .y = 42 }).label);
+    try std.testing.expectEqual(null, view.hit(id, .{ .x = 104, .y = 84 }).label);
+    const choice = view.hit(id, .{ .x = 104, .y = 83 });
     try std.testing.expectEqual(1, choice.label);
     try s.gesture(a, .{ .input = .{ .kind = .up }, .hit = anchor, .generation = snapshot.generation });
     try std.testing.expect(s.stage.player.link(0, 0).?.visited);
