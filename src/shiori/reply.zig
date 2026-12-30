@@ -110,7 +110,9 @@ const menu_items = std.StaticStringMap(void).initComptime(.{
 // UKADOC list/shiori-resource: these GETs return ordinary text, which can
 // contain e.g. Windows paths. Lowercase custom event IDs are still events.
 pub fn isResource(id: Bytes) bool {
-    if (id.len == 0 or !std.ascii.isLower(id[0])) return false;
+    if (id.len == 0) return false;
+    if (id[0] == '\\') return std.mem.eql(u8, id, "\\m") or std.meta.stringToEnum(@import("events.zig").Word, id[1..]) != null;
+    if (!std.ascii.isLower(id[0])) return false;
     if (matches(id, &.{
         "version",             "craftman",            "craftmanw",             "name",                "log_path",   "homeurl",      "useorigin1",      "username",
         "updatebuttoncaption", "vanishbuttoncaption", "readmebuttoncaption",   "vanishbuttonvisible", "getaistate", "getaistateex", "legacyinterface", "other_homeurl_override",

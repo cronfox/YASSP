@@ -70,18 +70,50 @@ fn barePercent(text: Bytes) bool {
 
 pub const WordLookup = struct {
     context: *anyopaque,
-    call: *const fn (*anyopaque, Allocator, Word) anyerror!Bytes,
+    call: *const fn (*anyopaque, Allocator, Word) anyerror!?Bytes,
+    nested: bool = false,
 };
+
+// A modern dictionary entry can name another word. Resolve only the
+// vocabulary, never parse a reply as a command or a property request.
+// SSP stops after five substitutions along any one chain.
+fn appendWord(a: Allocator, out: *std.ArrayList(u8), text: Bytes, words: WordLookup, depth: u8) anyerror!void {
+    var start: usize = 0;
+    if (words.nested and depth < 5) {
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, text, pos, '%')) |i| {
+            pos = i + 1;
+            const name = @import("catalog.zig").variablePrefix(text[pos..]) orelse continue;
+            const kind = std.meta.stringToEnum(Word, name) orelse continue;
+            const value = try words.call(words.context, a, kind) orelse continue;
+            try appendText(a, out, text[start..i]);
+            try appendWord(a, out, value, words, depth + 1);
+            start = pos + name.len;
+            pos = start;
+        }
+    }
+    try appendText(a, out, text[start..]);
+}
 
 // An identifier and '[' in a word can otherwise swallow a bare command
 // (\_q%ms -> \_qAlice[1]), even across adjacent ordinary text or variables.
-fn wordBoundary(prefix: Bytes) bool {
+fn wordBoundary(prefix: Bytes, value: Bytes, suffix: Bytes) bool {
     var i = prefix.len;
     while (i > 0) {
-        const c = prefix[i - 1];
-        if (c == '%' or c == '\\') return true;
-        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') break;
         i -= 1;
+        const c = prefix[i];
+        if (c == '%' or c == '\\') {
+            // Ordinary words after a newline or scope need no synthetic
+            // tags in OnTranslate. A following variable can still add '['.
+            for ([_]Bytes{ value, suffix }) |part| {
+                for (part) |next| {
+                    if (next == '[' or next == '%') return true;
+                    if (!std.ascii.isAlphanumeric(next) and next != '_' and next != '-' and next != '.') return false;
+                }
+            }
+            return false;
+        }
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') break;
     }
     return false;
 }
@@ -138,7 +170,10 @@ pub fn expandWithWords(a: Allocator, script: Bytes, ctx: t.Variables, words: ?Wo
         const marker = eql(u8, variable.name, "*");
         const word = variable.word;
         const value = if (word) |kind|
-            try words.?.call(words.?.context, a, kind)
+            try words.?.call(words.?.context, a, kind) orelse {
+                after_command = false;
+                continue;
+            }
         else if (marker)
             "\\![*]"
         else
@@ -153,11 +188,15 @@ pub fn expandWithWords(a: Allocator, script: Bytes, ctx: t.Variables, words: ?Wo
         // Unknown commands (even \?) can consume a following identifier.
         // Also protect optional arguments and bare '%' from new syntax.
         const next = if (value.len == 0) script[start..] else value;
-        if (variable.before == .separate or (word != null and wordBoundary(out.items[word_start..])) or
+        if (variable.before == .separate or (word != null and wordBoundary(out.items[word_start..], value, script[start..])) or
             (after_command and std.mem.startsWith(u8, next, "[")))
             try append(a, &out, "\\_?\\_?");
         if (value.len != 0) after_command = false;
-        if (marker) try append(a, &out, value) else try appendText(a, &out, value);
+        if (marker) {
+            try append(a, &out, value);
+        } else if (word != null) {
+            try appendWord(a, &out, value, words.?, 1);
+        } else try appendText(a, &out, value);
         // No raw prefix can cross an isolated word. Avoid rescanning the
         // same text for a run of empty or canceled lookups.
         if (word != null) word_start = out.items.len;
@@ -222,12 +261,13 @@ fn joinedRefs(a: Allocator, refs: []const ?Bytes) !Bytes {
     return result;
 }
 
-/// One raw GET only. The session tracks any restriction in its reply, and
-/// executes just the chosen script. Legacy sessions skip OnTranslate.
-pub fn translate(a: Allocator, dispatcher: t.Dispatcher, source: t.Event, script: Bytes, ctx: t.Variables) !Bytes {
-    if (source.notify or script.len == 0 or eql(u8, source.id, "OnTranslate") or reply.isResource(source.id)) return script;
-    const expanded = try expand(a, script, ctx);
-    if (source.notranslate) return expanded;
+pub fn isScript(source: t.Event) bool {
+    return !source.notify and !eql(u8, source.id, "OnTranslate") and !reply.isResource(source.id);
+}
+
+/// One raw GET only. The session expands the replacement under the reply's
+/// security level, without sending it through OnTranslate a second time.
+pub fn replacement(a: Allocator, dispatcher: t.Dispatcher, source: t.Event, expanded: Bytes) !?Bytes {
     const options = try flags(a, source);
     const raw = source.id.len == 0;
     const refs = [_]?Bytes{ expanded, options, source.id, if (raw) null else try joinedRefs(a, source.refs) };
@@ -240,10 +280,10 @@ pub fn translate(a: Allocator, dispatcher: t.Dispatcher, source: t.Event, script
         .external = source.external,
         .security_origin = source.security_origin,
         .status = source.status,
-    }) catch return expanded;
-    if (answer.status != 200) return expanded;
-    const replacement = answer.script orelse answer.value orelse return expanded;
-    return if (replacement.len == 0) expanded else replacement;
+    }) catch return null;
+    if (answer.status != 200) return null;
+    const script = answer.script orelse answer.value orelse return null;
+    return if (script.len == 0) null else script;
 }
 
 test "expand preserves literal regions, raw command arguments and escaped percent" {
@@ -274,7 +314,8 @@ test "sparse variables in dense scripts retain command arguments and literal tex
     var space: [script.len * 2]u8 = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&space);
     var capture: Capture = .{};
-    const result = try translate(pool.allocator(), capture.dispatcher(), .{ .id = "OnTalk" }, &script, .{ .username = "陽" });
+    const result = try expand(pool.allocator(), &script, .{ .username = "陽" });
+    try testing.expect(try replacement(pool.allocator(), capture.dispatcher(), .{ .id = "OnTalk" }, result) == null);
     const event = try capture.recorded(1, 4);
     try testing.expectEqualStrings(script[0..body_len], event.refs[0].?[0..body_len]);
     try testing.expectEqualStrings("陽" ++ end, event.refs[0].?[body_len..]);
@@ -283,7 +324,7 @@ test "sparse variables in dense scripts retain command arguments and literal tex
 
 test "word expansion validates ignored tails before any lookup and honors close boundaries" {
     const Lookup = struct {
-        fn call(context: *anyopaque, _: Allocator, _: Word) !Bytes {
+        fn call(context: *anyopaque, _: Allocator, _: Word) !?Bytes {
             const count: *usize = @ptrCast(@alignCast(context));
             count.* += 1;
             return "result";
@@ -392,7 +433,7 @@ test "translate sends one expanded GET with sparse event provenance and returns 
     };
     const result = "\\1%username\\![raise,OnNext]";
     var capture: Capture = .{ .answer = .{ .status = 200, .script = result } };
-    try testing.expectEqualStrings(result, try translate(arena.allocator(), capture.dispatcher(), source, "\\0%username", .{ .username = "海" }));
+    try testing.expectEqualStrings(result, (try replacement(arena.allocator(), capture.dispatcher(), source, "\\0海")).?);
     const event = try capture.recorded(1, 4);
     try testing.expectEqualStrings("OnTranslate", event.id);
     try testing.expect(!event.notify and event.external and event.base == null and event.wire == null);
@@ -411,27 +452,23 @@ test "translate omits absent flags and never fabricates an event for a raw scrip
     defer arena.deinit();
     var capture: Capture = .{};
     const a = arena.allocator();
-    _ = try translate(a, capture.dispatcher(), .{ .id = "OnBoot" }, "text", .{});
+    _ = try replacement(a, capture.dispatcher(), .{ .id = "OnBoot" }, "text");
     const boot = try capture.recorded(1, 4);
     try testing.expectEqual(null, boot.refs[1]);
     try testing.expectEqualStrings("OnBoot", boot.refs[2] orelse return error.MissingReference);
     try testing.expectEqualStrings("", boot.refs[3] orelse return error.MissingReference);
-    _ = try translate(a, capture.dispatcher(), .{ .id = "", .sender_type = "external,sstp", .external = true }, "raw", .{});
+    _ = try replacement(a, capture.dispatcher(), .{ .id = "", .sender_type = "external,sstp", .external = true }, "raw");
     const raw = try capture.recorded(2, 2);
     try testing.expectEqualStrings("sstp-send,remote", raw.refs[1] orelse return error.MissingReference);
-    _ = try translate(a, capture.dispatcher(), .{ .id = "" }, "raw", .{});
+    _ = try replacement(a, capture.dispatcher(), .{ .id = "" }, "raw");
     _ = try capture.recorded(3, 1);
 }
 
-test "modern dictionary variables remain available to OnTranslate without invented word events" {
+test "without a dictionary, word tokens are left for the translator" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
-    var capture: Capture = .{};
-    const result = try translate(pool.allocator(), capture.dispatcher(), .{ .id = "OnBoot" }, "%ms%m?%dms %et %wronghour", .{ .hour = 23, .elapsed_ms = 7_200_000 });
+    const result = try expand(pool.allocator(), "%ms%m?%dms %et %wronghour", .{ .hour = 23, .elapsed_ms = 7_200_000 });
     try testing.expectEqualStrings("%ms%m?%dms 3時間 0", result);
-    const ev = try capture.recorded(1, 4);
-    try testing.expectEqualStrings("OnTranslate", ev.id);
-    try testing.expectEqualStrings(result, ev.refs[0].?);
 }
 
 test "translate keeps expanded original on no replacement, bad status or failed exchange" {
@@ -442,20 +479,13 @@ test "translate keeps expanded original on no replacement, bad status or failed 
         .{ .status = 500, .script = "bad" }, error.BrokenPipe,
     }) |answer| {
         var capture: Capture = .{ .answer = answer };
-        try testing.expectEqualStrings("海", try translate(arena.allocator(), capture.dispatcher(), .{ .id = "OnBoot" }, "%username", .{ .username = "海" }));
+        try testing.expect(try replacement(arena.allocator(), capture.dispatcher(), .{ .id = "OnBoot" }, "海") == null);
         try testing.expectEqual(1, capture.calls);
     }
 }
 
-test "translate skips resources, notifications, itself and disabled translation" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var capture: Capture = .{};
-    const a = arena.allocator();
-    const ctx: t.Variables = .{ .username = "海" };
-    for ([_]t.Event{ .{ .id = "username" }, .{ .id = "OnTranslate" }, .{ .id = "OnBoot", .notify = true } }) |source| {
-        try testing.expectEqualStrings("%username", try translate(a, capture.dispatcher(), source, "%username", ctx));
+test "word resources, notifications and OnTranslate cannot start another translation" {
+    for ([_]t.Event{ .{ .id = "username" }, .{ .id = "\\ms" }, .{ .id = "OnTranslate" }, .{ .id = "OnBoot", .notify = true } }) |source| {
+        try testing.expect(!isScript(source));
     }
-    try testing.expectEqualStrings("海", try translate(a, capture.dispatcher(), .{ .id = "", .notranslate = true }, "%username", ctx));
-    try testing.expectEqual(0, capture.calls);
 }

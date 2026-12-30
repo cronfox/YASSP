@@ -41,7 +41,7 @@
 | [Balloon](https://ukatech.shillest.net/ukadoc-spec/manual_balloon.html) | 独立窗口、逐图布局、横竖排、字体、透明遮罩、滚动、在线动画、SSTP 标记、c0–c5 输入框、缩略图与专属气球询问。见[气球指南](balloon.md) | 静态导出不执行脚本；字体回退、抗锯齿和折行因平台而异。RTF 仅读取文本，合成器可能限制定位 |
 | [移动窗口](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/surface/bang-moveasync.note.md) | 本地 `move` / `moveasync`、跨角色锚点、`point.basepos`、窗口粘连和层次分组；支持气球对齐、偏移和独立拖动 | 只在当前 Ghost 内分组。Wayland 不保证全局坐标或重排，不能定位时取消脚本移动 |
 | [角色贴边](https://ukatech.shillest.net/ukadoc-spec/descript/shell/descript-txt/seriko.alignmenttodesktop.md) | 默认贴工作区底边；可沿四边吸附、解除吸附或按当前外壳限制自由移动 | 不支持 `osuwari` 跟随其他窗口；无定位协议的 Wayland 桌面由合成器摆放 |
-| [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | 实时对话、表面与动画、文字格式、输入、`raise` / `embed` / `notify`、计时器、跨 Ghost 操作和受限系统命令 | 详见[逐项对照](ssp-2025.md#sakurascript)。识别标签不代表可以执行，不转发任意系统消息或执行任意命令 |
+| [SakuraScript](https://ukatech.shillest.net/ukadoc-spec/list/sakura-script/index.md) | 实时对话、[环境变量与 SHIORI 词语替换](ssp-2025.md#s295-内置变量)、表面与动画、文字格式、输入、`raise` / `embed` / `notify`、计时器、跨 Ghost 操作和受限系统命令 | 详见[逐项对照](ssp-2025.md#sakurascript)。识别标签不代表可以执行，不转发任意系统消息或执行任意命令 |
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、`GET Word`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 启动、切换、热恢复、关闭、销毁、消灭、设备状态、对话、输入、选择、翻译和多 Ghost 通知 | [事件表](shiori-events.md)区分参数、回退和来源。无法获知系统空闲状态时按本会话计算空闲时间 |

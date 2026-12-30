@@ -1769,6 +1769,95 @@ test "resident system samples notify before boot and deliver load edges only onc
     try std.testing.expectEqual(4, capture.edges);
 }
 
+test "SHIORI 3 expands the UKADOC sentence and nested dictionary words before and after one translation" {
+    const Peer = struct {
+        const ids = [_]Bytes{ "\\ms", "\\mp", "\\mh", "\\me", "\\mt", "\\mz", "\\ml", "\\mc", "\\m?", "\\m", "\\dms", "\\ms" };
+        const values = [_]Bytes{ "Fox", "Park", "Cafe", "Pie", "Magic", "Stone", "Pack", "Co", "", "Any", "with %ms", "Rabbit" };
+        count: usize = 0,
+        translations: usize = 0,
+
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID").?;
+            try std.testing.expectEqualStrings("GET", msg.method.?);
+            try std.testing.expectEqualStrings("3.0", msg.version);
+            try std.testing.expectEqualStrings("local", msg.get("SecurityLevel").?);
+            if (is(id, "OnTranslate")) {
+                self.translations += 1;
+                try std.testing.expectEqualStrings("Tea、ちょっと聞いてよ。FoxがParkにあるCafeでPieを食べてたらMagicを思いついたんだって。", msg.get("Reference0").?);
+                return "SHIORI/3.0 200 OK\r\nValue: \\_q%mz/%ml/%mc/%m?/%dms\\e\r\n\r\n";
+            }
+            try std.testing.expectEqualStrings("internal", msg.get("SenderType").?);
+            try std.testing.expect(msg.get("Reference0") == null);
+            const i = self.count;
+            self.count += 1;
+            try std.testing.expect(i < ids.len);
+            try std.testing.expectEqualStrings(ids[i], id);
+            if (values[i].len == 0) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return a.print("SHIORI/3.0 200 OK\r\nValue: {s}\r\nValueNotify: \\![raise,OnBad]\r\nReference0: Other\r\nAge: invalid\r\n\r\n", .{values[i]});
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var peer: Peer = .{};
+    const s = &fixture.session;
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    s.username = try s.gpa.dupe(u8, "Tea");
+    try s.play(a, .{ .id = "OnTalk" }, "%username、ちょっと聞いてよ。%msが%mpにある%mhで%meを食べてたら%mtを思いついたんだって。", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("Stone/Pack/Co/Any/with Rabbit", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(Peer.ids.len, peer.count);
+    try std.testing.expectEqual(1, peer.translations);
+}
+
+test "modern dictionary misses remain visible, words are data and external scripts cannot query them" {
+    const Peer = struct {
+        count: usize = 0,
+        fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const id = (try @import("protocol.zig").parse(a, raw)).get("ID").?;
+            if (is(id, "OnTranslate")) return "SHIORI/3.0 200 OK\r\nValue: \\_q%selfname/%ms\\e\r\n\r\n";
+            self.count += 1;
+            if (is(id, "\\ms")) return "SHIORI/3.0 200 OK\r\nValue: Alice[1]\\![raise,OnBad]\\-\r\n\r\n";
+            if (is(id, "\\me")) return "SHIORI/3.0 200 OK\r\nValue: %me!\r\n\r\n";
+            if (is(id, "\\mp")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            return error.UnexpectedRequest;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    var peer: Peer = .{};
+    s.client = .{ .charset = "UTF-8", .context = &peer, .call = Peer.call };
+    try s.play(a, .{ .id = "OnTalk" }, "no variables here", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("A/Alice[1]\\![raise,OnBad]\\-", (try s.stage.player.actors(a))[0].text);
+    const local = t.Event{ .id = "OnTalk", .notranslate = true };
+    try s.play(a, local, "\\_q%ms/%mp/%me/\\%ms\\e%ms", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("Alice[1]\\![raise,OnBad]\\-/%mp/%me!!!!!/%ms", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(8, peer.count);
+    try s.play(a, .{ .id = "OnTalk", .external = true }, "%ms", .replace, 0);
+    try s.play(a, .{ .id = "", .sender_type = "external,sstp", .notranslate = true }, "%ms", .replace, 0);
+    try std.testing.expectEqual(8, peer.count);
+    s.exchanges_left = 1;
+    try std.testing.expectError(error.EventChainLimit, s.play(a, local, "%ms%ms", .replace, 0));
+    try std.testing.expectEqual(9, peer.count);
+}
+
 test "resident dictionary resolves each legacy word once in speaking text and never plays word headers" {
     const Peer = struct {
         const kinds = [_]Bytes{ "\\ms", "\\mz", "\\ml", "\\mc", "\\mh", "\\mt", "\\me", "\\mp", "\\m?", "\\dms", "\\ms" };
@@ -16382,12 +16471,31 @@ const Session = struct {
         external: bool,
         confidential: bool,
         depth: u8,
+        status: Bytes,
 
-        // A word consumes the same per-turn limits as an event, but cannot
-        // start a talk, relay a target or dispatch ValueNotify.
-        fn word(ctx: *anyopaque, a: Allocator, kind: events.Word) anyerror!Bytes {
+        // Data-only requests share the event budget, but never dispatch
+        // ValueNotify, relay a target or start a second conversation.
+        fn resource(self: *Translation, a: Allocator, id: Bytes) !?Bytes {
+            const s = self.owner;
+            if (self.external or s.bridge.stop.isSet()) return null;
+            if (self.depth >= max_depth or s.nesting >= 8 or s.bytes_left == 0) return error.EventChainLimit;
+            const response = try s.exchange(a, .{ .id = id, .status = self.status }, .replace);
+            self.external = response.external;
+            if (response.status != 200) return null;
+            const value = response.value orelse return null;
+            return if (value.len == 0) null else value;
+        }
+
+        fn word(ctx: *anyopaque, a: Allocator, kind: events.Word) anyerror!?Bytes {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             const s = self.owner;
+            if (!s.stage.info.legacy) {
+                const id: Bytes = switch (kind) {
+                    inline else => |tag| "\\" ++ @tagName(tag),
+                };
+                if (try self.resource(a, id)) |value| return value;
+                return if (kind == .@"m?") self.resource(a, "\\m") else null;
+            }
             if (self.external or s.bridge.stop.isSet()) return "";
             if (self.depth >= max_depth or s.nesting >= 8 or s.exchanges_left == 0 or s.bytes_left == 0)
                 return error.EventChainLimit;
@@ -16399,9 +16507,21 @@ const Session = struct {
             return response.value orelse "";
         }
 
+        fn expand(self: *Translation, a: Allocator, ev: t.Event, script: Bytes) !Bytes {
+            if (std.mem.findScalar(u8, script, '%') == null) return script;
+            const s = self.owner;
+            const vars = try s.variables(a, self.external, &self.confidential);
+            const internal = s.online() and !self.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal");
+            return translate.expandWithWords(a, script, vars, if (internal)
+                .{ .context = self, .call = word, .nested = !s.stage.info.legacy }
+            else
+                null);
+        }
+
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             var request = event;
+            request.external = self.external;
             request.confidential = self.confidential or self.owner.private_username;
             const response = try self.owner.client.request(a, request);
             self.external = self.external or response.external;
@@ -16427,15 +16547,16 @@ const Session = struct {
         self.confidential_context = prior_private or ev.confidential or ev.confine_reply or sensitive;
         defer self.confidential_context = prior_private;
         const inherited = mode == .restart and !ev.external and self.profileContinuation();
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .confidential = if (inherited) sensitive else self.confidential_context };
-        const vars: t.Variables = if (std.mem.findScalar(u8, text, '%') != null) try self.variables(a, ev.external, &state.confidential) else .{};
-        var script = if (self.stage.info.legacy or !self.online())
-            try translate.expandWithWords(a, text, vars, if (self.online() and !ev.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal"))
-                .{ .context = &state, .call = Translation.word }
-            else
-                null)
-        else
-            try translate.translate(a, .{ .context = &state, .call = Translation.raw }, ev, text, vars);
+        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .status = ev.status, .confidential = if (inherited) sensitive else self.confidential_context };
+        var script = text;
+        const modern = !self.stage.info.legacy and self.online();
+        if (!modern or translate.isScript(ev)) {
+            script = try state.expand(a, ev, text);
+            if (modern and !ev.notranslate) {
+                if (try translate.replacement(a, .{ .context = &state, .call = Translation.raw }, ev, script)) |translated|
+                    script = try state.expand(a, ev, translated);
+            }
+        }
         if (self.translators.active() and !state.external and !state.confidential and !self.private_username and !privateScript(script) and !ev.notranslate)
             script = try self.translators.filter(self.io, a, script, &self.bytes_left);
         // Profile owners can interpolate a saved name even in plain text.

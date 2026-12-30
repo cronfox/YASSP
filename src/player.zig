@@ -1594,7 +1594,11 @@ pub const Player = struct {
                 !(token.kind == .text or is(token.name, "_l") or (is(token.name, "f") and is(arg(token.args, 0), "color"))))
                 budget -= 1;
             var buf: [4]u8 = undefined;
-            const visible = characters.text(token, &buf);
+            // A missing dictionary entry survives OnTranslate as literal text.
+            const visible = if (!p.external and token.kind == .variable and std.meta.stringToEnum(@import("shiori/events.zig").Word, token.name) != null)
+                token.raw
+            else
+                characters.text(token, &buf);
             if (visible) |text| {
                 const cursor = program.byte;
                 if (p.quick or p.glyph_ms == 0) {

@@ -107,6 +107,23 @@ def properties(exe, root):
     check(events, "OnCheckReset", SenderType="internal,property", Reference0="", Reference1="Loop")
 
 
+def words(exe, root):
+    """A 3.0 dictionary supplies independent words, not playable scripts."""
+    master = install(root, {
+        **SSTP_REPLIES,
+        "OnBoot": r"\0%ms\n%ms %m?\![raise,OnCheckNext]\e",
+        r"\ms": ["First", "Second"],
+        r"\m?": {"Value": "Any", "ValueNotify": r"\![raise,OnCheckForbidden]"},
+        "OnCheckNext": r"\![notify,OnCheckReady]\e",
+        "OnCloseAll": FAREWELL,
+    })
+    events = session(exe, root, master)
+    check(events, "OnTranslate", source="OnBoot", Reference0=r"\0First\nSecond Any\![raise,OnCheckNext]\e")
+    check(events, r"\m?", SenderType="internal", SecurityLevel="local")
+    if any(e["ID"] in (r"\m", "OnCheckForbidden") for e in events):
+        raise AssertionError("successful word lookup dispatched a fallback or notification")
+
+
 def mailbox(exe, root):
     """Only a reviewed template for this installation may release PIM counts."""
     from host_smoke import TIMEOUT, expect
@@ -391,7 +408,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, properties, mailbox, guarded, peers, cached_switch):
+        for case in (playback, properties, words, mailbox, guarded, peers, cached_switch):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")
