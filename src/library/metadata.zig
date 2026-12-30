@@ -154,12 +154,15 @@ pub const Characters = struct {
     // null only for a view without an outfit. An unnamed outfit must clear
     // any alias that came from the launch Shell.
     selfname2: ?Bytes = null,
+    friendname: Bytes = "",
 
     pub fn init(a: Allocator, owner: Bytes, shell: Bytes) !Characters {
         var result: Characters = .{};
         try result.read(a, owner, false);
+        // An omitted name2 follows the Ghost's name, not a Shell rename.
+        const primary = result.get(0).name orelse "";
         try result.read(a, shell, true);
-        result.selfname2 = try ghost.displayName(a, result.selfname2 orelse "");
+        result.selfname2 = if (result.selfname2) |name| try ghost.displayName(a, name) else primary;
         return result;
     }
 
@@ -181,6 +184,10 @@ pub const Characters = struct {
             const id = scopeId(prefix) orelse continue;
             if (id == 0 and eq(tag, "name2")) {
                 if (!shell or self.allow_override) self.selfname2 = value;
+                continue;
+            }
+            if (id == 0 and eq(tag, "friend.name")) {
+                if (!shell or self.allow_override) self.friendname = try ghost.displayName(a, value);
                 continue;
             }
             if (!eq(tag, "name") and !eq(tag, "seriko.defaultsurface") and !(shell and eq(tag, "menu"))) continue;

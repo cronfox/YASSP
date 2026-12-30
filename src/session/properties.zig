@@ -649,6 +649,7 @@ pub const Properties = struct {
             // snap.info identical to the supervisor's active Ghost roster.
             .selfname = live.characters.get(0).name orelse info.sakura,
             .selfname2 = live.characters.selfname2 orelse info.selfname2,
+            .friendname = live.characters.friendname,
             .keroname = live.characters.get(1).name orelse info.kero,
             .screen_width = @intCast(@max(0, screen.x)),
             .screen_height = @intCast(@max(0, screen.y)),

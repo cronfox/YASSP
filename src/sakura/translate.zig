@@ -23,7 +23,7 @@ const Variable = struct {
 
 fn valueOf(a: Allocator, variable: Variable, ctx: t.Variables, buf: *[32]u8) !?Bytes {
     const name = variable.name;
-    inline for (.{ "username", "selfname", "selfname2", "keroname", "lastghostname", "lastobjectname" }) |key| {
+    inline for (.{ "username", "selfname", "selfname2", "friendname", "keroname", "lastghostname", "lastobjectname" }) |key| {
         if (eql(u8, name, key)) return @field(ctx, key);
     }
     inline for (.{ "month", "day", "hour", "minute", "second" }) |key| {

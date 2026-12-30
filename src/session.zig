@@ -4624,7 +4624,7 @@ test "selfname2 follows even a hidden Shell in OnShellChanged without replacing 
     try tmp.dir.createDirPath(io, "shell/night");
     try tmp.dir.createDirPath(io, "shell/plain");
     try tmp.dir.writeFile(io, .{ .sub_path = "shell/night/descript.txt", .data = "charset,CP932\r\nname,Night\r\nmenu,hidden\r\nsakura.name,Shadow\r\nSakura.Name2,\x95\x5c\\%selfname\r\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "shell/plain/descript.txt", .data = "name,Plain\nkero.name2,Wrong\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shell/plain/descript.txt", .data = "name,Plain\nsakura.name,Day\nkero.name2,Wrong\n" });
     try s.stage.refresh(null, .{ .items = &.{} });
     const night = try tmp.dir.realPathFileAlloc(io, "shell/night", a);
     var peer = AppearancePeer{ .turns = &.{
@@ -4641,7 +4641,7 @@ test "selfname2 follows even a hidden Shell in OnShellChanged without replacing 
     try s.stage.player.setSurface(0, -1);
     try std.testing.expectEqualStrings("表%selfname", (try s.variables(a, false, null)).selfname2);
     try s.stage.changeShell(a, library.match(s.stage.info.shells, "Plain").?, 0);
-    try std.testing.expectEqualStrings("A::A", try translate.expand(a, "%selfname:%selfname2:%property[currentghost.sakuraname]", try s.variables(a, false, null)));
+    try std.testing.expectEqualStrings("Day:A:A", try translate.expand(a, "%selfname:%selfname2:%property[currentghost.sakuraname]", try s.variables(a, false, null)));
 }
 
 test "Shell descriptor reload keeps character names and aliases separate from the published Ghost identity" {
@@ -4703,23 +4703,24 @@ test "selfname2 respects Ghost override changes and clears removed aliases on de
     f.ghost.master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
     const path = "ghost/master/descript.txt";
     const base = "charset,CP932\nname,Test\nsakura.name,A\n";
-    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base ++ "sakura.name2,\x82\xa0\nname.allowoverride,0\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\nsakura.name2,Sun\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base ++ "sakura.name2,\x82\xa0\nsakura.friend.name,Tree\nname.allowoverride,0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\nsakura.name2,Sun\nsakura.friend.name,Wind\n" });
     try s.stage.start("\\![reload,descript,ghost shell]\\![reload,shell]", false, 0);
     try s.advance(0);
-    try std.testing.expectEqualStrings("A:あ", try translate.expand(a, "%selfname:%selfname2", try s.variables(a, false, null)));
+    const names = "%selfname:%selfname2:%friendname";
+    try std.testing.expectEqualStrings("A:あ:Tree", try translate.expand(a, names, try s.variables(a, false, null)));
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base ++ "sakura.name2,Moon\n" });
     try s.stage.start("\\![reload,descript,ghost]", false, 1);
     try s.advance(1);
-    try std.testing.expectEqualStrings("Sun", (try s.variables(a, false, null)).selfname2);
+    try std.testing.expectEqualStrings("A:Sun:Wind", try translate.expand(a, names, try s.variables(a, false, null)));
     try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "name,Day\n" });
     try s.stage.start("\\![reload,descript,shell]", false, 2);
     try s.advance(2);
-    try std.testing.expectEqualStrings("Moon", (try s.variables(a, false, null)).selfname2);
+    try std.testing.expectEqualStrings("A:Moon:", try translate.expand(a, names, try s.variables(a, false, null)));
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = base });
     try s.stage.start("\\![reload,descript,ghost]", false, 3);
     try s.advance(3);
-    try std.testing.expectEqualStrings("", (try s.variables(a, false, null)).selfname2);
+    try std.testing.expectEqualStrings("A:A:", try translate.expand(a, names, try s.variables(a, false, null)));
 }
 
 test "resident properties switch both character names and defaults without inheriting the launch shell" {

@@ -28,6 +28,7 @@ const variables = std.StaticStringMap(void).initComptime(.{
     .{"ml"},            .{"mc"},             .{"mh"},           .{"mt"},
     .{"me"},            .{"mp"},             .{"m?"},           .{"dms"},
     .{"lastghostname"}, .{"lastobjectname"}, .{"*"},            .{"property"},
+    .{"friendname"},
 });
 
 /// Input starts immediately after '%'. Brackets and trailing text are left

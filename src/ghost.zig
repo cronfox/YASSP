@@ -492,7 +492,8 @@ fn applyDisplay(a: Allocator, result: *Ghost, ghost: Descriptor, skin: Descripto
         result.sakura = if (launch_override and skin.@"sakura.name" != null) try displayName(a, skin.@"sakura.name".?) else result.descriptor_sakura;
         result.kero = try displayName(a, (if (launch_override) skin.@"kero.name" else null) orelse ghost.@"kero.name" orelse "");
     }
-    result.selfname2 = try displayName(a, (if (launch_override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2" orelse "");
+    const alias = (if (launch_override) skin.@"sakura.name2" else null) orelse ghost.@"sakura.name2";
+    result.selfname2 = if (alias) |name| try displayName(a, name) else result.descriptor_sakura;
     result.default_surface = try std.fmt.parseInt(u32, skin.@"sakura.seriko.defaultsurface" orelse ghost.@"sakura.seriko.defaultsurface" orelse "0", 10);
     const second = skin.@"kero.seriko.defaultsurface" orelse ghost.@"kero.seriko.defaultsurface";
     const has_partner = ghost.@"kero.name" != null or (override and skin.@"kero.name" != null);

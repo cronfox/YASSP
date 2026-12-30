@@ -148,6 +148,7 @@ pub const Variables = struct {
     username: Bytes = "",
     selfname: Bytes = "",
     selfname2: Bytes = "",
+    friendname: Bytes = "",
     keroname: Bytes = "",
     lastghostname: Bytes = "",
     lastobjectname: Bytes = "",
