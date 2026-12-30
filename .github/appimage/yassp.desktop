@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=YASSP
+Comment=Display Ukagaka desktop characters
+Comment[zh_CN]=在桌面上运行伺か角色
+Comment[ja]=デスクトップで伺かのゴーストを起動します
+Exec=yassp %F
+Icon=yassp
+Terminal=false
+Categories=Utility;

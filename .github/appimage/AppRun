@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+# Resolve the extracted AppDir too, without changing the caller's directory.
+prefix=$(CDPATH= cd -P "${0%/*}/usr" && pwd)
+export XDG_DATA_DIRS="$prefix/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GDK_PIXBUF_MODULE_FILE="$prefix/lib/loaders.cache"
+if [ -z "${GTK_IM_MODULE_FILE:-}${GTK_IM_MODULE:-}" ]; then
+    export GTK_IM_MODULE_FILE="$prefix/lib/immodules.cache"
+fi
+# Newer host fontconfig rules may use syntax the bundled library cannot parse.
+if [ -z "${FONTCONFIG_FILE:-}${FONTCONFIG_PATH:-}" ]; then
+    export FONTCONFIG_PATH="$prefix/share/fontconfig"
+fi
+exec "$prefix/bin/yassp" "$@"

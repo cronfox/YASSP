@@ -14,7 +14,7 @@ B=zig-out/examples/watersurface
 "$Y" balloon "$B" 0 --text '你好，今天去哪里？' -o hello.png
 ```
 
-- **Linux**：文字渲染在运行时加载 PangoCairo（`libpangocairo-1.0.so.0`），使用系统字体。写 PNG 和比图不需要图形桌面；`--preview` 另需 GTK 3.24 运行库和 Wayland 或 X11 环境。
+- **Linux**：文字渲染在运行时加载 PangoCairo（`libpangocairo-1.0.so.0`），使用系统字体。写 PNG 和比图不需要图形桌面；`--preview` 另需 GTK 3.24 和 Wayland 或 X11 环境。[AppImage](usage.md#linux-预编译包) 已含 PangoCairo 和 GTK。
 - **Windows**：文字使用 GDI 和系统字体，预览使用原生窗口。PowerShell 可直接运行 `.\zig-out\bin\yassp.exe balloon zig-out\examples\watersurface 0 --text '你好' -o hello.png`。
 - 如果汉字或假名显示成方框，先安装覆盖相应字符的字体，再用 `--font` 指定字体族名，例如已安装的 `Noto Sans CJK SC`。`--font-height` 指定像素高度，不是磅数。
 

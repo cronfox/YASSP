@@ -1,8 +1,8 @@
 # YASSP
 
-**[下载 YASSP v0.4.0](https://github.com/cronfox/YASSP/releases/tag/v0.4.0)** · [更新日志](CHANGELOGS.MD) · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
+**[下载 YASSP v0.4.1](https://github.com/cronfox/YASSP/releases/tag/v0.4.1)** · [更新日志](CHANGELOGS.MD) · [使用指南](docs/usage.md) · [Balloon 渲染](docs/balloon.md) · [功能对照](docs/compatibility.md) · [SHIORI/3.0 协议](docs/shiori3.md) · [SHIORI 事件与核心交集](docs/shiori-events.md)
 
-常驻模式会向 SHIORI 查询资源，并把 SakuraScript 产生的事件送回同一引擎。要确认某项是可执行、部分支持，还是只有语法识别，请查 [2025 年 SSP 逐项对照](docs/ssp-2025.md)。下载包的安装与配置请看 [v0.4.0 使用指南](https://github.com/cronfox/YASSP/blob/v0.4.0/docs/usage.md)。
+常驻模式会向 SHIORI 查询资源，并把 SakuraScript 产生的事件送回同一引擎。要确认某项是可执行、部分支持，还是只有语法识别，请查 [2025 年 SSP 逐项对照](docs/ssp-2025.md)。下载包的安装与配置请看 [v0.4.1 使用指南](https://github.com/cronfox/YASSP/blob/v0.4.1/docs/usage.md)。
 [Taromati2 互操作性验收](docs/taromati2.md)单独说明，不能由通用协议支持情况推断。
 
 Yet Another SakuraScript Player — a Zig implementation of Ukagaka baseware,
@@ -15,12 +15,22 @@ manual package updates and NAR creation in [Explorer](docs/usage.md#管理器).
 
 ## Start the desktop
 
-Extract the entire release archive. Keep the desktop bridge and `i18n/`
-beside the executable. On Linux, keep `data/` too: it contains the
-[Karikeiyaku](docs/karikeiyaku.md) patches for Ghost dictionaries under
-Wine. Official Linux builds link wxGTK statically into
-`libyassp-wx.so`; no system wxWidgets installation is needed. They target
-glibc 2.35 or newer and use the system's GTK 3.24, PangoCairo and fonts.
+On Linux (x86-64 or ARM64), the **AppImage** includes GTK 3.24, PangoCairo
+and their desktop libraries. It uses your system fonts. **Wine is not
+included**: install it separately to use Windows x86 SHIORI DLLs with
+the bundled YASSP wrapper.
+
+```sh
+image="./YASSP-v0.4.1-linux-$(uname -m).AppImage"
+chmod +x "$image"
+"$image"                    # without FUSE: "$image" --appimage-extract-and-run
+```
+
+For `.tar.gz` and `.zip` downloads, extract the entire archive. Keep the
+desktop bridge, `i18n/` and the Linux [Karikeiyaku](docs/karikeiyaku.md)
+`data/` directory beside the executable. The Linux tarball uses the system's
+GTK 3.24 and PangoCairo. Both Linux formats target glibc 2.35 or newer
+and link wxGTK statically into `libyassp-wx.so`.
 Windows archives include wxMSW DLLs and require the matching
 [Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 
@@ -132,8 +142,8 @@ on first use, extract only allowlisted resources and verify each file against
 the [Shell](tests/examples.json) or [Balloon](tests/balloons.json) SHA-256 list. Try
 Kitsune `1` for another expression or `10` for the rabbit. Drag the figure, use `+`,
 `-` or the wheel to zoom, `0` to reset and Escape to exit. On Linux both the
-resident desktop and `preview` use the system [GTK 3.24](https://docs.gtk.org/gtk3/)
-runtime. Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
+resident desktop and `preview` use [GTK 3.24](https://docs.gtk.org/gtk3/)
+(bundled in the AppImage). Select a backend with `GDK_BACKEND=x11` or `GDK_BACKEND=wayland`.
 Windows uses layered windows. Native Wayland uses `gtk-layer-shell` when
 the runtime and compositor support on-demand keyboard focus; otherwise a
 Balloon is a separate subsurface attached to its Shell.
@@ -343,7 +353,8 @@ Ghost program or dictionary is included.
 
 ## Third-party licenses
 
-Installed notices are in `share/licenses/yassp/`. The package includes
+Installed notices are in `share/licenses/yassp/` (`usr/share/licenses/yassp/`
+inside the AppImage, including its runtime and Ubuntu package notices). The package includes
 `encoding`, `arch` and `utf` (MIT) and the WHATWG Encoding data
 ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), BSD 3-Clause
 for portions incorporated into source code). The ZIP-LZMA decoder comes

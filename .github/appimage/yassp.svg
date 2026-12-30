@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bubble" x2="0" y2="1">
+      <stop stop-color="#584887"/>
+      <stop offset="1" stop-color="#302451"/>
+    </linearGradient>
+    <path id="petal" d="M0 -10C-15 -17 -32 -42 -19 -68L0 -56L19 -68C32 -42 15 -17 0 -10Z"/>
+  </defs>
+  <path fill="url(#bubble)" d="M70 16H186Q242 16 242 72V149Q242 205 186 205H122L53 243L62 204Q14 199 14 149V72Q14 16 70 16Z"/>
+  <g transform="translate(128 110)" fill="#ffb6cd">
+    <use href="#petal"/>
+    <use href="#petal" transform="rotate(72)"/>
+    <use href="#petal" transform="rotate(144)"/>
+    <use href="#petal" transform="rotate(216)"/>
+    <use href="#petal" transform="rotate(288)"/>
+    <circle r="21" fill="#302451"/>
+    <path d="M-13 -15L13 0L-13 15Z" fill="white"/>
+  </g>
+</svg>

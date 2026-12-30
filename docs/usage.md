@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本文适用于 [YASSP v0.4.0](https://github.com/cronfox/YASSP/releases/tag/v0.4.0)。请将发行包完整解压到新目录，保留可执行文件旁的界面库、包装器、`i18n/` 和 Linux 包中的 `data/`。版本差异见[更新日志](../CHANGELOGS.MD#040)。
+本文适用于 [YASSP v0.4.1](https://github.com/cronfox/YASSP/releases/tag/v0.4.1)。Linux 可直接运行[单文件 AppImage](#linux-预编译包)。使用 `.tar.gz` 或 `.zip` 时请完整解压到新目录，保留可执行文件旁的界面库、包装器、`i18n/` 和 Linux 包中的 `data/`。版本差异见[更新日志](../CHANGELOGS.MD#041)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -185,7 +185,7 @@ Linux 上没有传统托盘时（包括原生 Wayland），YASSP 可通过系统
 
 ### 关于与开发者选项
 
-「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.4.0+0123abcd`，测试构建（Zig `debug`）为 `YASSP v0.4.0-dev+0123abcd`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
+「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.4.1+0123abcd`，测试构建（Zig `debug`）为 `YASSP v0.4.1-dev+0123abcd`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
 
 提交或切换版本后重新运行 `zig build` 即可刷新提交号，无需清理缓存。从不含 Git 信息的源码包构建时显示 `+unknown`。运行时不需要 Git。
 
@@ -312,9 +312,23 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 
 ### Linux 预编译包
 
-**官方 Linux 压缩包**将 wxGTK 3.4 系列和 C++ 运行库静态链接进 `libyassp-wx.so`，不需要系统 wxWidgets 或随包的 `libwx*.so`。主程序仍按需加载该桥接库，不是单文件程序。两种链接方式都使用系统 GTK 3.24、PangoCairo 和桌面字体，Wayland 的可选组件需求不变。
+**AppImage** 适用于 x86-64（`x86_64`）和 ARM64（`aarch64`），已包含 GTK 3.24、PangoCairo、Cairo、GLib、GdkPixbuf 等运行库。下载对应架构的文件后，在下载目录执行：
 
-第三方许可见压缩包中的 `share/licenses/yassp/`。Linux 预编译桥接库包含 PCRE2、NanoSVG 和 JPEG 支持。This software is based in part on the work of the Independent JPEG Group.
+```sh
+image="./YASSP-v0.4.1-linux-$(uname -m).AppImage"
+chmod +x "$image"
+"$image"
+```
+
+系统无法挂载 FUSE 时，改用 `"$image" --appimage-extract-and-run`。普通参数可继续追加，例如 `--profile "$HOME/test-profile" --explorer`。镜像内容只读，数据仍保存在[用户数据目录](#准备桌面角色)。不要在 AppImage 旁放 `.portable`，需要指定可写目录时请用 `--profile` 或 `YASSP_HOME`。
+
+**`.tar.gz` 压缩包**更小，需完整解压，使用系统 GTK 3.24 和 PangoCairo。两种格式都将 wxGTK 3.4 静态链接进 `libyassp-wx.so`。桌面使用系统字体和 X11 或 Wayland；AppImage 使用自带的 Fontconfig 默认规则，仍可用 `FONTCONFIG_FILE` 或 `FONTCONFIG_PATH` 自行指定配置。系统需提供常规的 GNU 运行库（glibc、libgcc、libstdc++），显卡驱动与可选的 Wayland 组件也由系统提供。
+
+**两种格式均不含 Wine**。运行原生 Linux 引擎不需要 Wine；运行 Windows x86 SHIORI DLL 时，随包的 `yassp-wrapper-i386.exe` 需要系统另装支持 x86 的 Wine。
+
+第三方许可见压缩包的 `share/licenses/yassp/` 或 AppImage 内的 `usr/share/licenses/yassp/`。可用 `"$image" --appimage-extract` 解到 `squashfs-root/`，其中 `usr/share/licenses/yassp/appimage/` 列出运行时许可及 Ubuntu 依赖的源包名和版本。Linux 预编译桥接库包含 PCRE2、NanoSVG 和 JPEG 支持。This software is based in part on the work of the Independent JPEG Group.
+
+#### 构建官方 Linux 包
 
 `vendor/wxWidgets` 锁定到具体提交。`.github/dependabot.yml` 配置为每周检查上游 `3.4` 维护分支，通过独立 PR 提议更新。合并后才切换版本，不在编译时追踪分支最新提交。
 
@@ -328,6 +342,16 @@ zig build wine -Dtarget="$target.2.35" -Doptimize=ReleaseSafe -Dwx-static=true -
 python3 .github/package.py "$target" --prefix zig-out/portable
 ```
 
+只需压缩包时到此为止。要同时生成 AppImage，在同一个干净的 Ubuntu 22.04 环境中给打包命令传入对应架构的 [Type 2 运行时](https://github.com/AppImage/type2-runtime/releases/tag/20251108)。脚本校验 SHA-256，输出到 `dist/`。`zig build wine` 仅额外构建 YASSP 的包装器，不安装或打包 Wine。
+
+```sh
+sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-bin librsvg2-common \
+  adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin
+runtime="runtime-$(uname -m)"
+curl -fsSL "https://github.com/AppImage/type2-runtime/releases/download/20251108/$runtime" -o "zig-out/$runtime"
+python3 .github/package.py "$target" --prefix zig-out/portable --appimage-runtime "zig-out/$runtime"
+```
+
 普通构建跳过 `vendor/wxWidgets`。在 Git 工作区，`-Dwx-static=true` 自动将 wxWidgets 和它的 `src/jpeg`、`3rdparty/pcre`、`3rdparty/nanosvg` 同步到仓库锁定的提交。首次构建或缺少目标提交时需要联网；本地已有目标提交时可离线重建。子模块有未提交的源码修改时先自行保存，构建不会强制覆盖。没有 `.git` 的源码包需预先带齐这些源码。
 
 `-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
@@ -338,6 +362,8 @@ python3 .github/package.py "$target" --prefix zig-out/portable
 mkdir extracted
 tar -xzf dist/YASSP-v*-linux-"$(uname -m)".tar.gz -C extracted
 xvfb-run -a python3 tests/linux_release_smoke.py extracted/YASSP-*
+# AppImage 另验文字渲染和 GTK、PangoCairo 等库的实际加载路径，不需要 FUSE
+xvfb-run -a python3 tests/linux_release_smoke.py dist/YASSP-v*-linux-"$(uname -m)".AppImage
 ```
 
 ### 交叉构建
@@ -361,7 +387,7 @@ Windows 便携包需保留匹配的 wxMSW core、wxBase 和 `yassp-wrapper-i386.
 使用 Zig 0.17.1，在仓库根目录执行。首次构建前运行 `git submodule update --init --recursive -- vendor` 获取固定的源码。除 PowerShell 段落外，示例用 Linux 的 shell，按顺序在同一终端操作。
 
 - [Zig 包清单](../build.zig.zon)将 `vendor/encoding` 声明为本地路径依赖；[构建脚本](../build.zig)通过 `b.dependency` 按目标导入 [baskingspot/encoding](https://github.com/baskingspot/encoding)。首次构建时 Zig 获取上游锁定的 `utf` 和 `arch`，可先用 `zig build --fetch` 缓存。各平台共用纯 Zig 转码，不需要另装 `iconv`。采用 WHATWG 字符映射，保留 Ghost 常用别名、严格报错与往返检查，避免把日元符误作脚本反斜杠。厂商私用字不保证双向映射。
-- `vendor/7zip` 使用上游[公共领域 LZMA SDK](https://www.7-zip.org/sdk.html)，只编译解码器，不需要另装 `7z` 命令。Linux 的 GTK 3.24、PangoCairo 和可选的 sd-bus、OpenGL 驱动由系统提供；无界面操作不要求启动 GTK。
+- `vendor/7zip` 使用上游[公共领域 LZMA SDK](https://www.7-zip.org/sdk.html)，只编译解码器，不需要另装 `7z` 命令。Linux 源码构建使用系统 GTK 3.24、PangoCairo 和可选的 sd-bus、OpenGL 驱动；无界面操作不要求启动 GTK。
 - 只看离线规格时可另运行 `git submodule update --init docs/ref/ukadoc-spec`。该子模块不参与构建。
 
 ```sh
@@ -419,7 +445,7 @@ python3 tests/doom_bench.py zig-out/bin/yassp /path/to/SSP_DOOM.nar \
 "$Y" render "$K" 0 --unbind 100 --compare kitsune.png -o no-ears.png
 ```
 
-Linux 的透明角色窗口和 `preview` 使用系统 GTK 3.24（`libgtk-3.so.0`），可用 `GDK_BACKEND=wayland` 或 `GDK_BACKEND=x11` 选择后端；Windows 使用分层窗口。普通控件由 wxWidgets 显示，不绘入角色画布。静态预览中，拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
+Linux 的透明角色窗口和 `preview` 使用 GTK 3.24（`libgtk-3.so.0`，AppImage 已内置），可用 `GDK_BACKEND=wayland` 或 `GDK_BACKEND=x11` 选择后端；Windows 使用分层窗口。普通控件由 wxWidgets 显示，不绘入角色画布。静态预览中，拖动角色移动，滚轮或 `+` / `-` 缩放，`0` 复位，Esc 退出。
 
 ### 位图渲染与 GPU
 

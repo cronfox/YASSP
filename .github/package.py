@@ -1,4 +1,4 @@
-"""Assemble one release archive from a clean CI desktop installation."""
+"""Assemble a desktop release archive and optionally a native Linux AppImage."""
 
 import argparse
 import os
@@ -37,7 +37,7 @@ def check_linux_binary(path):
                 raise RuntimeError(f'{path.name}: {version} is outside the glibc 2.35 baseline')
 
 
-def package(target, prefix, output):
+def package(target, prefix, output, appimage_runtime):
     arch, system, _ = target.split('-')
     version = re.search(r'\.version\s*=\s*"([0-9.]+)"', Path('build.zig.zon').read_text()).group(1)
     tag = f'v{version}'
@@ -64,6 +64,9 @@ def package(target, prefix, output):
             path = output / f'{name}.tar.gz'
             with tarfile.open(path, 'w:gz') as archive:
                 archive.add(root, arcname=name)
+            if appimage_runtime:
+                from appimage import build_appimage
+                build_appimage(root, arch, appimage_runtime, output / f'{name}.AppImage')
         else:
             shutil.copy2(binary / 'yassp.exe', root)
             for pattern in ('yassp-wx.dll', 'wxmsw*u_core_*.dll', 'wxbase*u_*.dll'):
@@ -89,5 +92,8 @@ if __name__ == '__main__':
                                            for system in ('linux', 'windows')])
     parser.add_argument('--prefix', default=Path('zig-out'), type=Path)
     parser.add_argument('--output', default=Path('dist'), type=Path)
+    parser.add_argument('--appimage-runtime', type=Path, help='also build a Linux AppImage using this Type 2 runtime')
     args = parser.parse_args()
-    package(args.target, args.prefix, args.output)
+    if args.appimage_runtime and '-linux-' not in args.target:
+        parser.error('--appimage-runtime is only supported on Linux')
+    package(args.target, args.prefix, args.output, args.appimage_runtime)
