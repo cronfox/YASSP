@@ -1334,7 +1334,7 @@ test "repaint locks hold independent pixels and hits across ticks, replacement a
     defer pool.deinit();
     const a = pool.allocator();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nuse_self_alpha,1\norigin.x,5\norigin.y,5\nvalidrect.bottom,11\nfont.height,12\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "charset,UTF-8\nuse_self_alpha,1\norigin.x,5\norigin.y,5\nvalidrect.bottom,16\nfont.height,12\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
         \\descript
         \\{

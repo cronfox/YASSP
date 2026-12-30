@@ -235,13 +235,14 @@ def exercise(exe, root):
     if not tops[0] < tops[1] < tops[2]:
         raise AssertionError(f"Selection did not move down the menu: {tops}")
 
-    # One-pixel viewport at Watersurface's explicit (17,19) origin. A selected
-    # square fills it regardless of glyph metrics; neither ink nor pen may leak.
+    # Leave one pixel after Watersurface's explicit (17,19) origin, without
+    # triggering SSP's short-span margin rule. Neither ink nor pen may leak.
     clip = root / "clip"
     clip.mkdir()
     for name in ("descript.txt", "balloons0.png"):
         shutil.copyfile(water / name, clip / name)
-    (clip / "balloons0s.txt").write_text("validrect.right,18\nvalidrect.bottom,20\n", encoding="ascii")
+    (clip / "balloons0s.txt").write_text(
+        "validrect.left,0\nvalidrect.top,0\nvalidrect.right,18\nvalidrect.bottom,20\n", encoding="ascii")
     changed(empty, "--choice", "W", "--select", "0", pack=clip,
             expect=("different=1", "first=17,19"))
 

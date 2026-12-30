@@ -15,19 +15,20 @@ fn absolute(raw: ?m.Bytes, fallback: i32) !i32 {
 
 // Only UKADOC's *1 fields use far-edge coordinates. A second minus escapes
 // that interpretation; inherited defaults are already in bitmap coordinates.
-fn relative(text: m.Bytes, extent: i32, zero: i32) !i32 {
+fn coordinate(raw: ?m.Bytes, extent: i32, fallback: i32) !i32 {
+    const text = raw orelse return fallback;
     if (std.mem.startsWith(u8, text, "--")) return integer(text[1..]);
     const value = try integer(text);
-    if (value == 0) return zero;
     return if (value < 0) extent + value else value;
 }
 
-fn coordinate(raw: ?m.Bytes, extent: i32, fallback: i32) !i32 {
-    return relative(raw orelse return fallback, extent, 0);
-}
-
-fn farEdge(raw: ?m.Bytes, extent: i32, fallback: i32) !i32 {
-    return relative(raw orelse return fallback, extent, extent);
+// SSP 2.9.53f applies a second far-edge interpretation only to validrect's
+// right and bottom. For a 65px image, -80 resolves to -15, then to 50.
+// A span shorter than 16px is interpreted as an inset before clipping.
+fn farEdge(raw: ?m.Bytes, extent: i32, start: i32, fallback: i32) !i32 {
+    const value = try coordinate(raw, extent, fallback);
+    const edge = if (value <= 0) extent + value else value;
+    return if (edge - start < 16) extent - edge else edge;
 }
 
 fn point(fields: *const m.Fields, comptime key: m.Bytes, size: m.Point, default: m.Point) !m.Point {
@@ -141,11 +142,13 @@ pub fn resolve(fields: *const m.Fields, width: u32, height: u32, input: ?u32) !m
     const vertical = std.mem.eql(u8, fields.get("vertical") orelse "0", "1");
     const vertical_rect = rotated and !fields.base.contains("validrect.left") and !fields.base.contains("validrect.right") and
         !fields.base.contains("validrect.top") and !fields.base.contains("validrect.bottom");
+    const left = try coordinate(fields.get("validrect.left"), w, if (vertical_rect) 15 else 0);
+    const top = try coordinate(fields.get("validrect.top"), h, 0);
     const valid = clipped(.{
-        .left = try coordinate(fields.get("validrect.left"), w, if (vertical_rect) 15 else 0),
-        .top = try coordinate(fields.get("validrect.top"), h, 0),
-        .right = try farEdge(fields.get("validrect.right"), w, w),
-        .bottom = try farEdge(fields.get("validrect.bottom"), h, if (vertical_rect) h else h - 15),
+        .left = left,
+        .top = top,
+        .right = try farEdge(fields.get("validrect.right"), w, left, w),
+        .bottom = try farEdge(fields.get("validrect.bottom"), h, top, if (vertical_rect) h else h - 15),
     }, size);
 
     const ox = fields.get("origin.x");
@@ -310,19 +313,49 @@ test "c5 input area does not inherit single-line coordinates and clips at image 
     try testing.expectEqual(m.Rect{ .left = 8, .top = 8, .right = 78, .bottom = 100 }, (try resolve(&fields, 150, 100, 5)).box);
 }
 
+test "SSP resolves oversized far margins against the selected image before clipping" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fields = try @import("descriptor.zig").parse(arena.allocator(), "validrect.bottom,80",
+        \\origin.x,7
+        \\origin.y,7
+        \\validrect.left,7
+        \\validrect.top,7
+        \\validrect.right,-10
+        \\validrect.bottom,-80
+        \\wordwrappoint.x,-20
+    );
+    const small = try resolve(&fields, 140, 65, null);
+    try testing.expectEqual(m.Rect{ .left = 7, .top = 7, .right = 130, .bottom = 50 }, small.valid);
+    try testing.expectEqual(120, small.wrap);
+    try testing.expectEqual(80, (try resolve(&fields, 140, 160, null)).valid.bottom);
+}
+
+test "SSP treats a far edge leaving less than 16 pixels as a margin on that axis only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const base = "validrect.left,7\nvalidrect.top,7\nvertical,1";
+    const narrow = try @import("descriptor.zig").parse(arena.allocator(), base, "validrect.right,22\nvalidrect.bottom,23");
+    try testing.expectEqual(m.Rect{ .left = 7, .top = 7, .right = 118, .bottom = 23 }, (try resolve(&narrow, 140, 65, null)).valid);
+    const short = try @import("descriptor.zig").parse(arena.allocator(), base, "validrect.right,-160\nvalidrect.bottom,-43");
+    try testing.expectEqual(m.Rect{ .left = 7, .top = 7, .right = 120, .bottom = 43 }, (try resolve(&short, 140, 65, null)).valid);
+}
+
 test "tiny backgrounds keep empty text regions and signed optional positions" {
     const tiny = try resolve(&.{}, 4, 3, 5);
-    try testing.expectEqual(0, tiny.valid.height());
+    try testing.expectEqual(0, tiny.valid.width());
     try testing.expectEqual(0, tiny.box.width());
     try testing.expectEqual(0, tiny.box.height());
     try testing.expectEqual(m.Point{ .x = -16, .y = -12 }, tiny.arrow[1]);
 }
 
-test "a margin as large as the image is not the far-edge zero sentinel" {
+test "an exact-size margin selects the far edge before the short-span adjustment" {
     var fields: m.Fields = .{};
     defer fields.base.deinit(testing.allocator);
     try fields.base.put(testing.allocator, "validrect.bottom", "-15");
     try testing.expectEqual(0, (try resolve(&fields, 100, 15, null)).valid.height());
+    try fields.base.put(testing.allocator, "validrect.bottom", "-65");
+    try testing.expectEqual(65, (try resolve(&fields, 100, 65, null)).valid.height());
 }
 
 test "untrusted descriptor coordinates are bounded before arithmetic" {

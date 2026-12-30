@@ -2835,7 +2835,7 @@ test "scene routes local hits to the requested scaled window and only visible in
     defer pool.deinit();
     const a = pool.allocator();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,5\norigin.y,5\nvalidrect.bottom,11\nfont.height,12\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "descript.txt", .data = "use_self_alpha,1\norigin.x,5\norigin.y,5\nvalidrect.bottom,16\nfont.height,18\n" });
     try swatch(a, tmp.dir, "surface0.png", 3, 4, blue);
     try swatch(a, tmp.dir, "surface10.png", 2, 2, red);
     try swatch(a, tmp.dir, "balloons0.png", 96, 64, blue);
@@ -2874,7 +2874,7 @@ test "scene routes local hits to the requested scaled window and only visible in
     try testing.expectEqual(@as(?u32, 1), link.label);
     try testing.expectEqual(t.Point{ .x = 6, .y = 6 }, link.point);
     try testing.expectEqual(t.Point{ .x = -6, .y = 80 }, view.local(dialogue, .{ .x = -9, .y = 120 }).?);
-    try testing.expectEqual(null, view.hit(dialogue, .{ .x = 9, .y = 17 }).label);
+    try testing.expectEqual(null, view.hit(dialogue, .{ .x = 9, .y = 24 }).label);
     try testing.expectEqual(null, view.hit(dialogue, .{ .x = 134, .y = 9 }).label);
     try testing.expectEqual(.empty, view.hit(.{}, .{ .x = 9, .y = 9 }).part);
 }
