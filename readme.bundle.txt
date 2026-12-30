@@ -21,7 +21,7 @@ Windows我暂时无法准备测试环境，但Windows 10及以上的系统理应
 
 # 开发与测试环境
 ThinkPad L13 Gen4: Intel i5-1335U
-操作系统: Arch Linux latest
+操作系统: Arch Linux latest, KDE Latest
 语言环境: 暂为Zig v0.17.1
 
 # 兼容性问题报告
