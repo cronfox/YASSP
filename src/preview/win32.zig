@@ -1549,7 +1549,7 @@ const Live = struct {
         _ = try self.send(.{
             .kind = .tick,
             .display_dpi = self.displayDpi(current),
-            .screen = .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) },
+            .screen = primarySize(),
             .area = info.work.desktop(),
             .primary = primary.desktop(),
             .monitors = .{ .context = self, .at = monitorAt },
@@ -1684,6 +1684,17 @@ const Live = struct {
         }
     }
 };
+
+fn primarySize() t.Point {
+    return .{ .x = GetSystemMetrics(0), .y = GetSystemMetrics(1) };
+}
+
+pub fn initialScreen() !t.Point {
+    const previous = SetThreadDpiAwarenessContext(-3);
+    if (previous == 0) return error.DpiAwarenessFailed;
+    defer _ = SetThreadDpiAwarenessContext(previous);
+    return primarySize();
+}
 
 pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     const previous = SetThreadDpiAwarenessContext(-3);

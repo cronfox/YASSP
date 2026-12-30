@@ -15563,7 +15563,7 @@ test "resident reload cache parks a switching ghost without a second boot or sta
     try std.testing.expectEqualStrings("OnGhostChanging OnClose OnCacheSuspend OnCacheRestore ", fixture.transitions.items);
 }
 
-pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Allocator) void {
+pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Allocator, initial_screen: t.Point) void {
     defer bridge.finish();
     var channel = Channel.init(bridge.io, bridge.gpa);
     defer channel.deinit();
@@ -15578,6 +15578,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         .bridge = bridge,
         .channel = &channel,
         .lifetime = lifetime,
+        .screen = initial_screen,
         .plugins = .{ .wine_prefix = bridge.config.wine_prefix, .developer = bridge.config.settings.developer },
         .inspector = .{ .unlocked = bridge.config.settings.developer and !bridge.config.headless },
         .client = .{

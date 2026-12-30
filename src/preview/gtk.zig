@@ -186,7 +186,21 @@ const Api = struct {
     g_timeout_add: *const fn (u32, *const fn (*Pump) callconv(.c) c_int, *Pump) callconv(.c) u32,
     g_source_remove: *const fn (u32) callconv(.c) c_int,
     g_get_monotonic_time: *const fn () callconv(.c) i64,
+
+    fn primaryMonitor(self: *const Api, display: Handle) !Handle {
+        return self.gdk_display_get_primary_monitor(display) orelse
+            self.gdk_display_get_monitor(display, 0) orelse error.NoMonitor;
+    }
 };
+
+pub fn initialScreen() !t.Point {
+    _ = try wx.get();
+    const api = try gtk.load(Api);
+    const primary = try api.primaryMonitor(gtk.api.gdk_display_get_default());
+    var area: Rect = undefined;
+    api.gdk_monitor_get_geometry(primary, &area);
+    return .{ .x = area.w, .y = area.h };
+}
 
 fn zoomKey(key: u32) ?Zoom.Action {
     return Zoom.key(switch (key) {
@@ -589,20 +603,15 @@ const Pump = struct {
         self.done = true;
     }
 
-    fn primaryMonitor(self: *const Pump) !Handle {
-        return self.api.gdk_display_get_primary_monitor(self.display) orelse
-            self.api.gdk_display_get_monitor(self.display, 0) orelse error.NoMonitor;
-    }
-
     fn monitor(self: *const Pump, point: Point) !Handle {
-        return self.api.gdk_display_get_monitor_at_point(self.display, point.x, point.y) orelse self.primaryMonitor();
+        return self.api.gdk_display_get_monitor_at_point(self.display, point.x, point.y) orelse self.api.primaryMonitor(self.display);
     }
 
     fn widgetMonitor(self: *const Pump, widget: *W) !Handle {
         if (gtk.api.gtk_widget_get_window(widget)) |window| {
             if (self.api.gdk_display_get_monitor_at_window(self.display, window)) |m| return m;
         }
-        return self.primaryMonitor();
+        return self.api.primaryMonitor(self.display);
     }
 
     fn refreshOutputs(self: *Pump, layer: *const Layer) !bool {
@@ -1021,7 +1030,7 @@ const Pump = struct {
         }
         const resized = if (self.layer) |layer| try self.refreshOutputs(layer) else false;
         const front_window = self.front();
-        const primary = try self.primaryMonitor();
+        const primary = try self.api.primaryMonitor(self.display);
         const current = if (front_window) |w|
             if (self.x11) try self.monitor(monitorPoint(w.rectangle(w.at))) else try self.widgetMonitor(w.widget)
         else
@@ -1156,7 +1165,7 @@ const Pump = struct {
                 self.count = 1;
                 const size = Size.from(image);
                 if (self.x11) {
-                    const area = self.bounds(try self.primaryMonitor());
+                    const area = self.bounds(try self.api.primaryMonitor(self.display));
                     w.move(area.place(area.center(), size));
                 }
                 try w.present(.{ .image = image, .size = size }, null);

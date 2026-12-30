@@ -474,7 +474,11 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     // desktop during teardown. Free them only after both threads have left.
     var engine_pool = std.heap.ArenaAllocator.init(gpa);
     defer engine_pool.deinit();
-    const engine = try std.Thread.spawn(.{}, session.serve, .{ &bridge, exe, &g, engine_pool.allocator() });
+    // The first desktop tick follows OnBoot. Sample on the UI thread before
+    // starting SHIORI, without creating a window or touching GTK headlessly.
+    const Native = @import("platform.zig").Native;
+    const screen: @import("live_types.zig").Point = if (config.headless or Native == void) .{} else try Native.preview.initialScreen();
+    const engine = try std.Thread.spawn(.{}, session.serve, .{ &bridge, exe, &g, engine_pool.allocator(), screen });
     defer {
         bridge.shutdown();
         engine.join();
