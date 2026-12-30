@@ -323,6 +323,8 @@ pub fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: 
 }
 
 fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !ServeExit {
+    const capture = @import("wrapper/screencatch.zig");
+    const wine_keys = windows and builtin.cpu.arch == .x86 and std.mem.eql(u8, kind, "shiori") and capture.wine();
     try ipc.send(io, output, .ready, "");
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
@@ -357,17 +359,30 @@ fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_pat
                     try ipc.send(io, output, .failure, "ModuleUnloaded");
                     continue;
                 };
+                const sequence = if (wine_keys and capture.keyEvent(frame.payload)) capture.GetClipboardSequenceNumber() else null;
                 const response = active.call(frame.payload) catch |err| {
                     try ipc.send(io, output, .failure, @errorName(err));
                     continue;
                 };
                 defer release(response.ptr);
+                if (sequence) |before| capture.finish(io, scratch.allocator(), before);
                 try ipc.send(io, output, .response, response);
             },
             else => try ipc.send(io, output, .failure, "UnsupportedFrame"),
         }
     }
     return .eof;
+}
+
+test "Wine bitmap conversion excludes forwarded key events and scripted raises" {
+    const key = @import("wrapper/screencatch.zig").keyEvent;
+    const head = "GET SHIORI/3.0\r\nSecurityLevel: local\r\n";
+    const tail = "\r\nID: OnKeyPress\r\nReference0: f12\r\n\r\n";
+    try testing.expect(key(head ++ "SenderType: internal" ++ tail));
+    try testing.expect(!key(head ++ "SenderType: internal,raise" ++ tail));
+    try testing.expect(!key(head ++ "SenderType: external,sstp" ++ tail));
+    try testing.expect(!key("GET SHIORI/3.0\r\nSecurityLevel: external\r\nSenderType: internal" ++ tail));
+    try testing.expect(!key(head ++ "SenderType: internal\r\nID: OnTranslate\r\nReference0: ID: OnKeyPress\r\n\r\n"));
 }
 
 test "PE dispatch uses the DOS offset and selects the adjacent i386 child only on compatible hosts" {

@@ -534,6 +534,8 @@ printf 'GET Headline HEADLINE/2.0\r\n\r\n' | "$Y" module headline "$M/libfixture
 - Linux 先按描述文件的 `shiori,相对路径` 选定实际文件；省略时从已知库名中挑选。按内容识别格式，不凭扩展名猜引擎。兼容的 ELF 直接走原生 Wrapper。若 Ghost 选中的是 PE，且版本资源可识别为 YAYA、Satori 或 KAWARI，才考虑同目录、架构校验匹配的 `libaya5.so`、`libsatori.so` 或 `libshiori.so`，不会在系统中全局寻找替代引擎。
 - 未识别或没有合适原生库时，原 PE 仍按其架构处理。Linux 运行 Windows x86 DLL 需 `zig build wine`，并在 `PATH` 中提供 `wine`；只有 i386 助手在 Wine 下运行。Windows 构建已附带 `yassp-wrapper-i386.exe`，请与主程序放在一起。两种环境都要能运行 x86 程序并提供 DLL 所需的依赖。
 
+「茶兔＆茶鹿」的 F12 截图由 Ghost 自带的 `screencatch.dll` 完成。Wine 下，已识别版本返回的位图会补充 Linux 应用可粘贴的 BMP 表示，不另起截屏工具。选区只能包含 Wine 能看到的画面；XWayland 不能替代原生 Wayland 的屏幕共享授权。
+
 `python3 tests/engine_smoke.py "$Y"` 测试六种 Windows SHIORI；Linux 先运行 `zig build wine` 并配置独立的 Wine 前缀。用 `--engine minato` 可只跑其中一种。测试用项目原创词典验证引擎，另用湊官方发布包中的模板 Ghost 检查启动、菜单事件及立绘快照。普通第三方 Ghost 不进入公共 CI。
 
 若已有自己编译的 POSIX 库，可以用以下命令验证。`--with-dll` 还会获取校验过的官方 Windows 版本，临时将它改名为 `voice.dll` 并写入描述文件，在找不到 Wine 的环境中检查原生选择。去掉该选项则只测 `.so` 自动发现。三种库的源码版本及构建命令见 [CI 的 posix 任务](../.github/workflows/ci.yml)。
