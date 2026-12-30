@@ -1106,6 +1106,15 @@ pub fn currentCode() Code {
     return catalog.list[catalog.selected.load(.acquire)].code;
 }
 
+fn isJapanese(code: Bytes) bool {
+    return std.ascii.eqlIgnoreCase(code[0 .. std.mem.findAny(u8, code, "-_") orelse code.len], "ja");
+}
+
+pub fn japanese() bool {
+    const code = currentCode();
+    return isJapanese(code.slice());
+}
+
 /// Highest-priority directory contributing a valid label for the selected
 /// language, or the empty string if it is exclusively embedded.
 pub fn currentDirectory() Bytes {
@@ -1261,6 +1270,9 @@ test "system locale priority respects explicit C and falls back by language, not
     try testing.expectEqual(1, localeIndex(choices(), "zh-Hans-CN"));
     try testing.expectEqual(2, localeIndex(choices(), "ja_JP.UTF-8@variant"));
     try testing.expectEqual(0, localeIndex(choices(), "jargon"));
+    try testing.expect(isJapanese("JA_jp"));
+    try testing.expect(isJapanese("ja-JP"));
+    try testing.expect(!isJapanese("jargon"));
 }
 
 test "literal labels retain equals and punctuation; bad overrides leave the last valid value" {

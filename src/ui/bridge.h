@@ -97,6 +97,12 @@ typedef struct {
 
 typedef struct YasspWxTray YasspWxTray;
 typedef struct { const uint8_t *data; size_t length; } YasspWxIcon;
+// These embedded assets have process lifetime, unlike Ghost ICOs.
+typedef struct {
+    YasspWxIcon pixels, svg;
+    YasspWxIcon symbolic_pixels, symbolic_svg; // StatusNotifierItem palette masks
+    int japanese;
+} YasspWxArtwork;
 typedef enum {
     YWX_TRAY_IDLE, YWX_TRAY_ACTIVATE, YWX_TRAY_EXPLORER, YWX_TRAY_CALENDAR,
     YWX_TRAY_SETTINGS, YWX_TRAY_GHOST, YWX_TRAY_CLOSE, YWX_TRAY_QUIT,
@@ -185,6 +191,7 @@ typedef struct {
     int (*display_prompt)(uintptr_t owner, const char *title, size_t length, YasspLabel label,
                           int low, int high, int *percent, YasspWxPulse pulse);
     const YasspWxTrayApi *tray;
+    void (*artwork)(YasspWxArtwork);
 } YasspWxApi;
 
 #ifdef _WIN32
@@ -192,7 +199,7 @@ typedef struct {
 #else
 #define YWX_EXPORT __attribute__((visibility("default")))
 #endif
-YWX_EXPORT const YasspWxApi *yassp_wx_api_v7(void);
+YWX_EXPORT const YasspWxApi *yassp_wx_api_v8(void);
 
 // Optional capabilities. The v6 inspector predates the script log page.
 YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2(void);

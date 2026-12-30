@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 import gi
 
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, GLib
+from gi.repository import GdkPixbuf, Gio, GLib
 
 from balloon_live_smoke import fixture
 from host_smoke import TIMEOUT, expect, stop_session
@@ -140,6 +141,70 @@ def current_icon(item):
     return icon_path(item.GetAll(ITEM, dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT))
 
 
+def check_artwork(path, japanese, scale, light_ink):
+    image = GdkPixbuf.Pixbuf.new_from_file(str(path))
+    edge = 16 * scale
+    expect("physical tray size", (image.get_width(), image.get_height()), (edge, edge))
+    expect("transparent tray", image.get_has_alpha(), True)
+    samples = image.get_pixels()
+    ink = b"\xff" * 3 if light_ink else bytes(3)
+    if any(samples[i:i + 3] != ink for i in range(0, len(samples), 4) if samples[i + 3] == 255):
+        raise AssertionError("tray foreground does not contrast with the panel")
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    suffix = "_ja_JP" if japanese else ""
+    symbolic = path.with_name(path.stem + "-symbolic.svg")
+    themed = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(symbolic), edge, edge, True)
+    if scale == 1:
+        expected = GdkPixbuf.Pixbuf.new_from_file(str(assets / f"app_16{suffix}.png"))
+        expect("hand-drawn tray alpha", samples[3::4], expected.get_pixels()[3::4])
+    else:
+        # Independently render the SVG. Allow anti-aliasing differences between
+        # wxWidgets and librsvg, but not a stretched 16 px bitmap or wrong glyph.
+        expected = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(assets / f"app{suffix}.svg"), edge, edge, True)
+        mismatch = sum(abs(a - b) for a, b in zip(samples[3::4], expected.get_pixels()[3::4]))
+        if mismatch > edge * edge * 4:
+            raise AssertionError(f"incorrect vector tray mask: total alpha error {mismatch}")
+    expect("symbolic tray alpha", themed.get_pixels()[3::4], expected.get_pixels()[3::4])
+    # Some themes accept the symbolic file without replacing its palette.
+    data = themed.get_pixels()
+    if any(data[i:i + 3] != ink for i in range(0, len(data), 4) if data[i + 3] == 255):
+        raise AssertionError("unrecolored symbolic tray icon does not match the PNG foreground")
+
+
+def artwork(exe, home, japanese, scale, settings, config):
+    master = fixture(home, False)
+    (home / ".yassp-settings.json").write_text(json.dumps({"language": "ja" if japanese else "en"}))
+    env = dict(os.environ, GDK_SCALE=str(scale))
+    env.pop("GTK_THEME", None)
+    # HighContrastInverse is built into GTK 3.24, unlike Adwaita-dark on Jammy.
+    config.write_text('Net/ThemeName "HighContrastInverse"\n')
+    settings.send_signal(signal.SIGHUP)
+    wait(settings, "dark theme applied", lambda: b"HighContrastInverse" in subprocess.run(
+        ["dump_xsettings"], capture_output=True, timeout=TIMEOUT).stdout)
+    cmd = [exe, "--profile", home, "--sstp-listen", "none", "--ghost", "loop"]
+    with closing(dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])) as bus:
+        watcher = Watcher(bus)
+        watcher.set_host(True)
+        with subprocess.Popen(cmd, env=env, start_new_session=True) as proc:
+            try:
+                wait(proc, "default tray registration", lambda: len(watcher.items) == 1 and read_events(master))
+                sender, path = next(iter(watcher.items))
+                item = bus.get_object(sender, path, introspect=False)
+                first = current_icon(item)
+                check_artwork(first, japanese, scale, True)
+                config.write_text('Net/ThemeName "Adwaita"\n')
+                settings.send_signal(signal.SIGHUP)
+                wait(proc, "system theme change", lambda: current_icon(item) != first)
+                check_artwork(current_icon(item), japanese, scale, False)
+                path = item.Get(ITEM, "Menu", dbus_interface=dbus.PROPERTIES_IFACE, timeout=TIMEOUT)
+                menu = dbus.Interface(bus.get_object(sender, path, introspect=False), "com.canonical.dbusmenu")
+                click(menu, "すべて終了(Q)" if japanese else "Quit all")
+                expect("artwork test exit", proc.wait(timeout=TIMEOUT), 0)
+            finally:
+                if proc.poll() is None:
+                    stop_session(proc)
+
+
 def panel(proc, bus):
     watcher = Watcher(bus)
     wait(proc, "watcher discovery without a panel", lambda: watcher.queried)
@@ -155,6 +220,7 @@ def panel(proc, bus):
         color = pixels(icon)
         if COLORS[title] is not None:
             expect(f"{title} icon", color, (COLORS[title] + b"\xff")[:len(color)])
+            expect("no symbolic override for Ghost ICO", icon.with_name(icon.stem + "-symbolic.svg").exists(), False)
         menu = dbus.Interface(bus.get_object(sender, props["Menu"], introspect=False), "com.canonical.dbusmenu")
         items[title] = (item, menu, icon)
     expect("tray owners", set(items), set(COLORS))
@@ -195,6 +261,14 @@ def exercise(proc, masters):
         old, other, other_icon = items["YASSP/Second"]
         original = {title: path.read_bytes() for title, (_, _, path) in items.items()}
         expect("stock fallback before minimize", original["YASSP/MinOnly"], original["YASSP/Stock"])
+        if launcher.name == "AppRun":
+            check_artwork(items["YASSP/Stock"][2], False, 1, True)
+            # Plasma checks installed fallback names before IconThemePath.
+            installed = {p.stem for p in (launcher.parent / "usr/share/icons/hicolor/scalable/apps").glob("*.svg")}
+            for _, _, path in items.values():
+                names = Gio.ThemedIcon.new_with_default_fallbacks(path.stem).get_names()
+                if installed.intersection(names):
+                    raise AssertionError(f"Installed app icon shadows {path.stem}")
         click(other, "Close")
         wait(proc, "Second cleanup", lambda: seen(second, "unload") and not other_icon.exists())
         check(read_events(second), "OnClose", Reference0="user")
@@ -271,6 +345,21 @@ def run():
             raise AssertionError("valid Ghost icon rejected")
         if b"Gtk-CRITICAL" in errors:
             raise AssertionError("GTK error during tray lifecycle")
+    if Path(sys.argv[1]).name == "AppRun":
+        # Use the same XSETTINGS notifications as a real theme change, without
+        # overriding settings on any display outside this private Xvfb.
+        config = home.parent / "xsettingsd.conf"
+        config.write_text('Net/ThemeName "Adwaita"\n')
+        with subprocess.Popen(["xsettingsd", "-c", config]) as settings:
+            try:
+                wait(settings, "XSETTINGS manager", lambda: b"Adwaita" in subprocess.run(
+                    ["dump_xsettings"], capture_output=True, timeout=TIMEOUT).stdout)
+                for japanese in (False, True):
+                    for scale in (1, 2):
+                        artwork(sys.argv[1], home.parent / f"icons-{japanese}-{scale}", japanese, scale, settings, config)
+            finally:
+                settings.terminate()
+        print("AppImage: normal and Japanese pixel/vector tray icons and live system colors passed")
 
 
 def run_on_bus(exe, env):

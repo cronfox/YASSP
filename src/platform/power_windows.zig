@@ -51,6 +51,13 @@ fn setting(comptime path: Bytes, comptime key: Bytes) ?u32 {
     return value;
 }
 
+pub fn theme() p.Theme {
+    const personalize = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    const app = setting(personalize, "AppsUseLightTheme") == 0;
+    const system = if (setting(personalize, "SystemUsesLightTheme")) |value| value == 0 else app;
+    return .{ .app = app, .system = system };
+}
+
 fn module(comptime file: Bytes, comptime Api: type) !Api {
     const dll = LoadLibraryExW(wide(file), null, 0x800) orelse return error.Unavailable;
     errdefer _ = FreeLibrary(dll);
@@ -82,14 +89,11 @@ pub const Source = struct {
     }
 
     pub fn snapshot(self: *Source, _: std.Io, a: Allocator) p.Snapshot {
-        const personalize = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-        const app = setting(personalize, "AppsUseLightTheme") == 0;
-        const system = if (setting(personalize, "SystemUsesLightTheme")) |value| value == 0 else app;
         var state: SystemPower = undefined;
         return .{
             .battery = if (GetSystemPowerStatus(&state) != 0) power(state) else null,
             .display = if (self.screen != null) Screen.active() else null,
-            .theme = .{ .app = app, .system = system },
+            .theme = theme(),
             .tablet = setting("Software\\Microsoft\\Windows\\CurrentVersion\\ImmersiveShell", "TabletMode") == 1,
             .devices = if (self.setup) |*setup| setup.devices(a) catch null else null,
         };

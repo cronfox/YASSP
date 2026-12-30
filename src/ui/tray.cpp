@@ -1,5 +1,4 @@
 #include "private.hpp"
-#include <wx/artprov.h>
 #include <wx/imagbmp.h>
 #include <wx/imagpng.h>
 #include <wx/mstream.h>
@@ -14,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <climits>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -76,6 +76,51 @@ wxBitmapBundle decode(const YasspWxIcon& file) {
 #endif
 }
 
+// All Ghosts without their own artwork share one rasterization. Only the
+// built-in masks are monochrome; never run a Ghost's ICO through this path.
+wxBitmapBundle defaultIcon() {
+#ifdef __WXGTK3__
+    const int edge = 16 * yassp::trayScale();
+    const bool white = wxSystemSettings::GetAppearance().IsDark();
+#else
+    // The notification area can move to another DPI without a new login.
+    const auto taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const auto dpi = taskbar ? GetDpiForWindow(taskbar) : 0;
+    const int edge = GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : GetDpiForSystem());
+    const bool white = wxSystemSettings::GetAppearance().IsSystemDark();
+#endif
+    const auto& art = yassp::appIcons;
+    static wxBitmapBundle cached;
+    static int lastEdge = 0;
+    static bool lastWhite = false;
+    static const uint8_t* lastSource = nullptr;
+    if (lastEdge == edge && lastWhite == white && lastSource == art.pixels.data) return cached;
+
+    wxBitmap bitmap;
+    if (edge == 16) {
+        wxMemoryInputStream input(art.pixels.data, art.pixels.length);
+        wxImage image;
+        if (!wxPNGHandler().LoadFile(&image, input, false)) return {};
+        if (white) std::memset(image.GetData(), 255, 16 * 16 * 3);
+        bitmap = wxBitmap(image);
+    } else {
+        const auto vector = wxBitmapBundle::FromSVG(art.svg.data, art.svg.length, wxSize(edge, edge));
+        bitmap = vector.GetBitmap(wxDefaultSize);
+        if (!bitmap.IsOk()) return {};
+        if (white) {
+            auto image = bitmap.ConvertToImage();
+            std::memset(image.GetData(), 255, edge * edge * 3);
+            bitmap = wxBitmap(image);
+        }
+        bitmap.SetScaleFactor(edge / 16.0);
+    }
+    cached = wxBitmapBundle::FromBitmap(bitmap);
+    lastEdge = edge;
+    lastWhite = white;
+    lastSource = art.pixels.data;
+    return cached;
+}
+
 wxString caption(const char *utf8, bool literal) {
     wxString text = wxString::FromUTF8(utf8);
     text.Replace("\t", " ");
@@ -116,7 +161,7 @@ struct TrayView {
     // The optional last frame is not part of the normal animation.
     std::vector<wxBitmapBundle> frames;
     size_t index = 0;
-    bool hasMinimizedIcon = false, minimized = false;
+    bool fallback = false, hasMinimizedIcon = false, minimized = false;
     std::shared_ptr<wxTaskBarIcon> icon;
     // A panel can export the menu for its entire lifetime. Native popups
     // use the same items, handlers and translation updates.
@@ -182,7 +227,8 @@ struct TrayView {
 
     void start(const YasspWxIcon *normal, const YasspWxIcon *away) {
         auto base = normal ? decode(*normal) : wxBitmapBundle{};
-        if (!base.IsOk()) base = wxArtProvider::GetBitmapBundle(wxART_INFORMATION, wxART_OTHER, wxSize(16, 16));
+        fallback = !base.IsOk();
+        if (fallback) base = defaultIcon();
         if (!base.IsOk()) return;
         frames.push_back(std::move(base));
         if (away) {
@@ -200,7 +246,7 @@ struct TrayView {
 #ifdef __WXGTK3__
         if (!icon && yassp::TrayIndicator::supported()) {
             auto panel = std::make_unique<yassp::TrayIndicator>(command);
-            if (panel->open(menu(), name, frames)) indicator = std::move(panel);
+            if (panel->open(menu(), name, frames, fallback)) indicator = std::move(panel);
         }
 #endif
     }
@@ -219,7 +265,7 @@ struct TrayView {
         auto text = tooltip ? wxString::FromUTF8(tooltip) : name;
 #ifdef __WXGTK3__
         if (indicator) {
-            if (!indicator->replace(next, text, visible)) return YWX_ICON_FAILED;
+            if (!indicator->replace(next, text, visible, false)) return YWX_ICON_FAILED;
         } else
 #endif
         {
@@ -227,6 +273,7 @@ struct TrayView {
             if (!icon->SetIcon(next[visible], text)) return YWX_ICON_FAILED;
         }
         frames.swap(next);
+        fallback = false;
         tip = std::move(text);
         index = 0;
         return YWX_ICON_SET;
@@ -303,7 +350,23 @@ struct TrayView {
         return std::exchange(result, YWX_TRAY_IDLE);
     }
 
+    void refreshFallback() {
+        auto next = defaultIcon();
+        if (!next.IsOk() || next.IsSameAs(frames.front())) return;
+        // Keep the installed frame and the indicator's PNGs in sync even
+        // when the normal frame is hidden behind a minimized ICO.
+        std::swap(next, frames.front());
+#ifdef __WXGTK3__
+        if (indicator) {
+            if (!indicator->replace(frames, tip, minimized ? frames.size() - 1 : 0, true)) frames.front() = next;
+            return;
+        }
+#endif
+        if (!minimized && !showFrame(0)) frames.front() = next;
+    }
+
     int available() {
+        if (fallback && !frames.empty()) refreshFallback();
 #ifdef __WXGTK3__
         if (indicator) {
             menu(); // Include any language changes since the last panel poll.

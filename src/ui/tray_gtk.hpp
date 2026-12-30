@@ -11,6 +11,14 @@
 struct _AppIndicator;
 
 namespace yassp {
+inline int trayScale() {
+    // StatusNotifierItem doesn't tell us which output owns the panel.
+    auto* display = gdk_display_get_default();
+    auto* monitor = gdk_display_get_primary_monitor(display);
+    if (!monitor && gdk_display_get_n_monitors(display)) monitor = gdk_display_get_monitor(display, 0);
+    return monitor ? gdk_monitor_get_scale_factor(monitor) : 1;
+}
+
 // Let Ayatana export the existing wxGTK menu on builds without a native tray.
 class TrayIndicator {
     struct Api {
@@ -61,11 +69,14 @@ class TrayIndicator {
     // names, even for hosts that cache by name without the search path.
     struct Frames {
         struct Image { std::string name, path; };
-        char* directory = g_dir_make_tmp("yassp-tray-XXXXXX", nullptr);
+        // A hyphen after "yassp" makes icon theme fallback find the installed
+        // application before it checks our private directory for Ghost frames.
+        char* directory = g_dir_make_tmp("yassptray_XXXXXX", nullptr);
         std::vector<Image> images;
-        std::string tip;
+        std::string tip, symbolic;
 
         ~Frames() {
+            if (!symbolic.empty()) g_remove(symbolic.c_str());
             for (const auto& image : images) g_remove(image.path.c_str());
             if (directory) g_rmdir(directory);
             g_free(directory);
@@ -188,28 +199,45 @@ public:
         return lib.type && lib.menu && lib.icon && lib.secondary;
     }
 
-    bool open(wxMenu& actions, const wxString& caption, const std::vector<wxBitmapBundle>& icons) {
-        if (!replace(icons, caption)) return false;
+    bool open(wxMenu& actions, const wxString& caption, const std::vector<wxBitmapBundle>& icons, bool fallback) {
+        if (!replace(icons, caption, 0, fallback)) return false;
         menu = &actions;
         title = frames->tip;
         available();
         return true;
     }
 
-    bool replace(const std::vector<wxBitmapBundle>& icons, const wxString& tip, size_t selected = 0) {
+    bool replace(const std::vector<wxBitmapBundle>& icons, const wxString& tip, size_t selected, bool fallback) {
         if (selected >= icons.size()) return false;
         auto next = std::make_unique<Frames>();
         if (!next->directory) return false;
         next->tip = tip.ToStdString(wxConvUTF8);
         next->images.reserve(icons.size());
         g_autofree char* prefix = g_path_get_basename(next->directory);
+        const auto scale = fallback ? trayScale() : 1;
         for (const auto& icon : icons) {
-            const auto bitmap = icon.GetBitmap(wxDefaultSize);
+            const bool stock = fallback && next->images.empty();
+            const auto bitmap = icon.GetBitmap(stock ? icon.GetPreferredBitmapSizeAtScale(scale) : wxDefaultSize);
             if (!bitmap.IsOk()) return false;
             auto name = std::string(prefix) + "-" + std::to_string(next->images.size());
             auto path = std::string(next->directory) + "/" + name + ".png";
             next->images.push_back({std::move(name), std::move(path)});
             if (!gdk_pixbuf_save(bitmap.GetPixbuf(), next->images.back().path.c_str(), "png", nullptr, nullptr)) return false;
+            if (stock) {
+                // Plasma prefers the named symbolic variant and applies the
+                // panel palette itself, even when the GTK theme is different.
+                const auto& mask = scale == 1 ? appIcons.symbolic_pixels : appIcons.symbolic_svg;
+                next->symbolic = std::string(next->directory) + "/" + next->images.back().name + "-symbolic.svg";
+                // Themes without FollowsColorScheme render the stylesheet as is.
+                const char* svg = reinterpret_cast<const char*>(mask.data);
+                std::string light;
+                if (wxSystemSettings::GetAppearance().IsDark()) {
+                    light.assign(svg, mask.length);
+                    light.replace(light.find("#000000"), 7, "#ffffff");
+                    svg = light.data();
+                }
+                if (!g_file_set_contents(next->symbolic.c_str(), svg, mask.length, nullptr)) return false;
+            }
         }
 
         frames.swap(next);

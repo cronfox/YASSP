@@ -1,6 +1,7 @@
 //! GTK 3 integration for the transparent surface, shared main context and
 //! wxGTK input handoff. Ordinary controls are owned by wxWidgets.
 const std = @import("std");
+const lang = @import("../i18n.zig");
 const String = [*:0]const u8;
 pub const Widget = opaque {};
 const W = Widget;
@@ -50,6 +51,7 @@ pub fn init(owner: enum { wx, preview }) !void {
         if (api.gtk_init_check(null, null) == 0) return error.DialogUnavailable;
     }
     library = lib;
+    if (owner == .preview) installIcons();
 }
 
 pub fn load(comptime T: type) !*const T {
@@ -64,6 +66,118 @@ pub fn load(comptime T: type) !*const T {
 
 pub fn connect(obj: *anyopaque, signal: String, callback: anytype, data: ?*anyopaque) void {
     _ = api.g_signal_connect_data(obj, signal, @ptrCast(&callback), data, null, 0);
+}
+
+const IconFrame = struct { png: []const u8, size: usize };
+
+// The ICO loader need not support PNG entries or expose every size. Index
+// our two embedded directories at compile time and decode the PNGs directly.
+fn iconFrames(comptime ico: []const u8) [std.mem.readInt(u16, ico[4..6], .little)]IconFrame {
+    @setEvalBranchQuota(5000);
+    var frames: [std.mem.readInt(u16, ico[4..6], .little)]IconFrame = undefined;
+    if (!std.mem.eql(u8, ico[0..4], "\x00\x00\x01\x00") or frames.len == 0)
+        @compileError("expected an application ICO");
+    for (&frames, 0..) |*frame, i| {
+        const entry = ico[6 + 16 * i ..][0..16];
+        const size: usize = if (entry[0] == 0) 256 else entry[0];
+        const len = std.mem.readInt(u32, entry[8..12], .little);
+        const offset = std.mem.readInt(u32, entry[12..16], .little);
+        const png = ico[offset..][0..len];
+        if (entry[0] != entry[1] or !std.mem.startsWith(u8, png, "\x89PNG\r\n\x1a\n") or
+            std.mem.readInt(u32, png[16..20], .big) != size or std.mem.readInt(u32, png[20..24], .big) != size or
+            png[24] != 8 or png[25] != 6)
+            @compileError("expected square RGBA8 PNGs in the application ICO");
+        frame.* = .{ .png = png, .size = size };
+    }
+    return frames;
+}
+
+const IconApi = struct {
+    const Handle = *anyopaque;
+    const Color = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
+    const normal = iconFrames(@embedFile("app.ico"));
+    const japanese = iconFrames(@embedFile("app_ja_JP.ico"));
+
+    gtk_settings_get_default: *const fn () callconv(.c) Handle,
+    gtk_label_new: *const fn (?String) callconv(.c) *W,
+    gtk_widget_get_style_context: *const fn (*W) callconv(.c) Handle,
+    gtk_style_context_add_class: *const fn (Handle, String) callconv(.c) void,
+    gtk_style_context_get_color: *const fn (Handle, c_uint, *Color) callconv(.c) void,
+    g_object_ref_sink: *const fn (Handle) callconv(.c) Handle,
+    g_memory_input_stream_new_from_data: *const fn ([*]const u8, isize, ?Handle) callconv(.c) Handle,
+    gdk_pixbuf_new_from_stream: *const fn (Handle, ?Handle, ?Handle) callconv(.c) ?Handle,
+    gdk_pixbuf_get_pixels: *const fn (Handle) callconv(.c) [*]u8,
+    gdk_pixbuf_get_rowstride: *const fn (Handle) callconv(.c) c_int,
+    g_list_append: *const fn (?Handle, Handle) callconv(.c) Handle,
+    g_list_free_full: *const fn (?Handle, *const fn (Handle) callconv(.c) void) callconv(.c) void,
+    gtk_window_set_default_icon_list: *const fn (Handle) callconv(.c) void,
+
+    // Use GTK's actual foreground, including dark themes with no "dark"
+    // in their name and GTK_THEME overrides. No toplevel is needed.
+    fn lightInk(self: *const IconApi) bool {
+        const label = self.gtk_label_new(null);
+        _ = self.g_object_ref_sink(label);
+        defer api.g_object_unref(label);
+        const style = self.gtk_widget_get_style_context(label);
+        self.gtk_style_context_add_class(style, "background");
+        var color: Color = undefined;
+        self.gtk_style_context_get_color(style, 0, &color);
+        return 0.299 * color.red + 0.587 * color.green + 0.114 * color.blue > 0.5;
+    }
+
+    fn apply(self: *const IconApi, light: bool) void {
+        const ja = lang.japanese();
+        if (icon_japanese == ja and light_ink == light) return;
+        // Remember even failed attempts: a missing PNG loader must not be
+        // retried on every desktop tick.
+        icon_japanese = ja;
+        light_ink = light;
+        const frames: []const IconFrame = if (ja) &japanese else &normal;
+        var list: ?Handle = null;
+        defer self.g_list_free_full(list, api.g_object_unref);
+        for (frames) |frame| {
+            const stream = self.g_memory_input_stream_new_from_data(frame.png.ptr, @intCast(frame.png.len), null);
+            defer api.g_object_unref(stream);
+            const pixbuf = self.gdk_pixbuf_new_from_stream(stream, null, null) orelse return;
+            if (light) {
+                const pixels = self.gdk_pixbuf_get_pixels(pixbuf);
+                const stride: usize = @intCast(self.gdk_pixbuf_get_rowstride(pixbuf));
+                for (0..frame.size) |y| {
+                    const row = pixels[y * stride ..];
+                    for (0..frame.size) |x| @memset(row[x * 4 ..][0..3], 255);
+                }
+            }
+            list = self.g_list_append(list, pixbuf);
+        }
+        // GTK 3 copies the list, refs the pixbufs and updates realized
+        // windows using the default, leaving explicit window icons alone.
+        self.gtk_window_set_default_icon_list(list.?);
+    }
+
+    fn themeChanged(_: Handle, _: Handle, _: ?Handle) callconv(.c) void {
+        const icons = icon_api.?;
+        icons.apply(icons.lightInk());
+    }
+};
+
+var icon_api: ?*const IconApi = null;
+var icon_japanese: ?bool = null;
+var light_ink = false;
+
+/// Call on the GTK thread after wxEntryStart or standalone gtk_init_check.
+pub fn installIcons() void {
+    if (icon_api != null) return;
+    const icons = load(IconApi) catch return;
+    icon_api = icons;
+    const settings = icons.gtk_settings_get_default();
+    connect(settings, "notify::gtk-theme-name", IconApi.themeChanged, null);
+    connect(settings, "notify::gtk-application-prefer-dark-theme", IconApi.themeChanged, null);
+    icons.apply(icons.lightInk());
+}
+
+/// Also safe before toolkit startup; never load GTK just for a language change.
+pub fn refreshIcons() void {
+    if (icon_api) |icons| icons.apply(light_ink);
 }
 
 /// GTK owns clipboard selections after the settings window closes. Keep

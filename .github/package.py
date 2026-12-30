@@ -57,6 +57,11 @@ def package(target, prefix, output, appimage_runtime):
         shutil.copytree(binary / 'i18n', root / 'i18n')
         shutil.copy2(binary / 'yassp-wrapper-i386.exe', root)
         if system == 'linux':
+            for path in ('applications/yassp.desktop', 'icons/hicolor/scalable/apps/yassp.svg',
+                         'icons/hicolor/scalable/apps/yassp-ja.svg'):
+                dest = root / 'share' / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(prefix / 'share' / path, dest)
             shutil.copytree(binary / 'data', root / 'data')
             for filename in ('yassp', 'libyassp-wx.so'):
                 shutil.copy2(binary / filename, root)

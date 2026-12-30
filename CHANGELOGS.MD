@@ -9,6 +9,7 @@
 ### Added
 
 - Linux x86-64 和 ARM64 新增[单文件 AppImage](docs/usage.md#linux-预编译包)，内置 GTK 3.24、PangoCairo 和 Ayatana 托盘支持，保留原有压缩包。AppImage 不含 Wine；运行 Windows x86 SHIORI DLL 时仍需另装 Wine
+- 应用程序和托盘使用正式图标。日语界面使用 `¥e`，其他语言使用 `\e`。默认托盘图标适配深浅主题和高分屏，不改变 Ghost 图标的颜色
 
 ### Fixed
 

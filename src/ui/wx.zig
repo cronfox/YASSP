@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Library = @import("../platform/library.zig");
 const gtk = @import("../platform/gtk.zig");
+const lang = @import("../i18n.zig");
 const filename = @import("release").wx_name;
 
 pub const c = @import("wx_bridge");
@@ -74,7 +75,32 @@ pub fn get() error{DialogUnavailable}!Api {
         return error.DialogUnavailable;
     };
     loaded = api;
+    if (builtin.os.tag == .linux) gtk.installIcons();
+    refreshIcons();
     return api;
+}
+
+fn asset(comptime file: []const u8) c.YasspWxIcon {
+    const data = @embedFile(file);
+    return .{ .data = data.ptr, .length = data.len };
+}
+
+/// Only the UI thread updates the bridge. A headless language change must
+/// not initialize a graphical toolkit.
+pub fn refreshIcons() void {
+    const api = loaded orelse return;
+    if (builtin.os.tag == .linux) gtk.refreshIcons();
+    api.artwork.?(if (lang.japanese()) artwork("_ja_JP") else artwork(""));
+}
+
+fn artwork(comptime locale: []const u8) c.YasspWxArtwork {
+    return .{
+        .pixels = asset("app_16" ++ locale ++ ".png"),
+        .svg = asset("app" ++ locale ++ ".svg"),
+        .symbolic_pixels = if (builtin.os.tag == .linux) asset("app_16" ++ locale ++ "-symbolic.svg") else .{},
+        .symbolic_svg = if (builtin.os.tag == .linux) asset("app" ++ locale ++ "-symbolic.svg") else .{},
+        .japanese = @intFromBool(locale.len != 0),
+    };
 }
 
 pub fn systemDialog() error{DialogUnavailable}!SystemDialog {
@@ -88,7 +114,7 @@ fn load(dir: []const u8) !Api {
     const path = try std.fs.path.joinZ(a, &.{ dir, filename });
     defer a.free(path);
     const library = try Library.open(a, path);
-    const bind = library.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v7") orelse {
+    const bind = library.lookup(*const fn () callconv(.c) ?Api, "yassp_wx_api_v8") orelse {
         library.close();
         return error.IncompatibleWxBridge;
     };

@@ -2837,7 +2837,10 @@ const App = struct {
         const saved_before = self.saved;
         self.saved.update(before, next);
         self.settings = next;
-        if (switching) lang.apply(next.language);
+        if (switching) {
+            lang.apply(next.language);
+            if (ui != void) ui.wx.refreshIcons();
+        }
         if (before.music != next.music or before.video != next.video) {
             // Never publish a sample acquired before its category was enabled.
             self.monitor.close(self.io);

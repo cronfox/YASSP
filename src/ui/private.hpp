@@ -16,6 +16,7 @@ struct DialogDpi {
 };
 #endif
 
+extern YasspWxArtwork appIcons;
 wxWindow *settingsParent() noexcept;
 const YasspInspectorApi *inspector() noexcept;
 const YasspMessengerApi *messengerApi() noexcept;

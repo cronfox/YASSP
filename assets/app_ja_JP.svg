@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="32"
+   height="32"
+   viewBox="0 0 32 32"
+   version="1.1"
+   id="svg1"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <defs
+     id="defs1">
+    <rect
+       x="5.32"
+       y="7.72"
+       width="19.770337"
+       height="22.696997"
+       id="rect14" />
+  </defs>
+  <g
+     id="layer1">
+    <path
+       id="path14"
+       style="fill:none;stroke:#000000;stroke-linecap:round;stroke-linejoin:miter;stroke-opacity:1"
+       d="m 2.499557,7.380146 -7.592e-4,14.777475 a 4.282212,4.282212 45.009597 0 0 4.2809975,4.282432 l 16.1694267,0.0046 c 0.674492,1.92e-4 2.272714,-0.01372 6.303767,2.966336 1.142345,0.844508 -2.744704,-4.735567 -2.745286,-7.548229 L 26.50473,7.5195813 A 5.0301707,5.0301707 44.980689 0 0 21.472211,2.4904536 L 7.3806432,2.4970317 A 4.8833657,4.8833657 134.9881 0 0 2.499557,7.380146 Z" />
+    <path
+       d="m 8,10 v 1 h 1 v 1 h 1 v 1 h 1 v 1 H 8 v 1 h 3 v 1 H 8 v 1 h 3 v 3 h 1 v -3 h 3 v -1 h -3 v -1 h 3 v -1 h -3 v -1 h 1 v -1 h 1 v -1 h 1 v -1 h -1 v 1 h -1 v 1 h -1 v 1 H 11 V 12 H 10 V 11 H 9 v -1 z m 9,2 v 1 h 4 v 2 h -4 v -2 h -1 v 6 h 1 v 1 h 4 v -1 h 1 v -1 h -1 v 1 h -4 v -3 h 5 v -3 h -1 v -1 z"
+       id="text15"
+       style="font-size:16px;font-family:Unifont;-inkscape-font-specification:'Unifont, Normal';stroke-linecap:round"
+       aria-label="¥e" />
+  </g>
+</svg>

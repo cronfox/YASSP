@@ -68,6 +68,11 @@ fn installDesktop(b: *Build, target: std.Target, name: []const u8) void {
     const install = b.addInstallDirectory(.{ .source_dir = files, .install_dir = .bin, .install_subdir = "" });
     install.step.dependOn(&package.step);
     b.getInstallStep().dependOn(&install.step);
+    if (target.os.tag == .linux) {
+        b.installFile("assets/app-symbolic.svg", "share/icons/hicolor/scalable/apps/yassp.svg");
+        b.installFile("assets/app_ja_JP-symbolic.svg", "share/icons/hicolor/scalable/apps/yassp-ja.svg");
+        b.installFile(".github/appimage/yassp.desktop", "share/applications/yassp.desktop");
+    }
     if (!wx_static) {
         b.installFile("src/ui/wxWidgets.LICENSE", "share/licenses/yassp/wxWidgets/LICENSE");
         return;
@@ -156,6 +161,18 @@ pub fn build(b: *Build) void {
     release.addOption([]const u8, "commit", buildCommit(b));
     release.addOption([]const u8, "number", b.fmt("{d}", .{semver.major * 10000 + semver.minor * 100 + semver.patch}));
     core.addOptions("release", release);
+    inline for (.{ "", "_ja_JP" }) |locale| {
+        inline for (.{
+            "app_16" ++ locale ++ ".png",
+            "app" ++ locale ++ ".svg",
+            "app" ++ locale ++ ".ico",
+            "app_16" ++ locale ++ "-symbolic.svg",
+            "app" ++ locale ++ "-symbolic.svg",
+        }) |name| {
+            core.addAnonymousImport(name, .{ .root_source_file = b.path("assets/" ++ name) });
+        }
+    }
+    host.dependOn(&b.addInstallFile(b.path("assets/Unifont.LICENSE"), "share/licenses/yassp/Unifont/LICENSE").step);
     inline for (.{ "en.lang", "zh-CN.lang", "ja.lang" }) |name| {
         const source = "i18n/" ++ name;
         core.addAnonymousImport(name, .{ .root_source_file = b.path(source) });
@@ -195,7 +212,11 @@ pub fn build(b: *Build) void {
         main.subsystem = .windows;
         // OnBasewareUpdating/Updated Reference1 is the file version shown by
         // Explorer. YASSP has no separate build counter, so revision is zero.
-        const version_info = b.fmt(
+        const resources = b.fmt(
+            \\1 ICON "app.ico"
+            \\2 ICON "app_ja_JP.ico"
+            \\3 ICON "app_white.ico"
+            \\4 ICON "app_ja_JP_white.ico"
             \\1 VERSIONINFO
             \\FILEVERSION {0d},{1d},{2d},0
             \\PRODUCTVERSION {0d},{1d},{2d},0
@@ -218,7 +239,10 @@ pub fn build(b: *Build) void {
             \\END
             \\
         , .{ semver.major, semver.minor, semver.patch, version });
-        main.root_module.addWin32ResourceFile(.{ .file = b.addWriteFiles().add("yassp-version.rc", version_info) });
+        main.root_module.addWin32ResourceFile(.{
+            .file = b.addWriteFiles().add("yassp.rc", resources),
+            .include_paths = &.{b.path("assets")},
+        });
     }
     host.dependOn(&b.addInstallArtifact(main, .{}).step);
     const utf = encoding.builder.dependency("utf", .{ .target = target, .optimize = optimize, .dispatch = @as(?bool, false) });

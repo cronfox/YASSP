@@ -24,21 +24,77 @@ using yassp::DialogDpi;
 #include <utility>
 #include <vector>
 
+YasspWxArtwork yassp::appIcons{};
+
 namespace {
+#ifdef __WXMSW__
+const wxIconBundle& windowIcons(bool dark) {
+    const int id = (dark ? 3 : 1) + yassp::appIcons.japanese;
+    static wxIconBundle groups[4];
+    auto& icons = groups[id - 1];
+    if (icons.IsEmpty()) icons = wxIconBundle(wxString::Format("#%d", id), GetModuleHandleW(nullptr));
+    return icons;
+}
+
+void setWindowIcon(wxTopLevelWindow& window) {
+    // Windows lets the title bar and taskbar use different color schemes.
+    const auto appearance = wxSystemSettings::GetAppearance();
+    const bool system = appearance.IsSystemDark(), app = appearance.IsDark();
+    auto icons = windowIcons(system);
+    if (app != system) {
+        const int edge = GetSystemMetricsForDpi(SM_CXSMICON, window.GetDPI().x);
+        icons.AddIcon(windowIcons(app).GetIcon(edge, wxIconBundle::FALLBACK_NEAREST_LARGER));
+    }
+    window.SetIcons(icons);
+}
+#endif
+
+void artwork(YasspWxArtwork next) noexcept {
+    yassp::appIcons = next;
+#ifdef __WXMSW__
+    try {
+        DialogDpi dpi;
+        for (auto* window : wxTopLevelWindows) {
+            if (auto* top = wxDynamicCast(window, wxTopLevelWindow)) setWindowIcon(*top);
+        }
+    } catch (...) {}
+#endif
+}
+
 class DesktopApp final : public wxApp {
 public:
     bool OnInit() override {
         // The supervisor owns the command line, locale and lifetime.
         SetExitOnFrameDelete(false);
-#ifdef __WXMSW__
+#ifdef __WXGTK3__
+        // GTK 3 identifies Wayland windows by the desktop entry's basename.
+        SetClassName("yassp");
+        SetAppDisplayName("YASSP");
+#else
         SetAppearance(Appearance::System);
 #endif
         return true;
     }
+
+#ifdef __WXMSW__
+    int FilterEvent(wxEvent& event) override {
+        if (event.GetEventType() == wxEVT_SHOW || event.GetEventType() == wxEVT_SYS_COLOUR_CHANGED ||
+            event.GetEventType() == wxEVT_DPI_CHANGED) {
+            if (auto* top = wxDynamicCast(event.GetEventObject(), wxTopLevelWindow)) {
+                if (top->IsShown()) setWindowIcon(*top);
+            }
+        }
+        return wxApp::FilterEvent(event);
+    }
+#endif
 };
 
 bool startToolkit() {
+#ifdef __WXGTK3__
+    static char name[] = "yassp"; // GDK's app_id for native as well as wx windows
+#else
     static char name[] = "YASSP";
+#endif
     static char *argv[] = {name, nullptr};
     int argc = 1;
     wxApp::SetInstance(new DesktopApp);
@@ -735,7 +791,7 @@ extern "C" YWX_EXPORT int yassp_wx_choice_v1(YasspWxView *view, const char *id, 
     return invoke<&YasspWxView::setChoices, int>(view, id, names, count, selected);
 }
 
-extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v7() {
+extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v8() {
     // The first UI in a process can be a popup, installation terms or a
     // Wine prefix choice, with no settings window open.
     try {
@@ -767,7 +823,7 @@ extern "C" YWX_EXPORT const YasspWxApi *yassp_wx_api_v7() {
         yassp::voice,
         yassp::messengerApi(),
         yassp::displayPrompt,
-        yassp::trayApi(),
+        yassp::trayApi(), artwork,
     };
     return &api;
 }

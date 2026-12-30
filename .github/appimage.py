@@ -67,7 +67,6 @@ def bundle_libraries(usr, arch):
 def bundle_data(share, packages):
     system = Path('/usr/share')
     shutil.copytree(system / 'icons/Adwaita', share / 'icons/Adwaita', symlinks=True)
-    (share / 'icons/hicolor').mkdir()
     shutil.copy2(system / 'icons/hicolor/index.theme', share / 'icons/hicolor')
     (share / 'mime').mkdir()
     shutil.copy2(system / 'mime/mime.cache', share / 'mime')
@@ -117,12 +116,14 @@ def build_appimage(root, arch, runtime, output):
 def _pack_appdir(app, header, output):
     shutil.copy2(ASSETS / 'AppRun', app)
     (app / 'AppRun').chmod(0o755)
-    shutil.copy2(ASSETS / 'yassp.desktop', app)
+    share = app / 'usr/share'
+    os.link(share / 'applications/yassp.desktop', app / 'yassp.desktop')
     subprocess.run(['desktop-file-validate', app / 'yassp.desktop'], check=True)
-    # AppDir requires an icon; use the bundled theme's generic executable.
-    icon = app / 'usr/share/icons/Adwaita/512x512/mimetypes/application-x-executable.png'
-    for name in (icon.name, '.DirIcon'):
-        os.link(icon, app / name)
+    # Thumbnailers may not support SVG. The launcher has both scalable variants.
+    icon = app / 'yassp.png'
+    subprocess.run(['rsvg-convert', '-w', '512', '-h', '512', '-o', icon,
+                    share / 'icons/hicolor/scalable/apps/yassp.svg'], check=True)
+    os.link(icon, app / '.DirIcon')
 
     # Reserve the exact ELF prefix, then fill it only after SquashFS succeeds.
     subprocess.run(['mksquashfs', app, output, '-offset', str(len(header)), '-noappend',

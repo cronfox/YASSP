@@ -67,7 +67,7 @@ jobs:
         run: |
           apt-get install -y --no-install-recommends build-essential cmake pkg-config libgtk-3-dev \
             libpng-dev zlib1g-dev libexpat1-dev python3 xvfb xauth xdotool fonts-dejavu-core \
-            squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common \
+            squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common librsvg2-bin x11-utils xsettingsd \
             adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin \
             libayatana-appindicator3-1 dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0
           # The mounted workspace belongs to the runner, not container root.
@@ -213,7 +213,7 @@ jobs:
           from pathlib import Path
           for runtime in ("vcruntime140.dll", "msvcp140.dll"):
               ctypes.WinDLL(runtime)
-          bind = ctypes.CDLL(str(Path("zig-out/bin/yassp-wx.dll").resolve(strict=True))).yassp_wx_api_v7
+          bind = ctypes.CDLL(str(Path("zig-out/bin/yassp-wx.dll").resolve(strict=True))).yassp_wx_api_v8
           bind.restype = ctypes.c_void_p
           if not bind():
               raise RuntimeError("wxMSW failed to initialize")

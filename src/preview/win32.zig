@@ -8,6 +8,7 @@ const model = @import("../surface/model.zig");
 const win = std.os.windows;
 const user = @import("../platform/win32.zig");
 const OsSource = @import("../platform/os_windows.zig").Source;
+const power = @import("../platform/power_windows.zig");
 const ole = @import("win32_drop.zig");
 const menu = @import("../menu/wx.zig");
 const wx = @import("../ui/wx.zig");
@@ -75,17 +76,78 @@ fn reportWindow(io: std.Io, comptime mode: []const u8, image: model.Bitmap) void
     common.announce(io, stderr, mode, "windows", Size.from(image));
 }
 
+// One pair per class, shared by its windows. Load distinct sizes from the
+// executable: LR_SHARED can return the first cached size for both requests.
+const WindowIcons = struct {
+    instance: win.HANDLE,
+    japanese: bool,
+    dark: bool,
+    big: ?win.HICON,
+    small: ?win.HICON,
+    theme_changed: bool = false,
+
+    fn init(instance: win.HANDLE, japanese: bool, dark: bool) WindowIcons {
+        // Resource IDs 1/2 are black; 3/4 are white for a dark taskbar.
+        const normal: usize = if (dark) 3 else 1;
+        const id = normal + @intFromBool(japanese);
+        return .{
+            .instance = instance,
+            .japanese = japanese,
+            .dark = dark,
+            .big = LoadImageW(instance, @ptrFromInt(id), 1, GetSystemMetrics(11), GetSystemMetrics(12), 0),
+            .small = LoadImageW(instance, @ptrFromInt(id), 1, GetSystemMetrics(49), GetSystemMetrics(50), 0),
+        };
+    }
+
+    fn deinit(self: WindowIcons) void {
+        if (self.big) |icon| _ = DestroyIcon(icon);
+        if (self.small) |icon| _ = DestroyIcon(icon);
+    }
+
+    fn apply(self: *const WindowIcons, hwnd: usize) void {
+        _ = SendMessageW(hwnd, 0x0080, 1, @bitCast(@intFromPtr(self.big))); // WM_SETICON, ICON_BIG
+        _ = SendMessageW(hwnd, 0x0080, 0, @bitCast(@intFromPtr(self.small))); // ICON_SMALL
+    }
+
+    fn refresh(self: *WindowIcons, hwnd: usize, others: []const *Part) void {
+        const japanese = lang.japanese();
+        const dark = if (self.theme_changed) power.theme().system else self.dark;
+        self.theme_changed = false;
+        if (japanese == self.japanese and dark == self.dark) return;
+        // The resident owns a separate wx bridge for popups and scale dialogs.
+        if (japanese != self.japanese) wx.refreshIcons();
+
+        const old = self.*;
+        defer old.deinit();
+        self.* = init(self.instance, japanese, dark);
+        _ = setClassLong(hwnd, -14, @intFromPtr(self.big)); // GCLP_HICON
+        _ = setClassLong(hwnd, -34, @intFromPtr(self.small)); // GCLP_HICONSM
+        self.apply(hwnd);
+        for (others) |part| self.apply(part.hwnd);
+    }
+};
+
+const Preview = struct {
+    image: *const model.Bitmap,
+    icons: *WindowIcons,
+};
+
 pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
     // One source pixel is one physical pixel, even after moving between monitors.
     const previous = SetThreadDpiAwarenessContext(-3); // PER_MONITOR_AWARE
     if (previous == 0) return error.DpiAwarenessFailed;
     defer _ = SetThreadDpiAwarenessContext(previous);
 
+    const instance = GetModuleHandleW(null) orelse return error.ModuleHandleUnavailable;
+    var icons = WindowIcons.init(instance, lang.japanese(), power.theme().system);
+    defer icons.deinit();
     const class = WindowClass{
-        .instance = GetModuleHandleW(null) orelse return error.ModuleHandleUnavailable,
+        .instance = instance,
+        .icon = icons.big,
+        .small_icon = icons.small,
         .cursor = LoadCursorW(null, @ptrFromInt(32512)), // IDC_ARROW
     };
-    if (RegisterClassW(&class) == 0) return error.WindowClassRegistrationFailed;
+    if (RegisterClassExW(&class) == 0) return error.WindowClassRegistrationFailed;
     defer _ = UnregisterClassW(class.name, class.instance);
 
     const size = Size.from(image);
@@ -100,8 +162,10 @@ pub fn show(io: std.Io, gpa: std.mem.Allocator, image: model.Bitmap) !void {
     const hwnd = CreateWindowExW(layered, class.name, title.ptr, popup, x, y, width, height, 0, null, class.instance, null);
     if (hwnd == 0) return error.WindowCreationFailed;
     defer _ = user.DestroyWindow(hwnd);
-    _ = setWindowLong(hwnd, 0, @intFromPtr(&image));
-    if (user.getWindowLong(hwnd, 0) != @intFromPtr(&image)) return error.WindowCreationFailed;
+    const preview = Preview{ .image = &image, .icons = &icons };
+    _ = setWindowLong(hwnd, 0, @intFromPtr(&preview));
+    if (user.getWindowLong(hwnd, 0) != @intFromPtr(&preview)) return error.WindowCreationFailed;
+    icons.apply(hwnd);
 
     try present(hwnd, image, size);
     _ = ShowWindow(hwnd, 5); // SW_SHOW
@@ -150,12 +214,20 @@ fn procedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) isiz
             user.PostQuitMessage(0);
             return 0;
         },
+        0x0006, 0x001a, 0x031a => { // WM_ACTIVATE / WM_SETTINGCHANGE / WM_THEMECHANGED
+            const data = user.getWindowLong(hwnd, 0);
+            if (data != 0 and (msg != 0x0006 or wp & 0xffff != 0)) {
+                const preview: *const Preview = @ptrFromInt(data);
+                preview.icons.theme_changed = true;
+                preview.icons.refresh(hwnd, &.{});
+            }
+        },
         0x0084 => { // WM_NCHITTEST: native caption drag, never grab a transparent hole.
             const data = user.getWindowLong(hwnd, 0);
             var rect: Rect = undefined;
             if (data != 0 and GetWindowRect(hwnd, &rect) != 0) {
-                const image: *const model.Bitmap = @ptrFromInt(data);
-                return if (hit(image.*, rect, @bitCast(lp))) 2 else -1; // HTCAPTION / HTTRANSPARENT
+                const preview: *const Preview = @ptrFromInt(data);
+                return if (hit(preview.image.*, rect, @bitCast(lp))) 2 else -1; // HTCAPTION / HTTRANSPARENT
             }
         },
         else => {},
@@ -479,6 +551,7 @@ const deferred_char = 0x8000 + 0x0102; // WM_APP + WM_CHAR
 const Signals = struct {
     cursor: win.HCURSOR,
     lifecycle: ?*OsSource = null,
+    icons: *WindowIcons = undefined,
     layer: *const Layer = undefined,
     primary: bool = false,
     visible: bool = false,
@@ -584,9 +657,16 @@ fn liveProcedure(hwnd: usize, msg: u32, wp: usize, lp: isize) callconv(.winapi) 
             },
             0x0008 => signals.focus_lost = wp, // WM_KILLFOCUS
             0x0215 => signals.capture_changed = true, // WM_CAPTURECHANGED
+            0x031a => { // WM_THEMECHANGED
+                signals.icons.theme_changed = true;
+                return user.DefWindowProcW(hwnd, msg, wp, lp);
+            },
             0x0018, 0x001a => { // WM_SHOWWINDOW / WM_SETTINGCHANGE (including work area)
                 signals.observed = null;
-                if (msg == 0x001a) signals.work_changed = true;
+                if (msg == 0x001a) {
+                    signals.work_changed = true;
+                    signals.icons.theme_changed = true;
+                }
                 // An owner opening/restoring must not undo an explicit script hide.
                 if (msg == 0x0018 and wp != 0 and lp != 0 and !signals.visible) return 0;
                 return user.DefWindowProcW(hwnd, msg, wp, lp);
@@ -740,13 +820,15 @@ const Part = struct {
             .app = app,
             .hwnd = hwnd,
             .layer = try Layer.init(),
-            .signals = .{ .cursor = app.arrow, .primary = primary },
+            .signals = .{ .cursor = app.arrow, .primary = primary, .icons = app.icons },
             .frame = .{ .id = id },
         };
         errdefer self.layer.deinit();
         self.signals.layer = &self.layer;
         _ = setWindowLong(hwnd, 0, @intFromPtr(&self.signals));
         if (user.getWindowLong(hwnd, 0) != @intFromPtr(&self.signals)) return error.WindowCreationFailed;
+        if (id.part == .shell and app.handles.len == 0 and app.icons.theme_changed) app.icons.refresh(hwnd, &.{});
+        app.icons.apply(hwnd);
         // Keep WM_DROPFILES as a fallback for non-OLE sources.
         if (app.ole_ready) self.drop_target = try ole.Target.register(app.gpa, hwnd);
     }
@@ -1021,6 +1103,7 @@ const Part = struct {
             _ = try self.send(input);
             if (self.app.done) return;
             if (input.kind == .restore) {
+                self.app.icons.theme_changed = true;
                 for (self.app.windows()) |part| part.signals.display_changed = true;
                 self.app.stack.refresh = true;
             } else {
@@ -1158,6 +1241,7 @@ const Live = struct {
     gpa: std.mem.Allocator,
     driver: t.Driver,
     class: *const WindowClass,
+    icons: *WindowIcons,
     arrow: win.HCURSOR,
     hand: win.HCURSOR,
     pending_drag: ?*Part = null,
@@ -1186,6 +1270,8 @@ const Live = struct {
 
     fn retireAbsent(self: *Live, frames: []const t.Frame) void {
         const retired = self.handles.retain(frames);
+        // No HWND can receive theme broadcasts between scenes.
+        if (retired.len != 0 and self.handles.len == 0) self.icons.theme_changed = true;
         // Destroy each owned Balloon before its Shell.
         var i = retired.len;
         while (i > 0) {
@@ -1359,6 +1445,12 @@ const Live = struct {
             self.show_taskbar = enabled;
             // Before the first frame, Part.init will use the requested style.
             self.taskbar_pending = self.primary != null;
+        }
+        // Coalesce broadcasts from every Shell and Balloon. A normal tick
+        // only checks the active UI language, never the registry.
+        if (input.kind == .tick and self.handles.len != 0) {
+            const parts = self.windows();
+            self.icons.refresh(parts[0].hwnd, parts[1..]);
         }
         if (self.taskbar_pending and input.kind == .tick) try self.syncTaskbar();
         if (update.frames) |frames| try self.apply(frames, &update);
@@ -1599,14 +1691,19 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
     defer _ = SetThreadDpiAwarenessContext(previous);
     const arrow = LoadCursorW(null, @ptrFromInt(32512)) orelse return error.CursorUnavailable;
     const hand = LoadCursorW(null, @ptrFromInt(32649)) orelse return error.CursorUnavailable;
+    const instance = GetModuleHandleW(null) orelse return error.ModuleHandleUnavailable;
+    var icons = WindowIcons.init(instance, lang.japanese(), power.theme().system);
+    defer icons.deinit();
     const class = WindowClass{
         .name = wide("YASSP.Desktop"),
         .style = 8, // CS_DBLCLKS
         .proc = liveProcedure,
-        .instance = GetModuleHandleW(null) orelse return error.ModuleHandleUnavailable,
+        .instance = instance,
+        .icon = icons.big,
+        .small_icon = icons.small,
         .cursor = arrow,
     };
-    if (RegisterClassW(&class) == 0) return error.WindowClassRegistrationFailed;
+    if (RegisterClassExW(&class) == 0) return error.WindowClassRegistrationFailed;
     defer _ = UnregisterClassW(class.name, class.instance);
     const ole_ready = ole.OleInitialize(null) >= 0;
     defer if (ole_ready) ole.OleUninitialize();
@@ -1618,6 +1715,7 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
         .gpa = gpa,
         .driver = driver,
         .class = &class,
+        .icons = &icons,
         .arrow = arrow,
         .hand = hand,
     };
@@ -1679,16 +1777,18 @@ extern "shell32" fn DragFinish(usize) callconv(.winapi) void;
 extern "shell32" fn DragQueryPoint(usize, *Point) callconv(.winapi) i32;
 
 const WindowClass = extern struct {
+    size: u32 = @sizeOf(WindowClass),
     style: u32 = 0,
     proc: *const @TypeOf(procedure) = procedure,
     class_extra: i32 = 0,
     window_extra: i32 = @sizeOf(usize),
     instance: win.HANDLE,
-    icon: ?win.HICON = null,
+    icon: ?win.HICON,
     cursor: ?win.HCURSOR,
     brush: ?win.HBRUSH = null,
     menu: ?win.LPCWSTR = null,
     name: win.LPCWSTR = wide("YASSP.Surface"),
+    small_icon: ?win.HICON,
 };
 
 const BitmapInfoHeader = extern struct {
@@ -1706,12 +1806,17 @@ const BitmapInfoHeader = extern struct {
 };
 
 const setWindowLong = if (@sizeOf(usize) == 4) SetWindowLongW else SetWindowLongPtrW;
+const setClassLong = if (@sizeOf(usize) == 4) SetClassLongW else SetClassLongPtrW;
 extern "kernel32" fn GetModuleHandleW(?win.LPCWSTR) callconv(.winapi) ?win.HANDLE;
 extern "kernel32" fn GetStdHandle(u32) callconv(.winapi) ?win.HANDLE;
 extern "user32" fn SetThreadDpiAwarenessContext(isize) callconv(.winapi) isize;
 extern "user32" fn GetDpiForSystem() callconv(.winapi) u32;
 extern "user32" fn GetDpiForWindow(usize) callconv(.winapi) u32;
-extern "user32" fn RegisterClassW(*const WindowClass) callconv(.winapi) u16;
+extern "user32" fn RegisterClassExW(*const WindowClass) callconv(.winapi) u16;
+extern "user32" fn SetClassLongW(usize, i32, usize) callconv(.winapi) usize;
+extern "user32" fn SetClassLongPtrW(usize, i32, usize) callconv(.winapi) usize;
+extern "user32" fn LoadImageW(win.HANDLE, *const anyopaque, u32, i32, i32, u32) callconv(.winapi) ?win.HICON;
+extern "user32" fn DestroyIcon(win.HICON) callconv(.winapi) i32;
 extern "user32" fn UnregisterClassW(win.LPCWSTR, win.HANDLE) callconv(.winapi) i32;
 // MAKEINTRESOURCEW encodes an integer (possibly odd) rather than a string.
 extern "user32" fn LoadCursorW(?win.HANDLE, *const anyopaque) callconv(.winapi) ?win.HCURSOR;

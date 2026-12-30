@@ -176,6 +176,10 @@ Linux 上没有传统托盘时（包括原生 Wayland），YASSP 通过 Ayatana 
 
 最小化时，托盘优先显示 Ghost 的 [`icon.minimize`](https://ukatech.shillest.net/ukadoc-spec/descript_ghost.html#icon.minimize)。未指定、文件缺失或无法读取时，继续显示正常图标；正常图标也不可用时显示本体默认图标。还原后恢复正常图标，包括脚本设置的图标和连号动画。
 
+日语界面的本体图标为 `¥e`，其他语言为 `\e`。默认托盘图标在 16×16 时使用手绘像素图，高分屏使用矢量图。支持符号图标的面板（如 KDE Plasma 6.3 及以上）可按面板前景色绘制；其他托盘按 GTK 或 Windows 系统主题切换黑白。Ghost 自带或脚本设置的图标保持原色。
+
+Windows 和 X11 的窗口图标随界面语言和主题切换。原生 Wayland 下，GTK 3 通过应用 ID `yassp` 匹配桌面入口。直接运行未集成到桌面的 AppImage 时，任务栏可能仍显示通用图标；这不影响托盘。启动器和文件管理器使用桌面环境的语言与图标主题。
+
 `descript.txt` 中的 `icon` 和 `icon.minimize` 都使用相对于该文件所在目录的 ICO 路径。例如 `ghost/master/descript.txt` 中的 `icon.minimize,./img/ico/away.ico` 指向 `ghost/master/img/ico/away.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
 
 ### Ghost 私有设置和本地消息
@@ -302,7 +306,7 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 
 ### 本机构建
 
-普通桌面构建需要 Zig 0.17.1、CMake 3.18 以上、C++17 编译器和目标平台的 wxWidgets 开发包。`zig build` 自动构建并安装界面库。不要只复制 `yassp` 或 `yassp.exe`：同目录的 `libyassp-wx.so` 或 `yassp-wx.dll` 必须匹配主程序。
+普通桌面构建需要 Zig 0.17.1、CMake 3.18 以上、C++17 编译器和支持 PNG、SVG 的 wxWidgets 开发包。`zig build` 自动构建并安装界面库。不要只复制 `yassp` 或 `yassp.exe`：同目录的 `libyassp-wx.so` 或 `yassp-wx.dll` 必须匹配主程序。
 
 - **Arch Linux**：`sudo pacman -S --needed base-devel cmake wxwidgets-gtk3`
 - **Ubuntu**：`sudo apt install build-essential cmake pkg-config libgtk-3-dev libwxgtk3.2-dev`
@@ -347,7 +351,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable
 只需压缩包时到此为止。要同时生成 AppImage，在同一个干净的 Ubuntu 22.04 环境中给打包命令传入对应架构的 [Type 2 运行时](https://github.com/AppImage/type2-runtime/releases/tag/20251108)。脚本校验 SHA-256，输出到 `dist/`。`zig build wine` 仅额外构建 YASSP 的包装器，不安装或打包 Wine。
 
 ```sh
-sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common \
+sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common librsvg2-bin \
   adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin libayatana-appindicator3-1
 runtime="runtime-$(uname -m)"
 curl -fsSL "https://github.com/AppImage/type2-runtime/releases/download/20251108/$runtime" -o "zig-out/$runtime"
@@ -358,7 +362,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable --appimage-runtim
 
 `-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
 
-验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器。AppImage 的托盘测试另需 `dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0`，会在独立会话中启动多个测试 Ghost，检查最小化图标与回退、菜单、激活和面板重启：
+验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool x11-utils fonts-dejavu-core python3-gi gir1.2-gdkpixbuf-2.0 librsvg2-common`，解压单个目标的压缩包，实际打开并关闭启动管理器并检查窗口图标。AppImage 的托盘测试另需 `dbus-daemon python3-dbus xsettingsd librsvg2-bin`，会在独立会话中启动多个测试 Ghost，检查语言、缩放、主题切换、最小化图标与回退、菜单、激活和面板重启：
 
 ```sh
 mkdir extracted

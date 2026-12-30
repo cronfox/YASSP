@@ -1064,6 +1064,7 @@ const Pump = struct {
         try self.observeShells(&input, &observed, origin);
         input.geometry = observed.view();
         try self.send(input);
+        gtk.refreshIcons();
         // A new output origin can change native margins without changing
         // logical positions, including when only a secondary output moved.
         if (resized and !self.done) for (self.order[0..self.count]) |w| {
