@@ -1,4 +1,4 @@
-"""Exercise the desktop tray on a private headless labwc seat and session bus."""
+"""Exercise StatusNotifierItem on a private session bus under labwc or bare Xvfb."""
 
 from contextlib import closing
 import json
@@ -135,6 +135,15 @@ def exercise(proc, first, second):
     address = os.environ["DBUS_SESSION_BUS_ADDRESS"]
     with closing(dbus.bus.BusConnection(address)) as bus:
         panel(proc, bus)
+        # The release builder also has Ayatana installed. A successful menu
+        # alone cannot distinguish the AppImage's provider from the host's.
+        launcher = Path(proc.args[0])
+        if launcher.name == "AppRun":
+            lib = launcher.parent / "usr/lib"
+            maps = Path(f"/proc/{proc.pid}/maps").read_text()
+            for name in ("libayatana-appindicator3.so.1", "libdbusmenu-gtk3.so.4", "libdbusmenu-glib.so.4"):
+                if f" {lib / name}\n" not in maps:
+                    raise AssertionError(f"Tray did not load bundled {name}")
     # A fresh watcher has a different unique name and no registration history.
     with closing(dbus.bus.BusConnection(address)) as bus:
         watcher, items = panel(proc, bus)
@@ -195,6 +204,12 @@ def run():
             raise AssertionError("GTK error during tray lifecycle")
 
 
+def run_on_bus(exe, env):
+    subprocess.run(["dbus-run-session", "--", sys.executable, "-B", "-c",
+                    "from tray_smoke import run; run()", exe],
+                   cwd=Path(__file__).resolve().parent, env=env, check=True)
+
+
 if __name__ == "__main__":
     display = os.environ.get("WAYLAND_DISPLAY")
     if os.environ.get("YASSP_TEST_DISPLAY") != "1" or os.environ.get("WLR_BACKENDS") != "headless" or not display:
@@ -208,7 +223,5 @@ if __name__ == "__main__":
         # labwc may start Xwayland even if the parent had no DISPLAY.
         for key in ("DISPLAY", "WAYLAND_SOCKET", "YASSP_HOME", "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(key, None)
-        subprocess.run(["dbus-run-session", "--", sys.executable, "-B", "-c",
-                        "from tray_smoke import run; run()", exe],
-                       cwd=Path(__file__).resolve().parent, env=env, check=True)
+        run_on_bus(exe, env)
     print("wayland: late tray host, restart, Ghost pixels, Close, primary/secondary activation, panel loss and Quit all passed")

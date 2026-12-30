@@ -172,7 +172,7 @@ YASSP 不登录邮箱，也不读取信件。要让指定 Ghost 取得本地邮�
 
 系统提供通知区域时，同一实例可从任务栏或托盘找回。托盘左键激活该 Ghost，右键可打开设置、管理器、日历，或关闭当前实例。Linux 面板若将左键用于弹出菜单，可用菜单首项或中键激活。没有可用入口时不提供无法还原的最小化。
 
-Linux 上没有传统托盘时（包括原生 Wayland），YASSP 可通过系统的 Ayatana AppIndicator 把同一个菜单交给桌面面板。需要支持 StatusNotifierItem 的面板和 `libayatana-appindicator3.so.1`（Arch：`libayatana-appindicator`；Ubuntu：`libayatana-appindicator3-1`）。缺少托盘不影响角色窗口。面板恢复时会重新注册各 Ghost 的图标。
+Linux 上没有传统托盘时（包括原生 Wayland），YASSP 通过 Ayatana AppIndicator 把菜单交给支持 StatusNotifierItem 的桌面面板。[AppImage](#linux-预编译包) 已含 Ayatana 和 D-Bus 菜单库，无需另装。压缩包和源码构建需要系统提供 `libayatana-appindicator3.so.1`（Arch：`libayatana-appindicator`；Ubuntu：`libayatana-appindicator3-1`）。每个运行中的 Ghost 对应一个托盘图标，仅打开启动管理器时不显示。面板恢复时会重新注册各 Ghost 的图标。
 
 `descript.txt` 中的 `icon` 只相对于该文件所在目录。例如 `ghost/master/descript.txt` 中的 `icon,./img/ico/face.ico` 指向 `ghost/master/img/ico/face.ico`，不使用包根目录下的同名图标。脚本 `\![set,tasktrayicon,face.ico]` 则先查包根目录，找不到再查描述文件所在目录。
 
@@ -346,7 +346,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable
 
 ```sh
 sudo apt install curl squashfs-tools pax-utils patchelf desktop-file-utils librsvg2-common \
-  adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin
+  adwaita-icon-theme shared-mime-info gsettings-desktop-schemas libglib2.0-bin libayatana-appindicator3-1
 runtime="runtime-$(uname -m)"
 curl -fsSL "https://github.com/AppImage/type2-runtime/releases/download/20251108/$runtime" -o "zig-out/$runtime"
 python3 .github/package.py "$target" --prefix zig-out/portable --appimage-runtime "zig-out/$runtime"
@@ -356,7 +356,7 @@ python3 .github/package.py "$target" --prefix zig-out/portable --appimage-runtim
 
 `-Dwx-static=true` 不能和 `-Dwx-bridge` 混用。构建静态库默认最多并行编译 4 个文件，可通过 `CMAKE_BUILD_PARALLEL_LEVEL` 调整。发布脚本检查二进制依赖和 glibc 版本；它不用于生成发行版的软件包。
 
-验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器：
+验收时在没有安装 wxWidgets 的系统上安装 `xvfb xauth xdotool fonts-dejavu-core`，解压单个目标的压缩包，实际打开并关闭启动管理器。AppImage 的托盘测试另需 `dbus-daemon python3-dbus python3-gi gir1.2-gdkpixbuf-2.0`，会在独立会话中启动两个测试 Ghost，检查图标、菜单、激活和面板重启：
 
 ```sh
 mkdir extracted

@@ -36,10 +36,11 @@ def bundle_libraries(usr, arch):
     module_cache(lib / 'loaders.cache', pixbuf / 'gdk-pixbuf-query-loaders', loaders)
     module_cache(lib / 'immodules.cache', system / 'libgtk-3-0/gtk-query-immodules-3.0', inputs)
 
-    # Start only from our bridge, the two dlopen entry points and their plugins.
-    # Never copy a toolchain, Wine installation or the build prefix wholesale.
+    # The bridge opens Ayatana at runtime. Host dbusmenu libraries may
+    # require newer GLib symbols than the AppImage provides.
     bridge = usr / 'bin/libyassp-wx.so'
-    roots = [bridge, system / 'libgtk-3.so.0', system / 'libpangocairo-1.0.so.0', *loaders, *inputs]
+    roots = [bridge, system / 'libgtk-3.so.0', system / 'libpangocairo-1.0.so.0',
+             system / 'libayatana-appindicator3.so.1', *loaders, *inputs]
     paths = subprocess.check_output(['lddtree', '-l', *roots], text=True).splitlines()
     libs = {p.name: p for p in map(Path, paths) if p != bridge}
     # Jammy registers some SONAMEs below /lib and others below /usr/lib.
