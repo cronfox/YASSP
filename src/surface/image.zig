@@ -263,9 +263,9 @@ fn stretch(arena: Allocator, src: View, dst: Bitmap, size: Size, opacity: u8, pa
     }
 }
 
-const Geometry = struct { crop: View, size: Size };
+const Geometry = struct { offset: usize, width: u32, height: u32, size: Size };
 
-fn geometry(bitmap: Bitmap, element: model.Element) !Geometry {
+fn geometry(bitmap: anytype, element: model.Element) !Geometry {
     var left: u32 = 0;
     var top: u32 = 0;
     var width = bitmap.width;
@@ -281,18 +281,15 @@ fn geometry(bitmap: Bitmap, element: model.Element) !Geometry {
     }
     const size: Size = if (element.scale) |s| try scaled(width, height, s) else .{ .width = width, .height = height };
     return .{
-        .crop = .{
-            .pixels = bitmap.pixels[top * bitmap.width + left ..],
-            .stride = bitmap.width,
-            .width = width,
-            .height = height,
-        },
+        .offset = top * bitmap.width + left,
+        .width = width,
+        .height = height,
         .size = size,
     };
 }
 
-/// Geometry-only lookup for a base replaced before its pixels are drawn.
-pub fn dimensions(bitmap: Bitmap, element: model.Element) !Size {
+/// Geometry-only lookup from either a decoded Bitmap or its PNG header.
+pub fn dimensions(bitmap: anytype, element: model.Element) !Size {
     return (try geometry(bitmap, element)).size;
 }
 
@@ -300,9 +297,9 @@ pub fn dimensions(bitmap: Bitmap, element: model.Element) !Size {
 /// Identity transforms borrow the original pixels, which are never modified.
 pub fn transform(arena: Allocator, bitmap: Bitmap, element: model.Element) !Bitmap {
     const plan = try geometry(bitmap, element);
-    const view = plan.crop;
-    const width = view.width;
-    const height = view.height;
+    const width = plan.width;
+    const height = plan.height;
+    const view: View = .{ .pixels = bitmap.pixels[plan.offset..], .stride = bitmap.width, .width = width, .height = height };
     const size = plan.size;
     const resample = size.width != width or size.height != height;
     if (!resample and !size.flip_x and !size.flip_y and element.alpha == 255 and width == bitmap.width and height == bitmap.height)

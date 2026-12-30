@@ -17,8 +17,6 @@ pub const Source = struct {
 };
 
 const is = std.ascii.eqlIgnoreCase;
-const Origin = struct { x: i32 = 0, y: i32 = 0 };
-
 const Bounds = struct {
     left: i32 = 0,
     top: i32 = 0,
@@ -36,6 +34,9 @@ const Bounds = struct {
 pub const Options = struct {
     /// Reuse only while composing the immutable shell passed to prepare.
     prepared: ?*const Prepared = null,
+    /// Space reserved by the Shell's direct frame artwork, including
+    /// inactive layers. Never enlarge a nested image or the balloon anchor.
+    minimum: @import("png.zig").Size = .{ .width = 0, .height = 0 },
     output: ?Allocator = null,
     layout: ?*Layout = null,
     bytes: usize = 384 * 1024 * 1024,
@@ -144,7 +145,7 @@ const OverlayRange = struct {
 };
 
 pub const Prepared = struct {
-    origin: Origin = .{},
+    origin: Bounds = .{},
     overlays: std.AutoHashMapUnmanaged(Scan.Span, OverlayRange) = .empty,
 
     fn index(self: *Prepared, arena: Allocator, animations: []const Animation) !void {
@@ -183,16 +184,16 @@ pub fn prepare(arena: Allocator, shell: *const model.Shell) !Prepared {
 
 // SSP reserves negative coordinates even in inactive animations. Apply
 // this padding only to the root; padding parts would enlarge their masks.
-fn scanOrigin(budget: *Budget, shell: *const model.Shell, prepared: ?*Prepared) !Origin {
-    var origin: Origin = .{};
+fn scanOrigin(budget: *Budget, shell: *const model.Shell, prepared: ?*Prepared) !Bounds {
+    var origin: Bounds = .{};
     var scan: Scan = .{};
     defer scan.seen.deinit(budget.allocator());
     var surfaces = shell.surfaces.valueIterator();
     while (surfaces.next()) |s| {
         if (try scan.first(budget, s.elements)) {
             for (s.elements) |e| {
-                origin.x = @min(origin.x, e.x);
-                origin.y = @min(origin.y, e.y);
+                origin.left = @min(origin.left, e.x);
+                origin.top = @min(origin.top, e.y);
             }
         }
         if (!try scan.first(budget, s.animations)) continue;
@@ -201,11 +202,11 @@ fn scanOrigin(budget: *Budget, shell: *const model.Shell, prepared: ?*Prepared) 
             const dress = is(a.interval, "bind");
             try budget.spend(a.patterns.len);
             for (a.patterns) |*p| {
-                if (p.x >= origin.x and p.y >= origin.y) continue;
+                if (p.x >= origin.left and p.y >= origin.top) continue;
                 if (isBase(p, dress) or (!dress and is(p.method, "move")) or
                     is(p.target, "-1") or is(p.target, "-2")) continue;
-                origin.x = @min(origin.x, p.x);
-                origin.y = @min(origin.y, p.y);
+                origin.left = @min(origin.left, p.x);
+                origin.top = @min(origin.top, p.y);
             }
         }
     }
@@ -222,6 +223,17 @@ fn numericId(target: Bytes) ?u32 {
     // The shell grammar does not accept Zig's numeric separators.
     if (std.mem.findScalar(u8, target, '_') != null) return null;
     return std.fmt.parseInt(u32, target, 10) catch null;
+}
+
+fn targetId(shell: *const model.Shell, target: Bytes) ?u32 {
+    return numericId(target) orelse shell.names.get(target);
+}
+
+/// Control arguments and base replacements don't establish frame extents.
+pub fn drawingSurface(shell: *const model.Shell, p: *const Pattern) ?*const model.Surface {
+    if (is(p.target, "-1") or is(p.target, "-2")) return null;
+    _ = blend.parse(p.method) catch return null;
+    return shell.surfaces.getPtr(targetId(shell, p.target) orelse return null);
 }
 
 const Layer = struct {
@@ -286,13 +298,13 @@ const Layer = struct {
 
 /// Compute bounds once so a succession of extending layers only allocates
 /// one output bitmap. Keep signed positions until the extent is validated.
-fn flatten(arena: Allocator, layers: []const Layer, origin: Origin) !Canvas {
+fn flatten(arena: Allocator, layers: []const Layer, initial: Bounds) !Canvas {
     if (layers.len == 0) return error.SurfaceNotFound;
     if (layers.len == 1 and layers[0].frame == null) {
         const layer = layers[0];
         const c = layer.canvas;
-        if (c.x <= origin.x and c.y <= origin.y and @as(i64, c.x) + c.bitmap.width >= 0 and
-            @as(i64, c.y) + c.bitmap.height >= 0 and layer.alpha == 255 and
+        if (c.x <= initial.left and c.y <= initial.top and @as(i64, c.x) + c.bitmap.width >= initial.right and
+            @as(i64, c.y) + c.bitmap.height >= initial.bottom and layer.alpha == 255 and
             (layer.method == .overlay or layer.method == .replace or layer.method == .asis))
         {
             if (!layer.straight) return c;
@@ -301,7 +313,7 @@ fn flatten(arena: Allocator, layers: []const Layer, origin: Origin) !Canvas {
             return .{ .bitmap = bitmap, .x = c.x, .y = c.y };
         }
     }
-    var bounds: Bounds = .{ .left = origin.x, .top = origin.y };
+    var bounds = initial;
     for (layers) |layer| {
         if (layer.frame) |f| {
             bounds.left = @min(bounds.left, f.left);
@@ -583,7 +595,7 @@ const Composer = struct {
     shell: *const model.Shell,
     source: Source,
     selection: model.Selection,
-    origin: Origin = .{},
+    origin: Bounds = .{},
     path: [max_depth]u32 = undefined,
     cycles: usize = 0,
     parts: std.AutoHashMapUnmanaged(u64, Layer) = .empty,
@@ -613,12 +625,12 @@ const Composer = struct {
             out.y = move.y;
             out.base = s.collisions;
         }
-        const origin: Origin = if (depth == 0) self.origin else .{};
+        const origin: Bounds = if (depth == 0) self.origin else .{};
         const foreground_count = if (plan.overlays != null) self.selection.frames.len else plan.foreground.items.len;
         const base_only = plan.background.items.len == 0 and foreground_count == 0;
         const raw = try self.rawImage(s, asis);
         const replacement = if (plan.base) |step| try self.part(step, true, depth) else null;
-        var frame: Bounds = .{ .left = origin.x, .top = origin.y };
+        var frame = origin;
         const base = if (replacement) |layer| blk: {
             if (raw == null and s.elements.len == 0) break :blk layer;
             // Measure the original base without transforming or compositing
@@ -652,12 +664,17 @@ const Composer = struct {
                 out.base_height = @intCast(@max(0, @as(i64, c.y) - offset.y + c.bitmap.height));
             }
         }
+        var canvas = origin;
+        if (depth == 0) {
+            const minimum = self.budget.left.minimum;
+            canvas.include(0, 0, minimum.width, minimum.height);
+        }
         if (base_only) {
             const layer = base orelse return error.SurfaceNotFound;
             // Keep an uncomposed part straight: a raw overlay fuses both
             // contributions before rounding, unlike a premultiplied layer.
             if (depth != 0 and replacement == null and layer.straight) return layer;
-            return .{ .canvas = try moved(try flatten(self.arena, &.{layer}, origin), move) };
+            return .{ .canvas = try moved(try flatten(self.arena, &.{layer}, canvas), move) };
         }
 
         var layers: std.ArrayList(Layer) = .empty;
@@ -677,7 +694,7 @@ const Composer = struct {
         }
         if (depth != 0 and replacement == null and base != null and base.?.straight and layers.items.len == 1)
             return base.?;
-        return .{ .canvas = try moved(try flatten(self.arena, layers.items, origin), move) };
+        return .{ .canvas = try moved(try flatten(self.arena, layers.items, canvas), move) };
     }
 
     fn moved(canvas: Canvas, move: model.Offset) !Canvas {
@@ -703,7 +720,7 @@ const Composer = struct {
         return raw;
     }
 
-    fn baseImage(self: *Composer, s: model.Surface, raw: ?Layer, asis: bool, origin: Origin) !?Layer {
+    fn baseImage(self: *Composer, s: model.Surface, raw: ?Layer, asis: bool, origin: Bounds) !?Layer {
         if (s.elements.len == 0) return raw;
 
         // A lone image at the origin is still a straight source to SSP.
@@ -733,7 +750,7 @@ const Composer = struct {
     fn part(self: *Composer, step: Step, base: bool, depth: usize) !?Layer {
         const p = step.pattern;
         const method = try drawMethod(p.method, step.dress);
-        const id = numericId(p.target) orelse self.shell.names.get(p.target) orelse return error.SurfaceNotFound;
+        const id = targetId(self.shell, p.target) orelse return error.SurfaceNotFound;
         // Only `base` replaces the owning surface's collision definitions.
         // An overlay's PNG origin never translates animation*.collision.
         if (base) {

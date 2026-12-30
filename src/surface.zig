@@ -132,6 +132,7 @@ pub const Batch = struct {
         const snapshot = if (initial) try startup.select(arena, definitions, id, self.dressed) else self.dressed;
         var layout: Layout = .{};
         const canvas = try renderer.compose(arena, definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
+            .minimum = try loader.frameSize(definitions, id),
             .output = settings.output,
             .layout = if (settings.metadata != null) &layout else null,
             .prepared = prepared,
@@ -457,12 +458,14 @@ const Images = struct {
 
     gpa: Allocator,
     entries: std.array_hash_map.Auto(Loader.CacheKey, Saved) = .empty,
+    frame_sizes: std.AutoHashMapUnmanaged(u32, png.Size) = .empty,
     pixels: usize = 0,
     hand: usize = 0,
 
     fn deinit(self: *Images) void {
         for (self.entries.values()) |item| self.gpa.free(item.bitmap.pixels);
         self.entries.deinit(self.gpa);
+        self.frame_sizes.deinit(self.gpa);
     }
 
     fn trim(self: *Images) void {
@@ -688,13 +691,90 @@ pub const Loader = struct {
 
     pub fn imageSize(self: *Loader, name: Bytes) !png.Size {
         const entry = try Entry.find(self.entries, name) orelse return error.FileNotFound;
-        const resource = try self.openResource(self.root, entry, 64 << 20);
+        return self.readSize(self.root, entry);
+    }
+
+    fn readSize(self: *Loader, dir: Io.Dir, entry: *const Entry) !png.Size {
+        const resource = try self.openResource(dir, entry, 64 << 20);
         defer resource.file.close(self.io);
         var header: png.Header = undefined;
         if (self.bytes_left < header.len) return error.FileTooBig;
         self.bytes_left -= header.len;
         if (try resource.file.readPositionalAll(self.io, &header, 0) != header.len) return error.InvalidPng;
         return png.headerSize(&header);
+    }
+
+    const empty_size: png.Size = .{ .width = 0, .height = 0 };
+
+    fn extend(size: *png.Size, x: i32, y: i32, part: anytype) void {
+        const right = @as(i64, x) + part.width;
+        const bottom = @as(i64, y) + part.height;
+        if (right > model.Bitmap.max_dimension or bottom > model.Bitmap.max_dimension) return;
+        size.width = @intCast(@max(size.width, right));
+        size.height = @intCast(@max(size.height, bottom));
+    }
+
+    // Measure only the target's own artwork, not its animations. An
+    // element0 replaces the numbered PNG just as it does during painting.
+    fn partSize(self: *Loader, part: *const model.Surface, remaining: *usize) !png.Size {
+        var size = empty_size;
+        if (part.elements.len == 0 or part.elements[0].id != 0) {
+            if (self.images.get(part.id)) |entry| {
+                if (remaining.* == 0) return error.TooManyShellFiles;
+                remaining.* -= 1;
+                size = try self.readSize(self.root, entry);
+            }
+        }
+        for (part.elements) |e| {
+            if (remaining.* == 0) return error.TooManyShellFiles;
+            remaining.* -= 1;
+            const item = try self.locate(e.file);
+            defer if (item.dir.handle != self.root.handle) item.dir.close(self.io);
+            const input = try self.readSize(item.dir, item.entry);
+            extend(&size, e.x, e.y, try image.dimensions(input, e));
+        }
+        return size;
+    }
+
+    // SSP reserves the right/bottom of all drawing patterns for this pose,
+    // even when a hat is off. Probe PNG headers lazily, once per target,
+    // and discard the live result together with the artwork on reload.
+    fn frameSize(self: *Loader, defs: *const model.Shell, id: u32) !png.Size {
+        const pose = defs.surfaces.getPtr(id) orelse return empty_size;
+        if (pose.animations.len == 0) return empty_size;
+        if (self.retained) |live| if (live.images.frame_sizes.get(id)) |size| return size;
+        var size = empty_size;
+        var remaining: usize = 4096;
+        var parts: std.AutoHashMapUnmanaged(u32, png.Size) = .empty;
+        for (pose.animations) |*anim| {
+            for (anim.patterns) |*p| {
+                const part = renderer.drawingSurface(defs, p) orelse continue;
+                const entry = try parts.getOrPut(self.arena, part.id);
+                if (!entry.found_existing) {
+                    // An unavailable inactive part must not hide the base.
+                    // Selecting it still goes through ordinary load errors.
+                    entry.value_ptr.* = self.partSize(part, &remaining) catch |err| switch (err) {
+                        error.FileNotFound,
+                        error.NotDir,
+                        error.SurfaceNotFound,
+                        error.UnsafeShellPath,
+                        error.AccessDenied,
+                        error.InvalidPng,
+                        error.InvalidImageSize,
+                        error.InvalidClipping,
+                        error.InvalidScale,
+                        error.FileTooBig,
+                        error.NameTooLong,
+                        => empty_size,
+                        else => return err,
+                    };
+                }
+                const part_size = entry.value_ptr.*;
+                if (part_size.width != 0 and part_size.height != 0) extend(&size, p.x, p.y, part_size);
+            }
+        }
+        if (self.retained) |live| try live.images.frame_sizes.put(live.images.gpa, id, size);
+        return size;
     }
 
     fn readText(self: *Loader, entry: *Entry) !Bytes {
@@ -1181,6 +1261,70 @@ test "mixed-case surface blocks dress the selected poses and retain the original
     try testing.expectError(error.SurfaceNotFound, renderWithOptions(io, a, root, 1, worn, settings));
 }
 
+test "inactive clothes reserve the pose canvas without decoding their pixels or moving the base anchor" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const outfit = try model.Bitmap.init(a, 3, 2);
+    @memset(outfit.pixels, .{ .r = 99, .g = 0, .b = 0, .a = 255 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0.png", .data = try swatch(a, 42, 255) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0001.png", .data = try image.encode(a, outfit) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\Surface0
+        \\{
+        \\animation1.interval,bind
+        \\animation1.pattern0,bind,1,0,2,1
+        \\animation1.collision0,2,1,5,3,Hat
+        \\animation2.interval,bind
+        \\animation2.pattern0,add,Scarf,0,0,2
+        \\animation3.interval,never
+        \\animation3.pattern0,base,1,0,100,100
+        \\animation3.pattern1,overlay,999,0,100,100
+        \\}
+        \\Surface2
+        \\{
+        \\name,Scarf
+        \\element0,base,surface0001.png,0,0,--clipping,0,0,2,1,--scaling,100%,200%
+        \\}
+    });
+    var definitions: model.Shell = undefined;
+    const live = try Live.open(io, gpa, root, .catalog, &definitions);
+    defer live.deinit();
+    var meta: Metadata = .{};
+    const settings: Settings = .{ .metadata = &meta, .alpha = "full" };
+    live.loader.pixels_left = 1;
+    const bare = try live.render(a, &definitions, "", 0, .{}, settings);
+    try testing.expectEqual(5, bare.bitmap.width);
+    try testing.expectEqual(4, bare.bitmap.height);
+    try testing.expectEqual(1, meta.layout.base_width);
+    try testing.expectEqual(1, meta.layout.base_height);
+    try testing.expectEqual(0, bare.bitmap.at(4, 2).a);
+    try testing.expectEqualStrings("", meta.hit(4, 2).name);
+    live.loader.pixels_left = 7;
+    const hat = try live.render(a, &definitions, "", 0, .{ .binds = &.{1} }, settings);
+    try testing.expectEqual(5, hat.bitmap.width);
+    try testing.expectEqual(4, hat.bitmap.height);
+    try testing.expectEqual(99, hat.bitmap.at(4, 2).r);
+    try testing.expectEqualStrings("Hat", meta.hit(4, 2).name);
+    const plain = try live.render(a, &definitions, "", 1, .{}, settings);
+    try testing.expectEqual(3, plain.bitmap.width);
+    try testing.expectEqual(2, plain.bitmap.height);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surface0001.png", .data = try swatch(a, 99, 255) });
+    live.discardImages();
+    const resized = try live.render(a, &definitions, "", 0, .{}, settings);
+    try testing.expectEqual(3, resized.bitmap.width);
+    try testing.expectEqual(4, resized.bitmap.height);
+}
+
 test "shell loader renders scoped dress defaults, nested parts and explicit snapshot overrides" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1244,8 +1388,9 @@ test "shell loader renders scoped dress defaults, nested parts and explicit snap
         .{ .selection = .{ .defaults = false, .binds = &.{10}, .frames = first }, .shades = &.{ 44, 44 } },
     }) |case| {
         const out = try render(io, a, root, 0, case.selection, null);
-        try testing.expectEqual(case.shades.len, out.bitmap.width);
+        try testing.expectEqual(2, out.bitmap.width);
         for (case.shades, 0..) |shade, x| try testing.expectEqual(shade, out.bitmap.at(@intCast(x), 0).r);
+        if (case.shades.len == 1) try testing.expectEqual(0, out.bitmap.at(1, 0).a);
     }
 }
 
