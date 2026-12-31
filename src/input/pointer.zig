@@ -66,6 +66,10 @@ pub const Stroke = struct {
 
     const Step = struct { direction: t.Bytes, wheel: i32 = 0 };
 
+    fn directionIndex(angle: i32) usize {
+        return @intCast(@mod(@divTrunc(angle + 22, 45), 8));
+    }
+
     pub fn sample(self: *Stroke, client: t.Point, point: t.Point) ?Step {
         // Apply the native drag threshold before converting motion to an
         // angle. A scaled window can have more pixels than logical units.
@@ -76,7 +80,8 @@ pub const Stroke = struct {
         const vertical = self.last.y -| point.y;
         self.last = point;
         self.client = client;
-        if (self.angle) |prev| {
+        const previous = self.angle;
+        if (previous) |prev| {
             const turn = @mod(angle - prev + 180, 360) - 180;
             // Reversing along a straight line is not half a circle.
             if (turn == -180) self.turn = 0 else self.turn +|= turn;
@@ -90,7 +95,10 @@ pub const Stroke = struct {
             return .{ .direction = if (clockwise) "circle.cw" else "circle.ccw" };
         }
         const directions = [_]t.Bytes{ "right", "right_up", "up", "left_up", "left", "left_down", "down", "right_down" };
-        const octant: usize = @intCast(@mod(@divTrunc(angle + 22, 45), 8));
+        // Report one direction per stroke segment, not per native sample.
+        // Touch samples also carry the incremental wheel fallback distance.
+        const octant = directionIndex(angle);
+        if (!self.touch and previous != null and directionIndex(previous.?) == octant) return null;
         return .{
             .direction = directions[octant],
             .wheel = if (self.touch and (octant == 2 or octant == 6)) vertical else 0,

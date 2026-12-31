@@ -2083,6 +2083,12 @@ const Window = struct {
             .focus => {
                 self.focus(if (e.focus.gained != 0) .gained else .lost);
                 if (e.focus.gained == 0) {
+                    // With X11 pointer focus, crossing a transparent edge or
+                    // sibling can cause FocusOut during an implicit grab.
+                    // The release or grab-broken event still owns the stroke.
+                    if (pump.x11) for (pump.order[0..pump.count]) |w| {
+                        if (w.buttons.down != 0) return false;
+                    };
                     const id = self.id;
                     const task = self.is_task;
                     try self.cancelDrag();

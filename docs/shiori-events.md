@@ -157,10 +157,10 @@
 | E77 | [`OnMouseLeaveAll`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseLeaveAll) | 指针离开角色窗口 | 是 | Ninix | 否 | 支持 | 离开角色图层、切换角色或失焦时，使用上次命中的角色和坐标 |
 | E78 | [`OnMouseEnter`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseEnter) | 指针进入角色的碰撞判定区 | 是 | Ninix | 否 | 支持 | 切换角色或判定区名称时触发，Reference4 为新区域名 |
 | E79 | [`OnMouseLeave`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseLeave) | 指针离开角色的碰撞判定区 | 是 | Ninix | 否 | 支持 | 使用上次命中的坐标和区域名；跨区时先发离开，再发进入 |
-| E80 | [`OnMouseDragStart`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragStart) | 开始拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 支持 | 左右键及可识别的触屏拖动；被动模式下不发，遵守左键 `nodrag` |
+| E80 | [`OnMouseDragStart`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragStart) | 开始拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 支持 | 移动角色或可识别的触屏拖动；遵守 `nodrag`，右键手势不额外触发窗口拖动 |
 | E81 | [`OnMouseDragEnd`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseDragEnd) | 结束拖动角色，被动模式下不通知 | 是 | Ninix | 否 | 支持 | 跟随捕获结束，移出轮廓仍按开始时的角色报告；不把气球拖动当外壳拖动 |
 | E82 | [`OnMouseHover`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseHover) | 鼠标指针停留不动 | 是 | — | 否 | 支持 | 角色上静止 500 毫秒后发一次；离开、失焦、拖动或最小化会撤销等待 |
-| E83 | [`OnMouseGesture`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseGesture) | 右键或中键拖动，报告手势方向和角度 | 是 | — | 否 | 支持 | 右键、中键或可识别的触屏划动；含起终点、判定区、方向、角度与结束标记 |
+| E83 | [`OnMouseGesture`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMouseGesture) | 右键或中键拖动，报告手势方向和角度 | 是 | — | 否 | 支持 | 鼠标连续同向移动只报一次，允许划出角色轮廓；松开时先发抬键事件，再发 `end`。触屏划动保留滚轮回退 |
 
 ## 手柄
 
