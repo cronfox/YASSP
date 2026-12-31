@@ -808,6 +808,35 @@ fn expectFrames(m: *const Motion, scope: u32, expected: []const model.Frame) !vo
     try testing.expectEqualSlices(model.Frame, expected, frames);
 }
 
+test "bracketed start draws one alternative even with repeated and unknown animation IDs" {
+    var pool = std.heap.ArenaAllocator.init(g);
+    defer pool.deinit();
+    const s = try fixture(pool.allocator(),
+        \\animation2000.interval,none
+        \\animation2000.pattern0,start,[2001.2001.2001.9999.2011]
+        \\animation2001.interval,none
+        \\animation2001.pattern0,overlay,5,0
+        \\animation2011.interval,none
+        \\animation2011.pattern0,overlay,6,0
+    );
+    var m: Motion = .{};
+    defer m.deinit(g);
+    var seen = [_]bool{ false, false };
+    for (0..64) |n| {
+        try m.setSurface(g, 0, s, n);
+        try m.trigger(g, 0, "2000", n);
+        const frames = try m.frames(g, 0);
+        defer g.free(frames);
+        try testing.expectEqual(1, frames.len);
+        switch (frames[0].animation) {
+            2001 => seen[0] = true,
+            2011 => seen[1] = true,
+            else => return error.WrongAnimation,
+        }
+    }
+    try testing.expect(seen[0] and seen[1]);
+}
+
 test "motion visual bursts decline controls, global clears and overdue work without side effects" {
     var pool = std.heap.ArenaAllocator.init(g);
     defer pool.deinit();

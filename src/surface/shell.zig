@@ -650,7 +650,11 @@ fn pattern(id: u32, value: Bytes, modern: bool) !model.Pattern {
         if (eq(method, control)) {
             const target = fields.rest;
             if (target.len == 0) return error.InvalidPattern;
-            return .{ .id = id, .method = method, .target = target };
+            // SSP also accepts start,[a.b.c] for an alternative start.
+            // Preserve repetitions: each occurrence gets a chance to win.
+            const alternatives = eq(method, "start") and target[0] == '[' and target[target.len - 1] == ']' and
+                std.mem.findAny(u8, target, ".,") != null;
+            return .{ .id = id, .method = if (alternatives) "alternativestart" else method, .target = target };
         }
     }
     const target = if (modern) fields.next() else legacy_target;
