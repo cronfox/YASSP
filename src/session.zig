@@ -15337,6 +15337,57 @@ test "package sound gates dialogue through preload, pause and resume and reports
     try std.testing.expectEqualStrings("again", (try stage.player.actors(a))[0].text);
 }
 
+test "right-click closes or breaks the dialogue without stopping its sound or inheriting its wait" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
+    defer alsa.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    var requests: SoundRequests = .{};
+    defer requests.deinit();
+    const s = &fixture.session;
+    const stage = &s.stage;
+    s.client = .{ .charset = "UTF-8", .context = &requests, .call = SoundRequests.exchange };
+    try tmp.dir.writeFile(s.io, .{ .sub_path = "voice.wav", .data = @import("sound/clip.zig").silence });
+    const right: t.Input = .{ .kind = .up, .button = 1 };
+    const balloon: t.Hit = .{ .part = .balloon };
+
+    const now = relay.time(s.io);
+    try stage.start("first\\![sound,play,voice.wav,--rate=1,--window=true]\\e", false, now);
+    try s.advance(now);
+    try std.testing.expect(!stage.player.busy);
+    const track = fixture.bridge.sound.windows(s.io)[0].?.id;
+    try s.gesture(a, .{ .input = right, .hit = balloon, .generation = stage.generation });
+    try std.testing.expectEqual(track, (fixture.bridge.sound.windows(s.io)[0] orelse return error.LostVoice).id);
+
+    try stage.start("second\\![sound,pause]\\![sound,wait]never", false, now + 1);
+    try s.advance(now + 1);
+    try std.testing.expect(stage.player.busy);
+    try s.gesture(a, .{ .input = right, .hit = balloon, .generation = stage.generation });
+    try std.testing.expect(!stage.player.busy and stage.waiting == null);
+    try stage.start("new\\_Vafter", false, now + 2);
+    try s.advance(now + 2);
+    try std.testing.expectEqualStrings("new", (try stage.player.actors(a))[0].text);
+    try s.restricted(a, "\\![sound,option,voice.wav,--rate=100]\\![sound,resume,voice.wav]", false, 0, false);
+    try requests.until(s, 3);
+    try std.testing.expectEqualStrings("newafter", (try stage.player.actors(a))[0].text);
+    try std.testing.expectEqual(3, requests.frames.items.len);
+    for (requests.frames.items, [_]Bytes{ "OnBalloonClose", "OnBalloonBreak", "OnSoundStop" }) |raw, id| {
+        const msg = try @import("protocol.zig").parse(a, raw);
+        try std.testing.expectEqualStrings(id, msg.get("ID").?);
+        if (is(id, "OnSoundStop")) {
+            try std.testing.expectEqualStrings("voice.wav", msg.get("Reference0").?);
+            try std.testing.expectEqualStrings("end", msg.get("Reference1").?);
+        }
+    }
+}
+
 test "package sound loop survives balloon expiry until explicitly stopped" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
@@ -15560,13 +15611,6 @@ test "package sound rejects external commands, releases failed waits, skips miss
     try stage.start("\\![sound,loop,quiet.wav]\\![sound,pause,quiet.wav]\\_Vloop\\![sound,stop,quiet.wav]", false, 0);
     try session.advance(0);
     try std.testing.expectEqualStrings("loop", (try stage.player.actors(a))[0].text);
-    try stage.start("\\![sound,play,quiet.wav]\\![sound,pause]\\_Vnever", false, 0);
-    try session.advance(0);
-    try std.testing.expect(stage.player.busy);
-    try session.interrupt(a);
-    try stage.start("\\_Vnew", false, 0);
-    try session.advance(0);
-    try std.testing.expectEqualStrings("new", (try stage.player.actors(a))[0].text);
     try stage.start("\\![sound,load,quiet.wav]", false, 0);
     try session.advance(0);
     // A script that fills the cache may still explicitly free it and speak.
@@ -19075,8 +19119,8 @@ const Session = struct {
             self.close_by = null;
             self.stage.player.reading.enabled = self.synthesis != null;
         }
-        self.bridge.sound.stop(self.io, self.gpa);
         defer if (switching) self.resumeSettings(a);
+        // Discard this script's wait, not the Ghost's playing or paused tracks.
         try self.dismissBalloon(a);
     }
 

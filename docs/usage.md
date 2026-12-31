@@ -259,6 +259,8 @@ playback=媒体通知
 
 「关闭 Ghost 音效」只静音当前 Ghost。有些 Ghost 还有自己的静音开关，例如「茶兔＆茶鹿」的「設定 → 靜音」。播放本地文件不需要开启上面的播放器通知。
 
+`play` 开始播放后，脚本会继续执行。台词结束、右键关闭气球或按 Esc 打断对话，都不会停止已经开始的音效或音乐。`sound,wait` 只让当前脚本等待；打断脚本会取消这次等待。`\![sound,pause]` 保留播放位置，`\![sound,resume]` 从暂停处继续。要停止播放，请用 `\![sound,stop]` 或「关闭 Ghost 音效」。
+
 排查无声时，打开[运行日志](#运行日志)，勾选 `Verbose`，按 `sound` 筛选并再次触发。`command.skipped` 表示本体跳过指令；`asset.open`、`codec.ready`、`decode.frames` 分别表示文件已打开、解码器已就绪、已读到的帧数。Linux 的 `alsa.open` 显示实际 PCM 类型。`pcm.write`、`pcm.close` 中的 `peak` 是混音后的采样峰值，`written` 包括收尾静音，`played` 根据设备返回的延迟估算；这些数值不能证明扬声器已发声。若峰值非零且正常结束，请再检查系统音量和应用的输出路由。
 
 - `\![sound,play,voice/ka4.mp3]` 和 `\_v[voice/ka4.mp3]` 都从当前 Ghost 的 `ghost/master` 查找 `voice/ka4.mp3`，不从辞书目录或程序启动目录查找。也可用包内绝对路径。`/` 和 `\` 都能分隔目录，`..` 可以返回上级目录，但不能越过当前 Ghost 的包根目录。

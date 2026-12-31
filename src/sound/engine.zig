@@ -1254,6 +1254,47 @@ test "a failed read cannot end playback after a newer seek" {
     try std.testing.expectEqual([2]i32{ -200, -200 }, samples[0]);
 }
 
+test "pause drains submitted audio and resume starts at the next unmixed sample" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var wake: Io.Event = .unset;
+    const worker: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = .{ .master = "", .root = "" } };
+    const ctx: Context = .{ .io = io, .gpa = a, .wake = &wake, .paths = worker.paths };
+    var engine: Engine = .{ .allocator = a };
+    defer engine.deinit(io, a);
+    var frames: [2 * pcm.block]pcm.Frame = @splat(@splat(0));
+    frames[0] = .{ 100, -100 };
+    frames[pcm.block] = .{ 300, -300 };
+    var clip: pcm.Clip = .{ .frames = &frames, .hz = pcm.rate, .end = frames.len, .total_frames = frames.len, .eof = true };
+    engine.tracks[0] = .{
+        .id = 1,
+        .asset = 1,
+        .name = try a.dupe(u8, "voice.wav"),
+        .legacy = false,
+        .confidential = false,
+        .depth = 0,
+        .playing = true,
+        .loop = false,
+        .clip = &clip,
+        .options = .{ .window = true },
+    };
+    var samples: [pcm.block][2]i32 = @splat(@splat(0));
+    var pending: Pending = @splat(.{});
+    try std.testing.expectEqual(.write, engine.mixBlock(worker, &pending, &samples, 0, .{}));
+    try std.testing.expectEqual([2]i32{ 100, -100 }, samples[0]);
+    var token: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "pause", "voice.wav" } };
+    _ = try engine.command(ctx, &token);
+    try std.testing.expectEqual(500, engine.windows(io)[0].?.position);
+    samples = @splat(@splat(0));
+    try std.testing.expectEqual(.drain, engine.mixBlock(worker, &pending, &samples, pcm.block, .{ .queued = 1 }));
+    try std.testing.expectEqual(.idle, engine.mixBlock(worker, &pending, &samples, pcm.block, .{}));
+    try std.testing.expectEqual(500, engine.windows(io)[0].?.position);
+    token.args = &.{ "sound", "resume" };
+    _ = try engine.command(ctx, &token);
+    try std.testing.expectEqual(.write, engine.mixBlock(worker, &pending, &samples, 0, .{}));
+    try std.testing.expectEqual([2]i32{ 300, -300 }, samples[0]);
+}
+
 test "downstream latency does not stop mixing or complete a track before its last frame" {
     const io = std.testing.io;
     const a = std.testing.allocator;
