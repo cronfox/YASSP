@@ -150,13 +150,14 @@ pub const Host = struct {
 fn directory(io: Io, path: Bytes) !Io.Dir {
     if (!local(path)) return error.UnsafePath;
     var parts = std.fs.path.componentIterator(path);
-    var dir = try Io.Dir.openDirAbsolute(io, parts.root() orelse return error.UnsafePath, .{ .follow_symlinks = false });
+    const openComponent = @import("../platform/directory.zig").open;
+    var dir = try openComponent(io, .cwd(), parts.root() orelse return error.UnsafePath, .{ .absolute_walk = true });
     errdefer dir.close(io);
     var depth: usize = 0;
     while (parts.next()) |part| {
         depth += 1;
         if (depth > 64 or !@import("../nar/types.zig").component(part.name)) return error.UnsafePath;
-        const next = try @import("../nar/archive.zig").openChild(io, dir, part.name, false);
+        const next = try openComponent(io, dir, part.name, .{ .absolute_walk = true, .verify_identity = true });
         dir.close(io);
         dir = next;
     }

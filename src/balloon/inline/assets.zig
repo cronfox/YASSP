@@ -12,13 +12,7 @@ root: Io.Dir,
 entries_left: usize = 65536,
 bytes_left: usize = 16 << 20,
 
-fn directory(io: Io, parent: Io.Dir, name: Bytes, iterate: bool) !Io.Dir {
-    const dir = try parent.openDir(io, name, .{ .iterate = iterate, .follow_symlinks = false });
-    errdefer dir.close(io);
-    // On Windows the handle can refer to the reparse point itself.
-    if (windows and (try dir.stat(io)).kind != .directory) return error.UnsafePath;
-    return dir;
-}
+const openComponent = @import("../../platform/directory.zig").open;
 
 pub fn open(io: Io, master: Bytes) !Assets {
     return .{ .io = io, .root = try openDirectory(io, master, true) };
@@ -31,11 +25,11 @@ fn openDirectory(io: Io, master: Bytes, iterate: bool) !Io.Dir {
     const root = parts.root() orelse return error.UnsafePath;
     if (windows and (root.len != 3 or !std.ascii.isAlphabetic(root[0]) or root[1] != ':')) return error.UnsafePath;
     if (iterate and parts.peekNext() == null) return error.UnsafePath;
-    var dir = try directory(io, .cwd(), root, false);
+    var dir = try openComponent(io, .cwd(), root, .{ .absolute_walk = true });
     errdefer dir.close(io);
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part.name, "..") or std.mem.findScalar(u8, part.name, 0) != null) return error.UnsafePath;
-        const next = try directory(io, dir, part.name, iterate and parts.peekNext() == null);
+        const next = try openComponent(io, dir, part.name, .{ .absolute_walk = true, .iterate = iterate and parts.peekNext() == null });
         dir.close(io);
         dir = next;
     }
@@ -182,7 +176,7 @@ fn openValidated(self: *Assets, path: Bytes) !LocalFile {
     var name = parts.next().?;
     while (parts.next()) |next| : (name = next) {
         if (std.mem.eql(u8, name, ".")) continue;
-        const child = try directory(self.io, dir, try self.lookup(dir, name, .directory, &buf), true);
+        const child = try openComponent(self.io, dir, try self.lookup(dir, name, .directory, &buf), .{ .iterate = true });
         if (dir.handle != self.root.handle) dir.close(self.io);
         dir = child;
     }
@@ -211,6 +205,27 @@ fn readValidated(self: *Assets, a: std.mem.Allocator, path: Bytes) !Bytes {
     self.bytes_left -= bytes.len;
     if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.UnexpectedEndOfFile;
     return bytes;
+}
+
+test "a selected file is readable through its volume root but traversal and directories are not selections" {
+    const testing = std.testing;
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "album", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "album/声 1.wav", .data = "sample" });
+    const name = try tmp.dir.realPathFileAlloc(io, "album/声 1.wav", a);
+    defer a.free(name);
+    const track = try openSelected(io, name);
+    defer track.file.close(io);
+    var bytes: [6]u8 = undefined;
+    try testing.expectEqualStrings("sample", bytes[0..try track.file.readPositionalAll(io, &bytes, 0)]);
+    const folder = std.fs.path.dirname(name).?;
+    try testing.expectError(error.UnsafePath, openSelected(io, folder));
+    const indirect = try std.fs.path.join(a, &.{ folder, "..", "album", "声 1.wav" });
+    defer a.free(indirect);
+    try testing.expectError(error.UnsafePath, openSelected(io, indirect));
 }
 
 test "inline PNG path grammar excludes devices, streams, absolute and URL inputs" {

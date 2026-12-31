@@ -7,11 +7,6 @@ const Handle = *anyopaque;
 const cf_bitmap = 2;
 const cf_dib = 8;
 
-pub fn wine() bool {
-    const module = GetModuleHandleW(wide("ntdll.dll")) orelse return false;
-    return GetProcAddress(module, "wine_get_version") != null;
-}
-
 pub fn keyEvent(frame: []const u8) bool {
     return std.mem.startsWith(u8, frame, "GET SHIORI/3.0\r\n") and
         std.mem.find(u8, frame, "\r\nID: OnKeyPress\r\n") != null and
@@ -92,7 +87,6 @@ const Header = extern struct {
 };
 
 extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?Handle;
-extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?Handle;
 extern "kernel32" fn GetModuleFileNameW(Handle, [*]u16, u32) callconv(.winapi) u32;
 extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?Handle;
 extern "kernel32" fn GlobalFree(Handle) callconv(.winapi) ?Handle;

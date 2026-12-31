@@ -322,7 +322,7 @@ pub fn serve(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes, input: 
 
 fn requests(io: Io, allocator: Allocator, module: *?Module, kind: Bytes, dll_path: Bytes, input: Io.File, output: Io.File) !ServeExit {
     const capture = @import("wrapper/screencatch.zig");
-    const wine_keys = windows and builtin.cpu.arch == .x86 and std.mem.eql(u8, kind, "shiori") and capture.wine();
+    const wine_keys = windows and builtin.cpu.arch == .x86 and std.mem.eql(u8, kind, "shiori") and @import("platform/win32.zig").wineNtdll() != null;
     try ipc.send(io, output, .ready, "");
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();

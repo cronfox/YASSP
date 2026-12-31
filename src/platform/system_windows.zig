@@ -38,7 +38,6 @@ const Version = extern struct {
     service_pack: [128]u16 = @splat(0),
 };
 extern "ntdll" fn RtlGetVersion(*Version) callconv(.winapi) i32;
-extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?Handle;
 extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn GetActiveProcessorCount(u16) callconv(.winapi) u32;
 extern "kernel32" fn IsProcessorFeaturePresent(u32) callconv(.winapi) i32;
@@ -62,8 +61,7 @@ fn parent(m: *sys.Machine) void {
         m.parent_name.set(m.name.slice());
         return;
     }
-    const module = GetModuleHandleW(wide("ntdll.dll")) orelse return;
-    if (GetProcAddress(module, "wine_get_version") == null) return;
+    const module = @import("win32.zig").wineNtdll() orelse return;
     m.parent_type = "Wine";
     const proc = GetProcAddress(module, "wine_get_host_version") orelse return;
     const host: *const fn (*?[*:0]const u8, *?[*:0]const u8) callconv(.c) void = @ptrCast(@alignCast(proc));

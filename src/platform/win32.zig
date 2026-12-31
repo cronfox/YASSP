@@ -1,9 +1,14 @@
-//! Shared USER32 types and DirectSSTP message-window ABI.
+//! Shared Windows runtime detection, USER32 types and DirectSSTP message-window ABI.
 const std = @import("std");
 const win = std.os.windows;
 const Handle = win.HANDLE;
 const Wide = [*:0]const u16;
 const Proc = *const fn (usize, u32, usize, isize) callconv(.winapi) isize;
+
+pub fn wineNtdll() ?Handle {
+    const module = GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll")) orelse return null;
+    return if (GetProcAddress(module, "wine_get_version") != null) module else null;
+}
 
 const WindowClass = extern struct {
     style: u32 = 0,
@@ -92,6 +97,7 @@ pub extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
 pub extern "user32" fn SendMessageTimeoutW(usize, u32, usize, isize, u32, u32, ?*usize) callconv(.winapi) isize;
 pub extern "user32" fn MsgWaitForMultipleObjectsEx(u32, ?[*]const Handle, u32, u32, u32) callconv(.winapi) u32;
 extern "kernel32" fn GetModuleHandleW(?Wide) callconv(.winapi) ?Handle;
+extern "kernel32" fn GetProcAddress(Handle, [*:0]const u8) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 pub extern "kernel32" fn CreateEventW(?*anyopaque, i32, i32, ?Wide) callconv(.winapi) ?Handle;
 pub extern "kernel32" fn OpenEventW(u32, i32, Wide) callconv(.winapi) ?Handle;

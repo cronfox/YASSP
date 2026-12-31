@@ -53,25 +53,18 @@ fn checkLayout(kind: nar.Kind, relative: Bytes) !void {
     if (!valid) return error.UnsafePath;
 }
 
-fn openDir(io: Io, parent: Dir, name: Bytes, iterate: bool) !Dir {
-    const dir = try parent.openDir(io, name, .{ .iterate = iterate, .follow_symlinks = false });
-    errdefer dir.close(io);
-    // OPEN_REPARSE_POINT can open a junction itself instead of failing.
-    if (builtin.os.tag == .windows and (try dir.stat(io)).kind != .directory)
-        return error.UnsafePath;
-    return dir;
-}
+const openComponent = @import("../platform/directory.zig").open;
 
 pub fn openAbsolute(io: Io, path: Bytes, iterate: bool) !Dir {
     if (!fs.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.UnsafePath;
     var parts = fs.componentIterator(path);
     const root = parts.root() orelse return error.UnsafePath;
     if (path.len > root.len and fs.isSep(path[path.len - 1])) return error.UnsafePath;
-    var dir = try Dir.openDirAbsolute(io, root, .{ .iterate = iterate and root.len == path.len, .follow_symlinks = false });
+    var dir = try openComponent(io, .cwd(), root, .{ .absolute_walk = true, .iterate = iterate and root.len == path.len });
     errdefer dir.close(io);
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.UnsafePath;
-        const next = try openDir(io, dir, part.name, iterate and part.path.len == path.len);
+        const next = try openComponent(io, dir, part.name, .{ .absolute_walk = true, .iterate = iterate and part.path.len == path.len });
         dir.close(io);
         dir = next;
     }
@@ -97,7 +90,7 @@ const Entry = struct {
             const actual = try library.childName(io, a, parent, name);
             if (!std.mem.eql(u8, actual, name)) return error.UnsafePath;
             if (it.index == null) return .{ .parent = parent, .name = name };
-            const next = try openDir(io, parent, name, true);
+            const next = try openComponent(io, parent, name, .{ .iterate = true });
             parent.close(io);
             parent = next;
         }
@@ -128,7 +121,7 @@ const Entry = struct {
             stack.deinit(a);
         }
         try stack.ensureUnusedCapacity(a, 1);
-        stack.appendAssumeCapacity((try openDir(io, self.parent, self.name, true)).iterateAssumeFirstIteration());
+        stack.appendAssumeCapacity((try openComponent(io, self.parent, self.name, .{ .iterate = true })).iterateAssumeFirstIteration());
         while (stack.items.len != 0) {
             const it = &stack.items[stack.items.len - 1];
             const dir = it.reader.dir;
@@ -142,7 +135,7 @@ const Entry = struct {
             switch (st.kind) {
                 .file => if (st.nlink != 1) return error.UnsafePath,
                 .directory => {
-                    const child = try openDir(io, dir, entry.name, true);
+                    const child = try openComponent(io, dir, entry.name, .{ .iterate = true });
                     errdefer child.close(io);
                     try stack.append(a, child.iterateAssumeFirstIteration());
                 },
@@ -168,7 +161,7 @@ fn destination(io: Io, a: Allocator, base: Bytes, kind: nar.Kind, group: Bytes) 
             },
             else => return err,
         };
-        const next = try openDir(io, dir, name.*, true);
+        const next = try openComponent(io, dir, name.*, .{ .iterate = true });
         dir.close(io);
         dir = next;
     }
@@ -224,7 +217,7 @@ fn transfer(io: Io, a: Allocator, src: Entry, inode: u64, op: Operation) !void {
         const perms: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o700) else .default_dir;
         try src.parent.createDir(io, slot, perms);
         errdefer src.parent.deleteDir(io, slot) catch {};
-        break :blk .{ .parent = try openDir(io, src.parent, slot, false), .name = src.name };
+        break :blk .{ .parent = try openComponent(io, src.parent, slot, .{}), .name = src.name };
     };
     defer if (!windows_bin) {
         held.parent.close(io);
