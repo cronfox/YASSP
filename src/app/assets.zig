@@ -83,7 +83,8 @@ pub const PendingList = struct {
         const callback = if (args.len >= 7 and args[6].len != 0) dumpCallback(args) orelse return error.InvalidDump else "";
         if (!validPrefix(prefix) or args[4].len > 16384) return error.InvalidDump;
         for (args[4]) |c| if (std.ascii.isControl(c)) return error.InvalidDump;
-        const directory = try outputPath(a, stage.g.root, stage.g.master, args[2]);
+        const native = try @import("../wine/paths.zig").host(bridge.io, a, bridge.config.wine_prefix, args[2]);
+        const directory = try outputPath(a, stage.g.root, stage.g.master, native);
         var actor: t.Actor = .{ .scope = scope };
         try stage.outfit.wardrobe.apply(a, &actor);
         try self.submit(a, bridge, .{ .dump = .{

@@ -17,7 +17,7 @@ pub fn requested(a: Allocator, d: t.Dispatcher, msg: relay.Notice) !t.Answer {
             charset.metadata(target.sakura, d.charset),
             if (msg.trigger == .manual) "manual" else "automatic",
             charset.metadata(target.name, d.charset),
-            charset.metadata(target.path, d.charset),
+            charset.metadata(if (d.wine_shiori) try @import("../wine/paths.zig").forWine(a, target.path, .folder) else target.path, d.charset),
         },
     });
 }

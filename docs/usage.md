@@ -266,7 +266,7 @@ playback=媒体通知
 - `\![sound,play,voice/ka4.mp3]` 和 `\_v[voice/ka4.mp3]` 都从当前 Ghost 的 `ghost/master` 查找 `voice/ka4.mp3`，不从辞书目录或程序启动目录查找。也可用包内绝对路径。`/` 和 `\` 都能分隔目录，`..` 可以返回上级目录，但不能越过当前 Ghost 的包根目录。
 - 普通 PCM WAV 由 YASSP 解码。其他格式按文件内容识别：Linux 优先使用 GStreamer，缺少相应插件时可用系统已有的 `/usr/bin/ffmpeg`（需支持 `fd:` 输入，`ffprobe` 可提供时长）；Windows 使用 Media Foundation。MP3、M4A、FLAC、Ogg、WMA 等能否播放取决于本机的容器和解码支持，不要求另装播放器。视频只取音轨。
 - 长音频边读边播，不再要求整个文件和解码后的音频都小于 8 MiB。最多同时播放或预载 8 路。进度定位需要解码器能提供时长并支持定位。
-- 默认 `ssp` 模式下，本地 Ghost 可以直接播放包外的本机绝对路径，包括自己保存的歌单中的曲目。Linux 上的 `/home/me/音乐/track 1.mp3` 和 Wine 的 `Z:\home\me\音乐\track 1.mp3` 指向同一文件。运行日志的 `asset.open` 用 `base=local` 标识这种打开方式，不记录完整路径。
+- 默认 `ssp` 模式下，本地 Ghost 可以直接播放包外的本机绝对路径，包括自己保存的歌单中的曲目。Linux 上的 `/home/me/音乐/track 1.mp3`、Wine 的 `Z:\home\me\音乐\track 1.mp3` 和旧歌单中的 `\home\me\音乐\track 1.mp3` 指向同一文件。其他盘符按当前 Wine 前缀的映射查找。回调保留播放时传入的名称，不改写歌单。
 - 若不希望 Ghost 自行指定包外文件，请使用[受限模式](#ghost-脚本权限)。在 Ghost 的「打开文件」或「选择文件夹」中选择，或拖放到角色上。选文件只允许该文件；选目录包括其子目录。每个 Ghost 只在当前会话中保留最近 256 项授权，重载或重新启动后需要重新选择。
 - 两种模式都只打开单个本地普通文件，不跟随网络地址、文件链接或播放列表中的引用。歌单由 Ghost 读取。其他 Ghost 和 SSTP 不能借用当前 Ghost 的包外播放权限。
 
@@ -599,7 +599,7 @@ python3 tests/engine_smoke.py "$Y" --engine kawari --native /path/to/libshiori.s
 \0\_q当前角色：%property[currentghost.scope(0).name]\![raise,OnContinue,ok]
 ```
 
-`get,property` 给回调传值，`%property` 直接替换到文字中。多项查询中间若有未知项，对应编号缺席，后面的值不会前移。`raise` 返回新台词时替换当前脚本；要继续原脚本用 `embed`。`notify` 只通知，不把普通的 `Value` 当作下一段台词。示例与异常分支见[真实会话测试](../tests/loop_smoke.py)。
+`get,property` 给回调传值，`%property` 直接替换到文字中。多项查询中间若有未知项，对应编号缺席，后面的值不会前移。本地 `raise` 在执行到标签时调用 Ghost；同一轮的连续事件依次送达。普通回复会替换待播台词，以 `\C` 开头的追加回复排在当前台词后。要把结果插入当前位置用 `embed`。`notify` 只通知，不把普通的 `Value` 当作下一段台词。示例与异常分支见[真实会话测试](../tests/loop_smoke.py)。
 
 ## Linux：Wine 前缀
 
@@ -615,6 +615,7 @@ zig-out/bin/yassp wine-prefixes
 - 未设置 `WINEPREFIX` 时，依次选用**当前 Ghost 的前缀 → 本数据目录的全局默认 → 自动搜索**。同一进程中启动多个 Ghost 可以分别使用不同前缀；不会再把第一个 Ghost 选的前缀广播给其他角色。
 - 有多个候选，或只有一个通用、游戏前缀时，启动桌面角色前弹窗确认。方向键选择，回车确认，Esc 取消。默认只记住当前 Ghost；勾选「用作所有 Ghost 的默认值」可保存全局选择，不覆盖其他 Ghost 已指定的路径。
 - **本体设置 → 常规 → Wine 前缀…** 修改或清除全局默认。**Ghost 设置 → Wine 前缀** 选择单独的前缀，选「使用全局默认」取消覆盖。「浏览」可以选择自动搜索范围外的有效前缀。修改后下次启动该 Ghost 时生效，不迁移存档或在运行中切换 Wine 环境。
+- 通过 Wine 运行的 SHIORI 收到 Windows 格式的文件选择、保存、拖放和包目录路径。例如在 Linux 选择 `/home/me/音乐`，交给辞书的是 `Z:\home\me\音乐\`，可直接拼接文件名。原生 SHIORI 仍收到本机路径。另存为只回传路径，文件由 Ghost 自己写入。
 - 已保存的目录失效或变成指向别处的符号链接时不会改用其他环境。运行 `yassp --explorer`，在启动选择窗口用「文件 → Wine 前缀…」修复全局默认，或在对应行打开「Ghost 设置」修复单独选择。无界面模式不弹出选择框。临时用 `WINEPREFIX="$HOME/.wine-yassp" zig-out/bin/yassp --trace` 覆盖本次运行，不改动已保存的选择。
 
 Wine 启动可能修改所选环境的注册表和文件。优先使用独立前缀，不要把游戏或日常办公环境当作测试沙箱。

@@ -199,11 +199,7 @@ pub const State = struct {
 /// Wine is launched with the Ghost under Z:\. Do not resolve arbitrary drive
 /// mappings, URLs, linked paths, device files or commands from log_path.
 pub fn readLog(io: std.Io, a: Allocator, root: Bytes, path: Bytes, charset: Bytes) !Bytes {
-    const filename = if (@import("builtin").os.tag == .linux and std.ascii.startsWithIgnoreCase(path, "Z:\\")) blk: {
-        const native = try a.dupe(u8, path[2..]);
-        std.mem.replaceScalar(u8, native, '\\', '/');
-        break :blk native;
-    } else path;
+    const filename = try @import("../wine/paths.zig").host(io, a, null, path);
     return @import("../explorer/files.zig").readme(io, a, root, filename, charset);
 }
 

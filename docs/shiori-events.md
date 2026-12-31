@@ -81,7 +81,7 @@
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
-| E38 | [`OnSystemDialog`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSystemDialog) | 确认文件、目录或颜色选择对话框 | 是 | — | 否 | 支持 | 主进程文件打开、保存、文件夹、颜色选择完成，附类型、ID 和路径或 RGB；可改用 On 开头的 ID |
+| E38 | [`OnSystemDialog`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSystemDialog) | 确认文件、目录或颜色选择对话框 | 是 | — | 否 | 支持 | 附类型、ID 和路径或 RGB；可改用 On 开头的 ID。Wine SHIORI 收到带盘符的文件路径或以反斜杠结尾的目录。本地自定义回调保留本地来源，不公开选择内容 |
 | E39 | [`OnSystemDialogCancel`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSystemDialogCancel) | 取消文件、目录或颜色选择对话框 | 是 | — | 否 | 支持 | 用户取消、按 ID 或全关时报告类型和 ID；不读写选择的文件 |
 | E40 | [`OnConfigurationDialogHelp`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnConfigurationDialogHelp) | 在设置对话框中查询某项的帮助 | 是 | — | 否 | 部分 | 向调用方发送实际设置页、标题、项目和内容；只覆盖 YASSP 可用的页面 |
 | E41 | [`OnGhostTermsAccept`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnGhostTermsAccept) | 点击 Ghost 使用条款对话框的接受按钮 | 2.5.33 | — | 否 | 支持 | 本地脚本打开当前 Ghost 条款并由用户明确接受；不等同于安装授权 |

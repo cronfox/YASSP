@@ -2,10 +2,11 @@
 //! the name that will be opened; a native selection is never a Wine alias.
 const std = @import("std");
 const os = @import("builtin").os.tag;
+const wine = @import("../wine/paths.zig");
 const Bytes = []const u8;
 const Access = @This();
 const Allocator = std.mem.Allocator;
-pub const Kind = enum { file, folder };
+pub const Kind = wine.Kind;
 pub const Route = enum { package, selected, local };
 const Grant = struct { path: Bytes, kind: Kind };
 const capacity = 256;
@@ -20,33 +21,20 @@ pub fn revoke(self: *Access, a: Allocator) void {
     self.* = .{ .epoch = self.epoch +% 1 };
 }
 
-/// Wine launches the DLL under Z:\. Some dictionaries replace every slash
-/// with a backslash without adding a drive. Leave relative package paths,
-/// UNC and unrecognized drive names for the ordinary path policy to reject.
-pub fn nativePath(name: Bytes, scratch: *[4096]u8) Bytes {
-    if (os != .linux or name.len == 0 or name.len > scratch.len) return name;
-    const drive = std.ascii.startsWithIgnoreCase(name, "z:");
-    const path = if (drive) name[2..] else name;
-    if (path.len == 0 or (path[0] != '\\' and !(drive and path[0] == '/'))) return name;
-    if (path.len > 1 and (path[1] == '\\' or path[1] == '/')) return name;
-    if (std.mem.findScalar(u8, path, '\\') == null) return path;
-    const result = scratch[0..path.len];
-    @memcpy(result, path);
-    std.mem.replaceScalar(u8, result, '\\', '/');
-    return result;
-}
-
-/// Convert only the SHIORI copy. The picker history, installer, wallpaper
-/// handler and grant table all keep the original native filename.
-pub fn winePath(a: Allocator, path: Bytes, kind: Kind) !Bytes {
-    if (os != .linux or !std.fs.path.isAbsolutePosix(path) or std.mem.startsWith(u8, path, "//") or
-        std.mem.findScalar(u8, path, '\\') != null) return path;
-    const append = kind == .folder and path[path.len - 1] != '/';
-    const result = try a.alloc(u8, path.len + 2 + @as(usize, @intFromBool(append)));
-    @memcpy(result[0..2], "Z:");
-    for (result[2..][0..path.len], path) |*out, byte| out.* = if (byte == '/') '\\' else byte;
-    if (append) result[result.len - 1] = '\\';
-    return result;
+/// Only non-Z drives need a prefix lookup and an owned name. Keep that
+/// name through authorization and decoding so a remap can't change the file.
+pub fn mappedDrive(io: std.Io, a: Allocator, prefix: ?Bytes, name: Bytes) !?Bytes {
+    if (os != .linux or prefix == null or name.len <= 3 or name.len > 4096 or name[1] != ':' or
+        !std.ascii.isAlphabetic(name[0]) or std.ascii.toLower(name[0]) == 'z') return null;
+    const path = wine.host(io, a, prefix, name) catch |err| switch (err) {
+        error.UnsafePath => return null, // An unresolved drive still fails package validation.
+        else => return err,
+    };
+    if (path.len > 4096) {
+        a.free(path);
+        return null;
+    }
+    return path;
 }
 
 fn canonical(path: Bytes, scratch: *[4096]u8) ?Bytes {
@@ -96,11 +84,21 @@ pub fn grant(self: *Access, a: Allocator, native: Bytes, kind: Kind) !bool {
     return true;
 }
 
-// A bare backslash may be a SakuraScript tag. Only an explicit drive or
-// POSIX root can name a new local file; existing selections keep Wine aliases.
+/// In a filename field, older dictionaries use \home\... for Z:\home\...
+/// even when the playlist is restored without a picker grant.
 pub fn absolute(name: Bytes) bool {
     return (name.len > 1 and name[0] == '/') or
+        (os == .linux and name.len > 1 and name[0] == '\\' and name[1] != '\\' and name[1] != '/') or
         (name.len > 3 and std.ascii.isAlphabetic(name[0]) and name[1] == ':' and (name[2] == '\\' or name[2] == '/'));
+}
+
+/// For trusted playlist choices and completion callbacks only. Never probe
+/// Wine drive mappings when scanning opaque event references for privacy.
+pub fn routeFor(self: *const Access, io: std.Io, a: Allocator, prefix: ?Bytes, name: Bytes, local_root: ?Bytes) !Route {
+    if (local_root == null and self.entries.items.len == 0) return .package;
+    const mapped = try mappedDrive(io, a, prefix, name);
+    defer if (mapped) |path| a.free(path);
+    return self.route(mapped orelse name, local_root);
 }
 
 /// A non-null root authorizes SSP local playback for this command only.
@@ -110,7 +108,7 @@ pub fn route(self: *const Access, name: Bytes, local_root: ?Bytes) Route {
     const direct = local_root != null and absolute(name);
     if (!direct and self.entries.items.len == 0) return .package;
     var scratch: [4096]u8 = undefined;
-    const path = canonical(nativePath(name, &scratch), &scratch) orelse return .package;
+    const path = canonical(wine.nativePath(name, &scratch), &scratch) orelse return .package;
     if (self.matches(path, .file)) return .selected;
     if (direct) {
         const root = local_root.?;
@@ -123,8 +121,8 @@ pub fn route(self: *const Access, name: Bytes, local_root: ?Bytes) Route {
 pub fn sameFile(left: Bytes, right: Bytes) bool {
     var l: [4096]u8 = undefined;
     var r: [4096]u8 = undefined;
-    const a = canonical(nativePath(left, &l), &l) orelse return false;
-    const b = canonical(nativePath(right, &r), &r) orelse return false;
+    const a = canonical(wine.nativePath(left, &l), &l) orelse return false;
+    const b = canonical(wine.nativePath(right, &r), &r) orelse return false;
     return @import("../library.zig").samePath(a, b);
 }
 
@@ -132,20 +130,34 @@ pub fn allows(self: *const Access, name: Bytes) bool {
     return self.route(name, null) == .selected;
 }
 
+// Raw script and SHIORI fields can start with a tag instead of a path.
+// A bracketed command such as \f[...] is not a directory, nor is \0\e.
+pub fn pathValue(value: Bytes) bool {
+    if (!absolute(value)) return false;
+    if (value[0] != '\\') return true;
+    const end = std.mem.findAny(u8, value[1..], "\\/[") orelse return value.len > 2;
+    if (value[end + 1] == '[') return false;
+    return end != 1 or (value[1] != '0' and value[1] != '1');
+}
+
 /// A menu can quote a saved path long after its selection expires. Privacy
 /// is independent of whether the caller is allowed to open the file.
 pub fn mentions(self: *const Access, text: Bytes) bool {
-    if (self.entries.items.len == 0 and std.mem.findAny(u8, text, "/:") == null) return false;
+    if (std.mem.findAny(u8, text, "/:\\") == null) return false;
     // Scan argument starts, including nested script: choices. A closing
     // bracket is not a start: the slash in \q[A,1]/\q[B,2] is plain text.
     var rest = text;
     while (std.mem.findAny(u8, rest, "[,\"\x01")) |i| {
         const quoted = rest[i] == '"';
         rest = rest[i + 1 ..];
-        if (absolute(rest)) return true;
-        if (self.entries.items.len == 0 or rest.len == 0 or rest[0] != '\\') continue;
-        const end = std.mem.findAny(u8, rest, if (quoted) "\"" else ",]\x01") orelse rest.len;
-        if (self.allows(rest[0..end])) return true;
+        // SakuraScript reduces a doubled backslash to one inside a field.
+        // Only the privacy scan accepts this spelling, never filesystem I/O.
+        const raw = if (std.mem.startsWith(u8, rest, "\\\\")) rest[1..] else rest;
+        if (!absolute(raw)) continue;
+        if (raw[0] != '\\') return true;
+        const end = std.mem.findAny(u8, raw, if (quoted) "\"" else ",]\x01") orelse raw.len;
+        const arg = raw[0..end];
+        if (pathValue(arg) or self.allows(arg)) return true;
     }
     return false;
 }
@@ -153,7 +165,13 @@ pub fn mentions(self: *const Access, text: Bytes) bool {
 /// A plain package directory occurs in many lifecycle notifications. It
 /// isn't a saved filename. Actual sound arguments above need no extension.
 pub fn privateValue(self: *const Access, value: Bytes) bool {
-    return (absolute(value) and std.fs.path.extension(value).len > 1) or self.allows(value) or self.mentions(value);
+    if (pathValue(value)) {
+        // On POSIX, extension() alone includes trailing tags (e.g. .\e)
+        // and the closing bracket of a package-relative sound command.
+        const ext = std.fs.path.extension(value);
+        if (ext.len > 1 and (value[0] != '\\' or std.mem.findAny(u8, ext, "\\[]") == null)) return true;
+    }
+    return self.allows(value) or self.mentions(value);
 }
 
 test "local audio grants match exact native selections, never a sibling, prefix or traversal" {
@@ -166,14 +184,14 @@ test "local audio grants match exact native selections, never a sibling, prefix 
     @memset(&picked, 'x');
     var buf: [4096]u8 = undefined;
     for ([_]Bytes{ "/tmp/Music/a 1.mp3", "Z:\\tmp\\Music\\a 1.mp3", "z:/tmp/Music/a 1.mp3", "\\tmp\\Music\\a 1.mp3" }) |name| {
-        try std.testing.expectEqualStrings("/tmp/Music/a 1.mp3", nativePath(name, &buf));
+        try std.testing.expectEqualStrings("/tmp/Music/a 1.mp3", wine.nativePath(name, &buf));
         try std.testing.expect(access.allows(name));
     }
     for ([_]Bytes{ "Z:\\tmp\\Music\\a 1.mp3", "\\tmp\\Music\\a 1.mp3" }) |name| {
         try std.testing.expectEqual(.selected, access.route(name, "/ghost"));
         try std.testing.expect(sameFile("/tmp/Music/a 1.mp3", name));
     }
-    try std.testing.expectEqualStrings("effect\\a.wav", nativePath("effect\\a.wav", &buf));
+    try std.testing.expectEqualStrings("effect\\a.wav", wine.nativePath("effect\\a.wav", &buf));
     try std.testing.expect(!access.allows("/tmp/Music/a 1.mp3/child"));
     try std.testing.expect(!access.allows("/tmp/music/a 1.mp3"));
     try std.testing.expect(!access.allows("/tmp/Music/b.mp3"));
@@ -193,7 +211,7 @@ test "Wine folder names round trip, and expired selections cannot match a newly 
     const a = std.testing.allocator;
     var access: Access = .{};
     defer access.revoke(a);
-    const folder = try winePath(a, "/tmp/music", .folder);
+    const folder = try wine.forWine(a, "/tmp/music", .folder);
     defer a.free(folder);
     try std.testing.expectEqualStrings("Z:\\tmp\\music\\", folder);
     try std.testing.expect(try access.grant(a, "/tmp/music", .folder));
@@ -214,7 +232,7 @@ test "local playback requires a fully qualified native name and preserves packag
     if (os != .linux) return error.SkipZigTest;
     const access: Access = .{};
     const root = "/case/ghost";
-    for ([_]Bytes{ "/case/ghost2/音乐/a 1.mp3", "z:\\case\\音乐\\a 1.mp3", "Z:/case/音乐/b.ogg" }) |name| {
+    for ([_]Bytes{ "/case/ghost2/音乐/a 1.mp3", "z:\\case\\音乐\\a 1.mp3", "Z:/case/音乐/b.ogg", "\\home\\cronfox\\音乐\\a 1.mp3" }) |name| {
         try std.testing.expectEqual(.local, access.route(name, root));
         try std.testing.expectEqual(.package, access.route(name, null));
     }
@@ -222,6 +240,16 @@ test "local playback requires a fully qualified native name and preserves packag
         try std.testing.expectEqual(.package, access.route(name, root));
     try std.testing.expect(access.mentions("\\__q[OnPick,1,\"Z:\\music\\one, two.mp3\"]play\\__q"));
     try std.testing.expect(access.mentions("\\q[Play,\"script:\\![sound,play,Z:\\music\\a.mp3]\"]"));
+    try std.testing.expect(access.mentions("\\__q[OnPick,1,\"\\home\\cronfox\\音乐\\a, b.mp3\"]play\\__q"));
+    try std.testing.expect(access.mentions("\\![sound,play,\\home\\cronfox\\音乐\\track]"));
+    try std.testing.expect(access.mentions("\\![sound,play,\"\\\\home\\\\me\\\\song.wav\"]"));
+    try std.testing.expect(access.privateValue("\\home\\cronfox\\音乐\\a 1.mp3"));
+    try std.testing.expect(!access.privateValue("\\0\\s[0]\\![sound,play,voice/ka1.mp3]\\e"));
+    try std.testing.expect(!access.privateValue("\\0Hello.\\e"));
+    try std.testing.expect(!access.privateValue("\\0Hello\\![sound,play,voice/ka1.mp3]"));
+    try std.testing.expect(access.mentions("\\![sound,play,\\track]"));
+    try std.testing.expect(!access.privateValue("\\![sound,play,voice/ka1.mp3]"));
+    try std.testing.expect(!access.mentions("\\q[\\f[color,red]Play,OnFirst]"));
     try std.testing.expect(!access.mentions("\\q[One,OnFirst]/\\q[Two,OnSecond]"));
     try std.testing.expect(!access.mentions("\\0\\f[name,PMingLiu]\\1\\s[15]\\![sound,play,voice/ka1.mp3]鹿\\e"));
 }

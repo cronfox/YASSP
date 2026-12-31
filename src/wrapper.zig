@@ -97,9 +97,7 @@ pub fn command(io: Io, arena: Allocator, self_exe: Bytes, kind: Bytes, dll_path:
         .linux => if (machine) |pe| {
             if (pe != .I386) return error.IncompatibleArchitecture;
             const wrapper = try i386Wrapper(arena, self_exe);
-            const dos = try arena.alloc(u8, path.len + 2);
-            @memcpy(dos[0..2], "Z:");
-            for (dos[2..], path) |*out, byte| out.* = if (byte == '/') '\\' else byte;
+            const dos = try @import("wine/paths.zig").forWine(arena, path, .file);
             return arena.dupe(Bytes, &.{ "wine", wrapper, "__wrapper", kind, dos });
         } else self_exe,
         else => return error.UnsupportedPlatform,

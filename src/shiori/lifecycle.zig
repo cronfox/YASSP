@@ -2,6 +2,7 @@ const std = @import("std");
 const release = @import("release");
 const t = @import("../live_types.zig");
 const metadata = @import("../charset.zig").metadata;
+const wine_paths = @import("../wine/paths.zig");
 const Allocator = std.mem.Allocator;
 const Bytes = t.Bytes;
 const Engine = @import("../settings/inspector.zig").Engine;
@@ -58,8 +59,7 @@ pub fn initialize(a: Allocator, d: t.Dispatcher, info: t.Identity) !?Engine {
     try notify(a, d, "otherghostname", refs[0..info.others.len]);
     if (info.legacy) return null;
     try catalog(a, d, info);
-    try shellInfo(a, d, info);
-    try balloonInfo(a, d, info);
+    try report(a, d, info, .startup);
     return engine;
 }
 
@@ -93,6 +93,14 @@ const CatalogFrame = struct {
             @import("../charset.zig").encodedLength(value, self.encoding) catch return "";
         if (size > self.remaining) return "";
         self.remaining -= @max(size, value.len);
+        return value;
+    }
+
+    fn folder(self: *CatalogFrame, a: Allocator, path: Bytes, wine: bool) !Bytes {
+        if (!wine or path.len > self.remaining) return self.field(path);
+        const converted = try wine_paths.forWine(a, path, .folder);
+        const value = self.field(converted);
+        if (value.len == 0 and converted.ptr != path.ptr) a.free(converted);
         return value;
     }
 };
@@ -132,7 +140,9 @@ pub fn catalog(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         const paths = @field(info.paths, key);
         const n = @min(paths.len, refs.len);
         var frame = CatalogFrame.init(n, info.charset);
-        for (paths[0..n], 0..) |path, i| refs[i] = frame.field(path);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        for (paths[0..n], 0..) |path, i| refs[i] = try frame.folder(scratch.allocator(), path, d.wine_shiori);
         try notify(a, d, key ++ "pathlist", refs[0..n]);
     }
 }
@@ -143,37 +153,46 @@ fn fields(encoding: Bytes, values: anytype) [values.len]?Bytes {
     return refs;
 }
 
-fn selfInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    try notify(a, d, "OnNotifySelfInfo", &fields(info.charset, .{
-        info.name, info.sakura, info.kero, info.shell.name, info.shell.path, info.balloon.name, info.balloon.path,
-    }));
+fn folder(a: Allocator, d: t.Dispatcher, path: Bytes) !Bytes {
+    return if (d.wine_shiori) wine_paths.forWine(a, path, .folder) else path;
 }
 
-fn shellInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    try selfInfo(a, d, info);
-    try notify(a, d, "OnNotifyShellInfo", &fields(info.charset, .{ info.shell.name, info.shell.path, info.surfaces.all }));
-}
-
-fn balloonInfo(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    try notify(a, d, "OnNotifyBalloonInfo", &fields(info.charset, .{ info.balloon.name, info.balloon.path, info.balloon_ids }));
+// The self notification and the following event share the same folder
+// spellings. Keep the native identity intact for subsequent host lookups.
+fn report(a: Allocator, d: t.Dispatcher, info: t.Identity, reason: enum { startup, shell, balloon }) !void {
+    const shell = try folder(a, d, info.shell.path);
+    defer if (shell.ptr != info.shell.path.ptr) a.free(shell);
+    if (!info.legacy) {
+        const balloon = try folder(a, d, info.balloon.path);
+        defer if (balloon.ptr != info.balloon.path.ptr) a.free(balloon);
+        try notify(a, d, "OnNotifySelfInfo", &fields(info.charset, .{
+            info.name, info.sakura, info.kero, info.shell.name, shell, info.balloon.name, balloon,
+        }));
+        if (reason != .balloon) try notify(a, d, "OnNotifyShellInfo", &fields(info.charset, .{ info.shell.name, shell, info.surfaces.all }));
+        if (reason != .shell) try notify(a, d, "OnNotifyBalloonInfo", &fields(info.charset, .{ info.balloon.name, balloon, info.balloon_ids }));
+    }
+    if (reason == .shell) {
+        _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &fields(info.charset, .{ info.shell.name, info.name, shell }) });
+    }
 }
 
 pub fn balloonChanged(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    if (info.legacy) return;
-    try selfInfo(a, d, info);
-    try balloonInfo(a, d, info);
+    if (!info.legacy) try report(a, d, info, .balloon);
 }
 
 pub fn changing(a: Allocator, d: t.Dispatcher, current: t.Pack, next: t.Pack) !t.Answer {
-    return d.send(a, .{ .id = "OnShellChanging", .refs = &fields(d.charset, .{ next.name, current.name, next.path }) });
+    const path = try folder(a, d, next.path);
+    defer if (path.ptr != next.path.ptr) a.free(path);
+    return d.send(a, .{ .id = "OnShellChanging", .refs = &fields(d.charset, .{ next.name, current.name, path }) });
 }
 
 pub fn changed(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
-    if (!info.legacy) try shellInfo(a, d, info);
-    _ = try d.send(a, .{ .id = "OnShellChanged", .refs = &fields(info.charset, .{ info.shell.name, info.name, info.shell.path }) });
+    try report(a, d, info, .shell);
 }
 
 pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
+    var owned_origin: ?Bytes = null;
+    defer if (owned_origin) |path| a.free(path);
     var refs: [8]?Bytes = @splat(null);
     var special: ?t.Event = null;
     const shell = metadata(info.shell.name, info.charset);
@@ -185,7 +204,9 @@ pub fn boot(a: Allocator, d: t.Dispatcher, info: t.Identity) !void {
         refs[0] = try std.fmt.bufPrint(&count, "{d}", .{info.vanish_count});
         special = .{ .id = "OnFirstBoot", .refs = refs[0..1] };
     } else if (info.origin) |sender| {
-        refs = .{ metadata(sender.sakura, info.charset), sender.script, metadata(sender.name, info.charset), metadata(sender.path, info.charset), null, null, null, shell };
+        const path = try folder(a, d, sender.path);
+        if (path.ptr != sender.path.ptr) owned_origin = path;
+        refs = .{ metadata(sender.sakura, info.charset), sender.script, metadata(sender.name, info.charset), metadata(path, info.charset), null, null, null, shell };
         special = .{ .id = if (sender.kind == .change) "OnGhostChanged" else "OnGhostCalled", .refs = &refs };
     }
     if (special) |*event| {
@@ -333,6 +354,69 @@ test "startup sends resources before notifications and keeps installed identitie
         .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "/balloon/cloud", "" } },
     } };
     _ = try initialize(arena.allocator(), trace.dispatcher(), info);
+    try trace.end();
+}
+
+test "Wine catalog maps only directory lists and budgets the converted values" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var info = example;
+    info.paths.ghost = &.{ "/home/ghost", "/second/" };
+    info.paths.balloon = &.{"/home/balloon"};
+    info.headlines = &.{.{ .name = "/news", .path = "/home/headline/news" }};
+    var trace = Trace{ .expected = &.{
+        .{ .id = "installedsakuraname", .notify = true, .refs = &.{ "Star", "Sun" } },
+        .{ .id = "installedkeroname", .notify = true, .refs = &.{ "", "Moon" } },
+        .{ .id = "installedghostname", .notify = true, .refs = &.{ "Solo", "Sun and Moon" } },
+        .{ .id = "installedshellname", .notify = true, .refs = &.{"summer"} },
+        .{ .id = "installedballoonname", .notify = true, .refs = &.{"cloud"} },
+        .{ .id = "installedheadlinename", .notify = true, .refs = &.{"/news"} },
+        .{ .id = "installedplugin", .notify = true },
+        .{ .id = "ghostpathlist", .notify = true, .refs = &.{ "Z:\\home\\ghost\\", "Z:\\second\\" } },
+        .{ .id = "balloonpathlist", .notify = true, .refs = &.{"Z:\\home\\balloon\\"} },
+        .{ .id = "headlinepathlist", .notify = true },
+        .{ .id = "pluginpathlist", .notify = true },
+        .{ .id = "calendarskinpathlist", .notify = true },
+        .{ .id = "calendarpluginpathlist", .notify = true },
+    } };
+    var d = trace.dispatcher();
+    d.wine_shiori = true;
+    try catalog(a, d, info);
+    try trace.end();
+    var frame: CatalogFrame = .{ .encoding = "UTF-8", .remaining = 5 };
+    try std.testing.expectEqualStrings("", try frame.folder(a, "/abc", true));
+    const last = try frame.folder(a, "/a", true);
+    defer a.free(last);
+    try std.testing.expectEqualStrings("Z:\\a\\", last);
+}
+
+test "Wine lifecycle directories preserve shell names and caller scripts verbatim" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var info = example;
+    info.shell.name = "/summer";
+    info.origin = .{ .kind = .call, .sakura = "Star", .name = "/Double", .path = "/double", .script = "/not/a/path\\e" };
+    const self: t.Event = .{
+        .id = "OnNotifySelfInfo",
+        .notify = true,
+        .refs = &.{ "Sun and Moon", "Sun", "Moon", "/summer", "Z:\\ghost\\shell\\1\\", "cloud", "Z:\\balloon\\cloud\\" },
+    };
+    var trace = Trace{ .expected = &.{
+        .{ .id = "OnShellChanging", .refs = &.{ "/summer", "spring", "Z:\\ghost\\shell\\1\\" } },
+        self,
+        .{ .id = "OnNotifyShellInfo", .notify = true, .refs = &.{ "/summer", "Z:\\ghost\\shell\\1\\", "" } },
+        .{ .id = "OnShellChanged", .refs = &.{ "/summer", "Sun and Moon", "Z:\\ghost\\shell\\1\\" } },
+        self,
+        .{ .id = "OnNotifyBalloonInfo", .notify = true, .refs = &.{ "cloud", "Z:\\balloon\\cloud\\", "" } },
+        .{ .id = "OnGhostCalled", .base = "OnBoot", .refs = &.{ "Star", "/not/a/path\\e", "/Double", "Z:\\double\\", null, null, null, "/summer" } },
+        .{ .id = "OnBoot", .refs = &.{"/summer"} },
+    } };
+    var d = trace.dispatcher();
+    d.wine_shiori = true;
+    const a = std.testing.allocator;
+    _ = try changing(a, d, .{ .name = "spring", .path = "/spring" }, info.shell);
+    try changed(a, d, info);
+    try balloonChanged(a, d, info);
+    try boot(a, d, info);
     try trace.end();
 }
 

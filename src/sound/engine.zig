@@ -3,6 +3,7 @@
 const std = @import("std");
 const pcm = @import("clip.zig");
 const Access = @import("access.zig");
+const wine = @import("../wine/paths.zig");
 const Source = @import("source.zig");
 const sakura = @import("../sakura.zig");
 const Event = @import("../live_types.zig").Event;
@@ -28,6 +29,7 @@ const Context = struct {
     access: ?*const Access = null,
     continuation: ?AudioReceipt = null,
     local_files: bool = false,
+    wine_prefix: ?Bytes = null,
     trace: Trace = .{},
     suppress_log: bool = false,
 
@@ -71,7 +73,8 @@ const Notification = struct { result: Result, name: Bytes, depth: u8, confidenti
 const Track = struct {
     id: u64,
     asset: u64,
-    name: Bytes,
+    name: Bytes, // original command spelling for SHIORI
+    mapped: ?Bytes = null, // owned non-Z drive resolution, never exposed
     legacy: bool,
     route: Access.Route = .package,
     receipt: ?AudioReceipt = null,
@@ -87,7 +90,7 @@ const Track = struct {
     clip: ?*pcm.Clip = null, // borrowed from the decoder worker under the lock
     final_frame: ?u64 = null,
     // A load during playback reserves this same clip for the next play.
-    preload: ?struct { name: Bytes, depth: u8, confidential: bool, trace: Trace, private: bool, route: Access.Route, receipt: ?AudioReceipt, options: pcm.Options = .{} } = null,
+    preload: ?struct { name: Bytes, mapped: ?Bytes, depth: u8, confidential: bool, trace: Trace, private: bool, route: Access.Route, receipt: ?AudioReceipt, options: pcm.Options = .{} } = null,
 
     fn logOptions(self: *const Track, trace: Trace, action: Bytes) void {
         if (self.private) return;
@@ -103,7 +106,11 @@ const Track = struct {
 
     fn release(self: Track, a: Allocator) void {
         a.free(self.name);
-        if (self.preload) |next| a.free(next.name);
+        if (self.mapped) |path| a.free(path);
+        if (self.preload) |next| {
+            a.free(next.name);
+            if (next.mapped) |path| a.free(path);
+        }
     }
 
     fn active(self: *const Track) bool {
@@ -111,9 +118,13 @@ const Track = struct {
         return self.playing and !self.paused and self.final_frame == null and self.seek_to == null and clip.ready(self.options);
     }
 
-    fn matches(self: *const Track, name: Bytes) bool {
-        if (self.route == .package) return std.ascii.eqlIgnoreCase(self.name, name);
-        return Access.sameFile(self.name, name);
+    fn matches(self: *const Track, path: Bytes) bool {
+        const file = self.mapped orelse self.name;
+        if (self.route == .package) {
+            if (std.ascii.eqlIgnoreCase(file, path)) return true;
+            if (!Access.absolute(file) or !Access.absolute(path)) return false;
+        }
+        return Access.sameFile(file, path);
     }
 };
 
@@ -241,7 +252,9 @@ pub const Engine = struct {
         self.queued_events += 1;
         if (result == .end and track.preload != null) {
             const next = track.preload.?;
+            if (track.mapped) |path| self.allocator.free(path);
             track.name = next.name;
+            track.mapped = next.mapped;
             track.depth = next.depth;
             track.confidential = next.confidential;
             track.route = next.route;
@@ -429,18 +442,26 @@ pub const Engine = struct {
         const index: usize = if (bang) 2 else 0;
         const name = if (index < args.len) args[index] else "";
         if (name.len > 4096 or std.mem.findAny(u8, name, "\x00\r\n") != null) return ctx.reject("invalid-name");
+        for ([_]Bytes{ "play", "loop", "load", "stop", "pause", "resume", "option", "wait", "cdplay" }) |known| {
+            if (eql(u8, cmd, known)) break;
+        } else return ctx.reject("unknown-command");
         const legacy = eql(u8, token.name, "8");
+        // Resolve only trusted filename arguments, before taking the mixer
+        // lock. Relative, native and Z: names need no persistent second copy.
+        var mapped = if (ctx.access != null and !eql(u8, cmd, "wait") and !eql(u8, cmd, "cdplay"))
+            try Access.mappedDrive(ctx.io, ctx.gpa, ctx.wine_prefix, name)
+        else
+            null;
+        defer if (mapped) |path| ctx.gpa.free(path);
+        const file = mapped orelse name;
         const route: Access.Route = if (!legacy and name.len != 0 and ctx.access != null)
-            ctx.access.?.route(name, if (ctx.local_files) ctx.paths.root else null)
+            ctx.access.?.route(file, if (ctx.local_files) ctx.paths.root else null)
         else
             .package;
         if (ctx.continuation != null and (ctx.access == null or (name.len != 0 and route == .package))) return ctx.reject("selection-required");
         const scope = ctx.scope();
         const confidential = ctx.confidential or route != .package;
         const private = confidential or ctx.suppress_log or Access.absolute(name);
-        for ([_]Bytes{ "play", "loop", "load", "stop", "pause", "resume", "option", "wait", "cdplay" }) |known| {
-            if (eql(u8, cmd, known)) break;
-        } else return ctx.reject("unknown-command");
         ctx.trace.log(.verbose, .sound, "command", "op={s} scope={s} legacy={} private={}", .{ cmd, @tagName(scope), legacy, private });
         self.mutex.lockUncancelable(ctx.io);
         defer self.mutex.unlock(ctx.io);
@@ -485,19 +506,23 @@ pub const Engine = struct {
                 continue;
             };
             if (!scope.includes(t.route)) continue;
-            if (name.len != 0 and ((t.route == .package) != (route == .package) or !t.matches(name))) continue;
+            if (name.len != 0 and ((t.route == .package) != (route == .package) or !t.matches(file))) continue;
             if (start) {
                 if (legacy != t.legacy) continue;
                 if (preload and t.playing) {
-                    if (t.preload == null) t.preload = .{
-                        .name = try ctx.gpa.dupe(u8, name),
-                        .depth = ctx.depth,
-                        .confidential = confidential,
-                        .route = route,
-                        .receipt = receipt,
-                        .trace = ctx.trace,
-                        .private = private,
-                    };
+                    if (t.preload == null) {
+                        t.preload = .{
+                            .name = try ctx.gpa.dupe(u8, name),
+                            .mapped = mapped,
+                            .depth = ctx.depth,
+                            .confidential = confidential,
+                            .route = route,
+                            .receipt = receipt,
+                            .trace = ctx.trace,
+                            .private = private,
+                        };
+                        mapped = null;
+                    }
                     const next = &t.preload.?;
                     next.private = next.private or private;
                     if (args.len > 3) next.options.apply(args[3..]);
@@ -536,6 +561,7 @@ pub const Engine = struct {
         self.serial += 1;
         var track: Track = .{
             .name = try ctx.gpa.dupe(u8, name),
+            .mapped = mapped,
             .id = self.serial,
             .asset = self.serial,
             .playing = !preload,
@@ -548,9 +574,10 @@ pub const Engine = struct {
             .trace = ctx.trace,
             .private = private,
         };
+        mapped = null;
         if (dst.*) |old| {
+            defer old.release(ctx.gpa);
             old.trace.log(.verbose, .sound, "track.replace", "track={d} by={d} playing={}", .{ old.id, track.id, old.playing });
-            ctx.gpa.free(old.name);
             // A live stream may have read ahead into another loop. Only a
             // preload or a complete, immutable cache can be reused as-is.
             if (!old.playing or (old.clip != null and old.clip.?.cached())) {
@@ -559,7 +586,6 @@ pub const Engine = struct {
                 track.seek_to = 0;
             }
             if (old.preload) |next| {
-                ctx.gpa.free(next.name);
                 track.options = next.options;
                 track.private = track.private or next.private;
             } else {
@@ -635,8 +661,9 @@ pub const Engine = struct {
         };
         if (slot.* == null) {
             var buffer: [4096]u8 = undefined;
-            const name = buffer[0..t.name.len];
-            @memcpy(name, t.name);
+            const file = t.mapped orelse t.name;
+            const name = buffer[0..file.len];
+            @memcpy(name, file);
             const asset = t.asset;
             const id = t.id;
             const origin: Source.Origin = .{ .trace = t.trace, .track = id, .legacy = t.legacy, .route = t.route, .private = t.private };
@@ -1376,6 +1403,86 @@ test "failed writes belong to submitted tracks, not their replacements or the ne
     try std.testing.expect(engine.tracks[1].?.active());
 }
 
+test "mapped sound preloads retain the selected file and each command's callback spelling" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var pool = std.heap.ArenaAllocator.init(a);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "prefix/dosdevices");
+    try tmp.dir.createDirPath(io, "album/音乐");
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "album/音乐/a.wav", .data = pcm.silence });
+    for ([_]Bytes{ "prefix/dosdevices/c:", "prefix/dosdevices/d:" }) |link|
+        try tmp.dir.symLink(io, "../../album", link, .{ .is_directory = true });
+    const prefix = try tmp.dir.realPathFileAlloc(io, "prefix", arena);
+    const root = try tmp.dir.realPathFileAlloc(io, "pkg", arena);
+    const native = try tmp.dir.realPathFileAlloc(io, "album/音乐/a.wav", arena);
+    const alias = try wine.forWine(arena, native, .file);
+    const load = "D:\\音乐\\a.wav";
+    var access: Access = .{};
+    defer access.revoke(a);
+    try std.testing.expectEqual(.package, try access.routeFor(io, arena, prefix, load, null));
+    try std.testing.expectEqual(.local, try access.routeFor(io, arena, prefix, load, root));
+    try std.testing.expect(try access.grant(a, native, .file));
+    try std.testing.expectEqual(.selected, try access.routeFor(io, arena, prefix, load, null));
+    for ([_]Bytes{ "D:\\音乐\\b.wav", "D:\\音乐\\..\\音乐\\a.wav", "E:\\音乐\\a.wav" }) |other|
+        try std.testing.expectEqual(.package, try access.routeFor(io, arena, prefix, other, null));
+
+    var wake: Io.Event = .unset;
+    const ctx: Context = .{
+        .io = io,
+        .gpa = a,
+        .wake = &wake,
+        .paths = .{ .root = root, .master = root },
+        .wine_prefix = prefix,
+        .access = &access,
+        .continuation = .{ .epoch = access.epoch, .local_origin = true },
+    };
+    var engine: Engine = .{ .allocator = a };
+    defer engine.deinit(io, a);
+    const item = &engine.tracks[0];
+    item.* = .{
+        .id = 1,
+        .asset = 1,
+        .name = try a.dupe(u8, alias[2..]),
+        .route = .selected,
+        .legacy = false,
+        .depth = 0,
+        .confidential = true,
+        .playing = true,
+        .loop = false,
+    };
+    var cmd: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "pause", "c:/音乐/a.wav" } };
+    _ = try engine.command(ctx, &cmd);
+    try std.testing.expect(item.*.?.paused);
+    cmd.args = &.{ "sound", "resume", alias };
+    _ = try engine.command(ctx, &cmd);
+    try std.testing.expect(!item.*.?.paused);
+    cmd.args = &.{ "sound", "load", load };
+    _ = try engine.command(ctx, &cmd);
+    engine.finish(io, &wake, item, .end);
+    const end = (try engine.take(io, a, arena)).?;
+    try std.testing.expectEqualStrings("OnSoundStop", end.event.id);
+    try std.testing.expectEqualStrings(alias[2..], end.event.refs[0].?);
+
+    // A remap cannot redirect the decoder after the permission check.
+    try tmp.dir.deleteFile(io, "prefix/dosdevices/d:");
+    const worker: Worker = .{ .io = io, .gpa = a, .wake = &wake, .paths = ctx.paths };
+    var slot: ?Decoder = null;
+    defer if (slot) |*decoder| decoder.deinit(worker);
+    try std.testing.expect(engine.pump(worker, &slot, item));
+    try std.testing.expectEqual(800, slot.?.clip.total_frames.?);
+    engine.finish(io, &wake, item, .{ .failure = error.InvalidAudio });
+    const failure = (try engine.take(io, a, arena)).?;
+    try std.testing.expectEqualStrings("OnSoundError", failure.event.id);
+    try std.testing.expectEqualStrings(load, failure.event.refs[2].?);
+    try std.testing.expect(failure.event.confidential and failure.event.suppress_log);
+}
+
 test "selected playback and global controls do not cross private and package scopes" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
@@ -1391,7 +1498,7 @@ test "selected playback and global controls do not cross private and package sco
     defer arena.deinit();
     const root = try tmp.dir.realPathFileAlloc(io, "pkg", arena.allocator());
     const path = try tmp.dir.realPathFileAlloc(io, "outside.wav", arena.allocator());
-    const alias = try Access.winePath(arena.allocator(), path, .file);
+    const alias = try wine.forWine(arena.allocator(), path, .file);
     var access: Access = .{};
     defer access.revoke(a);
     try std.testing.expect(try access.grant(a, path, .file));

@@ -125,6 +125,7 @@ pub const Answer = struct {
 };
 pub const Dispatcher = struct {
     charset: Bytes = "UTF-8",
+    wine_shiori: bool = false,
     context: *anyopaque,
     call: *const fn (*anyopaque, Allocator, Event) anyerror!Answer,
     pub fn send(self: Dispatcher, arena: Allocator, event: Event) !Answer {

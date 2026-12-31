@@ -5,6 +5,7 @@ const Monitor = @import("system_monitor.zig").Monitor;
 const Player = @import("../player.zig").Player;
 const metadata = @import("../library/metadata.zig");
 const samePath = @import("../library.zig").samePath;
+const wine_paths = @import("../wine/paths.zig");
 const geometry = @import("../desktop/screen.zig");
 const history = @import("../app/history.zig");
 const Allocator = std.mem.Allocator;
@@ -81,12 +82,27 @@ fn installTime(pack: t.Pack, buf: *[32]u8) Bytes {
     }) catch unreachable;
 }
 
+const Wine = struct {
+    io: Io,
+    arena: Allocator,
+    prefix: ?Bytes,
+
+    // Only use this spelling to compare package paths. Titles, folders,
+    // plugin IDs and UUIDs must still match the original selector.
+    fn path(self: Wine, name: Bytes) Bytes {
+        const host = wine_paths.host(self.io, self.arena, self.prefix, name) catch return name;
+        if (host.ptr == name.ptr or host.len <= 1) return host;
+        return std.mem.trimEnd(u8, host, "/");
+    }
+};
+
 const Selector = struct {
     field: Bytes,
     name: ?Bytes = null,
+    path: Bytes = "",
     index: ?usize = null,
 
-    fn parse(text: Bytes, comptime list: Bytes) ?Selector {
+    fn parse(text: Bytes, comptime list: Bytes, wine: ?Wine) ?Selector {
         if (after(text, list ++ ".current.")) |field| return .{ .field = field };
         const by_index = after(text, list ++ ".index(");
         const rest = by_index orelse after(text, list ++ "(") orelse return null;
@@ -94,7 +110,24 @@ const Selector = struct {
         if (end == 0) return null;
         const field = rest[end + 2 ..];
         if (by_index != null) return .{ .field = field, .index = unsigned(usize, rest[0..end]) orelse return null };
-        return .{ .field = field, .name = rest[0..end] };
+        const name = rest[0..end];
+        return .{ .field = field, .name = name, .path = if (wine) |w| w.path(name) else name };
+    }
+
+    fn matches(s: Selector, pack: t.Pack, ghost: bool) bool {
+        if (samePath(s.path, pack.path)) return true;
+        const name = s.name.?;
+        if (pack.plugin_id.len != 0 and std.ascii.eqlIgnoreCase(name, pack.plugin_id)) return true;
+        if (std.fs.path.isAbsolute(name)) return false;
+        return is(name, pack.name) or is(name, pack.folder) or (ghost and is(name, pack.sakura));
+    }
+
+    fn balloonIndex(s: Selector, packs: []const t.Pack) ?usize {
+        const name = s.name orelse return null;
+        if (s.path.ptr != name.ptr) {
+            for (packs, 0..) |pack, i| if (samePath(pack.path, s.path)) return i;
+        }
+        return @import("../library.zig").matchIndex(packs, name, .unique);
     }
 
     fn select(s: Selector, packs: []const t.Pack, current: ?t.Pack, ghost: bool) ?Target {
@@ -102,20 +135,20 @@ const Selector = struct {
             if (i >= packs.len) return null;
             return .{ .field = s.field, .pack = packs[i], .index = i };
         }
-        if (s.name) |name| {
+        if (s.name != null) {
             // A canonical path is unambiguous even if another package uses
             // that path as its title. Never pick one of two identical titles.
             var found: ?Target = null;
             for (packs, 0..) |pack, i| {
-                if (samePath(pack.path, name)) return .{ .field = s.field, .pack = pack, .index = i };
+                if (samePath(pack.path, s.path)) return .{ .field = s.field, .pack = pack, .index = i };
             }
             for (packs, 0..) |pack, i| {
-                if (!matches(pack, name, ghost)) continue;
+                if (!s.matches(pack, ghost)) continue;
                 if (found != null) return null;
                 found = .{ .field = s.field, .pack = pack, .index = i };
             }
             if (found) |item| return item;
-            if (current == null or !matches(current.?, name, ghost)) return null;
+            if (current == null or !s.matches(current.?, ghost)) return null;
         }
         const pack = current orelse return null;
         return .{ .field = s.field, .pack = pack };
@@ -124,13 +157,6 @@ const Selector = struct {
 
 fn keyFor(pack: t.Pack) Bytes {
     return if (pack.path.len != 0) pack.path else pack.name;
-}
-
-fn matches(pack: t.Pack, name: Bytes, ghost: bool) bool {
-    if (samePath(name, pack.path)) return true;
-    if (pack.plugin_id.len != 0 and std.ascii.eqlIgnoreCase(name, pack.plugin_id)) return true;
-    if (std.fs.path.isAbsolute(name)) return false;
-    return is(name, pack.name) or is(name, pack.folder) or (ghost and is(name, pack.sakura));
 }
 
 const DescriptorProperty = enum {
@@ -212,8 +238,15 @@ pub const View = struct {
     selections: *const @import("../surface/selection.zig").Modes = &.{},
     status: Bytes = "",
     external: bool = false,
+    wine_shiori: bool = false,
+    wine_prefix: ?Bytes = null,
     extensions: ?t.Dispatcher = null,
     confidential: ?*bool = null,
+
+    fn wine(self: View, io: Io, arena: Allocator) ?Wine {
+        if (!self.wine_shiori or self.external) return null;
+        return .{ .io = io, .arena = arena, .prefix = self.wine_prefix };
+    }
 };
 
 fn atPath(packs: []const t.Pack, path: Bytes) ?t.Pack {
@@ -256,10 +289,14 @@ const Snapshot = struct {
         return if (dir.len == 0 or samePath(pack.ghost_dir, dir)) pack else null;
     }
 
-    fn ghost(info: *const t.Identity, key: Bytes) ?Target {
+    fn resolver(s: *const Snapshot) ?Wine {
+        return s.live.wine(s.io, s.arena);
+    }
+
+    fn ghost(info: *const t.Identity, key: Bytes, wine: ?Wine) ?Target {
         const pack = current(info);
         if (after(key, "currentghost.")) |field| return .{ .field = field, .pack = pack, .local = true };
-        if (Selector.parse(key, "ghostlist")) |sel| {
+        if (Selector.parse(key, "ghostlist", wine)) |sel| {
             var target = sel.select(info.installed, pack, true) orelse return null;
             if ((sel.name == null and sel.index == null) or (pack.path.len != 0 and samePath(pack.path, target.pack.path))) {
                 target.local = true;
@@ -267,10 +304,10 @@ const Snapshot = struct {
             }
             return target;
         }
-        const sel = Selector.parse(key, "activeghostlist") orelse return null;
+        const sel = Selector.parse(key, "activeghostlist", wine) orelse return null;
         // Each resident receives the other active Ghosts in controller order.
         // Its own active list starts with itself.
-        const local = if (sel.name) |name| matches(pack, name, true) or is(name, info.id) else (sel.index orelse 0) == 0;
+        const local = if (sel.name) |name| sel.matches(pack, true) or is(name, info.id) else (sel.index orelse 0) == 0;
         var found: ?Target = if (local) .{ .field = sel.field, .pack = pack, .index = 0, .local = true } else null;
         if (sel.name == null and local) return found;
         for (info.active, 1..) |peer, index| {
@@ -279,7 +316,7 @@ const Snapshot = struct {
             p.name = peer.name;
             p.sakura = peer.sakura;
             p.kero = peer.kero;
-            if (sel.name) |name| if (!matches(p, name, true)) continue;
+            if (sel.name != null and !sel.matches(p, true)) continue;
             if (found != null) return null;
             found = .{ .field = sel.field, .pack = p, .index = index };
         }
@@ -287,7 +324,7 @@ const Snapshot = struct {
     }
 
     fn shell(s: *const Snapshot, field: Bytes) ?Target {
-        const sel = Selector.parse(field, "shelllist") orelse return null;
+        const sel = Selector.parse(field, "shelllist", s.resolver()) orelse return null;
         return sel.select(s.info.shells, s.info.shell, false);
     }
 
@@ -299,6 +336,27 @@ const Snapshot = struct {
         const prefix = std.mem.cutSuffix(u8, field, ".bind.menu") orelse return null;
         if (s.info.shell.path.len == 0) return null;
         return .{ .shell = s.info.shell.path, .scope = metadata.scopeId(prefix) orelse return null };
+    }
+
+    // A Balloon can recommend several Ghost folders. Descriptor-relative
+    // entries stay relative; only host absolute paths need a drive.
+    fn recommendedPaths(a: Allocator, value: Bytes) !Bytes {
+        if (std.mem.findScalar(u8, value, ',') == null) return wine_paths.forWine(a, value, .folder);
+        var out: std.ArrayList(u8) = .empty;
+        var copied: usize = 0;
+        var parts = std.mem.splitScalar(u8, value, ',');
+        while (parts.next()) |part| {
+            const mapped = try wine_paths.forWine(a, part, .folder);
+            if (mapped.ptr == part.ptr) continue;
+            defer a.free(mapped);
+            const start = @intFromPtr(part.ptr) - @intFromPtr(value.ptr);
+            try out.appendSlice(a, value[copied..start]);
+            try out.appendSlice(a, mapped);
+            copied = start + part.len;
+        }
+        if (copied == 0) return value;
+        try out.appendSlice(a, value[copied..]);
+        return out.items;
     }
 
     fn readTarget(s: *const Snapshot, target: Target, packs: []const t.Pack, non_ghost: bool, buf: *[32]u8) ?Bytes {
@@ -321,9 +379,14 @@ const Snapshot = struct {
             }
             return null;
         }
-        if (s.live.external and (is(target.field, "path") or is(target.field, "icon") or
-            is(target.field, "thumbnail") or is(target.field, "recommended.ghost.path"))) return null;
-        return target.read(packs, non_ghost, buf);
+        const value = target.read(packs, non_ghost, buf) orelse return null;
+        const directory = is(target.field, "path");
+        const recommendations = is(target.field, "recommended.ghost.path");
+        if (!directory and !recommendations and !is(target.field, "icon") and !is(target.field, "thumbnail")) return value;
+        if (s.live.external) return null;
+        if (!s.live.wine_shiori) return value;
+        if (recommendations) return recommendedPaths(s.arena, value) catch null;
+        return wine_paths.forWine(s.arena, value, if (directory) .folder else .file) catch null;
     }
 
     const ScopeField = struct {
@@ -395,21 +458,21 @@ const Snapshot = struct {
         inline for (comptime std.meta.fieldNames(history.Kind)) |kind| {
             const rows = @field(data, kind);
             if (is(key, kind ++ ".count")) return decimal(buf, rows.len);
-            if (Selector.parse(key, kind)) |sel| {
+            if (Selector.parse(key, kind, s.resolver())) |sel| {
                 const i = sel.index orelse blk: {
                     const name = sel.name orelse return null;
                     var found: ?usize = null;
                     var ambiguous = false;
                     for (rows, 0..) |row, j| {
-                        if (samePath(row.pack.path, name)) break :blk j;
-                        if (!matches(row.pack, name, false) and !(is(kind, "plugin") and row.id.len != 0 and std.ascii.eqlIgnoreCase(row.id, name))) continue;
+                        if (samePath(row.pack.path, sel.path)) break :blk j;
+                        if (!sel.matches(row.pack, false) and !(is(kind, "plugin") and row.id.len != 0 and std.ascii.eqlIgnoreCase(row.id, name))) continue;
                         if (found != null) ambiguous = true;
                         found = j;
                     }
                     if (ambiguous) return null;
                     if (found) |j| break :blk j;
                     if (comptime is(kind, "balloon")) {
-                        const index = @import("../library.zig").matchIndex(s.info.balloons, name, .unique) orelse return null;
+                        const index = sel.balloonIndex(s.info.balloons) orelse return null;
                         for (rows, 0..) |row, j| if (samePath(row.pack.path, s.info.balloons[index].path)) break :blk j;
                     }
                     return null;
@@ -476,13 +539,13 @@ const Snapshot = struct {
         if (is(key, "system.dayofweek")) return decimal(buf, s.weekday);
         if (after(key, "system.")) |field| return s.owner.system.?.lookup(field, buf);
         if (after(key, "history.")) |rest| return s.recent(rest, buf);
-        if (Selector.parse(key, "rateofuselist")) |sel| return s.usage(sel, buf);
+        if (Selector.parse(key, "rateofuselist", null)) |sel| return s.usage(sel, buf);
         if (is(key, "ghostlist.count")) return decimal(buf, info.installed.len);
         if (is(key, "activeghostlist.count")) return decimal(buf, info.others.len + 1);
         inline for (.{ "headline", "plugin" }) |kind| {
             const packs = @field(info, kind ++ "s");
             if (is(key, kind ++ "list.count")) return decimal(buf, packs.len);
-            if (Selector.parse(key, kind ++ "list")) |sel| {
+            if (Selector.parse(key, kind ++ "list", s.resolver())) |sel| {
                 const target = sel.select(packs, null, false) orelse return null;
                 if (comptime is(kind, "plugin")) {
                     if (is(target.field, "id")) return target.pack.plugin_id;
@@ -491,12 +554,12 @@ const Snapshot = struct {
             }
         }
         if (is(key, "balloonlist.count")) return decimal(buf, info.balloons.len);
-        if (Selector.parse(key, "balloonlist")) |sel| {
-            const i = sel.index orelse @import("../library.zig").matchIndex(info.balloons, sel.name orelse return null, .unique) orelse return null;
+        if (Selector.parse(key, "balloonlist", s.resolver())) |sel| {
+            const i = sel.index orelse sel.balloonIndex(info.balloons) orelse return null;
             if (i >= info.balloons.len) return null;
             return s.readTarget(.{ .field = sel.field, .pack = info.balloons[i], .index = i }, info.balloons, true, buf);
         }
-        const target = ghost(&s.info, key) orelse return null;
+        const target = ghost(&s.info, key, s.resolver()) orelse return null;
         if (s.readTarget(target, info.installed, false, buf)) |value| return value;
         const field = target.field;
         if (!target.local) return null;
@@ -536,7 +599,7 @@ const Snapshot = struct {
     }
 
     fn localField(s: *const Snapshot, key: Bytes) ?Bytes {
-        const target = ghost(&s.info, key) orelse return null;
+        const target = ghost(&s.info, key, s.resolver()) orelse return null;
         return if (target.local) target.field else null;
     }
 };
@@ -706,12 +769,16 @@ pub const Properties = struct {
 
     /// Preflight without reading extensions or usernames: the entire GET,
     /// including those potentially reentrant lookups, runs once after display.
-    pub fn needsGeometry(c: t.Control, info: t.Identity, player: *const Player, unmeasured: t.ScopeMask) bool {
+    pub fn needsGeometry(c: t.Control, info: t.Identity, live: View, unmeasured: t.ScopeMask, io: Io, gpa: Allocator) bool {
         if (c.kind != .get_property or unmeasured == 0 or !validCommand(c)) return false;
         var local = info;
         local.root = Snapshot.root(info);
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const wine = live.wine(io, scratch.allocator());
+        const player = live.player;
         for (c.args[3..]) |key| {
-            const target = Snapshot.ghost(&local, key) orelse continue;
+            const target = Snapshot.ghost(&local, key, wine) orelse continue;
             if (!target.local) continue;
             const field = Snapshot.ScopeField.parse(target.field) orelse continue;
             if (!field.position()) continue;
@@ -871,6 +938,81 @@ test "runtime properties expand from the live local clock, scopes and package al
         "%property[activeghostlist.current.balloon.name]:%property[balloonlist.index(0).path] " ++
         "%property[ghostlist(A).scope(0).surface.num],%property[currentghost.scope(1).surface.num]";
     try testing.expectEqualStrings("U:A:Ace:B 1280×720 Pair/1/Other 昼:1 Blue:/b 7,-1", try @import("../sakura/translate.zig").expand(a, script, v));
+}
+
+test "Wine properties round-trip package selectors without rewriting names, metadata URLs or history identities" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Properties = .{};
+    defer p.deinit(gpa);
+    var player = Player.init(gpa, 7, null);
+    defer player.deinit();
+    var info = sample;
+    info.installed = &.{ sample.installed[0], .{ .name = "Pair", .path = "/g", .metadata = &.{
+        .icon = "/g/ghost/master/face.ico",
+        .thumbnail = "/g/preview.png",
+        .homeurl = "https://example.org/g/",
+        .craftmanw = "/artist",
+    } } };
+    info.balloons = &.{.{ .name = "Blue", .path = "/b", .metadata = &.{
+        .recommended_ghost_path = "relative/ghost,/g,/h/",
+        .recommended_ghost = "/g,/h",
+    } }};
+    info.plugins = &.{.{ .name = "\\literal", .path = "/p", .plugin_id = "reader" }};
+    info.headlines = &.{.{ .name = "News", .path = "/n" }};
+    try p.activity.boot(gpa, info.installed[1], info.balloons[0], false, 1000);
+    const live: View = .{ .player = &player, .wine_shiori = true };
+    const v = try p.variables(testing.io, a, info, .{}, "User", live);
+    var peer: Peer = .{};
+    const got = (try p.command(gpa, a, .{ .kind = .get_property, .args = &.{
+        "get",                                    "property",                                             "OnRead",                              "currentghost.path",                "ghostlist(Z:\\g\\).icon",
+        "activeghostlist(\\h\\).path",            "ghostlist(z:/g/).shelllist(Z:\\g\\shell\\day\\).name", "currentghost.shelllist.current.path", "balloonlist(Z:\\b\\).name",        "currentghost.balloon.path",
+        "history.ghost(Z:\\g\\).thumbnail",       "history.balloon(\\b).path",                            "currentghost.homeurl",                "history.ghost.index(0).craftmanw", "balloonlist(Blue).recommended.ghost.path",
+        "currentghost.balloon.recommended.ghost", "pluginlist(\\literal).path",                           "pluginlist(Z:\\p).id",                "headlinelist(Z:\\n\\).path",
+    } }, v, peer.dispatcher())).?;
+    for (got.refs, [_]Bytes{
+        "Z:\\g\\",             "Z:\\g\\ghost\\master\\face.ico", "Z:\\h\\",
+        "昼",
+        "Z:\\g\\shell\\day\\", "Blue",                           "Z:\\b\\",
+        "Z:\\g\\preview.png",  "Z:\\b\\",                        "https://example.org/g/",
+        "/artist",             "relative/ghost,Z:\\g\\,Z:\\h\\", "/g,/h",
+        "Z:\\p\\",             "reader",                         "Z:\\n\\",
+    }) |value, expected| try testing.expectEqualStrings(expected, value orelse return error.MissingValue);
+    const geometry_key: t.Control = .{ .kind = .get_property, .args = &.{ "get", "property", "OnRect", "ghostlist(Z:\\g\\).scope(0).rect" } };
+    try testing.expect(Properties.needsGeometry(geometry_key, info, live, 1, testing.io, gpa));
+    const native = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player });
+    const external = try p.variables(testing.io, a, info, .{}, "", .{ .player = &player, .wine_shiori = true, .external = true });
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("/g/preview.png", (try expandValue(a, native, "history.ghost(/g).thumbnail", &buf)).?);
+    try testing.expect(try expandValue(a, native, "ghostlist(Z:\\g\\).name", &buf) == null);
+    for ([_]Bytes{ "currentghost.path", "history.ghost(/g).icon", "balloonlist(Blue).recommended.ghost.path", "ghostlist(Z:\\g\\).name" }) |key|
+        try testing.expect(try expandValue(a, external, key, &buf) == null);
+}
+
+test "Wine package selectors use the configured drive mapping only for path matches" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "prefix/dosdevices");
+    try tmp.dir.createDirPath(io, "drive/blue");
+    try tmp.dir.symLink(io, "../../drive", "prefix/dosdevices/d:", .{ .is_directory = true });
+    var info = sample;
+    info.balloons = &.{.{ .name = "Cloud", .path = try tmp.dir.realPathFileAlloc(io, "drive/blue", a) }};
+    var player = Player.init(testing.allocator, 7, null);
+    defer player.deinit();
+    var p: Properties = .{};
+    defer p.deinit(testing.allocator);
+    const v = try p.variables(io, a, info, .{}, "", .{ .player = &player, .wine_shiori = true, .wine_prefix = try tmp.dir.realPathFileAlloc(io, "prefix", a) });
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("Cloud", (try expandValue(a, v, "balloonlist(D:\\blue\\).name", &buf)).?);
+    try testing.expect(try expandValue(a, v, "balloonlist(E:\\blue\\).name", &buf) == null);
 }
 
 test "system samples give script and callback the same averaged loads and physical MiB" {

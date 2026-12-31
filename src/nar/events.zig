@@ -25,19 +25,27 @@ fn columns(item: n.Installed) [3]Bytes {
 // Only Ex and All use three parallel SOH-delimited lists. The dispatcher
 // borrows them synchronously; the common one-item case needs no allocation.
 fn dispatchResult(a: Allocator, d: t.Dispatcher, items: []const n.Installed, id: Bytes) !u16 {
+    const paths = @import("../wine/paths.zig");
+    var one: [1]Bytes = undefined;
+    const parts: []Bytes = if (items.len == 1) &one else try a.alloc(Bytes, items.len);
+    defer if (items.len != 1) a.free(parts);
     var refs: [3]?Bytes = @splat(null);
     defer if (items.len > 1) {
         for (refs) |ref| if (ref) |value| a.free(value);
     };
-    if (items.len == 1) {
-        for (&refs, columns(items[0])) |*ref, value| ref.* = value;
-    } else {
-        const parts = try a.alloc(Bytes, items.len);
-        defer a.free(parts);
-        inline for (0..3) |i| {
-            for (items, parts) |item, *part| part.* = columns(item)[i];
-            refs[i] = try std.mem.join(a, "\x01", parts);
+    var converted: usize = 0;
+    defer for (parts[0..converted], items[0..converted]) |path, item| {
+        if (path.ptr != item.path.ptr) a.free(path);
+    };
+    inline for (0..3) |i| {
+        for (items, parts) |item, *part| {
+            part.* = columns(item)[i];
+            if (i == 2 and d.wine_shiori) {
+                part.* = try paths.forWine(a, item.path, .folder);
+                converted += 1;
+            }
         }
+        refs[i] = if (items.len == 1) parts[0] else try std.mem.join(a, "\x01", parts);
     }
     return (try d.send(a, .{ .id = id, .refs = &refs })).status;
 }

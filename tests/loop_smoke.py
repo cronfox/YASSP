@@ -22,7 +22,8 @@ def playback(exe, root):
     from host_smoke import expect
 
     # Only the translation, not the original Value, can start the chain.
-    # The embed must return to its suffix; the successful raise must not.
+    # The embed returns to its suffix. Both consecutive raises reach the
+    # engine, but the speaking reply takes over at the next real wait.
     master = install(root, {
         **SSTP_REPLIES,
         "version": FORBIDDEN,
@@ -30,7 +31,7 @@ def playback(exe, root):
         "OnBoot": FORBIDDEN,
         "OnTranslate": {"Reference2": {"OnBoot": (
             r"\0\![notify,OnCheckPing,first]\![embed,OnCheckInline,inside]"
-            r"\![raise,OnCheckStep,雪,,42]" + FORBIDDEN)}},
+            r"\![raise,OnCheckStep,雪,,42]\![raise,OnCheckSibling,same-turn]\_w[1000]" + FORBIDDEN)}},
         "OnCheckPing": {
             "Value": FORBIDDEN,
             "ValueNotify": r"\![embed,OnCheckForbidden]\![notify,OnCheckReceipt,received]",
@@ -45,7 +46,7 @@ def playback(exe, root):
         expect("translated playback and lifecycle", sequence(events), [
             "load", "OnInitialize", *(["OnFirstBoot"] if first else []), "OnBoot", "translate:OnBoot",
             "OnCheckPing", "OnCheckReceipt", "OnCheckInline", "translate:OnCheckInline", "OnCheckInner",
-            "OnCheckStep", "translate:OnCheckStep", "OnCheckNext", "translate:OnCheckNext", "OnCheckReady",
+            "OnCheckStep", "translate:OnCheckStep", "OnCheckSibling", "OnCheckNext", "translate:OnCheckNext", "OnCheckReady",
             "OnCheckWake", "translate:OnCheckWake", "OnCheckWoken", "OnCheckStop", "OnCloseAll", "OnClose",
             "translate:OnClose", "OnCheckFarewell", "OnDestroy", "unload",
         ])
@@ -61,6 +62,7 @@ def playback(exe, root):
                      SenderType="internal,raise", SecurityLevel="local")
         check(events, "OnTranslate", source="OnCheckStep", Reference3="雪\x01\x0142",
               SenderType="internal,raise", SecurityLevel="local")
+        check(events, "OnCheckSibling", Reference0="same-turn", SenderType="internal,raise", SecurityLevel="local")
         next_step = check(events, "OnCheckNext", Reference0="ok")
         ready = check(events, "OnCheckReady", Reference0="ready")
         # Allow for tick granularity, but neither wait may be executed eagerly.

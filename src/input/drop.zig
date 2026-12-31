@@ -204,7 +204,10 @@ const Receiver = struct {
                 .url => try self.url(action.value),
                 .text => try self.send("OnTextDrop", refs, null),
                 .directory => try self.send("OnDirectoryDrop", refs, .folder),
-                .hovering => try self.send("OnFileDropping", refs, null),
+                .hovering => try self.send("OnFileDropping", &.{
+                    if (self.dispatcher.events.wine_shiori) try @import("../wine/paths.zig").forWine(self.a, action.value, .file) else action.value,
+                    self.scope,
+                }, null),
                 .objects => try self.send(if (self.entering) "OnOtherObjectDropping" else "OnOtherObjectDropped", &.{ self.scope, action.value, action.ids }, null),
                 .files, .legacy => blk: {
                     if (action.image) |image| if (!image.encodable) break :blk false;

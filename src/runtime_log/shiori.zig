@@ -64,7 +64,12 @@ pub fn request(io: std.Io, a: std.mem.Allocator, client: *events.Client, trace: 
     var observation = events.Observation{ .io = io };
     var observed = client.*;
     observed.observation = &observation;
-    const id = if (ev.id.len > 256 or std.mem.findAny(u8, ev.id, "\x00\r\n") != null or ev.external or ev.wire != null or ev.suppress_log or ev.confidential) "[private]" else ev.id;
+    // A picker callback was named before the selection. An event raised
+    // by its private reply may instead embed that selection in the ID.
+    const private_name = (ev.suppress_log or ev.confidential) and
+        (!std.mem.eql(u8, ev.sender_type, "internal") or !std.mem.startsWith(u8, ev.id, "On") or
+            std.mem.findNone(u8, ev.id, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") != null);
+    const id = if (ev.id.len > 256 or std.mem.findAny(u8, ev.id, "\x00\r\n") != null or ev.external or ev.wire != null or private_name) "[private]" else ev.id;
     if (state & 2 != 0) {
         var description: [384]u8 = undefined;
         trace.write(state, .{
@@ -185,6 +190,22 @@ test "runtime log captures real request failure bytes and honors response downgr
     peer.response = "SHIORI/3.0 200 OK\r\nValue: \\q[A,OnA]/\\q[B,OnB]\r\n\r\n";
     _ = try request(testing.io, a, &client, journal.begin().child(), .{ .id = "OnGhostCalling", .refs = &.{ "name", "manual", "peer", "/ghost/peer" } }, null, false, &access);
     try testing.expect((try relay.decode(relay.Notice, a, journal.report(a, ""))).log_entry.?.wire != null);
+    _ = try request(testing.io, a, &client, journal.begin().child(), .{
+        .id = "OnPrivateSave",
+        .refs = &.{ "save", "OnPrivateSave", track },
+        .confidential = true,
+    }, null, false, &access);
+    const save = (try relay.decode(relay.Notice, a, journal.report(a, ""))).log_entry.?;
+    try testing.expectEqualStrings("OnPrivateSave", save.event);
+    try testing.expect(save.packet == .private and save.wire == null);
+    _ = try request(testing.io, a, &client, journal.begin().child(), .{
+        .id = "OnSave_confidential.m3u8",
+        .sender_type = "internal,raise",
+        .confidential = true,
+    }, null, true, &access);
+    const nested = (try relay.decode(relay.Notice, a, journal.report(a, ""))).log_entry.?;
+    try testing.expectEqualStrings("[private]", nested.event);
+    try testing.expect(nested.packet == .private and nested.wire == null);
     peer.response = "\xff\r\n";
     const result = request(testing.io, a, &client, journal.begin().child(), .{ .id = "OnTap" }, null, false, &access);
     if (result) |_| return error.ExpectedInvalidResponse else |_| {}

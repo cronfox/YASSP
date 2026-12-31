@@ -94,7 +94,9 @@ pub const Notice = struct {
     wallpaper: ?@import("desktop/wallpaper.zig").Request = null,
     tray: ?@import("desktop/tray.zig").Command = null,
     dialog: ?dialogs.Command = null,
-    picked: ?struct { epoch: u64, kind: @import("sound/access.zig").Kind } = null,
+    // Native dialog path, independent of permission to play it. In
+    // particular a save result is a filename, never an audio grant.
+    picked: ?struct { epoch: ?u64, kind: @import("wine/paths.zig").Kind, grant: bool } = null,
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
     calendar_cancelled: ?bool = null,
@@ -167,10 +169,10 @@ pub fn dialogResult(a: Allocator, item: *const dialogs.Entry, selection: dialogs
     }
     var notice: Notice = .{ .kind = .event, .event = event, .depth = item.command.callback_depth };
     if (selection == .path and event.refs.len == 3) {
-        if (item.command.selection_epoch) |epoch| notice.picked = switch (item.command.kind) {
-            .open => .{ .epoch = epoch, .kind = .file },
-            .folder => .{ .epoch = epoch, .kind = .folder },
-            else => null,
+        notice.picked = .{
+            .epoch = item.command.selection_epoch,
+            .kind = if (item.command.kind == .folder) .folder else .file,
+            .grant = item.command.kind == .open or item.command.kind == .folder,
         };
     }
     return notice;

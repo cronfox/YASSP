@@ -78,7 +78,7 @@
 
 参考 [SSP 的两种菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/use.md)和[右键菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/rclick.md)。宿主菜单提供当前可用的缩放、对话、换装和切换操作，不是 SSP 设置中心的完整复制。`OnMouseUp` 有脚本时不再补发 `OnMouseClick`；右键事件已处理或命中禁用菜单的区域时不打开宿主菜单。选项、锚点和菜单按显示位置命中，不执行链接中的任意系统操作。
 
-`raise` 的新对话替换原脚本，`embed` 保留当前位置和后续脚本，`notify` 不执行普通 `Value`。`ValueNotify` 按受限指令集处理。对方 Ghost 自动转交的 `OnCommunicate` 回复不能关闭收件方；后续嵌套事件也继承这一限制。一次自动事件链有深度上限，避免错误辞书在两个事件间无限递归。单次快照的像素对齐率不能衡量实时播放兼容性。
+本地 `raise` 在脚本到达标签时调用，普通回复在本轮脚本让出执行时替换对话，`\C` 回复按顺序追加。`embed` 保留当前位置和后续脚本，`notify` 不执行普通 `Value`。`ValueNotify` 按受限指令集处理。对方 Ghost 自动转交的 `OnCommunicate` 回复不能关闭收件方；后续嵌套事件也继承这一限制。一次自动事件链有深度上限，避免错误辞书在两个事件间无限递归。单次快照的像素对齐率不能衡量实时播放兼容性。
 
 ### 静态快照如何选帧
 

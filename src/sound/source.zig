@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Access = @import("access.zig");
+const wine = @import("../wine/paths.zig");
 const Assets = @import("../balloon/inline/assets.zig");
 const Wave = @import("wave.zig");
 const pcm = @import("clip.zig");
@@ -27,7 +28,7 @@ extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) c_uint;
 fn resolve(io: Io, paths: Paths, name: Bytes, origin: Origin) !Assets.LocalFile {
     const legacy = origin.legacy;
     var scratch: [4096]u8 = undefined;
-    const path = Access.nativePath(name, &scratch);
+    const path = wine.nativePath(name, &scratch);
     for ([_]Bytes{ ".m3u", ".m3u8", ".pls", ".asx", ".wpl", ".wax", ".wvx", ".xspf", ".mpd", ".smil", ".cue" }) |ext| {
         if (std.ascii.endsWithIgnoreCase(path, ext)) return error.UnsafePath;
     }
@@ -240,7 +241,7 @@ test "sound resolves relative and absolute names from the Ghost without crossing
         "voice/gone/../effect.wav",
         absolute,
         slash,
-        try Access.winePath(a, absolute, .file),
+        try wine.forWine(a, absolute, .file),
     }) |name| {
         var source = try open(io, a, paths, name, .{});
         defer source.close(io);

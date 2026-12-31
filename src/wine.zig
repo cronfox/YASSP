@@ -77,7 +77,7 @@ pub fn canonical(io: Io, a: Allocator, path_name: Bytes) !Bytes {
 /// Capture the choice for a native Ghost without searching or initializing
 /// Wine. A PE plugin or HEADLINE sensor can require it much later.
 pub fn deferred(io: Io, a: Allocator, ghost: Target, env: *const Env) !?Bytes {
-    if (env.get("WINEPREFIX")) |explicit| if (explicit.len != 0) return null;
+    if (env.get("WINEPREFIX")) |explicit| if (explicit.len != 0) return explicit;
     const saved = (try personal.prefixFor(io, a, ghost.base, ghost.root)).effective();
     return if (saved.len != 0) saved else null;
 }
@@ -179,6 +179,7 @@ test "Wine resolution honors explicit selection over multiple candidates, never 
     try tmp.dir.rename("old", tmp.dir, "wineprefix", io);
     try env.put("WINEPREFIX", two);
     try testing.expectEqualStrings(two, try select(io, a, .{ .ghost = ghost }, &env, false));
+    try testing.expectEqualStrings(two, (try deferred(io, a, ghost, &env)).?);
     try testing.expectEqualStrings(one, (try personal.prefixFor(io, a, root, ghost.root)).individual);
     try env.put("WINEPREFIX", "relative");
     try testing.expectError(error.InvalidWinePrefix, select(io, a, .{ .executable = "/opt/yassp" }, &env, false));
