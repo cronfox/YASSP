@@ -3247,6 +3247,10 @@ const App = struct {
         const context: desktop_action.Context = .{
             .io = self.io,
             .permission_mode = inst.permission_mode,
+            .program_mode = self.settings.program_mode,
+            .map_windows_programs = self.settings.map_windows_programs,
+            .wine_prefix = inst.wine_prefix,
+            .env = self.env,
             .base = self.base,
             .root = inst.g.root,
             .master = inst.g.master,
@@ -3270,6 +3274,15 @@ const App = struct {
                 defer guard.end();
                 if (!try ui.dialogs.confirmOnce("YASSP (×1)", heading, details)) return false;
                 return host.current();
+            }
+
+            pub fn openFile(host: @This(), arena: Allocator, plan: @import("desktop/open_file.zig").Plan) !void {
+                const app = host.app;
+                const prefix = if (builtin.os.tag == .linux and plan.kind == .wine)
+                    try @import("wine.zig").forModule(app.io, arena, app.base, host.owner.wine_prefix, app.env)
+                else
+                    null;
+                try @import("ui/desktop_action.zig").openFile(app.io, arena, app.env, plan, host.owner.g.master, prefix);
             }
 
             pub fn launch(host: @This(), arena: Allocator, target: desktop_action.Target) !void {
@@ -6800,8 +6813,9 @@ fn installLocal(io: Io, gpa: Allocator, a: Allocator, base: Bytes, args: []const
 
 pub fn loadLanguage(io: Io, a: Allocator, exe: Bytes, base: Bytes) !Settings {
     const saved = if (base.len == 0) Settings{} else Settings.load(io, a, base) catch |err| blk: {
-        if (err != error.FileNotFound) std.log.warn("cannot read settings: {t}", .{err});
-        break :blk Settings{ .permission_mode = if (err == error.FileNotFound) .ssp else .restricted };
+        if (err == error.FileNotFound) break :blk Settings{};
+        std.log.warn("cannot read settings: {t}", .{err});
+        break :blk Settings.invalid;
     };
     try lang.init(io, a, exe, base, saved.language, &.{});
     @import("balloon/descriptor.zig").configure(saved.balloon_encoding);

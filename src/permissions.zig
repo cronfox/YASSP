@@ -50,18 +50,33 @@ test "policy: local compatibility never overrides an external downgrade or unrea
     }
 }
 
+// An integer enum ordinal (including the string "0") is not consent.
+fn parseMode(comptime T: type, a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !T {
+    if (try source.peekNextTokenType() != .string) {
+        try source.skipValue();
+        return .restricted;
+    }
+    const name = try std.json.innerParse([]const u8, a, source, options);
+    return std.meta.stringToEnum(T, name) orelse .restricted;
+}
+
+/// Additional limit on direct program launches, independent of desktop permissions.
+pub const ProgramMode = enum {
+    ghost_path,
+    ssp,
+    restricted,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !ProgramMode {
+        return parseMode(ProgramMode, a, source, options);
+    }
+};
+
 pub const Mode = enum {
     ssp,
     restricted,
 
-    // An integer enum ordinal (including the string "0") is not consent.
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Mode {
-        if (try source.peekNextTokenType() != .string) {
-            try source.skipValue();
-            return .restricted;
-        }
-        const name = try std.json.innerParse([]const u8, a, source, options);
-        return std.meta.stringToEnum(Mode, name) orelse .restricted;
+        return parseMode(Mode, a, source, options);
     }
 
     pub fn resolve(profile: Mode, individual: ?Mode, unavailable: bool) Mode {

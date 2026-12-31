@@ -7,6 +7,8 @@ const library = @import("../library.zig");
 const lang = @import("../i18n.zig");
 const assets = @import("../balloon/inline/assets.zig");
 const web_request = @import("../web/request.zig");
+const open_file = @import("open_file.zig");
+const wine_paths = @import("../wine/paths.zig");
 const component = @import("../nar/types.zig").component;
 const openChild = @import("../nar/archive.zig").openChild;
 const Allocator = std.mem.Allocator;
@@ -35,6 +37,7 @@ pub const Request = struct {
     kind: enum { browser, mailer, editor, explorer, file, file_uri, shortcut },
     package: ?enum { ghost, shell, balloon, headline, plugin } = null,
     value: Bytes = "",
+    parameters: Bytes = "",
 
     pub fn jump(id: Bytes) ?Request {
         if (!visible(id)) return null;
@@ -51,6 +54,11 @@ pub const Request = struct {
         const kind = std.meta.stringToEnum(@FieldType(Request, "kind"), args[1]) orelse return null;
         if (kind == .shortcut or kind == .file_uri) return null;
         if (args.len == 4) switch (kind) {
+            .file => return .{
+                .kind = kind,
+                .value = args[2],
+                .parameters = if (args[3].len == 0 or visible(args[3])) args[3] else return null,
+            },
             .explorer => return .{
                 .kind = kind,
                 .package = std.meta.stringToEnum(std.meta.Child(@FieldType(Request, "package")), args[2]) orelse return null,
@@ -171,6 +179,10 @@ pub const Context = struct {
     master: Bytes,
     name: Bytes,
     permission_mode: @import("../permissions.zig").Mode = .ssp,
+    program_mode: @import("../permissions.zig").ProgramMode = .ghost_path,
+    map_windows_programs: bool = true,
+    wine_prefix: ?Bytes = null,
+    env: *const std.process.Environ.Map,
 
     fn resource(self: Context, a: Allocator, req: Request) !Target {
         var value = req.value;
@@ -182,6 +194,7 @@ pub const Context = struct {
             // the slash on an absolute Unix path inside this package.
             value = if (!windows and inside(self.root, raw)) raw else raw[1..];
         }
+        value = try wine_paths.host(self.io, a, self.wine_prefix, value);
         if (value.len == 0 or std.mem.findScalar(u8, value, '%') != null) return error.UnsafePath;
         const path = try a.dupe(u8, value);
         std.mem.replaceScalar(u8, path, if (windows) '/' else '\\', fs.sep);
@@ -239,13 +252,26 @@ pub const Context = struct {
         return switch (req.kind) {
             .browser => .{ .mode = .browser, .value = try web(a, req.value) },
             .mailer => .{ .mode = .mailer, .value = try mail(a, req.value) },
-            .shortcut => unreachable,
-            else => self.resource(a, req),
+            .shortcut, .file => unreachable,
+            .file_uri, .editor, .explorer => self.resource(a, req),
         };
     }
 
     pub fn run(self: Context, a: Allocator, req: Request, host: anytype) !bool {
         if (!visible(self.name) or !visible(self.root)) return error.UnsafePath;
+        if (req.kind == .file) {
+            if (req.package != null or !visible(req.value) or (req.parameters.len != 0 and !visible(req.parameters))) return error.UnsafePath;
+            const plan = try open_file.resolve(self.io, a, .{
+                .mode = self.program_mode,
+                .map_windows_programs = self.map_windows_programs,
+                .prefix = self.wine_prefix,
+                .env = self.env,
+                .root = self.root,
+                .master = self.master,
+            }, req.value, req.parameters);
+            try host.openFile(a, plan);
+            return true;
+        }
         const target = try self.resolve(a, req);
         switch (self.permission_mode.decide(.desktop, .ghost)) {
             .deny => return false,
@@ -274,7 +300,7 @@ test "desktop actions reject ambiguous requests, startup and unsafe URI authorit
         &.{ "create", "shortcut", "startup" },        &.{ "create", "shortcut", "" },
         &.{ "open", "browser" },                      &.{ "open", "mailer", "" },
         &.{ "open", "file", "  " },                   &.{ "open", "explorer", "system", "name" },
-        &.{ "open", "editor", "notes.txt", "--run" }, &.{ "open", "file", "notes.txt", "extra" },
+        &.{ "open", "editor", "notes.txt", "--run" }, &.{ "open", "file", "tool.exe", "bad\narg" },
         &.{ "open", "explorer", "ghost", "" },
     }) |args| try testing.expect(Request.parse(args) == null);
     for ([_]Bytes{ "", "file:///", "file://host/path", "ftp://example.org", "javascript:alert(1)", "script:foo" }) |id|
@@ -296,6 +322,7 @@ const Fixture = struct {
     tmp: testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     context: Context,
+    env: std.process.Environ.Map,
 
     fn init(self: *Fixture) !void {
         const io = testing.io;
@@ -310,8 +337,10 @@ const Fixture = struct {
         try dir.writeFile(io, .{ .sub_path = "ghost/A/ghost/master/docs/a b.txt", .data = "hello" });
         try dir.writeFile(io, .{ .sub_path = "ghost/A/shell/day/descript.txt", .data = "name,Daylight\n" });
         try dir.writeFile(io, .{ .sub_path = "ghost/A/shell/day/surface0.png", .data = "\x89PNG\r\n\x1a\n" });
+        self.env = .init(a);
         self.context = .{
             .io = io,
+            .env = &self.env,
             .base = try dir.realPathFileAlloc(io, ".", a),
             .root = try dir.realPathFileAlloc(io, "ghost/A", a),
             .master = try dir.realPathFileAlloc(io, "ghost/A/ghost/master", a),
@@ -334,8 +363,8 @@ test "desktop actions constrain documents to the active package and reveal only 
     const io = testing.io;
     const path = try dir.realPathFileAlloc(io, "ghost/A/ghost/master/docs/a b.txt", a);
     for ([_]Request{
-        Request.jump("file:///docs/a%20b.txt").?,    Request.parse(&.{ "open", "editor", "docs\\a b.txt", "5" }).?,
-        Request.parse(&.{ "open", "file", path }).?,
+        Request.jump("file:///docs/a%20b.txt").?,      Request.parse(&.{ "open", "editor", "docs\\a b.txt", "5" }).?,
+        Request.parse(&.{ "open", "editor", path }).?,
     }) |req| {
         const target = try f.context.resolve(a, req);
         try testing.expectEqualStrings(path, target.value);
@@ -343,7 +372,7 @@ test "desktop actions constrain documents to the active package and reveal only 
     }
     try testing.expectEqual(Mode.reveal, (try f.context.resolve(a, .{ .kind = .explorer, .value = "docs/a b.txt" })).mode);
     try testing.expectEqual(Mode.folder, (try f.context.resolve(a, .{ .kind = .explorer, .value = "docs" })).mode);
-    try testing.expectEqual(Mode.png, (try f.context.resolve(a, .{ .kind = .file, .value = "shell/day/surface0.png" })).mode);
+    try testing.expectEqual(Mode.png, (try f.context.resolve(a, Request.jump("file:///shell/day/surface0.png").?)).mode);
     try dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "not in package" });
     try dir.writeFile(io, .{ .sub_path = "ghost/A/ghost/master/fake.txt", .data = "#!/bin/sh\n" });
     try dir.writeFile(io, .{ .sub_path = "ghost/A/ghost/master/fake.png", .data = "MZ" });
@@ -357,7 +386,7 @@ test "desktop actions constrain documents to the active package and reveal only 
         "fake.txt",            "fake.png",                                     "app.exe",                "%ComSpec%",
         "leak.txt",            "escape/secret.txt",                            "../master/descript.txt",
     }) |name| {
-        if (f.context.resolve(a, .{ .kind = .file, .value = name })) |_| return error.UnsafeDocument else |_| {}
+        if (f.context.resolve(a, .{ .kind = .editor, .value = name })) |_| return error.UnsafeDocument else |_| {}
     }
     try testing.expectError(error.UnsafePath, f.context.resolve(a, Request.jump("file:///%2e%2e/%2E%2E/secret.txt").?));
 }
@@ -366,6 +395,11 @@ const TestHost = struct {
     dir: Io.Dir,
     choice: enum { refuse, replace, accept } = .refuse,
     launched: ?Target = null,
+    opened: ?open_file.Plan = null,
+
+    pub fn openFile(self: *@This(), _: Allocator, plan: open_file.Plan) !void {
+        self.opened = plan;
+    }
 
     pub fn confirm(self: *@This(), _: lang.Key, details: Bytes) !bool {
         try testing.expect(std.mem.find(u8, details, "Emily/Phase4") != null);
@@ -389,7 +423,7 @@ test "desktop actions launch supported SSP targets without prompting and still r
         Request.jump("mailto:news@example.org").?,
         Request.jump("file:///docs/a%20b.txt").?,
         Request.parse(&.{ "open", "editor", "descript.txt" }).?,
-        Request.parse(&.{ "open", "file", "shell/day/surface0.png" }).?,
+        Request.jump("file:///shell/day/surface0.png").?,
         Request.parse(&.{ "open", "explorer", "docs" }).?,
         Request.parse(&.{ "create", "shortcut" }).?,
     }, [_]Mode{ .browser, .mailer, .text, .text, .png, .folder, .shortcut }) |request, mode| {
@@ -401,6 +435,22 @@ test "desktop actions launch supported SSP targets without prompting and still r
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/fake.txt", .data = "MZ" });
     try testing.expectError(error.UnsafePath, f.context.run(a, Request.jump("file:///fake.txt").?, &host));
     try testing.expect(host.launched == null);
+}
+
+test "open,file sends ordinary files to the default app without a program confirmation" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var host: TestHost = .{ .dir = f.tmp.dir };
+    f.context.permission_mode = .restricted;
+    f.context.program_mode = .restricted;
+    const req = Request.parse(&.{ "open", "file", "docs\\a b.txt" }).?;
+    try testing.expect(try f.context.run(a, req, &host));
+    try testing.expectEqual(.association, host.opened.?.kind);
+    try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(testing.io, "ghost/A/ghost/master/docs/a b.txt", a), host.opened.?.path);
+    const extra = Request.parse(&.{ "open", "file", "docs\\a b.txt", "--run" }).?;
+    try testing.expectError(error.InvalidArguments, f.context.run(a, extra, &host));
 }
 
 test "desktop actions in restricted mode discard refused, stale and replaced targets instead of caching approval" {

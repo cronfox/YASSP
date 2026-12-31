@@ -57,11 +57,10 @@ pub const Topic = enum {
 
     fn page(self: Topic, developer: bool) model.Page {
         return switch (self) {
-            .setup, .international, .ghost, .ghost2 => .general,
+            .setup, .international, .ghost, .ghost2, .application => .general,
             .display => .display,
             .talk => .dialogue,
             .developer => if (developer) .developer else .ssp,
-            .application => if (@import("builtin").os.tag == .linux) .general else .ssp,
             else => .ssp,
         };
     }
@@ -145,7 +144,7 @@ pub const Selection = struct {
                         const kind = switch (r.kind) {
                             .status, .build, .version => continue,
                             .check => "CheckBox",
-                            .language, .encoding => "Choice",
+                            .language, .choice => "Choice",
                             .note => "StaticText",
                             .slider => "Slider",
                             .button, .pair => "Button",
@@ -197,6 +196,28 @@ test "SSP settings target preserves the last native page without unlocking Devel
     try testing.expectEqual(.network2, second.topic.?);
     try testing.expectEqualStrings("https://ukatech.shillest.net/ukadoc-ssp/config-conn2.html", second.topic.?.url());
     try testing.expectEqualStrings("https://ukatech.shillest.net/ukadoc-ssp/", urlFor("https://untrusted.invalid"));
+}
+
+test "application help addresses program permissions without disclosing the selected mode" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const current = (Selection{}).request("application", false);
+    const items = try current.items(a);
+    const labels = model.Labels{ .applying = lang.Code.parse("zh-CN").? };
+    var mapping = false;
+    var mode = false;
+    for (items) |item| {
+        if (std.mem.eql(u8, item.key, "CheckBox:map_windows_programs")) mapping = true;
+        if (!std.mem.eql(u8, item.key, "Choice:program_mode")) continue;
+        const event = try current.event(a, item, labels, "UTF-8");
+        try testing.expectEqualStrings("application", event.refs[0].?);
+        try testing.expectEqualStrings(labels.text(.program_mode), event.refs[3].?);
+        try testing.expectEqual(4, event.refs.len);
+        mode = true;
+    }
+    try testing.expect(mode);
+    try testing.expectEqual(@import("builtin").os.tag == .linux, mapping);
 }
 
 test "Internationalization help addresses both encoding choices without sharing their values" {

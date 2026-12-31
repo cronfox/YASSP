@@ -5,7 +5,7 @@ const lang = @import("../i18n.zig");
 const Settings = @import("../settings.zig");
 const Page = @import("model.zig").Page;
 
-pub const Kind = enum { language, encoding, check, note, slider, button, pair, version, build, status };
+pub const Kind = enum { language, choice, check, note, slider, button, pair, version, build, status };
 
 pub const Row = struct {
     kind: Kind,
@@ -34,16 +34,26 @@ const startup = [_]Row{
     .{ .kind = .check, .id = "ghost_menu" },
 } ++ if (builtin.os.tag == .linux) [_]Row{.{ .kind = .button, .id = "wine_settings" }} else [_]Row{};
 
+const programs = [_]Row{
+    .{ .kind = .choice, .id = "program_mode" },
+    .{ .kind = .note, .id = "program_help" },
+    .{ .kind = .note, .id = "program_ssp_warning" },
+} ++ if (builtin.os.tag == .linux) [_]Row{
+    .{ .kind = .check, .id = "map_windows_programs" },
+    .{ .kind = .note, .id = "program_mapping_help" },
+} else [_]Row{};
+
 pub fn sections(comptime page: Page) []const Section {
     return switch (page) {
         .general => &.{
             .{ .title = .interface_group, .rows = &.{
                 .{ .kind = .language, .id = "language", .other = "import_language" },
                 .{ .kind = .note, .id = "language_help" },
-                .{ .kind = .encoding, .id = "balloon_encoding" },
-                .{ .kind = .encoding, .id = "readme_encoding" },
+                .{ .kind = .choice, .id = "balloon_encoding" },
+                .{ .kind = .choice, .id = "readme_encoding" },
             } },
             .{ .title = .menu_group, .rows = &startup },
+            .{ .title = .program_group, .rows = &programs },
         },
         .playback => &.{
             .{ .title = .media_group, .rows = &.{

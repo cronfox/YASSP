@@ -21330,6 +21330,7 @@ const Session = struct {
                 },
                 .desktop_action => |request| {
                     if (!self.desktopCurrent()) continue;
+                    if (request.kind == .file and self.authority != .ghost) continue;
                     if (self.bridge.config.permissions() == .restricted) {
                         if (self.desktop_remaining == 0) continue;
                         self.desktop_remaining -= 1;

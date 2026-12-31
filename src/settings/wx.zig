@@ -6,7 +6,7 @@ const wx = @import("../ui/wx.zig");
 const c = wx.c;
 const gtk = @import("../platform/gtk.zig");
 const lang = @import("../i18n.zig");
-const Fallback = @import("../charset.zig").Fallback;
+const Settings = @import("../settings.zig");
 const model = @import("model.zig");
 const form = @import("form.zig");
 const Allocator = std.mem.Allocator;
@@ -15,7 +15,7 @@ const String = [*:0]const u8;
 fn kind(comptime k: form.Kind) c.YasspWxKind {
     return switch (k) {
         .language => c.YWX_LANGUAGE,
-        .encoding => c.YWX_CHOICE,
+        .choice => c.YWX_CHOICE,
         .check => c.YWX_CHECK,
         .note => c.YWX_NOTE,
         .slider => c.YWX_SLIDER,
@@ -50,7 +50,7 @@ pub const Adapter = struct {
                         .min = r.min,
                         .max = r.max,
                     };
-                    if ((r.kind != .encoding or choice != null) and api.row.?(view, &row) == 0)
+                    if ((r.kind != .choice or choice != null) and api.row.?(view, &row) == 0)
                         return error.SettingsDialogFailed;
                 }
             }
@@ -98,7 +98,7 @@ pub const Adapter = struct {
                         .build => model.build,
                         else => labels.text(@field(lang.Key, r.id)),
                     };
-                    if (r.kind != .encoding or self.choice != null) try self.label(r.id.ptr, text);
+                    if (r.kind != .choice or self.choice != null) try self.label(r.id.ptr, text);
                     if (r.other) |id| try self.label(id.ptr, labels.text(@field(lang.Key, id)));
                 }
             }
@@ -136,20 +136,29 @@ pub const Adapter = struct {
         return @intCast(self.api.get_value.?(self.view, @tagName(key).ptr));
     }
 
-    pub fn encoding(self: *Adapter, comptime key: lang.Key, value: Fallback, labels: model.Labels) !void {
-        const choices = std.enums.values(Fallback);
+    fn ChoiceType(comptime key: lang.Key) type {
+        return @FieldType(Settings, @tagName(key));
+    }
+
+    pub fn setChoice(self: *Adapter, comptime key: lang.Key, value: ChoiceType(key), labels: model.Labels) !void {
+        const choices = std.enums.values(ChoiceType(key));
         var names: [choices.len]String = undefined;
         inline for (choices, 0..) |item, i| {
-            const name: [:0]const u8 = if (item == .automatic) labels.text(.automatic) else comptime item.label() ++ "";
+            const name: [:0]const u8 = if (key == .program_mode)
+                labels.text(@field(lang.Key, "program_" ++ @tagName(item)))
+            else if (item == .automatic)
+                labels.text(.automatic)
+            else
+                comptime item.label() ++ "";
             names[i] = name.ptr;
         }
         if (self.choice.?(self.view, @tagName(key).ptr, @ptrCast(&names), names.len, @backingInt(value)) == 0)
             return error.SettingsDialogFailed;
     }
 
-    pub fn selectedEncoding(self: *Adapter, comptime key: lang.Key) !Fallback {
+    pub fn selectedChoice(self: *Adapter, comptime key: lang.Key) !ChoiceType(key) {
         const selected = self.api.get_value.?(self.view, @tagName(key).ptr);
-        const choices = std.enums.values(Fallback);
+        const choices = std.enums.values(ChoiceType(key));
         if (selected < 0 or selected >= choices.len) return error.InvalidSelection;
         return choices[@intCast(selected)];
     }

@@ -9,8 +9,9 @@ const files = @import("../ui/files.zig");
 const model = @import("model.zig");
 const help = @import("help.zig");
 const Allocator = std.mem.Allocator;
-const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .audio_cd, .topmost, .show_taskbar, .trace_shiori };
-const encodings = [_]lang.Key{ .balloon_encoding, .readme_encoding };
+const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .audio_cd, .topmost, .show_taskbar, .trace_shiori } ++
+    if (@import("builtin").os.tag == .linux) [_]lang.Key{.map_windows_programs} else [_]lang.Key{};
+const choices = [_]lang.Key{ .balloon_encoding, .readme_encoding, .program_mode };
 const project = @import("../app/update.zig").project;
 
 pub const Window = struct {
@@ -67,7 +68,7 @@ pub const Window = struct {
         try self.native.translate(labels);
         try self.native.languages(self.list, labels);
         if (self.native.choice != null) {
-            inline for (encodings) |key| try self.native.encoding(key, @field(self.draft, @tagName(key)), labels);
+            inline for (choices) |key| try self.native.setChoice(key, @field(self.draft, @tagName(key)), labels);
         }
         try self.navigation(labels);
     }
@@ -155,7 +156,7 @@ pub const Window = struct {
         }
         // A bridge without choice rows leaves the profile's selections intact.
         if (self.native.choice != null) {
-            inline for (encodings) |key| @field(draft.*, @tagName(key)) = try self.native.selectedEncoding(key);
+            inline for (choices) |key| @field(draft.*, @tagName(key)) = try self.native.selectedChoice(key);
         }
         self.done = close;
         if (!close) {

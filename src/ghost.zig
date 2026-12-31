@@ -252,9 +252,9 @@ const LinkExecutable = struct {
     argv0: Bytes,
 };
 
-// Only a bare command from legacy SHIOLINK.ini may use PATH. Never let an
-// empty or relative entry change meaning after the worker changes directory.
-fn searchPath(io: Io, arena: Allocator, program: Bytes, dirs: Bytes) !LinkExecutable {
+// Resolve an authorized bare command before changing the child's directory.
+// Never let an empty or relative PATH entry select a Ghost-supplied helper.
+pub fn searchPath(io: Io, arena: Allocator, program: Bytes, dirs: Bytes) !LinkExecutable {
     var candidate: std.ArrayList(u8) = .empty;
     var entries = std.mem.tokenizeScalar(u8, dirs, path.delimiter);
     while (entries.next()) |entry| {
