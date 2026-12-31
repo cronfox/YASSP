@@ -297,7 +297,11 @@ playback=媒体通知
 | SSP | 也允许目录外的程序和按名称搜索可执行文件。只在信任所运行的 Ghost 时使用。 |
 | 受限（Restricted） | 不直接启动程序，也不使用系统工具映射。 |
 
-Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Linux 程序」。例如 `SndVol.exe` 可打开本机音量控制，`notepad.exe`、`calc.exe` 和 `explorer.exe` 可分别打开编辑器、计算器和文件管理器。实际可用的程序取决于桌面环境和已安装的软件。关闭映射不会额外授予运行 Wine 程序的权限。
+Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Linux 程序」。关闭映射不会额外授予运行 Wine 程序的权限。
+
+- `explorer.exe` 和 `notepad.exe` 分别使用桌面为目录（`inode/directory`）和纯文本（`text/plain`）设置的 XDG 默认应用。不带参数时直接启动应用，不创建临时文件。
+- `mspaint.exe` 优先使用轻量画图工具，找不到时依次尝试 GIMP 和 Krita，不会打开默认看图软件。
+- 音量控制、计算器等没有通用默认关联的工具按桌面环境和已安装的软件选择。
 
 ### 时间比较和系统操作
 

@@ -1173,10 +1173,12 @@ int poll(View *view, YasspExplorerEvent *out) noexcept try {
 bool launchFile(const char *path, const char *type) {
     auto *handler = g_app_info_get_default_for_type(type, FALSE);
     if (!handler) return false;
-    auto *file = g_file_new_for_path(path);
+    // A bare Windows tool request launches the handler without a document.
+    // openTarget accepts only absolute paths or the built-in trash URI.
+    auto *file = !*path ? nullptr : (*path == '/' ? g_file_new_for_path(path) : g_file_new_for_uri(path));
     GList files{file, nullptr, nullptr};
-    const bool ok = g_app_info_launch(handler, &files, nullptr, nullptr);
-    g_object_unref(file);
+    const bool ok = g_app_info_launch(handler, file ? &files : nullptr, nullptr, nullptr);
+    if (file) g_object_unref(file);
     g_object_unref(handler);
     return ok;
 }
@@ -1212,6 +1214,10 @@ int openTarget(const char *path, int mode) noexcept try {
     yassp::DialogDpi dpi;
 #endif
     const auto target = utf8(path);
+#ifdef __WXGTK3__
+    if (mode == 0 && (target.empty() || target == "trash:///")) return launchFile(path, "inode/directory");
+    if (mode == 5 && target.empty()) return launchFile(path, "text/plain");
+#endif
     if (mode == 1 || mode == 3) {
         const auto prefix = target.BeforeFirst(':').Lower();
         if (mode == 1 ? (prefix != "http" && prefix != "https") : prefix != "mailto") return 0;

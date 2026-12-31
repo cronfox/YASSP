@@ -9,6 +9,14 @@ const testing = std.testing;
 const eq = std.ascii.eqlIgnoreCase;
 const Role = enum { volume, tasks, editor, paint, calculator, files, settings, recorder, magnifier };
 
+/// Let the desktop choose its registered handlers, including applications
+/// that have no directly invocable binary in /usr/bin.
+pub const Target = union(enum) {
+    file_manager: Bytes,
+    text_editor,
+    program: []const Bytes,
+};
+
 // A filename in a Ghost, on a network share or even in another drive's
 // Windows directory isn't a Wine system tool. Don't search PATH or expand
 // arbitrary environment variables to decide whether to grant this exception.
@@ -67,8 +75,8 @@ fn app(desktop: Desktop, comptime exe: Bytes) App {
     return .{ .desktop = desktop, .argv = &.{"/usr/bin/" ++ exe} };
 }
 
-// Within each role, prefer the current desktop, then fall back in list order.
-// Only these literal argv vectors may supply switches or settings panel names.
+// Only tools without an XDG default have a candidate list. The default
+// image viewer, for example, is not a replacement for a paint program.
 fn candidates(comptime role: Role) []const App {
     return switch (role) {
         .volume => &.{
@@ -86,20 +94,15 @@ fn candidates(comptime role: Role) []const App {
             app(.xfce, "xfce4-taskmanager"),     app(.mate, "mate-system-monitor"),
             app(.lxqt, "lxtask"),                app(.kde, "ksysguard"),
         },
-        .editor => &.{
-            app(.gnome, "gnome-text-editor"), app(.kde, "kwrite"), app(.xfce, "mousepad"),
-            app(.cinnamon, "xed"),            app(.mate, "pluma"), app(.lxqt, "featherpad"),
-            app(.gnome, "gedit"),             app(.kde, "kate"),   app(.other, "leafpad"),
+        .editor, .files => &.{},
+        .paint => &.{
+            app(.kde, "kolourpaint"), app(.gnome, "drawing"),
+            app(.other, "pinta"),     app(.other, "mtpaint"),
+            app(.other, "gimp"),      app(.other, "krita"),
         },
-        .paint => &.{ app(.kde, "kolourpaint"), app(.gnome, "drawing"), app(.other, "pinta"), app(.other, "mtpaint") },
         .calculator => &.{
             app(.gnome, "gnome-calculator"), app(.kde, "kcalc"),           app(.mate, "mate-calc"),
             app(.other, "galculator"),       app(.other, "qalculate-gtk"),
-        },
-        .files => &.{
-            app(.gnome, "nautilus"), app(.kde, "dolphin"), app(.xfce, "thunar"),
-            app(.cinnamon, "nemo"),  app(.mate, "caja"),   app(.lxqt, "pcmanfm-qt"),
-            app(.other, "pcmanfm"),
         },
         .settings => &.{
             app(.gnome, "gnome-control-center"),  app(.kde, "systemsettings"),         app(.kde, "systemsettings5"),
@@ -122,7 +125,7 @@ const Request = struct {
     role: Role,
     destination: ?Bytes = null,
 
-    fn argv(self: Request, io: Io, a: Allocator, env: *const Environ, bin: Dir) !?[]const Bytes {
+    fn argv(self: Request, io: Io, env: *const Environ, bin: Dir) !?[]const Bytes {
         const desktop = Desktop.current(env);
         const apps = switch (self.role) {
             inline else => |role| comptime candidates(role),
@@ -139,9 +142,7 @@ const Request = struct {
                     if (unavailable(err)) continue;
                     return err;
                 };
-                if (stat.kind != .file) continue;
-                const dest = self.destination orelse return candidate.argv;
-                return try a.dupe(Bytes, &.{ candidate.argv[0], dest });
+                if (stat.kind == .file) return candidate.argv;
             }
         }
         return null;
@@ -212,12 +213,17 @@ fn request(io: Io, a: Allocator, env: *const Environ, prefix: ?Bytes, name: Byte
 
 /// The caller enforces launch policy and owns the request arena. Null allows
 /// its normal fallback; malformed arguments to known tools must not fall back.
-pub fn resolve(io: Io, a: Allocator, env: *const Environ, prefix: ?Bytes, name: Bytes, args: []const Bytes) !?[]const Bytes {
+pub fn resolve(io: Io, a: Allocator, env: *const Environ, prefix: ?Bytes, name: Bytes, args: []const Bytes) !?Target {
     if (@import("builtin").os.tag != .linux) return null;
     const req = try request(io, a, env, prefix, name, args) orelse return null;
+    switch (req.role) {
+        .files => return .{ .file_manager = req.destination orelse "" },
+        .editor => return .text_editor,
+        else => {},
+    }
     const bin = Dir.openDirAbsolute(io, "/usr/bin", .{}) catch |err| if (unavailable(err)) return null else return err;
     defer bin.close(io);
-    return req.argv(io, a, env, bin);
+    return .{ .program = try req.argv(io, env, bin) orelse return null };
 }
 
 test "Windows tools map by exact basename and system directory, never a lookalike" {
@@ -271,17 +277,34 @@ test "Windows volume prefers the installed desktop panel, with fixed argv and no
     try env.put("PATH", "/tmp");
     const req = (try request(io, a, &env, null, "SndVol32.exe", &.{})).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "gnome-control-center", .data = "" });
-    try testing.expect(try req.argv(io, a, &env, tmp.dir) == null);
+    try testing.expect(try req.argv(io, &env, tmp.dir) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "pavucontrol", .data = "", .flags = .{ .permissions = .executable_file } });
-    const fallback = (try req.argv(io, a, &env, tmp.dir)).?;
+    const fallback = (try req.argv(io, &env, tmp.dir)).?;
     try testing.expectEqual(1, fallback.len);
     try testing.expectEqualStrings("/usr/bin/pavucontrol", fallback[0]);
     try tmp.dir.deleteFile(io, "gnome-control-center");
     try tmp.dir.writeFile(io, .{ .sub_path = "gnome-control-center", .data = "", .flags = .{ .permissions = .executable_file } });
-    const panel = (try req.argv(io, a, &env, tmp.dir)).?;
+    const panel = (try req.argv(io, &env, tmp.dir)).?;
     try testing.expectEqual(2, panel.len);
     try testing.expectEqualStrings("/usr/bin/gnome-control-center", panel[0]);
     try testing.expectEqualStrings("sound", panel[1]);
+}
+
+test "Paint can use GIMP or Krita alone but prefers a lightweight drawing tool" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const env = Environ.init(testing.allocator);
+    const req = (try request(io, testing.allocator, &env, null, "mspaint.exe", &.{})).?;
+    for ([_]Bytes{ "gimp", "krita" }) |exe| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = exe, .data = "", .flags = .{ .permissions = .executable_file } });
+        const fallback = (try req.argv(io, &env, tmp.dir)).?;
+        try testing.expectEqualStrings(exe, Dir.path.basename(fallback[0]));
+        try tmp.dir.writeFile(io, .{ .sub_path = "pinta", .data = "", .flags = .{ .permissions = .executable_file } });
+        const preferred = (try req.argv(io, &env, tmp.dir)).?;
+        try testing.expectEqualStrings("/usr/bin/pinta", preferred[0]);
+    }
 }
 
 test "Explorer maps only local directories and the known Taromati2 namespace IDs" {
@@ -298,23 +321,20 @@ test "Explorer maps only local directories and the known Taromati2 namespace IDs
     try tmp.dir.createDirPath(io, "My 文档");
     try tmp.dir.createDirPath(io, ".config");
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/user-dirs.dirs", .data = "XDG_DOCUMENTS_DIR=\"$HOME/My 文档\"\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "dolphin", .data = "", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "document.txt", .data = "not a folder" });
     const folder = try a.print("{s}/My 文档", .{home});
     const dos = try a.print("Z:{s}/My", .{home});
     std.mem.replaceScalar(u8, dos, '/', '\\');
     for ([_][]const Bytes{ &.{folder}, &.{ dos, "文档" }, &.{"::{450D8FBA-AD25-11D0-98A8-0800361B1103}"} }) |args| {
-        const req = (try request(io, a, &env, null, "explorer", args)).?;
-        const argv = (try req.argv(io, a, &env, tmp.dir)).?;
-        try testing.expectEqual(2, argv.len);
-        try testing.expectEqualStrings("/usr/bin/dolphin", argv[0]);
-        try testing.expectEqualStrings(folder, argv[1]);
+        const target = (try resolve(io, a, &env, null, "explorer", args)).?;
+        try testing.expectEqualStrings(folder, target.file_manager);
     }
-    try testing.expectError(error.InvalidArguments, request(io, a, &env, null, "explorer", &.{try a.print("{s}/dolphin", .{home})}));
+    try testing.expectError(error.InvalidArguments, resolve(io, a, &env, null, "explorer", &.{try a.print("{s}/document.txt", .{home})}));
     const pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-    const root = (try request(io, a, &env, null, "explorer", &.{pc})).?;
-    try testing.expectEqualStrings("/", root.destination.?);
-    const trash = (try request(io, a, &env, null, "explorer", &.{"::{645FF040-5081-101B-9F08-00AA002F954E}"})).?;
-    try testing.expectEqualStrings("trash:///", trash.destination.?);
+    const root = (try resolve(io, a, &env, null, "explorer", &.{pc})).?;
+    try testing.expectEqualStrings("/", root.file_manager);
+    const trash = (try resolve(io, a, &env, null, "explorer", &.{"::{645FF040-5081-101B-9F08-00AA002F954E}"})).?;
+    try testing.expectEqualStrings("trash:///", trash.file_manager);
     const panel = (try request(io, a, &env, null, "explorer", &.{pc ++ "\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"})).?;
     try testing.expectEqual(Role.settings, panel.role);
 }

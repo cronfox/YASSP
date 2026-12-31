@@ -14,7 +14,7 @@ const eq = std.ascii.eqlIgnoreCase;
 const testing = std.testing;
 
 pub const Plan = struct {
-    kind: enum { association, native, wine, mapped },
+    kind: enum { association, native, wine, mapped, file_manager, text_editor },
     path: Bytes,
     argv0: ?Bytes = null,
     args: []const Bytes = &.{},
@@ -86,6 +86,12 @@ test "open,file gates physical programs, rejects disguised launchers, and keeps 
     const bundled = try resolve(io, a, options, "notepad", "");
     try testing.expectEqual(.wine, bundled.kind);
     try testing.expectEqualStrings(try wine.forWine(a, try path.join(a, &.{ master, "Notepad.EXE" }), .file), bundled.path);
+    const system_editor = "C:\\Windows\\notepad.exe";
+    try testing.expectEqual(.text_editor, (try resolve(io, a, options, system_editor, "")).kind);
+    const files = try resolve(io, a, options, "explorer.exe", "");
+    try testing.expectEqual(.file_manager, files.kind);
+    try testing.expectEqualStrings("", files.path);
+    try testing.expectEqualStrings(master, (try resolve(io, a, options, "explorer.exe", master)).path);
     const outside = try tmp.dir.realPathFileAlloc(io, "pkg2/bin/test-viewer", a);
     try tmp.dir.symLink(io, outside, "pkg/ghost/master/alias", .{});
     const local = try resolve(io, a, options, "tool", "\"a b\" --literal \";$(test)\"");
@@ -105,6 +111,7 @@ test "open,file gates physical programs, rejects disguised launchers, and keeps 
     try testing.expectEqual(.native, (try resolve(io, a, options, outside, "")).kind);
     options.mode = .restricted;
     for ([_]Bytes{ "tool", outside }) |name| try testing.expectError(error.AccessDenied, resolve(io, a, options, name, ""));
+    try testing.expectError(error.FileNotFound, resolve(io, a, options, "explorer.exe", master));
     for ([_]Bytes{ "MZ", "\x7fELF", "#!/bin/sh\n", "[Desktop Entry]\nType=Application\n" }) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = "pkg/ghost/master/renamed.txt", .data = data });
         try testing.expectError(error.AccessDenied, resolve(io, a, options, "renamed.txt", ""));
@@ -115,6 +122,8 @@ test "open,file gates physical programs, rejects disguised launchers, and keeps 
     }
     options.mode = .ghost_path;
     options.map_windows_programs = false;
+    try testing.expectError(error.FileNotFound, resolve(io, a, options, "explorer.exe", ""));
+    try testing.expectError(error.UnsafePath, resolve(io, a, options, system_editor, ""));
     try testing.expectError(error.FileNotFound, resolve(io, a, options, "calc.exe", ""));
     try testing.expectError(error.UnsafePath, resolve(io, a, options, "\\\\server\\tool.exe", ""));
     try testing.expectError(error.UnsafePath, resolve(io, a, options, "https://example.org/file.txt", ""));
@@ -225,8 +234,12 @@ fn classify(io: Io, file: Io.File, st: Io.File.Stat, filename: Bytes) !FileKind 
 
 fn mapped(io: Io, a: Allocator, opts: Options, name: Bytes, params: Bytes) !?Plan {
     if (windows or !opts.map_windows_programs or opts.mode == .restricted) return null;
-    const argv = try mapping.resolve(io, a, opts.env, opts.prefix, name, try arguments(a, params)) orelse return null;
-    return .{ .kind = .mapped, .path = argv[0], .args = argv[1..] };
+    const target = try mapping.resolve(io, a, opts.env, opts.prefix, name, try arguments(a, params)) orelse return null;
+    return switch (target) {
+        .file_manager => |folder| .{ .kind = .file_manager, .path = folder },
+        .text_editor => .{ .kind = .text_editor, .path = "" },
+        .program => |argv| .{ .kind = .mapped, .path = argv[0], .args = argv[1..] },
+    };
 }
 
 fn inside(root: Bytes, file: Bytes) bool {

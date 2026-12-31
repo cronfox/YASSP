@@ -18,13 +18,19 @@ const Linux = struct {
     };
 
     fn launchFile(io: std.Io, a: Allocator, env: *const Environ, plan: Plan, master: Bytes, prefix: ?Bytes) !void {
-        _ = try wx.get();
-        const api = try @import("../platform/gtk.zig").load(Api);
+        const explorer: *const wx.c.YasspExplorerApi = (try wx.get()).explorer;
         const helper: ?Bytes = switch (plan.kind) {
+            .file_manager, .text_editor => {
+                const mode: action.Mode = if (plan.kind == .file_manager) .folder else .text;
+                const path: [*:0]const u8 = if (plan.path.len == 0) "" else try z(a, plan.path);
+                if (explorer.open.?(path, @backingInt(mode)) != 1) return error.OpenFailed;
+                return;
+            },
             .association => "xdg-open",
             .wine => "wine",
             .native, .mapped => null,
         };
+        const api = try @import("../platform/gtk.zig").load(Api);
         const batch = plan.kind == .wine and (std.ascii.endsWithIgnoreCase(plan.path, ".bat") or std.ascii.endsWithIgnoreCase(plan.path, ".cmd"));
         const extra: usize = @as(usize, @intFromBool(helper != null or plan.argv0 != null)) + @intFromBool(batch);
         const argv = try a.allocSentinel(?[*:0]const u8, 1 + extra + plan.args.len, null);
