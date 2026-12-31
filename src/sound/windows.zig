@@ -59,7 +59,10 @@ pub const Output = struct {
     headers: [2]Header = undefined,
     prepared: [2]bool = @splat(false),
 
-    pub fn open() !Output {
+    pub const backend = "WinMM/WAVE_MAPPER";
+    pub const pad_tail = false;
+
+    pub fn open(_: @import("../runtime_log.zig").Trace, _: u64) !Output {
         if (@import("builtin").is_test) return error.OutputUnavailable;
         const dll = LoadLibraryExW(wide("winmm.dll"), null, 0x800) orelse return error.OutputUnavailable;
         errdefer _ = FreeLibrary(dll);
@@ -78,7 +81,7 @@ pub const Output = struct {
         _ = FreeLibrary(self.dll);
     }
 
-    pub fn queued(self: *Output) !u64 {
+    pub fn status(self: *Output) !pcm.Queue {
         var frames: u64 = 0;
         for (&self.headers, &self.prepared) |*header, *prepared| {
             if (!prepared.*) continue;
@@ -89,7 +92,8 @@ pub const Output = struct {
             if (self.api.waveOutUnprepareHeader(self.handle, header, @sizeOf(Header)) != 0) return error.DeviceFailure;
             prepared.* = false;
         }
-        return frames;
+        const capacity = self.buffers.len * pcm.block;
+        return .{ .queued = frames, .available = capacity - frames, .capacity = capacity };
     }
 
     pub fn write(self: *Output, _: std.Io, input: *const [pcm.block]pcm.Frame) !void {

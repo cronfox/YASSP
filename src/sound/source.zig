@@ -11,13 +11,22 @@ const Io = std.Io;
 const Bytes = []const u8;
 const Source = @This();
 pub const Paths = struct { master: Bytes, root: Bytes };
+pub const Origin = struct {
+    trace: @import("../runtime_log.zig").Trace = .{},
+    track: u64 = 0,
+    legacy: bool = false,
+    granted: bool = false,
+    private: bool = false,
+};
 
 file: Io.File,
 decoder: union(enum) { wave: Wave, system: Stream },
 
 extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) c_uint;
 
-fn resolve(io: Io, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Assets.LocalFile {
+fn resolve(io: Io, paths: Paths, name: Bytes, origin: Origin) !Assets.LocalFile {
+    const legacy = origin.legacy;
+    const granted = origin.granted;
     var scratch: [4096]u8 = undefined;
     const path = Access.nativePath(name, &scratch);
     for ([_]Bytes{ ".m3u", ".m3u8", ".pls", ".asx", ".wpl", ".wax", ".wvx", ".xspf", ".mpd", ".smil", ".cue" }) |ext| {
@@ -34,11 +43,14 @@ fn resolve(io: Io, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Asse
                 else => return error.UnsafePath,
             }
         }
-        return Assets.openSelected(io, path);
+        const selected = try Assets.openSelected(io, path);
+        origin.trace.log(.verbose, .sound, "asset.open", "track={d} base=selected bytes={d}", .{ origin.track, selected.size });
+        return selected;
     }
     var base = if (legacy) paths.root else paths.master;
     var relative = path;
-    if (std.fs.path.isAbsolute(path)) {
+    const absolute = std.fs.path.isAbsolute(path);
+    if (absolute) {
         base = paths.root;
         var full = std.mem.splitAny(u8, path, "/\\");
         var root = std.mem.splitScalar(u8, base, std.fs.path.sep);
@@ -51,9 +63,20 @@ fn resolve(io: Io, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Asse
     if (base.len == 0 or paths.root.len == 0) return error.UnsafePath;
     if (std.mem.find(u8, relative, "..") != null)
         relative = try resolveParents(paths.root, &base, relative, &scratch);
+    const location: Bytes = if (std.mem.eql(u8, base, paths.master)) "master" else if (std.mem.eql(u8, base, paths.root)) "root" else "master-parent";
+    origin.trace.log(.verbose, .sound, "asset.resolve", "track={d} base={s}", .{ origin.track, location });
     var assets = try Assets.open(io, base);
     defer assets.close();
-    return assets.openSound(relative);
+    // Only log a path after openSound has validated its package-relative
+    // components. Never log picker names, absolute aliases or rejected input.
+    const display = if (origin.private or absolute) "[private]" else relative;
+    const local = assets.openSound(relative) catch |err| {
+        if (err == error.FileNotFound)
+            origin.trace.log(.verbose, .sound, "asset.missing", "track={d} base={s} path={s}", .{ origin.track, location, display });
+        return err;
+    };
+    origin.trace.log(.verbose, .sound, "asset.open", "track={d} base={s} path={s} bytes={d}", .{ origin.track, location, display, local.size });
+    return local;
 }
 
 // SSP collapses directory components before lookup, even if the cancelled
@@ -109,8 +132,12 @@ fn binaryMedia(bytes: Bytes) bool {
     return !std.unicode.utf8ValidateSlice(bytes);
 }
 
-pub fn open(io: Io, a: std.mem.Allocator, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Source {
-    const local = try resolve(io, paths, name, legacy, granted);
+pub fn open(io: Io, a: std.mem.Allocator, paths: Paths, name: Bytes, origin: Origin) !Source {
+    const legacy = origin.legacy;
+    const local = resolve(io, paths, name, origin) catch |err| {
+        origin.trace.log(.warning, .sound, "asset.error", "track={d} reason={s}", .{ origin.track, @errorName(err) });
+        return err;
+    };
     const file = local.file;
     errdefer file.close(io);
     var buf: [1024]u8 = undefined; // includes the longest Layer I frame and the next sync
@@ -119,13 +146,30 @@ pub fn open(io: Io, a: std.mem.Allocator, paths: Paths, name: Bytes, legacy: boo
         if (Wave.open(io, file, local.size, bytes[0..12])) |wave| {
             return .{ .file = file, .decoder = .{ .wave = wave } };
         } else |err| switch (err) {
-            error.UnsupportedWave => if (legacy) return error.InvalidWave,
+            error.UnsupportedWave => {
+                if (legacy) return error.InvalidWave;
+                origin.trace.log(.verbose, .sound, "codec.fallback", "track={d} from=Wave reason=UnsupportedWave to=system", .{origin.track});
+            },
             else => return err,
         }
     }
     if (legacy) return error.InvalidWave;
     if (!binaryMedia(bytes)) return error.InvalidAudio;
-    return .{ .file = file, .decoder = .{ .system = try Stream.open(io, a, file, local.size) } };
+    const stream = if (builtin.os.tag == .windows)
+        try Stream.open(io, a, file, local.size)
+    else
+        try Stream.open(io, a, file, local.size, origin.trace, origin.track);
+    return .{ .file = file, .decoder = .{ .system = stream } };
+}
+
+pub fn codec(self: *const Source) Bytes {
+    return switch (self.decoder) {
+        .wave => "Wave",
+        .system => |*s| if (builtin.os.tag == .windows) "MediaFoundation" else switch (s.decoder) {
+            .gst => "GStreamer",
+            .ffmpeg => "FFmpeg",
+        },
+    };
 }
 
 pub fn close(self: *Source, io: Io) void {
@@ -199,12 +243,12 @@ test "sound resolves relative and absolute names from the Ghost without crossing
         slash,
         try Access.winePath(a, absolute, .file),
     }) |name| {
-        var source = try open(io, a, paths, name, false, false);
+        var source = try open(io, a, paths, name, .{});
         defer source.close(io);
         try std.testing.expectEqual(800, source.totalFrames().?);
     }
-    try std.testing.expectError(error.FileNotFound, open(io, a, paths, "../missing.wav", false, false));
-    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../outside.wav", true, false));
+    try std.testing.expectError(error.FileNotFound, open(io, a, paths, "../missing.wav", .{}));
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../outside.wav", .{ .legacy = true }));
     for ([_]Bytes{
         "../../../outside.wav",
         "..\\..\\..\\pkg\\root.wav",
@@ -213,10 +257,10 @@ test "sound resolves relative and absolute names from the Ghost without crossing
         "NUL/../voice/effect.wav",
         "\\\\host\\..\\..\\voice\\effect.wav",
         try std.fs.path.join(a, &.{ paths.root, "..", "outside.wav" }),
-    }) |name| try std.testing.expectError(error.UnsafePath, open(io, a, paths, name, false, false));
+    }) |name| try std.testing.expectError(error.UnsafePath, open(io, a, paths, name, .{}));
     if (builtin.os.tag == .linux) {
         try tmp.dir.symLink(io, "..", "pkg/link", .{ .is_directory = true });
-        try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../../link/outside.wav", false, false));
+        try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../../link/outside.wav", .{}));
     }
 }
 
@@ -230,7 +274,7 @@ test "local audio rejects disguised text playlists, executables and link substit
     const paths: Paths = .{ .master = root, .root = root };
     for ([_]Bytes{ "\xef\xbb\xbf #EXTM3U\nhttps://example.invalid/track\n", "[playlist]\nFile1=file:///test", "<ASX><ref/></ASX>\x00", "MZ\x00\x00", "\x7fELF\x01\x01" }) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = "test.mp3", .data = data });
-        try std.testing.expectError(error.InvalidAudio, open(io, a, paths, "test.mp3", false, false));
+        try std.testing.expectError(error.InvalidAudio, open(io, a, paths, "test.mp3", .{}));
     }
     if (builtin.os.tag != .linux) return;
     try tmp.dir.createDirPath(io, "real");
@@ -239,6 +283,6 @@ test "local audio rejects disguised text playlists, executables and link substit
     try tmp.dir.symLink(io, "real/a.wav", "selected.wav", .{});
     const swapped = try std.fs.path.join(a, &.{ root, "selected.wav" });
     defer a.free(swapped);
-    try std.testing.expectError(error.UnsafePath, open(io, a, paths, swapped, false, true));
-    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "alias/a.wav", false, false));
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, swapped, .{ .granted = true }));
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "alias/a.wav", .{}));
 }

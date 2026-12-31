@@ -256,6 +256,8 @@ playback=媒体通知
 
 「关闭 Ghost 音效」只静音当前 Ghost。有些 Ghost 还有自己的静音开关，例如「茶兔＆茶鹿」的「設定 → 靜音」。播放本地文件不需要开启上面的播放器通知。
 
+排查无声时，打开[运行日志](#运行日志)，勾选 `Verbose`，按 `sound` 筛选并再次触发。`command.skipped` 表示本体跳过指令；`asset.open`、`codec.ready`、`decode.frames` 分别表示文件已打开、解码器已就绪、已读到的帧数。Linux 的 `alsa.open` 显示实际 PCM 类型。`pcm.write`、`pcm.close` 中的 `peak` 是混音后的采样峰值，`written` 包括收尾静音，`played` 根据设备返回的延迟估算；这些数值不能证明扬声器已发声。若峰值非零且正常结束，请再检查系统音量和应用的输出路由。
+
 - `\![sound,play,voice/ka4.mp3]` 和 `\_v[voice/ka4.mp3]` 都从当前 Ghost 的 `ghost/master` 查找 `voice/ka4.mp3`，不从辞书目录或程序启动目录查找。也可用包内绝对路径。`/` 和 `\` 都能分隔目录，`..` 可以返回上级目录，但不能越过当前 Ghost 的包根目录。
 - 普通 PCM WAV 由 YASSP 解码。其他格式按文件内容识别：Linux 优先使用 GStreamer，缺少相应插件时可用系统已有的 `/usr/bin/ffmpeg`（需支持 `fd:` 输入，`ffprobe` 可提供时长）；Windows 使用 Media Foundation。MP3、M4A、FLAC、Ogg、WMA 等能否播放取决于本机的容器和解码支持，不要求另装播放器。视频只取音轨。
 - 长音频边读边播，不再要求整个文件和解码后的音频都小于 8 MiB。最多同时播放或预载 8 路。进度定位需要解码器能提供时长并支持定位。

@@ -17358,13 +17358,21 @@ const Session = struct {
     fn sound(self: *Session, a: Allocator, token: *const sakura.Token, depth: u8, confidential: bool) anyerror!?@import("sound/engine.zig").Wait {
         // Includes ValueNotify and both forms of wait. No decoder, output
         // device or playback window should be opened for a muted Ghost.
-        if (self.stage.quiet) return null;
-        if (self.close_by != null and token.args.len >= 2 and is(token.args[1], "cdplay")) return null;
+        if (self.stage.quiet) {
+            self.log_context.log(.notice, .sound, "command.skipped", "reason=GhostMuted", .{});
+            return null;
+        }
+        if (self.close_by != null and token.args.len >= 2 and is(token.args[1], "cdplay")) {
+            self.log_context.log(.notice, .sound, "command.skipped", "reason=Closing", .{});
+            return null;
+        }
         // Ordinary Ghost programs can use both package and selected tracks.
         // A private continuation gets only selected tracks; peer and SSTP
         // programs never borrow the Ghost's selection, even at local level.
         const access = self.selected_audio != null or self.authority == .ghost;
         return self.bridge.sound.command(.{
+            .trace = self.log_context,
+            .suppress_log = self.suppress_log or self.private_username or self.authority != .ghost,
             .access = if (access) &self.sound_access else null,
             .selected_only = self.selected_audio != null,
             .io = self.io,
@@ -20364,6 +20372,9 @@ const Session = struct {
         defer scratch.deinit();
         for (0..@import("sound/engine.zig").max_events) |_| {
             const completion = try self.bridge.sound.take(self.io, self.gpa, scratch.allocator()) orelse break;
+            const previous_trace = self.log_context;
+            self.log_context = completion.trace;
+            defer self.log_context = previous_trace;
             try self.soundCompletion(scratch.allocator(), completion.event, completion.depth, completion.granted);
         }
         // A detached callback may belong to a long-finished talk. Don't
@@ -20456,7 +20467,10 @@ const Session = struct {
                     self.done = if (self.vanish.playing()) try self.vanish.complete(self.bridge, a) else true;
                 },
                 .sound => |token| {
-                    if (stage.player.external and self.selected_audio == null) continue;
+                    if (stage.player.external and self.selected_audio == null) {
+                        self.log_context.log(.notice, .sound, "command.skipped", "reason=External", .{});
+                        continue;
+                    }
                     if (try self.sound(a, token, self.depth, stage.player.confidential)) |snapshot| stage.waiting = .{ .sound = snapshot };
                 },
                 .directive => |d| if (!stage.player.biff and stage.player.clock_access != .compare and stage.player.clock_access != .restricted) {

@@ -6,6 +6,42 @@ const Bytes = []const u8;
 pub const rate = 48000;
 pub const Frame = [2]i16;
 pub const block = 480;
+
+// Playback latency can include a downstream server or device. Only the
+// free space in the application's ring determines whether we can refill it.
+pub const Queue = struct {
+    queued: u64 = 0,
+    available: u64 = block,
+    capacity: u64 = block,
+
+    pub fn writable(self: Queue) bool {
+        // A small ALSA ring may underrun before a whole block is free.
+        // WinMM has two full-block headers and never takes partial writes.
+        return self.available >= block or (self.capacity < 2 * block and self.available != 0);
+    }
+};
+
+pub fn refillDelay(capacity: u64, max_ms: u32) std.Io.Duration {
+    const quarter_ns = @as(u96, capacity) * std.time.ns_per_s / (4 * rate);
+    const limit_ns = @as(u64, max_ms) * std.time.ns_per_ms;
+    return .fromNanoseconds(@intCast(@min(quarter_ns, limit_ns)));
+}
+
+test "small PCM rings refill before empty while WinMM waits for a full header" {
+    try std.testing.expect((Queue{ .capacity = 240, .available = 60 }).writable());
+    try std.testing.expect((Queue{ .capacity = 480, .available = 120 }).writable());
+    try std.testing.expect((Queue{ .capacity = 512, .available = 128 }).writable());
+    try std.testing.expect(!(Queue{ .capacity = 240, .available = 0 }).writable());
+    try std.testing.expect(!(Queue{ .capacity = 960, .available = 479 }).writable());
+    try std.testing.expect((Queue{ .capacity = 960, .available = 480 }).writable());
+}
+
+test "PCM refill waits fit a quarter of tiny rings and respect the normal poll limit" {
+    try std.testing.expectEqual(500_000, refillDelay(96, 3).toNanoseconds());
+    try std.testing.expectEqual(2_000_000, refillDelay(2880, 2).toNanoseconds());
+    try std.testing.expectEqual(3_000_000, refillDelay(2880, 3).toNanoseconds());
+}
+
 const ticks = rate * 100;
 const max_speed = 10000;
 
