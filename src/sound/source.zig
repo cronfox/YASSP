@@ -40,14 +40,50 @@ fn resolve(io: Io, paths: Paths, name: Bytes, legacy: bool, granted: bool) !Asse
     var relative = path;
     if (std.fs.path.isAbsolute(path)) {
         base = paths.root;
-        if (base.len == 0 or path.len <= base.len or !std.fs.path.isSep(path[base.len]) or
-            !std.mem.eql(u8, path[0..base.len], base)) return error.UnsafePath;
-        relative = path[base.len + 1 ..];
+        var full = std.mem.splitAny(u8, path, "/\\");
+        var root = std.mem.splitScalar(u8, base, std.fs.path.sep);
+        while (root.next()) |part| {
+            const actual = full.next() orelse return error.UnsafePath;
+            if (!@import("../library.zig").samePath(part, actual)) return error.UnsafePath;
+        }
+        relative = full.rest();
     }
-    if (base.len == 0) return error.UnsafePath;
+    if (base.len == 0 or paths.root.len == 0) return error.UnsafePath;
+    if (std.mem.find(u8, relative, "..") != null)
+        relative = try resolveParents(paths.root, &base, relative, &scratch);
     var assets = try Assets.open(io, base);
     defer assets.close();
     return assets.openSound(relative);
+}
+
+// SSP collapses directory components before lookup, even if the cancelled
+// directory doesn't exist. Never pass ".." to the filesystem or climb out
+// of this Ghost. The original script name remains the playback/event key.
+fn resolveParents(root: Bytes, base: *Bytes, relative: Bytes, scratch: []u8) !Bytes {
+    if (relative.len > scratch.len or relative[0] == '/' or relative[0] == '\\') return error.UnsafePath;
+    var parts = std.mem.splitAny(u8, relative, "/\\");
+    var used: usize = 0;
+    while (parts.next()) |part| {
+        if (parts.index != null and (part.len == 0 or std.mem.eql(u8, part, "."))) continue;
+        if (parts.index != null and std.mem.eql(u8, part, "..")) {
+            if (used != 0) {
+                used = std.mem.findScalarLast(u8, scratch[0..used], '/') orelse 0;
+            } else {
+                if (base.*.len <= root.len) return error.UnsafePath;
+                base.* = std.fs.path.dirname(base.*) orelse return error.UnsafePath;
+            }
+            continue;
+        }
+        if (!@import("../nar/types.zig").component(part)) return error.UnsafePath;
+        if (used != 0) {
+            scratch[used] = '/';
+            used += 1;
+        }
+        // Wine names may already occupy scratch. Output never overtakes input.
+        @memmove(scratch[used..][0..part.len], part);
+        used += part.len;
+    }
+    return scratch[0..used];
 }
 
 fn binaryMedia(bytes: Bytes) bool {
@@ -132,6 +168,56 @@ test "a protected MPEG-1 Layer I frame is not a UTF-16 playlist" {
     frame[0..6].* = .{ 0xff, 0xfe, 0x44, 0xc0, 0x1b, 0x34 };
     try std.testing.expect(binaryMedia(&frame));
     try std.testing.expect(!binaryMedia("\xff\xfe#\x00E\x00X\x00T\x00M\x003\x00U\x00"));
+}
+
+test "sound resolves relative and absolute names from the Ghost without crossing its package root" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/ghost/master/voice");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/ghost/master/voice/effect.wav", .data = pcm.silence });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/ghost/shared.wav", .data = pcm.silence });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/root.wav", .data = pcm.silence });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.wav", .data = pcm.silence });
+    const paths: Paths = .{
+        .root = try tmp.dir.realPathFileAlloc(io, "pkg", a),
+        .master = try tmp.dir.realPathFileAlloc(io, "pkg/ghost/master", a),
+    };
+    const absolute = try std.fs.path.join(a, &.{ paths.master, "voice", "..", "voice", "effect.wav" });
+    const slash = try a.dupe(u8, absolute);
+    std.mem.replaceScalar(u8, slash, '\\', '/');
+    for ([_]Bytes{
+        "voice/effect.wav",
+        ".\\voice\\effect.wav",
+        "../shared.wav",
+        "..\\..\\root.wav",
+        "voice/gone/../effect.wav",
+        absolute,
+        slash,
+        try Access.winePath(a, absolute, .file),
+    }) |name| {
+        var source = try open(io, a, paths, name, false, false);
+        defer source.close(io);
+        try std.testing.expectEqual(800, source.totalFrames().?);
+    }
+    try std.testing.expectError(error.FileNotFound, open(io, a, paths, "../missing.wav", false, false));
+    try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../outside.wav", true, false));
+    for ([_]Bytes{
+        "../../../outside.wav",
+        "..\\..\\..\\pkg\\root.wav",
+        "voice/../../../../outside.wav",
+        "file:bad/../voice/effect.wav",
+        "NUL/../voice/effect.wav",
+        "\\\\host\\..\\..\\voice\\effect.wav",
+        try std.fs.path.join(a, &.{ paths.root, "..", "outside.wav" }),
+    }) |name| try std.testing.expectError(error.UnsafePath, open(io, a, paths, name, false, false));
+    if (builtin.os.tag == .linux) {
+        try tmp.dir.symLink(io, "..", "pkg/link", .{ .is_directory = true });
+        try std.testing.expectError(error.UnsafePath, open(io, a, paths, "../../link/outside.wav", false, false));
+    }
 }
 
 test "local audio rejects disguised text playlists, executables and link substitutions" {

@@ -830,7 +830,7 @@ test "package sound confines both absolute and relative playback and handles clo
     const outside = try std.mem.concat(gpa, u8, &.{ root, "-elsewhere/track.wav" });
     defer gpa.free(outside);
     const paths: Paths = .{ .master = master, .root = root };
-    for ([_]Bytes{ outside, "../escape.wav", "file:///file.wav", "https://host/a.mp3", "\\\\host\\a.wav", "C:track.wav", "song.m3u" }) |path| {
+    for ([_]Bytes{ outside, "../../../escape.wav", "file:///file.wav", "https://host/a.mp3", "\\\\host\\a.wav", "C:track.wav", "song.m3u" }) |path| {
         try std.testing.expectError(error.UnsafePath, Source.open(io, gpa, paths, path, false, false));
     }
     var source = try Source.open(io, gpa, paths, inside, false, false);
