@@ -234,6 +234,8 @@ pub const Gesture = struct {
     // Repaint changed the stationary target (cursor, tooltip and link hover).
     feedback_only: bool = false,
     visibility_interrupted: bool = false,
+    // Publication serial of the windows sampled by this display tick.
+    geometry_frame: ?u32 = null,
     input: t.Input,
     // Capture click time before queueing: SHIORI may still be speaking.
     at: ?u64 = null,
@@ -363,6 +365,7 @@ pub const Snapshot = struct {
     balloon: t.Pack,
     generation: u64,
     balloon_frame: u32 = 0,
+    read_geometry: bool = false,
     pointer_version: u64 = 0,
     input: bool = false,
     editor_serial: u64 = 0,
@@ -398,6 +401,7 @@ pub const Snapshot = struct {
 
     fn inheritResets(self: *Snapshot, previous: *const Snapshot) void {
         self.minimize = self.minimize or previous.minimize;
+        self.read_geometry = self.read_geometry or previous.read_geometry;
         self.reset = self.reset or previous.reset;
         self.reset_balloons = self.reset_balloons or previous.reset_balloons;
     }
@@ -598,6 +602,8 @@ pub const Bridge = struct {
     display_dpi: std.atomic.Value(u32) = .init(96),
     restore_minimized: std.atomic.Value(bool) = .init(false),
     mutex: Io.Mutex = .init,
+    // Interpreter-owned until publish attaches it to the next snapshot.
+    read_geometry: bool = false,
     pending: ?Snapshot = null,
     pending_menu: ?Snapshot = null,
     pending_feedback: ?Feedback = null,
@@ -954,6 +960,10 @@ pub const Bridge = struct {
         const slot = if (snapshot.popup != null) &self.pending_menu else &self.pending;
         var old = slot.*;
         slot.* = snapshot;
+        if (self.read_geometry) {
+            slot.*.?.read_geometry = true;
+            self.read_geometry = false;
+        }
         if (old) |*prev| slot.*.?.inheritResets(prev);
         var obsolete: ?Snapshot = null;
         if (slot.*.?.popup) |*opening| {

@@ -209,6 +209,7 @@ const Menu = struct { key: MenuKey, mode: Mode };
 pub const View = struct {
     player: *const Player,
     characters: *const metadata.Characters = &.{},
+    selections: *const @import("../surface/selection.zig").Modes = &.{},
     status: Bytes = "",
     external: bool = false,
     extensions: ?t.Dispatcher = null,
@@ -246,8 +247,8 @@ const Snapshot = struct {
         return match orelse "";
     }
 
-    fn current(s: *const Snapshot) t.Pack {
-        return .{ .name = s.info.name, .path = s.info.root, .ghost_dir = s.info.ghost_dir, .sakura = s.info.sakura, .kero = s.info.kero, .metadata = s.info.metadata };
+    fn current(info: *const t.Identity) t.Pack {
+        return .{ .name = info.name, .path = info.root, .ghost_dir = info.ghost_dir, .sakura = info.sakura, .kero = info.kero, .metadata = info.metadata };
     }
 
     fn installedGhost(info: t.Identity, path: Bytes, dir: Bytes) ?t.Pack {
@@ -255,11 +256,11 @@ const Snapshot = struct {
         return if (dir.len == 0 or samePath(pack.ghost_dir, dir)) pack else null;
     }
 
-    fn ghost(s: *const Snapshot, key: Bytes) ?Target {
-        const pack = s.current();
+    fn ghost(info: *const t.Identity, key: Bytes) ?Target {
+        const pack = current(info);
         if (after(key, "currentghost.")) |field| return .{ .field = field, .pack = pack, .local = true };
         if (Selector.parse(key, "ghostlist")) |sel| {
-            var target = sel.select(s.info.installed, pack, true) orelse return null;
+            var target = sel.select(info.installed, pack, true) orelse return null;
             if ((sel.name == null and sel.index == null) or (pack.path.len != 0 and samePath(pack.path, target.pack.path))) {
                 target.local = true;
                 target.pack = pack;
@@ -269,12 +270,12 @@ const Snapshot = struct {
         const sel = Selector.parse(key, "activeghostlist") orelse return null;
         // Each resident receives the other active Ghosts in controller order.
         // Its own active list starts with itself.
-        const local = if (sel.name) |name| matches(pack, name, true) or is(name, s.info.id) else (sel.index orelse 0) == 0;
+        const local = if (sel.name) |name| matches(pack, name, true) or is(name, info.id) else (sel.index orelse 0) == 0;
         var found: ?Target = if (local) .{ .field = sel.field, .pack = pack, .index = 0, .local = true } else null;
         if (sel.name == null and local) return found;
-        for (s.info.active, 1..) |peer, index| {
+        for (info.active, 1..) |peer, index| {
             if (sel.index != null and sel.index.? != index) continue;
-            var p = installedGhost(s.info, peer.path, peer.ghost_dir) orelse t.Pack{ .name = peer.name, .path = peer.path, .metadata = peer.metadata };
+            var p = installedGhost(info.*, peer.path, peer.ghost_dir) orelse t.Pack{ .name = peer.name, .path = peer.path, .metadata = peer.metadata };
             p.name = peer.name;
             p.sakura = peer.sakura;
             p.kero = peer.kero;
@@ -325,6 +326,21 @@ const Snapshot = struct {
         return target.read(packs, non_ghost, buf);
     }
 
+    const ScopeField = struct {
+        id: u32,
+        tag: Bytes,
+
+        fn parse(field: Bytes) ?ScopeField {
+            const rest = after(field, "scope(") orelse return null;
+            const raw, const tag = std.mem.cut(u8, rest, ").") orelse return null;
+            return .{ .id = unsigned(u32, raw) orelse return null, .tag = tag };
+        }
+
+        fn position(key: ScopeField) bool {
+            return is(key.tag, "x") or is(key.tag, "y") or is(key.tag, "rect");
+        }
+    };
+
     fn scope(s: *const Snapshot, field: Bytes, buf: *[32]u8) ?Bytes {
         const p = s.live.player;
         if (is(field, "scope.count")) {
@@ -332,11 +348,14 @@ const Snapshot = struct {
             for (p.scopes[0..p.count]) |*actor| maximum = @max(actor.id, maximum);
             return decimal(buf, @as(u64, maximum) + 1);
         }
-        const rest = after(field, "scope(") orelse return null;
-        const raw, const tag = std.mem.cut(u8, rest, ").") orelse return null;
-        const id = unsigned(u32, raw) orelse return null;
+        const key = ScopeField.parse(field) orelse return null;
+        const id = key.id;
+        const tag = key.tag;
         if (is(tag, "surface.num")) return decimal(buf, p.surface(id) orelse return null);
-        if (is(tag, "x") or is(tag, "y") or is(tag, "rect")) {
+        if (key.position()) {
+            if (p.surface(id)) |pose| {
+                if (pose < 0 and p.shell_lock == .unlocked and !s.live.selections.active.contains(id)) return null;
+            }
             for (s.owner.windows) |win| {
                 if (win.scope != id) continue;
                 if (win.relative_to != null) return null;
@@ -408,7 +427,7 @@ const Snapshot = struct {
                 const packs = if (ghost_kind) s.info.installed else @field(s.info, kind ++ "s");
                 if (is(sel.field, "install_time") or DescriptorProperty.parse(sel.field) != null) {
                     target.pack = if (local)
-                        s.current()
+                        current(&s.info)
                     else if (is(kind, "balloon") and samePath(pack.path, s.info.balloon.path))
                         s.info.balloon
                     else
@@ -477,7 +496,7 @@ const Snapshot = struct {
             if (i >= info.balloons.len) return null;
             return s.readTarget(.{ .field = sel.field, .pack = info.balloons[i], .index = i }, info.balloons, true, buf);
         }
-        const target = s.ghost(key) orelse return null;
+        const target = ghost(&s.info, key) orelse return null;
         if (s.readTarget(target, info.installed, false, buf)) |value| return value;
         const field = target.field;
         if (!target.local) return null;
@@ -517,7 +536,7 @@ const Snapshot = struct {
     }
 
     fn localField(s: *const Snapshot, key: Bytes) ?Bytes {
-        const target = s.ghost(key) orelse return null;
+        const target = ghost(&s.info, key) orelse return null;
         return if (target.local) target.field else null;
     }
 };
@@ -669,18 +688,48 @@ pub const Properties = struct {
         };
     }
 
+    fn validCommand(c: t.Control) bool {
+        const args = c.args;
+        if (args.len < 4 or args.len > 3 + 256 or !is(args[1], "property") or args[2].len == 0) return false;
+        const set = c.kind == .set_property;
+        if (set) {
+            if (!is(args[0], "set") or args.len != 4) return false;
+        } else {
+            if (c.kind != .get_property or !is(args[0], "get") or std.mem.trim(u8, args[2], " \t").len == 0) return false;
+            for (args[2]) |byte| if (std.ascii.isControl(byte)) return false;
+        }
+        for (args[2..], 2..) |arg, i| {
+            if (arg.len > @as(usize, if (set and i == 3) 64 * 1024 else 4096) or !safe(arg)) return false;
+        }
+        return true;
+    }
+
+    /// Preflight without reading extensions or usernames: the entire GET,
+    /// including those potentially reentrant lookups, runs once after display.
+    pub fn needsGeometry(c: t.Control, info: t.Identity, player: *const Player, unmeasured: t.ScopeMask) bool {
+        if (c.kind != .get_property or unmeasured == 0 or !validCommand(c)) return false;
+        var local = info;
+        local.root = Snapshot.root(info);
+        for (c.args[3..]) |key| {
+            const target = Snapshot.ghost(&local, key) orelse continue;
+            if (!target.local) continue;
+            const field = Snapshot.ScopeField.parse(target.field) orelse continue;
+            if (!field.position()) continue;
+            for (player.scopes[0..player.count], 0..) |*actor, i| {
+                if (actor.id != field.id) continue;
+                if (actor.pose >= 0 and unmeasured & (@as(t.ScopeMask, 1) << @intCast(i)) != 0) return true;
+                break;
+            }
+        }
+        return false;
+    }
+
     /// Only extension properties of this live Ghost cross into SHIORI. Never
     /// treat an unknown baseware key as an arbitrary SHIORI resource or event.
     pub fn command(self: *Properties, gpa: Allocator, a: Allocator, c: t.Control, vars: t.Variables, d: t.Dispatcher) !?t.Event {
+        if (!validCommand(c)) return null;
         const args = c.args;
-        if (args.len < 4 or args.len > 3 + 256 or !is(args[1], "property") or args[2].len == 0) return null;
         const set = c.kind == .set_property;
-        if (set) {
-            if (!is(args[0], "set") or args.len != 4) return null;
-        } else if (c.kind != .get_property or !is(args[0], "get")) return null;
-        for (args[2..], 2..) |arg, i| {
-            if (arg.len > @as(usize, if (set and i == 3) 64 * 1024 else 4096) or !safe(arg)) return null;
-        }
         const snap = Snapshot.from(vars);
         if (snap) |s| if (s.live.external) return null;
         const encoding = if (snap) |s| s.info.charset else "UTF-8";
@@ -698,8 +747,6 @@ pub const Properties = struct {
             } else if (self.pointer) |pointer| try pointer.write(gpa, field, args[3]);
             return null;
         }
-        if (std.mem.trim(u8, args[2], " \t").len == 0) return null;
-        for (args[2]) |byte| if (std.ascii.isControl(byte)) return null;
         // ValueNotify can replace the active program inside d.send. Finish
         // reading borrowed arguments and metadata before the first request.
         const callback = try a.dupe(u8, args[2]);

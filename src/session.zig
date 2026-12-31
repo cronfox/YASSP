@@ -895,6 +895,178 @@ test "movement peers resolve live foreign script bases by instance and forget re
     }
 }
 
+test "first boot reads the displayed Shell before continuing, then waits for a changed sparse pose" {
+    const Engine = struct {
+        early: bool = false,
+        pose: bool = false,
+
+        fn exchange(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const msg = try @import("protocol.zig").parse(a, raw);
+            const id = msg.get("ID") orelse return error.MissingEvent;
+            if (is(id, "OnFirstBoot")) return "SHIORI/3.0 200 OK\r\nValue: \\0\\s[0]\\p[42]\\s[10]" ++
+                "\\![get,property,OnPose,currentghost.scope(42).surface.num]" ++
+                "\\![get,property,OnPosition,currentghost.scope(0).rect,ghostlist.current.scope(0).x,activeghostlist.index(0).scope(0).y]" ++
+                "\\![raise,OnAfter]\r\n\r\n";
+            if (is(id, "OnPose")) self.pose = is(msg.get("Reference0") orelse "", "10");
+            if (is(id, "OnPosition") or is(id, "OnAfter")) self.early = true;
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    };
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var engine: Engine = .{};
+    s.client.context = &engine;
+    s.client.call = Engine.exchange;
+    s.stage.info.first = true;
+    try s.startup();
+    var first = f.bridge.take() orelse return error.MissingFrame;
+    defer first.memory.deinit();
+    try std.testing.expectEqual(2, first.scene.actors.len);
+    try std.testing.expectEqual(10, first.scene.actors[1].surface);
+    const now = s.stage.player.due;
+    // The first native tick reports the desktop *before* applying the frame.
+    try f.bridge.post(.{ .input = .{ .kind = .tick, .geometry = .{} } });
+    try drainGestures(a, s);
+    try s.advance(now);
+    try std.testing.expect(engine.pose and !engine.early and s.stage.player.busy);
+
+    // Turning the page of a nested reply does not replace the suspended
+    // caller or consume its position request.
+    try s.stage.player.webReply("\\_q\\x");
+    try s.advance(now);
+    try std.testing.expect(s.stage.player.waiting);
+    s.turnPage(now);
+    try s.advance(now);
+    try std.testing.expect(!engine.early);
+
+    var peer: AppearancePeer = .{ .turns = &.{
+        .{ .id = "OnPosition", .refs = &.{ "-240,12,-40,312", "-140", "312" } },
+        .{ .id = "OnAfter" },
+    } };
+    peer.attach(s);
+    var windows = [_]screen.Window{
+        .{ .scope = 0, .rect = .{ .x = -240, .y = 12, .w = 200, .h = 300 } },
+        .{ .scope = 42, .rect = .{ .x = 20, .y = 12, .w = 80, .h = 100 } },
+    };
+    const tick = t.Input{ .kind = .tick, .geometry = .{ .windows = &windows } };
+    try f.bridge.post(.{ .input = tick, .geometry_frame = first.balloon_frame });
+    try drainGestures(a, s);
+    try s.advance(now);
+    try std.testing.expect(peer.turns.len == 0 and !s.stage.player.busy);
+
+    s.client.context = &engine;
+    s.client.call = Engine.exchange;
+    try s.stage.start("\\p[42]\\s[11]\\![get,property,OnPosition,currentghost.scope(42).rect]\\![raise,OnStale]", false, 0);
+    try s.advance(0);
+    try s.publish(a, null, 0, &.{});
+    var changed = f.bridge.take() orelse return error.MissingFrame;
+    defer changed.memory.deinit();
+    try f.bridge.post(.{ .input = tick, .geometry_frame = first.balloon_frame });
+    try drainGestures(a, s);
+    try s.advance(1);
+    try std.testing.expect(!engine.early and s.stage.player.busy);
+    windows[1].rect.w = 150;
+    peer.turns = &.{
+        .{ .id = "OnPosition", .refs = &.{"20,12,170,112"}, .reply = "\\![raise,OnMoved]" },
+        .{ .id = "OnMoved" },
+    };
+    peer.attach(s);
+    try f.bridge.post(.{ .input = tick, .geometry_frame = changed.balloon_frame });
+    try drainGestures(a, s);
+    try s.advance(2);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(peer.turns.len == 0 and !s.stage.player.busy);
+}
+
+test "position callbacks skip absent scopes and headless playback, expire and cannot outlive their talk" {
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer: AppearancePeer = .{ .turns = &.{
+        .{ .id = "OnAbsent" },
+        .{ .id = "OnHeadless" },
+        .{ .id = "OnTimeout" },
+        .{ .id = "OnReplacement" },
+        .{ .id = "OnClosing" },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\p[42]\\![get,property,OnAbsent,currentghost.scope(42).x,currentghost.scope(77).rect,currentghost.scope(-1).y]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(!s.stage.player.busy);
+    f.bridge.config.headless = true;
+    try s.stage.start("\\![get,property,OnHeadless,currentghost.scope(0).y]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(!s.stage.player.busy);
+    f.bridge.config.headless = false;
+    try s.stage.start("\\![get,property,OnTimeout,currentghost.scope(0).x]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(s.stage.player.busy);
+    try s.advance(10000);
+    try std.testing.expect(s.stage.player.busy);
+    // An already placed scope can be waiting for a new pose without any
+    // additional startup position queries.
+    s.placed_scopes = s.stage.player.count;
+    try s.publish(a, null, 0, &.{});
+    const deadline = s.geometryDeadline().?;
+    try s.advance(deadline - 1);
+    try std.testing.expect(s.stage.player.busy);
+    try s.advance(deadline);
+    try std.testing.expect(!s.stage.player.busy);
+    try s.stage.start("\\![get,property,OnStale,currentghost.scope(0).rect]", false, 10001);
+    try s.advance(10001);
+    try s.stage.start("\\![raise,OnReplacement]", false, 10002);
+    try s.advance(10002);
+    try std.testing.expect(!s.stage.player.busy);
+    s.close_by = 20000;
+    try s.stage.start("\\![get,property,OnClosing,currentghost.scope(0).rect]", false, 10003);
+    try s.advance(10003);
+    try std.testing.expect(peer.turns.len == 0 and !s.stage.player.busy);
+}
+
+test "geometry-free presentation releases the waiting GET once without inventing positions or waiting again" {
+    var arena = Arena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    var peer: AppearancePeer = .{ .turns = &.{
+        .{ .id = "OnRect" },
+        .{ .id = "OnBase" },
+    } };
+    peer.attach(s);
+    try s.stage.start("\\![get,property,OnRect,currentghost.scope(0).rect]\\![get,property,OnBase,currentghost.scope(0).x]", false, 0);
+    try s.advance(0);
+    try std.testing.expect(s.stage.player.busy);
+    try s.stage.publish(&s.properties, null, 0, &.{});
+    var snapshot = f.bridge.take() orelse return error.MissingFrame;
+    defer snapshot.memory.deinit();
+    try f.bridge.post(.{
+        .input = .{ .kind = .tick, .can_position = false, .shell_visible = true, .geometry = .{} },
+        .geometry_frame = snapshot.balloon_frame,
+    });
+    try drainGestures(a, s);
+    try s.advance(1);
+    try std.testing.expect(peer.turns.len == 0 and !s.stage.player.busy);
+}
+
 test "screen handover errors do not consume HWND discovery or fabricate panel origins" {
     const Capture = struct {
         received: bool = false,
@@ -9456,6 +9628,8 @@ test "selectmode freezes the current pose and drag across transparent pixels unt
     defer renderer.deinit(gpa);
     const view = try renderer.draw(io, gpa, a, snap.scene);
     try std.testing.expectEqual(64, view.frames[0].bitmap.?.width);
+    session.properties.windows = &.{.{ .scope = 0, .rect = .{ .x = 30, .y = 10, .w = 64, .h = 48 } }};
+    try std.testing.expectEqualStrings("30,10,94,58", try translate.expand(a, "%property[currentghost.scope(0).rect]", try session.variables(a, false, null)));
     const down = view.hit(.{}, .{ .x = 48, .y = 26 });
     try std.testing.expect(down.part == .shell and down.region.nodrag);
     try session.gesture(a, .{ .input = .{ .kind = .down }, .hit = down });
@@ -16309,6 +16483,18 @@ const Session = struct {
     temporary_pending: bool = false,
     screen: t.Point = .{},
     geometry: screen.State = .{},
+    measured_shell: ?u64 = null,
+    unmeasured: t.ScopeMask = 0,
+    geometry_wait: ?struct {
+        // The consumed token's arguments belong to the suspended program.
+        // Never use them after replacement, restart or interruption.
+        control: t.Control,
+        owner: u64,
+        depth: usize,
+        frame: u32,
+        expires: u64 = std.math.maxInt(u64),
+        ready: bool = false,
+    } = null,
     handles: [t.max_scopes]t.WindowHandles = undefined,
     offscreen: bool = false,
     shell_visible: bool = false,
@@ -16721,6 +16907,12 @@ const Session = struct {
             };
         }
         try self.stage.publish(&self.properties, popup, scope, resources);
+        // Startup may spend time querying default positions before the
+        // desktop gets its first frame. Charge only time after publication.
+        if (self.geometry_wait) |*pending| {
+            if (pending.frame == self.stage.balloon_frame and pending.expires == std.math.maxInt(u64))
+                pending.expires = relay.time(self.io) +| 3000;
+        }
     }
 
     fn publicScript(self: *const Session) Bytes {
@@ -16917,6 +17109,7 @@ const Session = struct {
         var vars = try self.properties.variables(self.io, a, self.stage.info, self.screen, self.username, .{
             .player = &self.stage.player,
             .characters = &self.stage.outfit.characters,
+            .selections = &self.stage.shell_modes,
             .status = try self.status(a),
             .external = external,
             .extensions = if (external) null else self.dispatcher(),
@@ -17276,6 +17469,7 @@ const Session = struct {
             // Replacing the root without changing the generation must
             // invalidate both unused eligibility and pending consent.
             self.desktop_restarts +%= 1;
+            self.geometry_wait = null;
             self.bin_allowed = null;
             self.bin_pending = null;
             self.upgrade_generation = null;
@@ -17397,6 +17591,7 @@ const Session = struct {
 
     fn finishTalk(self: *Session, a: Allocator, interrupted: bool) !void {
         if (interrupted) {
+            self.geometry_wait = null;
             self.sntp.cancel(self.io);
             self.cancelHeadlines();
             self.cancelShell();
@@ -17615,7 +17810,12 @@ const Session = struct {
     }
 
     fn pose(self: *Session, a: Allocator, scope: u32) !void {
-        const id = self.stage.player.surface(scope) orelse return;
+        const player = &self.stage.player;
+        const id = for (player.scopes[0..player.count], 0..) |*actor, i| {
+            if (actor.id != scope) continue;
+            self.unmeasured |= @as(t.ScopeMask, 1) << @intCast(i);
+            break actor.pose;
+        } else return;
         const previous = self.stage.outfit.poses.get(scope) orelse -1;
         const external = self.stage.player.external;
         const depth = self.depth + 1;
@@ -18848,6 +19048,9 @@ const Session = struct {
         self.hover = null;
         // A page turn invalidates old gestures but continues the same talk.
         const previous = self.stage.generation;
+        if (self.geometry_wait) |*pending| {
+            if (pending.owner == self.desktopToken()) pending.owner +%= 1;
+        }
         self.stage.generation +%= 1;
         if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
         if (self.upgrade_generation == previous) self.upgrade_generation = self.stage.generation;
@@ -19011,6 +19214,16 @@ const Session = struct {
     fn consumeInput(self: *Session, a: Allocator, data: relay.Input) !void {
         var memory = data.memory;
         defer memory.deinit();
+        if (data.value.geometry_frame) |frame| {
+            if (!self.stage.dirty and frame == self.stage.balloon_frame and self.stage.player.shell_lock == .unlocked) {
+                self.measured_shell = self.stage.shell_revision;
+                self.unmeasured = 0;
+            }
+            // A newer snapshot may have absorbed the requested one.
+            if (self.geometry_wait) |*pending| {
+                if (@as(i32, @bitCast(frame -% pending.frame)) >= 0) pending.ready = true;
+            }
+        }
         if (data.value.relations != null) {
             // Transfer the queued peer names and rectangles before dispatch:
             // even an OnOtherOverlap reply can move against the new snapshot.
@@ -20436,6 +20649,34 @@ const Session = struct {
         } else null);
     }
 
+    fn deferGeometry(self: *Session, c: t.Control) bool {
+        const stage = &self.stage;
+        if (self.depth >= max_depth or self.bridge.config.headless or self.close_by != null or
+            self.bridge.stop.isSet() or stage.player.shell_lock != .unlocked) return false;
+        const pending = if (self.measured_shell == stage.shell_revision) self.unmeasured else std.math.maxInt(t.ScopeMask);
+        if (!Properties.needsGeometry(c, stage.info, &stage.player, pending)) return false;
+
+        // Publish just the prefix. A suspended desktop may never return a
+        // tick; never block incoming events while the script waits.
+        self.geometry_wait = .{
+            .control = c,
+            .owner = self.desktopToken(),
+            .depth = stage.player.depth,
+            .frame = stage.balloon_frame +% 1,
+        };
+        stage.dirty = true;
+        self.bridge.read_geometry = true;
+        self.log_context.log(.verbose, .player, "wait.geometry", "frame={d}", .{self.geometry_wait.?.frame});
+        return true;
+    }
+
+    fn geometryDeadline(self: *const Session) ?u64 {
+        const pending = if (self.geometry_wait) |*w| w else return null;
+        if (pending.owner != self.desktopToken() or pending.depth != self.stage.player.depth or
+            pending.ready or self.close_by != null or self.bridge.stop.isSet()) return null;
+        return pending.expires;
+    }
+
     fn advance(self: *Session, now: u64) !void {
         const stage = &self.stage;
         const entered = relay.time(self.io);
@@ -20465,7 +20706,18 @@ const Session = struct {
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
             const callback = stage.player.web_parent != null;
-            const effect = stage.player.stepWithSurfaces(now, stage.poseFilter(), .{
+            var readback: ?t.Control = null;
+            if (self.geometry_wait) |pending| {
+                if (pending.owner != self.desktopToken()) {
+                    self.geometry_wait = null;
+                } else if (pending.depth == stage.player.depth) {
+                    if (self.geometryDeadline()) |deadline| if (now < deadline) break;
+                    self.geometry_wait = null;
+                    readback = pending.control;
+                    stage.player.due = @max(stage.player.due, now);
+                }
+            }
+            const effect: ?t.Effect = if (readback) |c| .{ .control = c } else stage.player.stepWithSurfaces(now, stage.poseFilter(), .{
                 .motion = &stage.outfit.motion,
                 .dirty = &stage.dirty,
                 .speech_revision = stage.revision,
@@ -20585,6 +20837,7 @@ const Session = struct {
                     };
                 },
                 .control => |c| {
+                    if (readback == null and c.kind == .get_property and self.deferGeometry(c)) break;
                     self.log_context.log(.verbose, .player, "control", "kind={s} scope={d}", .{ @tagName(c.kind), c.scope });
                     if (c.kind == .animation or c.kind == .surface) drew = true;
                     self.voice_origin = stage.player.voice_generation;
@@ -20620,7 +20873,7 @@ const Session = struct {
         if (player.traffic.downloading()) next = @min(next, now +| 125);
         if (self.sntp.active) |ticket| next = @min(next, ticket.expires);
         if (player.busy and self.pending_balloon == null and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())
-            next = @min(next, player.due);
+            next = @min(next, self.geometryDeadline() orelse player.due);
         const hover_at: ?u64 = if (self.hover) |h| h.at else null;
         const headline_at: ?u64 = if (self.headlines) |pending| pending.due else null;
         const drop_at: ?u64 = if (self.pending_drop) |pending| pending.due else null;

@@ -436,6 +436,50 @@ test "temporary Ghost desktop forwards xdg visibility changes even when every re
     }
 }
 
+test "requested geometry survives coalescing and acknowledges one applied frame even without monitor coordinates" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    const shell = t.Pack{ .name = "Shell", .path = path };
+    const balloon = t.Pack{ .name = "", .path = "" };
+    var bridge = relay.Bridge{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .config = .{ .base = path, .identity = .{ .id = "test", .name = "Test", .sakura = "A", .shell = shell, .balloon = balloon }, .headless = false, .trace = false },
+        .jobs = .empty,
+    };
+    defer bridge.deinit();
+    var desktop = Desktop.init(&bridge, shell);
+    defer desktop.deinit();
+    bridge.read_geometry = true;
+    for (1..3) |serial| bridge.publish(.{
+        .memory = .init(testing.allocator),
+        .generation = 1,
+        .balloon_frame = @intCast(serial),
+        .scene = .{ .actors = &.{.{ .surface = -1 }}, .shell = path, .balloon = "" },
+        .shell = shell,
+        .balloon = balloon,
+    });
+    var input = t.Input{ .kind = .tick, .can_position = false };
+    _ = try Desktop.update(&desktop, input);
+    try testing.expect(bridge.next() == null);
+    Desktop.didPresent(&desktop);
+    // Suspended GTK ticks have no sample; they must not acknowledge a
+    // measurement or erase the previous monitor observations.
+    _ = try Desktop.update(&desktop, input);
+    try testing.expect(bridge.next() == null);
+    input.geometry = .{};
+    _ = try Desktop.update(&desktop, input);
+    var ack = (bridge.next() orelse return error.MissingReadback).input;
+    defer ack.memory.deinit();
+    try testing.expectEqual(2, ack.value.geometry_frame.?);
+    try testing.expectEqual(0, ack.value.input.geometry.?.windows.len);
+    Desktop.didPresent(&desktop);
+    _ = try Desktop.update(&desktop, input);
+    try testing.expect(bridge.next() == null);
+}
+
 test "screen samples reach the interpreter before movement completion without waking on cursor-only ticks" {
     var bridge = relay.Bridge{
         .io = testing.io,
@@ -637,6 +681,7 @@ pub const Desktop = struct {
     screen: t.Point = .{},
     geometry: @import("desktop/screen.zig").Storage = .{},
     movement_presented: bool = false,
+    presented_frame: ?u32 = null,
     presentations: Stage.FrameSample = .{},
     paint_us: i64 = 0,
     frame_pending: bool = false,
@@ -690,6 +735,7 @@ pub const Desktop = struct {
         self.frame_pending = false;
         defer self.paint_us = 0;
         const data = &self.current.?;
+        self.presented_frame = data.balloon_frame;
         const skipped = self.presentations.take(self.bridge.io, data.trace, data.generation, false) orelse return;
         var visible: usize = 0;
         if (!self.suppressed) {
@@ -833,8 +879,12 @@ pub const Desktop = struct {
             self.cursor = input.cursor;
             self.bridge.setCursor(input.cursor);
         }
+        // Input is the native readback of the previous presentation, never
+        // of the snapshot taken below. A hidden or unpositionable Shell also
+        // completes a request, even if the window list is still empty.
+        const readback = if (self.current) |*data| input.geometry != null and data.read_geometry and self.presented_frame == data.balloon_frame else false;
         const geometry_changed = if (input.geometry) |data| !data.eql(self.geometry.view()) else false;
-        if (new_handles or geometry_changed or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or
+        if (readback or new_handles or geometry_changed or (input.screen.x > 0 and !std.meta.eql(input.screen, self.screen)) or
             input.shell_visible != self.shell_visible or input.offscreen != self.offscreen or input.idle_ms != null)
         {
             var status = input;
@@ -846,8 +896,9 @@ pub const Desktop = struct {
             if (input.screen.x > 0) self.screen = input.screen;
             self.offscreen = input.offscreen;
             self.shell_visible = input.shell_visible;
-            try self.bridge.post(.{ .input = status });
-            if (input.geometry) |data| self.geometry.store(data);
+            try self.bridge.post(.{ .input = status, .geometry_frame = if (status.geometry != null) self.presented_frame else null });
+            if (readback) self.current.?.read_geometry = false;
+            if (status.geometry) |data| self.geometry.store(data);
         }
         if (self.movement_presented) {
             self.movement_presented = false;
@@ -870,6 +921,7 @@ pub const Desktop = struct {
             return;
         };
         const first = self.current == null;
+        const retry_readback = if (self.current) |*old| old.read_geometry else false;
         if (self.current) |*old| {
             self.pointer.sync(old, &data);
             if (old.generation != data.generation) self.hover = null;
@@ -885,6 +937,8 @@ pub const Desktop = struct {
             if (data.show_taskbar) result.show_taskbar = true;
         }
         self.current = data;
+        // Recovery can replace a failed first draw before didPresent.
+        if (retry_readback) self.current.?.read_geometry = true;
         // A removed scope cannot deliver another native capture event.
         // Cancel before the adapter reuses its window records, without
         // committing a partial drag against the new Ghost layout.
