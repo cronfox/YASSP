@@ -46,7 +46,7 @@
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、`GET Word`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 启动、切换、热恢复、关闭、销毁、消灭、设备状态、对话、输入、选择、翻译和多 Ghost 通知 | [事件表](shiori-events.md)区分参数、回退和来源。无法获知系统空闲状态时按本会话计算空闲时间 |
 | [SHIORI Resource](ssp-2025.md#shiori-resource) | 引擎资料、称呼、推荐与门户站点（含无链接标题和分隔线）、提示、菜单标题与显隐、AI 状态 | 数据不等于指令。保留固定的 Language 入口、解除对话限制和敏感操作确认 |
-| [Property System](ssp-2025.md#property-system) | 通过 `%property[...]` 和脚本回调查询系统、角色、包、布局、使用历史，支持指定的可写属性 | 无法取得的窗口绝对坐标不伪造。缺失值与已知空值不同；扩展属性只请求当前 Ghost |
+| [Property System](ssp-2025.md#property-system) | 通过 `%property[...]` 和脚本回调查询系统、角色、包、布局、使用历史，支持指定的可写属性 | Wayland layer-shell 只知道工作区大小时，角色 `.rect` 使用该工作区内的坐标，绝对 `.x`、`.y` 无值。缺失值与已知空值不同；扩展属性只请求当前 Ghost |
 | [本地消息、资料](usage.md#ghost-私有设置和本地消息)和[邮件](usage.md#邮箱和日历提供方) | 向当前实例发送单行消息；按授权提供资料或离线邮件统计 | 不读取系统登录名、不登录邮箱，不自动联系网络消息服务 |
 | [离线语音](usage.md#离线朗读和识别)与[本地音乐](usage.md#ghost-音效和本地音乐) | 用户选择朗读或识别单个 WAV；按本机解码能力播放包内音效和本地音频，支持长曲目、暂停续播、循环、等待和静音。关闭气球不停止音频。`ssp` 模式支持本地 Ghost 歌单中的绝对路径，包括 Wine 的 `Z:\` | 不录麦克风，不跟随播放列表或网络音源；受限模式下包外播放需本次会话选取或拖放 |
 | [时间和系统服务](usage.md#时间比较和系统操作) | 通过指定的 SNTP 服务比时；校时优先请求系统对时，明确失败时按有效时差回退。根据系统可用信息通知电源、会话、回收站等变化 | 校时需另行配置和系统权限，受限模式分别确认比时和校时 |

@@ -421,12 +421,19 @@ const Snapshot = struct {
             }
             for (s.owner.windows) |win| {
                 if (win.scope != id) continue;
-                if (win.relative_to != null) return null;
                 const rect = win.rect;
-                const base = win.surface_base orelse t.Point{ .x = @divFloor(rect.w, 2), .y = rect.h };
-                if (is(tag, "x")) return decimal(buf, @as(i64, rect.x) + base.x);
-                if (is(tag, "y")) return decimal(buf, @as(i64, rect.y) + base.y);
-                const coords = .{ rect.x, rect.y, geometry.right(rect), geometry.bottom(rect) };
+                if (!is(tag, "rect")) {
+                    if (win.relative_to != null) return null;
+                    const base = win.surface_base orelse t.Point{ .x = @divFloor(rect.w, 2), .y = rect.h };
+                    if (is(tag, "x")) return decimal(buf, @as(i64, rect.x) + base.x);
+                    return decimal(buf, @as(i64, rect.y) + base.y);
+                }
+                // Layer-shell can measure the window even when the compositor
+                // doesn't say which edge a panel occupies. Keep its local rect.
+                const origin = win.relative_to orelse t.Area{};
+                const left = @as(i64, rect.x) - origin.x;
+                const top = @as(i64, rect.y) - origin.y;
+                const coords = .{ left, top, left + rect.w, top + rect.h };
                 return std.fmt.bufPrint(buf, "{d},{d},{d},{d}", coords) catch
                     s.arena.print("{d},{d},{d},{d}", coords) catch null;
             }
@@ -938,6 +945,23 @@ test "runtime properties expand from the live local clock, scopes and package al
         "%property[activeghostlist.current.balloon.name]:%property[balloonlist.index(0).path] " ++
         "%property[ghostlist(A).scope(0).surface.num],%property[currentghost.scope(1).surface.num]";
     try testing.expectEqualStrings("U:A:Ace:B 1280×720 Pair/1/Other 昼:1 Blue:/b 7,-1", try @import("../sakura/translate.zig").expand(a, script, v));
+}
+
+test "Wayland scope rectangles use the local work area on a secondary output without a known panel edge" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p: Properties = .{ .windows = &.{.{
+        .scope = 0,
+        .rect = .{ .x = -240, .y = -108, .w = 200, .h = 300 },
+        .relative_to = .{ .x = -1920, .y = -120, .w = 1920, .h = 1080 },
+    }} };
+    defer p.deinit(testing.allocator);
+    var player = Player.init(testing.allocator, 0, 10);
+    defer player.deinit();
+    const vars = try p.variables(testing.io, a, sample, .{ .x = 1280, .y = 720 }, "U", .{ .player = &player });
+    const script = "%property[currentghost.scope(0).rect]";
+    try testing.expectEqualStrings("1680,12,1880,312", try @import("../sakura/translate.zig").expand(a, script, vars));
 }
 
 test "Wine properties round-trip package selectors without rewriting names, metadata URLs or history identities" {

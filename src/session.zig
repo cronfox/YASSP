@@ -1072,7 +1072,7 @@ test "screen handover errors do not consume HWND discovery or fabricate panel or
     const Capture = struct {
         received: bool = false,
         panel_unknown: bool = false,
-        coordinates_absent: bool = false,
+        read_rect: bool = false,
 
         fn call(ctx: *anyopaque, a: Allocator, raw: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -1081,7 +1081,11 @@ test "screen handover errors do not consume HWND discovery or fabricate panel or
             if (is(id, "OnDisplayChangeEx")) self.panel_unknown = is(msg.get("Reference1") orelse "", "0,0,1920,1080,24,1,unknown,");
             if (is(id, "OnDisplayHandover")) return "GET SHIORI/3.0\r\nID: not-a-response\r\n\r\n";
             if (is(id, "hwnd")) self.received = is(msg.get("Reference0") orelse "", "123") and is(msg.get("Reference1") orelse "", "456");
-            if (is(id, "OnRead")) self.coordinates_absent = msg.get("Reference0") == null and msg.get("Reference1") == null and msg.get("Reference2") == null;
+            if (is(id, "OnRead")) {
+                try std.testing.expect(msg.get("Reference0") == null and msg.get("Reference1") == null);
+                try std.testing.expectEqualStrings("30,980,80,1040", msg.get("Reference2") orelse return error.MissingRectangle);
+                self.read_rect = true;
+            }
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
@@ -1109,7 +1113,7 @@ test "screen handover errors do not consume HWND discovery or fabricate panel or
     try std.testing.expect(capture.received and capture.panel_unknown);
     try std.testing.expectEqual(123, session.stage.info.handles[0].shell);
     try session.property(a, .{ .kind = .get_property, .args = &.{ "get", "property", "OnRead", "currentghost.scope(0).x", "currentghost.scope(0).y", "currentghost.scope(0).rect" } }, 0);
-    try std.testing.expect(capture.coordinates_absent);
+    try std.testing.expect(capture.read_rect);
 }
 
 test "screen observations drive SHIORI changes, property callbacks and controller overlap including removal" {
