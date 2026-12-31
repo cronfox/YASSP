@@ -20,6 +20,7 @@ pub const Metadata = struct {
     descriptor: Bytes = "",
     surface: ?model.Surface = null,
     layout: Layout = .{},
+    window_scale: @import("desktop/scaling.zig").Animation = .{},
     scope: u32 = 0,
     no_move: bool = false,
     options: std.array_hash_map.Auto(model.CollisionOption, Bytes) = .empty,
@@ -53,6 +54,8 @@ pub const Settings = struct {
     /// When provided, only the returned RGBA pixels outlive the scratch arena.
     output: ?Allocator = null,
     metadata: ?*Metadata = null,
+    /// Measure the pose or defer resampling until the scene's display pass.
+    logical: bool = false,
     /// Ghost fallback; the shell can explicitly re-enable mouse movement.
     no_move: bool = false,
 };
@@ -131,7 +134,10 @@ pub const Batch = struct {
         }
         const snapshot = if (initial) try startup.select(arena, definitions, id, self.dressed) else self.dressed;
         var layout: Layout = .{};
+        var window: renderer.Window = undefined;
         const canvas = try renderer.compose(arena, definitions, .{ .context = &loader, .load = Loader.load }, id, snapshot, .{
+            .window = if (settings.metadata != null) &window else null,
+            .logical = settings.logical,
             .minimum = try loader.frameSize(definitions, id),
             .output = settings.output,
             .layout = if (settings.metadata != null) &layout else null,
@@ -143,13 +149,14 @@ pub const Batch = struct {
                 .descriptor = self.descriptor,
                 .surface = definitions.surfaces.get(id),
                 .layout = layout,
+                .window_scale = window.scale,
                 .scope = self.dressed.scope,
                 .no_move = self.no_move,
                 .options = definitions.collision_options,
-                .left = canvas.x,
-                .top = canvas.y,
-                .width = canvas.bitmap.width,
-                .height = canvas.bitmap.height,
+                .left = window.origin.x,
+                .top = window.origin.y,
+                .width = window.size.width,
+                .height = window.size.height,
             };
             var hits: HitData = .{ .loader = &loader, .owner = if (prepared != null) settings.output orelse arena else null };
             try hits.resolve(&meta);

@@ -13,7 +13,8 @@ pub const Axes = struct {
     }
 
     pub fn uniform(percent: u32) Axes {
-        return (Axes{}).effective(percent);
+        const axis = std.math.lossyCast(i32, @as(u64, percent) * 100);
+        return .{ .x = axis, .y = axis };
     }
 
     pub fn text(buf: *[16]u8, value: i32, comptime suffix: Bytes) Bytes {
@@ -22,6 +23,33 @@ pub const Axes = struct {
         if (n % 100 == 0) return std.fmt.bufPrint(buf, "{s}{d}" ++ suffix, .{ sign, n / 100 }) catch unreachable;
         if (n % 10 == 0) return std.fmt.bufPrint(buf, "{s}{d}.{d}" ++ suffix, .{ sign, n / 100, n % 100 / 10 }) catch unreachable;
         return std.fmt.bufPrint(buf, "{s}{d}.{d:0>2}" ++ suffix, .{ sign, n / 100, n % 100 }) catch unreachable;
+    }
+};
+
+/// SERIKO scales the entire window, not one image layer. Keep concurrent
+/// factors separate from the user's zoom and script tween until display.
+pub const Animation = struct {
+    x: f64 = 1,
+    y: f64 = 1,
+
+    pub fn include(self: *Animation, x: Bytes, y: Bytes) !void {
+        self.x *= (std.fmt.parseFloat(f64, x) catch return error.InvalidScale) / 100;
+        self.y *= (std.fmt.parseFloat(f64, y) catch return error.InvalidScale) / 100;
+        if (!std.math.isFinite(self.x) or !std.math.isFinite(self.y)) return error.InvalidScale;
+    }
+
+    pub fn apply(self: Animation, axes: Axes) Axes {
+        return .{ .x = axis(axes.x, self.x), .y = axis(axes.y, self.y) };
+    }
+
+    fn axis(value: i32, factor: f64) i32 {
+        if (factor == 1 or value == 0) return value;
+        // A zero animation axis leaves a one-pixel strip. A script-hidden
+        // character (value == 0) must instead stay hidden.
+        const scaled = @round(@as(f64, @floatFromInt(value)) * factor);
+        if (scaled == 0) return if ((value < 0) != (factor < 0)) -1 else 1;
+        const limit = std.math.maxInt(i32);
+        return @intFromFloat(std.math.clamp(scaled, -limit, limit));
     }
 };
 

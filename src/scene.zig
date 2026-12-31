@@ -231,23 +231,10 @@ fn fitAxis(value: i32, extent: i64) i32 {
     return if (result != 0) @intCast(result) else std.math.sign(value);
 }
 
-fn displayElement(buf: *[2][16]u8, scale: Axes, alpha: u8) sm.Element {
-    return .{
-        .id = 0,
-        .method = "overlay",
-        .file = "",
-        .scale = if (std.meta.eql(scale, Axes{})) null else .{
-            .x = Axes.text(&buf[0], scale.x, "%"),
-            .y = Axes.text(&buf[1], scale.y, "%"),
-        },
-        .alpha = alpha,
-    };
-}
-
 fn transform(engine: *Engine, gpa: Allocator, a: Allocator, bitmap: sm.Bitmap, scale: Axes, alpha: u8) !sm.Bitmap {
     if (std.meta.eql(scale, Axes{}) and alpha == 255) return bitmap;
     var buf: [2][16]u8 = undefined;
-    const element = displayElement(&buf, scale, alpha);
+    const element = image.displayElement(&buf, scale, alpha);
     // The GPU resampler doesn't reflect source coordinates.
     if (engine.mode != .cpu and element.scale != null and scale.x > 0 and scale.y > 0) {
         const size = try image.dimensions(bitmap, element);
@@ -269,6 +256,19 @@ fn baseAxis(value: ?i32, scale: i32, origin: i32, extent: u32, fallback: u32) i3
     const offset = @divTrunc(@as(i64, logical) * @abs(scale), 10000) - origin;
     const displayed = if (scale < 0) @as(i64, extent) - offset else offset;
     return std.math.cast(i32, displayed) orelse @intCast(fallback);
+}
+
+// Scaling a window leaves its base point fixed in desktop coordinates.
+// Keep this translation out of the bitmap's logical collision coordinates.
+fn pivotShift(base: ?i32, extent: u32, normal: i32, actual: i32, center: bool) i32 {
+    if (normal == actual) return 0;
+    const anchor: i64 = base orelse @as(i32, @intCast(if (center) extent / 2 else extent));
+    const reflected = @as(i64, extent) - anchor;
+    const before = (if (normal < 0) reflected else anchor) * @abs(normal);
+    const after = (if (actual < 0) reflected else anchor) * @abs(actual);
+    const delta = @divTrunc(before - after, 10000);
+    if (@abs(delta) > positioning.coordinate_limit) return 0;
+    return @intCast(delta);
 }
 
 // A retained picture owns its pixels and hit map independently of the
@@ -296,6 +296,7 @@ const Picture = struct {
             .paint_black = scene.paint_black,
             .no_move = scene.no_move,
             .metadata = metadata,
+            .logical = true,
             .output = a,
         });
         // A move changes the origin without growing the bitmap. The cached
@@ -555,6 +556,7 @@ const Slot = struct {
     seen: bool = false,
     hold_until: u64 = 0,
     displayed_base: ?t.Point = null,
+    pivot_shift: t.Point = .{},
 
     fn visible(self: *const Slot) bool {
         return self.shown and self.picture != null and self.scale.x != 0 and self.scale.y != 0;
@@ -577,6 +579,11 @@ const Slot = struct {
         if (scene.shell_locked or scene.selection_epoch < self.hold_until) return;
         self.shown = actor.surface >= 0;
         self.scale = actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale));
+        // Take the factor from the picture that actually survived resolution,
+        // including retained poses and policy changes without a new bitmap.
+        defer if (!scene.render_policy.ignore_seriko_move) {
+            if (self.picture) |*picture| self.scale = picture.metadata.window_scale.apply(self.scale);
+        };
         self.alpha = actor.alpha;
         if (self.request) |*key| {
             if (!self.canRetain(key, scene)) {
@@ -852,7 +859,7 @@ fn renderDialogue(io: Io, a: Allocator, scene: *const t.Scene, actor: *const t.A
     };
 }
 
-fn balloonOrigin(character: sm.Canvas, point: balloon.model.Point) !t.Point {
+fn balloonOrigin(character: t.Point, point: balloon.model.Point) !t.Point {
     return .{
         .x = std.math.add(i32, character.x, point.x) catch return error.InvalidBalloonOffset,
         .y = std.math.add(i32, character.y, point.y) catch return error.InvalidBalloonOffset,
@@ -874,7 +881,7 @@ fn alternatePlacement(options: *positioning.LiveOptions, b: *const balloon.Resul
     const percent = displayScale(bitmap, scale);
     if (percent != 100) {
         var buf: [2][16]u8 = undefined;
-        const size = try image.dimensions(bitmap, displayElement(&buf, Axes.uniform(percent), 255));
+        const size = try image.dimensions(bitmap, image.displayElement(&buf, Axes.uniform(percent), 255));
         bitmap.width = size.width;
         bitmap.height = size.height;
     }
@@ -1140,8 +1147,18 @@ pub const Renderer = struct {
                     body.surface_base = slot.displayed_base;
                 } else {
                     const base = slot.picture.?.referenceBase(descriptor.?, if (actor.selection == null) scene.shell_descriptor_revision else null, scene.ghost_descriptor);
+                    const axes = slot.picture.?.variant.?.scale;
+                    slot.pivot_shift = .{};
+                    if (!request_scene.render_policy.ignore_seriko_move and
+                        (meta.window_scale.x != 1 or meta.window_scale.y != 1))
+                    {
+                        const normal = fit(slot.picture.?.canvas.bitmap, actor.scaling.effective(std.math.clamp(scene.shell_scale, 25, max_display_scale)));
+                        slot.pivot_shift = .{
+                            .x = pivotShift(base.x, meta.width, normal.x, axes.x, true),
+                            .y = pivotShift(base.y, meta.height, normal.y, axes.y, false),
+                        };
+                    }
                     if (base.x != null or base.y != null) {
-                        const axes = slot.picture.?.variant.?.scale;
                         // Negative canvas origins add padding before surface (0,0).
                         body.surface_base = .{
                             .x = baseAxis(base.x, axes.x, character.x, character.bitmap.width, character.bitmap.width / 2),
@@ -1150,6 +1167,8 @@ pub const Renderer = struct {
                     }
                     slot.displayed_base = body.surface_base;
                 }
+                body.origin.x +|= slot.pivot_shift.x;
+                body.origin.y +|= slot.pivot_shift.y;
                 if (actor.selection) |selection| {
                     body.select_epoch = selection.epoch;
                     body.locked = true;
@@ -1192,7 +1211,7 @@ pub const Renderer = struct {
                 const placement = try positioning.live(descriptor.?, scene.ghost_descriptor, meta.surface, actor, b.id, character, basis, geo, options);
                 speech.bitmap = bitmap;
                 if (actor.editor) |editor| speech.editor_position = editor.position;
-                speech.origin = try balloonOrigin(character, placement.point);
+                speech.origin = try balloonOrigin(body.origin, placement.point);
                 if (b.body_size != null) {
                     const x = try scaled(b.canvas.x, percent);
                     const y = try scaled(b.canvas.y, percent);
@@ -1202,7 +1221,7 @@ pub const Renderer = struct {
                 }
                 speech.balloon_limit = geo.limit;
                 if (placement.alternate) |alt| {
-                    speech.alternate = try balloonOrigin(character, alt);
+                    speech.alternate = try balloonOrigin(body.origin, alt);
                     if (options.alternate) |other| {
                         speech.alternate_limit = b.alternate.?.limit;
                         if (speech.balloon_body != null or bitmap.width != other.bitmap.width or bitmap.height != other.bitmap.height)
@@ -1388,6 +1407,118 @@ test "screen properties use the rendered Shell and Ghost base per axis after sca
         const frozen = try renderer.draw(io, testing.allocator, a, scene);
         try testing.expectEqual(t.Point{ .x = 80, .y = 40 }, frozen.frames[0].surface_base.?);
     }
+}
+
+test "SERIKO scaling multiplies the rendered pose, script and user zoom without moving logical hits" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try swatch(a, tmp.dir, "surface0.png", 40, 20, red);
+    try swatch(a, tmp.dir, "surface1.png", 10, 20, blue);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\point.basepos.x,20
+        \\collision0,30,0,40,20,Rim
+        \\animation1.interval,bind
+        \\animation1.pattern0,add,1,0,30,0
+        \\animation2.interval,none
+        \\animation2.pattern0,scaling,0,0,92.5,100
+        \\animation2.pattern1,scaling,0,20,100,100
+        \\animation3.interval,never
+        \\animation3.pattern0,scaling,999,0,200,50
+        \\}
+    });
+    var cursors = [_]sm.Frame{ .{ .animation = 2, .pattern = 0 }, .{ .animation = 3, .pattern = 0 } };
+    var actor = t.Actor{ .surface = 0, .binds = &.{1}, .frames = &cursors, .scaling = .{ .x = 8000, .y = 16000 } };
+    var scene: t.Scene = .{ .actors = (&actor)[0..1], .shell = dir, .balloon = "", .shell_scale = 125, .alpha = "full" };
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    const view = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(74, view.frames[0].bitmap.?.width);
+    try testing.expectEqual(20, view.frames[0].bitmap.?.height);
+    try testing.expectEqual(37, view.frames[0].surface_base.?.x);
+    // The pre-animation size is 40x40. Scale about the supplied base X
+    // and the default bottom, not the window's top-left corner.
+    try testing.expectEqual(t.Point{ .x = -17, .y = 20 }, view.frames[0].origin);
+    try testing.expectEqual(blue, view.frames[0].bitmap.?.at(70, 6).*);
+    try testing.expectEqualStrings("Rim", view.hit(.{}, .{ .x = 70, .y = 6 }).region.name);
+    try testing.expectEqual(40, view.sizes[0].width);
+
+    scene.render_policy.ignore_seriko_move = true;
+    const still = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(40, still.frames[0].bitmap.?.width);
+    try testing.expectEqual(40, still.frames[0].bitmap.?.height);
+    try testing.expectEqual(t.Point{}, still.frames[0].origin);
+    scene.render_policy.ignore_seriko_move = false;
+    scene.shell_locked = true;
+    try testing.expectEqual(40, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+    scene.shell_locked = false;
+    try testing.expectEqual(74, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+    cursors[0].pattern = 1;
+    try testing.expectEqual(80, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+    actor.frames = &.{};
+    try testing.expectEqual(40, (try renderer.draw(io, gpa, a, scene)).frames[0].bitmap.?.width);
+}
+
+test "an animation zoom retains its pivot across lock and uses unscaled coordinates for static hit regions" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try swatch(a, tmp.dir, "surface0.png", 40, 10, red);
+    try tmp.dir.writeFile(io, .{ .sub_path = "surfaces.txt", .data =
+        \\descript
+        \\{
+        \\version,1
+        \\}
+        \\surface0
+        \\{
+        \\point.basepos.x,8
+        \\point.basepos.y,4
+        \\collision0,28,0,40,10,Edge
+        \\animation1.interval,never
+        \\animation1.pattern0,scaling,0,0,50,200
+        \\}
+    });
+    const frames = [_]sm.Frame{.{ .animation = 1, .pattern = 0 }};
+    const selection = sm.Selection{ .frames = &frames };
+    var meta: shell.Metadata = .{};
+    const still = try shell.renderWithOptions(io, a, dir, 0, selection, .{ .alpha = "full", .metadata = &meta, .output = gpa });
+    defer gpa.free(still.bitmap.pixels);
+    try testing.expectEqual(20, still.bitmap.width);
+    try testing.expectEqualStrings("Edge", meta.hit(30, 4).name);
+    const logical = try shell.renderWithOptions(io, a, dir, 0, selection, .{ .alpha = "full", .logical = true });
+    try testing.expectEqual(40, logical.bitmap.width);
+    try testing.expectEqual(10, logical.bitmap.height);
+    var renderer: Renderer = .{};
+    defer renderer.deinit(gpa);
+    var scene: t.Scene = .{ .actors = &.{.{ .frames = &frames }}, .shell = dir, .balloon = "", .alpha = "full" };
+    const animated = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(t.Point{ .x = 4, .y = -4 }, animated.frames[0].origin);
+    try testing.expectEqualStrings("Edge", animated.hit(.{}, .{ .x = 15, .y = 7 }).region.name);
+    scene.shell_locked = true;
+    scene.actors = &.{.{}};
+    const locked = try renderer.draw(io, gpa, a, scene);
+    try testing.expectEqual(animated.frames[0].origin, locked.frames[0].origin);
+    try testing.expectEqual(animated.frames[0].bitmap_id, locked.frames[0].bitmap_id);
+    // A small source can have a large legal scale while still fitting the
+    // resampling limit. The intermediate percentage must not wrap.
+    const axes = fit(.{ .width = 1, .height = 1, .pixels = &.{} }, .{ .x = 25000000, .y = 25000000 });
+    try testing.expectEqual(25000000, axes.x);
 }
 
 test "surface base position overrides only the supplied descriptor axis at actual shell scale" {

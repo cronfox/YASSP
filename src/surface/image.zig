@@ -1,6 +1,7 @@
 const std = @import("std");
 const model = @import("model.zig");
 const png = @import("png.zig");
+const Axes = @import("../desktop/scaling.zig").Axes;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
 const Bitmap = model.Bitmap;
@@ -285,6 +286,19 @@ fn geometry(bitmap: anytype, element: model.Element) !Geometry {
         .width = width,
         .height = height,
         .size = size,
+    };
+}
+
+pub fn displayElement(buf: *[2][16]u8, scale: Axes, alpha: u8) model.Element {
+    return .{
+        .id = 0,
+        .method = "overlay",
+        .file = "",
+        .scale = if (std.meta.eql(scale, Axes{})) null else .{
+            .x = Axes.text(&buf[0], scale.x, "%"),
+            .y = Axes.text(&buf[1], scale.y, "%"),
+        },
+        .alpha = alpha,
     };
 }
 

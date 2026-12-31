@@ -902,7 +902,7 @@ pub const Stage = struct {
             .unbinds = actor.unbinds,
             .frames = try self.outfit.motion.frames(a, scope),
         };
-        const settings: surface.Settings = .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black };
+        const settings: surface.Settings = .{ .alpha = self.g.alpha, .paint_black = self.g.paint_black, .logical = true };
         const resources = self.outfit.resources;
         const defs = &self.outfit.definitions;
         resources.beginDraw();

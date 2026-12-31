@@ -2,6 +2,7 @@ const std = @import("std");
 const model = @import("model.zig");
 const blend = @import("blend.zig");
 const image = @import("image.zig");
+const scaling = @import("../desktop/scaling.zig");
 const Layout = @import("collision.zig").Layout;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -31,6 +32,12 @@ const Bounds = struct {
     }
 };
 
+pub const Window = struct {
+    origin: model.Offset,
+    size: @import("png.zig").Size,
+    scale: scaling.Animation,
+};
+
 pub const Options = struct {
     /// Reuse only while composing the immutable shell passed to prepare.
     prepared: ?*const Prepared = null,
@@ -39,6 +46,10 @@ pub const Options = struct {
     minimum: @import("png.zig").Size = .{ .width = 0, .height = 0 },
     output: ?Allocator = null,
     layout: ?*Layout = null,
+    /// Input and SHIORI use the unscaled composite's coordinates even
+    /// when the same call also exports a resampled still.
+    window: ?*Window = null,
+    logical: bool = false,
     bytes: usize = 384 * 1024 * 1024,
     work: usize = 8 * 1024 * 1024,
     visits: usize = 16 * 1024,
@@ -92,9 +103,36 @@ pub fn compose(arena: Allocator, shell: *const model.Shell, source: Source, id: 
         return err;
     };
     var result = layer.canvas;
+    if (options.window) |out| out.* = .{
+        .origin = .{ .x = result.x, .y = result.y },
+        .size = .{ .width = result.bitmap.width, .height = result.bitmap.height },
+        .scale = ctx.window_scale,
+    };
+    const zoom = if (!options.logical and !selection.render_policy.ignore_seriko_move)
+        ctx.window_scale.apply(.{})
+    else
+        scaling.Axes{};
+    const resample = !std.meta.eql(zoom, scaling.Axes{});
     const premultiplied = result.bitmap.pixels;
-    if (options.output) |output| result.bitmap.pixels = try output.alloc(Pixel, premultiplied.len);
+    if (!resample) {
+        if (options.output) |output| result.bitmap.pixels = try output.alloc(Pixel, premultiplied.len);
+    }
     for (result.bitmap.pixels, premultiplied) |*out, p| out.* = blend.unpremultiply(p);
+    if (resample) {
+        var buf: [2][16]u8 = undefined;
+        result.x = std.math.cast(i32, @divTrunc(@as(i64, result.x) * @abs(zoom.x), 10000)) orelse return error.InvalidImageSize;
+        result.y = std.math.cast(i32, @divTrunc(@as(i64, result.y) * @abs(zoom.y), 10000)) orelse return error.InvalidImageSize;
+        result.bitmap = image.transform(options.output orelse budget.allocator(), result.bitmap, image.displayElement(&buf, zoom, 255)) catch |err| {
+            if (budget.denied) return error.RenderLimitExceeded;
+            return err;
+        };
+        // A fractional zoom can round to the original pixel dimensions.
+        // Only in that case does transform still borrow the scratch bitmap.
+        if (options.output) |output| {
+            if (result.bitmap.pixels.ptr == premultiplied.ptr)
+                result.bitmap.pixels = try output.dupe(Pixel, result.bitmap.pixels);
+        }
+    }
     return result;
 }
 
@@ -482,6 +520,7 @@ const Plan = struct {
     foreground: std.ArrayList(Step) = .empty,
     base: ?Step = null,
     movement: model.Offset = .{},
+    window_scale: scaling.Animation = .{},
     ignore_move: bool,
 
     fn build(budget: *Budget, s: model.Surface, selection: model.Selection, nested: bool, binds: *Binds) !Plan {
@@ -562,15 +601,22 @@ const Plan = struct {
         for (t.patterns) |*p| {
             if (std.mem.eql(u8, p.target, "-2")) continue;
             const move = !dress and is(p.method, "move");
+            const window_transform = move or p.scale != null;
             if (pending) |out| {
                 // A bind can begin with control patterns. Record its regions
                 // once, at the first participating pattern in paint order.
-                try out.add(arena, t.animation.collisions, background, if (move) .{} else offset);
+                try out.add(arena, t.animation.collisions, background, if (window_transform) .{} else offset);
                 pending = null;
             }
             if (dress and is(p.method, "insert")) {
                 if (inserts.get(p.target)) |other|
                     try self.expand(arena, inserts, other, background, depth + 1, offset, layout);
+                continue;
+            }
+            if (p.scale) |factor| {
+                // The target is a dummy (often the owning surface itself).
+                // Never resolve it as another layer or a blend method.
+                if (!dress) try self.window_scale.include(factor.x, factor.y);
                 continue;
             }
             const step: Step = .{ .pattern = p, .dress = dress, .offset = offset };
@@ -596,6 +642,7 @@ const Composer = struct {
     source: Source,
     selection: model.Selection,
     origin: Bounds = .{},
+    window_scale: scaling.Animation = .{},
     path: [max_depth]u32 = undefined,
     cycles: usize = 0,
     parts: std.AutoHashMapUnmanaged(u64, Layer) = .empty,
@@ -617,6 +664,7 @@ const Composer = struct {
         self.budget.left.visits -= 1;
         try self.budget.spend(s.elements.len);
         const plan = try Plan.build(self.budget, s, self.selection, depth != 0, &self.binds);
+        if (depth == 0) self.window_scale = plan.window_scale;
         const layout = if (depth == 0) self.budget.left.layout else null;
         const move: model.Offset = if (plan.ignore_move) .{} else plan.movement;
         if (layout) |out| {
@@ -842,6 +890,33 @@ fn snapshot(arena: Allocator, definitions: []const model.Surface, selection: mod
         if (s.name) |name| try shell.names.put(arena, name, s.id);
     }
     return compose(arena, &shell, .{ .context = &shell, .load = pixels }, definitions[0].id, selection, .{});
+}
+
+test "a scaling cursor changes the final still rather than drawing its dummy target as a layer" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const poses = [_]model.Surface{.{ .id = 0, .animations = &.{
+        .{ .id = 2, .interval = "none", .patterns = &.{
+            .{ .id = 0, .method = "scaling", .target = "0", .scale = .{ .x = "200", .y = "300" } },
+            .{ .id = 1, .method = "scaling", .target = "0", .scale = .{ .x = "100", .y = "100" } },
+        } },
+        .{ .id = 3, .interval = "never", .patterns = &.{.{ .id = 0, .method = "move", .target = "0", .x = -3, .y = 1 }} },
+    } }};
+    var selection: model.Selection = .{ .frames = &.{ .{ .animation = 2, .pattern = 0 }, .{ .animation = 3, .pattern = 0 } } };
+    const frame = try snapshot(a, &poses, selection);
+    try std.testing.expectEqual(4, frame.bitmap.width);
+    try std.testing.expectEqual(3, frame.bitmap.height);
+    try std.testing.expectEqual(-6, frame.x);
+    try std.testing.expectEqual(3, frame.y);
+    try std.testing.expectEqual(blue, frame.bitmap.at(3, 2).*);
+    selection.render_policy.ignore_seriko_move = true;
+    const plain = try snapshot(a, &poses, selection);
+    try std.testing.expectEqualSlices(Pixel, &.{ red, blue }, plain.bitmap.pixels);
+    try std.testing.expectEqual(0, plain.x);
+    selection.render_policy.ignore_seriko_move = false;
+    selection.frames = &.{ .{ .animation = 2, .pattern = 0 }, .{ .animation = 2, .pattern = 1 } };
+    try std.testing.expectEqualSlices(Pixel, &.{ red, blue }, (try snapshot(a, &poses, selection)).bitmap.pixels);
 }
 
 test "shared bind offsets translate both the root and nested instance without selecting nested playback" {
