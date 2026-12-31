@@ -47,6 +47,8 @@ YASSP_HOME="$HOME/test-profile" zig-out/bin/yassp
 
 常驻模式下，每个角色都有自己的外壳（Shell）窗口和气球（Balloon）窗口。双人 Ghost 的主角和搭档可以放在不同位置，不会随着对方的台词重新排队。
 
+Linux 在休眠唤醒或切换显示器时，如果桌面暂时没有可用显示器，YASSP 会保留上次有效布局，等工作区恢复后重新定位。运行日志中的 `display.suspended` 和 `display.resumed` 分别表示等待和恢复，不代表 Ghost 已经退出。
+
 - 没有保存位置时，角色默认站在工作区底边，避开任务栏或面板。向上拖离超过 16 个窗口坐标单位可自由摆放，拖回底边附近会重新吸附。「重置位置」也会恢复贴边。调整倍率时，已吸附的角色仍贴边。
 - `descript.txt` 里的 `seriko.alignmenttodesktop` 可指定 `top`、`bottom`、`left`、`right` 或 `free`，也可加 `sakura.`、`kero.` 或 `charN.` 前缀。Shell 的设置优先于 Ghost。明确指定顶边或底边时，手动拖动沿该边移动；`free` 不吸附。脚本仍能主动移动角色。
 - 拖动角色，它的气球跟随，粘连组中的其他角色也可一起移动。拖动气球的空白处，只调整这个气球相对角色的位置。松开鼠标不会跳过对话或选中链接。

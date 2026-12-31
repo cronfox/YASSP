@@ -21,7 +21,7 @@ gtk_layer_set_keyboard_mode: *const fn (*W, c_int) callconv(.c) void,
 gtk_layer_set_layer: *const fn (*W, c_int) callconv(.c) void,
 gtk_layer_set_exclusive_zone: *const fn (*W, c_int) callconv(.c) void,
 gtk_layer_set_anchor: *const fn (*W, Edge, c_int) callconv(.c) void,
-gtk_layer_set_monitor: *const fn (*W, *anyopaque) callconv(.c) void,
+gtk_layer_set_monitor: *const fn (*W, ?*anyopaque) callconv(.c) void,
 gtk_layer_set_margin: *const fn (*W, Edge, c_int) callconv(.c) void,
 
 pub fn load() ?*const Layer {
@@ -135,9 +135,7 @@ pub const WorkArea = struct {
         };
     }
 
-    pub fn refresh(self: *WorkArea, api: anytype) bool {
-        var area: Rect = undefined;
-        api.gdk_monitor_get_workarea(self.monitor, &area);
+    pub fn refresh(self: *WorkArea, api: anytype, area: Rect) bool {
         const width = api.gtk_widget_get_allocated_width(self.horizontal);
         const height = api.gtk_widget_get_allocated_height(self.vertical);
         return self.measure(area, width, height);

@@ -191,18 +191,38 @@ const Api = struct {
     g_get_monotonic_time: *const fn () callconv(.c) i64,
 
     fn primaryMonitor(self: *const Api, display: Handle) !Handle {
+        if (self.gdk_display_get_n_monitors(display) <= 0) return error.NoMonitor;
         return self.gdk_display_get_primary_monitor(display) orelse
             self.gdk_display_get_monitor(display, 0) orelse error.NoMonitor;
+    }
+
+    fn includesMonitor(self: *const Api, display: Handle, target: Handle) bool {
+        const count = self.gdk_display_get_n_monitors(display);
+        if (count <= 0) return false;
+        var found = false;
+        for (0..@as(usize, @intCast(count))) |i| {
+            const m = self.gdk_display_get_monitor(display, @intCast(i)) orelse return false;
+            if (m == target) found = true;
+        }
+        return found;
+    }
+
+    fn initialSize(self: *const Api, display: Handle) t.Point {
+        // As for headless startup, an unknown size is not a display sample.
+        // Don't block OnBoot or the resident's control pipe on an output.
+        const primary = self.primaryMonitor(display) catch return .{};
+        if (!self.includesMonitor(display, primary)) return .{};
+        var area: Rect = undefined;
+        self.gdk_monitor_get_geometry(primary, &area);
+        if (area.w <= 0 or area.h <= 0) return .{};
+        return .{ .x = area.w, .y = area.h };
     }
 };
 
 pub fn initialScreen() !t.Point {
     _ = try wx.get();
     const api = try gtk.load(Api);
-    const primary = try api.primaryMonitor(gtk.api.gdk_display_get_default());
-    var area: Rect = undefined;
-    api.gdk_monitor_get_geometry(primary, &area);
-    return .{ .x = area.w, .y = area.h };
+    return api.initialSize(gtk.api.gdk_display_get_default());
 }
 
 test "GTK uses the decoded CUR size when the loader omits the hotspot" {
@@ -564,15 +584,21 @@ const Pump = struct {
     x11: bool,
     layer: ?*const Layer,
     outputs: std.ArrayList(Layer.WorkArea) = .empty,
-    // Querying the X11 work area can make multiple server round trips.
-    // Reuse a monitor's answer across the tick, layout and drag callbacks.
-    work: ?struct { monitor: Handle, area: Rect } = null,
+    suspended: bool = false,
+    defer_maps: bool = false,
+    // Keep only values for offline layout. Geometry slices are borrowed for
+    // one send; GdkMonitor pointers may already be invalid on the next tick.
+    last_tick: ?t.Input = null,
+    areas: [geometry.max_displays]struct { bounds: t.Area, work: t.Area } = undefined,
+    area_count: usize = 0,
     lifecycle: @import("../platform/os_linux.zig").Source = .{},
     // Only this pointer array changes order. Signal data stays at a fixed
     // address until the corresponding GtkWindow is destroyed.
     slots: []?Window = &.{},
     order: [2 * t.max_scopes]*Window = undefined,
     stack: groups.Stack = .{},
+    // Stable pair indices, not borrowed frames, survive idle display ticks.
+    map_order: [t.max_scopes]u8 = undefined,
     count: usize = 0,
     cursors: std.EnumArray(@import("../surface/pointer.zig").Shape, ?Handle) = .initFill(null),
     im: ?Handle = null,
@@ -589,6 +615,8 @@ const Pump = struct {
     keys: [512]KeyState = @splat(.{}),
     focus_transfer: ?struct { from: *Window, idle: c_uint } = null,
     pending_key_loss: ?t.WindowId = null,
+    lost_captures: [2 * t.max_scopes]t.WindowId = undefined,
+    lost_count: usize = 0,
     updating: bool = false,
     done: bool = false,
     failure: ?anyerror = null,
@@ -645,6 +673,7 @@ const Pump = struct {
     }
 
     fn monitor(self: *const Pump, point: Point) !Handle {
+        if (self.api.gdk_display_get_n_monitors(self.display) <= 0) return error.NoMonitor;
         return self.api.gdk_display_get_monitor_at_point(self.display, point.x, point.y) orelse self.api.primaryMonitor(self.display);
     }
 
@@ -655,43 +684,63 @@ const Pump = struct {
         return self.api.primaryMonitor(self.display);
     }
 
-    fn refreshOutputs(self: *Pump, layer: *const Layer) !bool {
-        const count: usize = @intCast(self.api.gdk_display_get_n_monitors(self.display));
+    fn refreshOutputs(self: *Pump, layer: *const Layer, displays: []geometry.Display) !bool {
         var changed = false;
-        try self.outputs.ensureTotalCapacity(self.gpa, count);
-        for (0..count) |i| {
-            const handle = self.api.gdk_display_get_monitor(self.display, @intCast(i)) orelse return error.NoMonitor;
+        try self.outputs.ensureTotalCapacity(self.gpa, displays.len);
+        for (displays, 0..) |*display, i| {
+            const handle: Handle = @ptrFromInt(display.id);
             if (i == self.outputs.items.len) {
                 self.outputs.appendAssumeCapacity(.init(layer, self.api, self.screen, handle));
             } else if (self.outputs.items[i].monitor != handle) {
                 self.outputs.items[i].deinit();
                 self.outputs.items[i] = .init(layer, self.api, self.screen, handle);
             }
-            if (self.outputs.items[i].refresh(self.api)) changed = true;
+            const output = &self.outputs.items[i];
+            const work = display.work;
+            if (output.refresh(self.api, .{ .x = work.x, .y = work.y, .w = work.w, .h = work.h })) changed = true;
+            display.work = workArea(output.bounds);
+            display.work_origin_known = output.origin_known;
         }
-        while (self.outputs.items.len > count) {
+        while (self.outputs.items.len > displays.len) {
             self.outputs.pop().?.deinit();
             changed = true;
         }
         return changed;
     }
 
-    fn bounds(self: *Pump, monitor_handle: Handle) Rect {
-        for (self.outputs.items) |output| if (output.monitor == monitor_handle) return output.bounds;
-        if (self.work) |work| if (work.monitor == monitor_handle) return work.area;
+    fn bounds(self: *Pump, monitor_handle: Handle) !Rect {
+        if (self.layer != null) {
+            for (self.outputs.items) |output| if (output.monitor == monitor_handle) return output.bounds;
+            return error.NoMonitor;
+        }
+        return self.reportedBounds(monitor_handle);
+    }
+
+    fn reportedBounds(self: *Pump, monitor_handle: Handle) !Rect {
         var area: Rect = undefined;
         self.api.gdk_monitor_get_workarea(monitor_handle, &area);
+        if (area.w <= 0 or area.h <= 0) return error.NoMonitor;
         if (!self.x11) return area;
         const root = self.api.gdk_screen_get_root_window(self.screen);
         const clipped = onScreen(area, self.api.gdk_window_get_width(root), self.api.gdk_window_get_height(root));
-        if (self.mode == .desktop) self.work = .{ .monitor = monitor_handle, .area = clipped };
+        if (clipped.w <= 0 or clipped.h <= 0) return error.NoMonitor;
         return clipped;
     }
 
     fn monitorArea(context: *anyopaque, rect: t.Area) ?t.Area {
         const self: *Pump = @ptrCast(@alignCast(context));
-        const target = self.monitor(monitorPoint(rect)) catch return null;
-        return workArea(self.bounds(target));
+        // Layout retains this callback between ticks. Resolve the usual
+        // in-bounds case even when the native list has disappeared, without
+        // extra X11 work-area round trips for each frame and drag.
+        const point = monitorPoint(rect);
+        for (self.areas[0..self.area_count]) |area| {
+            const b = area.bounds;
+            if (point.x >= b.x and point.x < geometry.right(b) and point.y >= b.y and point.y < geometry.bottom(b))
+                return area.work;
+        }
+        if (self.suspended) return null;
+        const target = self.monitor(point) catch return null;
+        return workArea(self.bounds(target) catch return null);
     }
 
     fn front(self: *const Pump) ?*Window {
@@ -807,7 +856,12 @@ const Pump = struct {
         }
     }
 
-    fn sync(self: *Pump, frames: []const t.Frame, update: *const t.Update, mapping: ?*const groups.Table) !void {
+    fn mapIndex(self: *const Pump, i: usize) usize {
+        if (self.x11 or self.stack.visible.count == 0) return i;
+        return self.map_order[i / 2] + i % 2;
+    }
+
+    fn sync(self: *Pump, frames: []const t.Frame, update: *const t.Update, restacking: bool) !void {
         const repaint = update.repaint;
         if (!repaint) {
             // No bitmap or membership changed. A Wayland subsurface still
@@ -816,17 +870,20 @@ const Pump = struct {
                 std.debug.assert(std.meta.eql(w.id, frame.id));
                 if (!w.visible) continue;
                 if (!w.subsurface() and std.meta.eql(w.at, frame.position) and
-                    (w.placement == null or w.placement.?.reference == frame.reference)) continue;
+                    (self.layer == null or w.reference == frame.reference)) continue;
                 try w.apply(frame, if (w.id.part == .balloon) self.order[i - 1] else null, false, false);
             }
             return;
         }
-        if (!self.sameWindows(frames)) try self.reconcile(frames);
+        const changed = !self.sameWindows(frames);
+        if (changed) try self.reconcile(frames);
+        const reorder = !self.x11 and self.stack.visible.count != 0 and (changed or restacking);
         var pair: usize = 0;
         while (pair < frames.len) : (pair += 2) {
             // Wayland has no sibling-restack protocol for layer surfaces.
             // Submit new maps back-to-front, without changing layer or focus.
-            const index = if (mapping) |order| order.mappingIndex(frames, pair) else pair;
+            if (reorder) self.map_order[pair / 2] = @intCast(self.stack.visible.mappingIndex(frames, pair));
+            const index = self.mapIndex(pair);
             const shell = self.order[index];
             const balloon = self.order[index + 1];
             const body = &frames[index];
@@ -853,7 +910,8 @@ const Pump = struct {
         // Only the primary toplevel (or Wayland task anchor) has a taskbar
         // entry. Unmap its independent companions and layer surfaces too,
         // retaining the current backing stores for the eventual restore.
-        for (self.order[0..self.count]) |w| {
+        for (0..self.count) |i| {
+            const w = self.order[if (minimized) i else self.mapIndex(i)];
             if (w.iconOwner() or !w.mapped) continue;
             if (minimized) {
                 w.clearButtons();
@@ -903,13 +961,13 @@ const Pump = struct {
             for (self.order[0..self.count]) |w| w.setTopmost();
         }
         if (update.show_taskbar) |enabled| try self.switcher(enabled);
-        const plan = self.stack.sync(input, &update);
-        if (update.frames) |frames| try self.sync(frames, &update, if (self.x11 or plan == null) null else &plan.?.order);
-        const source = if (input.kind != .tick) self.find(input.window) else null;
-        if (source) |w| {
-            if (input.kind == .down or input.kind == .double_click)
-                w.buttons.press(input.button, w.press.pointer(), .from(input.kind, &update));
+        // Placement during sync can itself discover a lost monitor. Include
+        // this press in the capture cancellation if that happens.
+        if (input.kind == .down or input.kind == .double_click) {
+            if (self.find(input.window)) |w| w.buttons.press(input.button, w.press.pointer(), .from(input.kind, &update));
         }
+        const plan = self.stack.sync(input, &update);
+        if (update.frames) |frames| try self.sync(frames, &update, plan != null);
         if (update.clear_pointer) |id| if (self.find(id)) |w| w.setPointer(.{ .window = id });
         if (update.feedback) |display| if (self.find(display.window)) |w| w.setPointer(display);
         if (input.kind == .tick) for (self.order[0..self.count]) |w| w.animateCursor();
@@ -918,7 +976,7 @@ const Pump = struct {
                 self.api.gtk_window_iconify(task.widget);
             } else if (self.find(.{})) |w| {
                 if (w.iconOwner()) {
-                    if (self.show_taskbar and !w.mapped) try w.showAnchor();
+                    if (self.show_taskbar and !w.mapped and !w.visible) try w.showAnchor();
                     if (w.mapped) self.api.gtk_window_iconify(w.widget);
                 }
             }
@@ -950,6 +1008,10 @@ const Pump = struct {
             if (self.focused != null) self.imFocus(self.text_input);
         }
         if (update.popup) |model_popup| {
+            // A menu belongs to this snapshot. Dismiss it rather than retain
+            // borrowed rows or replace pending artwork with a 1px anchor.
+            if (self.suspended) return self.mode.desktop.menuActive(0);
+            const source = if (input.kind != .tick) self.find(input.window) else null;
             const id: t.WindowId = .{ .scope = model_popup.options.scope };
             const shell = self.find(id);
             const balloon = self.find(.{ .scope = id.scope, .part = .balloon });
@@ -961,6 +1023,7 @@ const Pump = struct {
                 balloon.?
             else
                 self.front() orelse shell orelse return;
+            if (!owner.mapped and (owner.visible or self.defer_maps)) return self.mode.desktop.menuActive(0);
             owner.clearButtons();
             self.cancelKeys(owner.id);
             // A script may request a popup before any bitmap is visible.
@@ -980,16 +1043,20 @@ const Pump = struct {
         return .{ .context = self, .stop = stop };
     }
 
-    fn selected(self: *Pump) !void {
-        const owner = self.popup_owner orelse return;
-        const pending = try self.popup.dispatch(self.mode.desktop);
-        if (self.popup.handle != null) return;
-        defer self.mode.desktop.menuActive(0);
+    fn releasePopupOwner(self: *Pump, owner: *Window) !void {
         self.popup_owner = null;
         if (!owner.visible and owner.mapped and !(self.layer != null and self.focused == owner)) {
             const child = self.find(.{ .scope = owner.id.scope, .part = .balloon });
             if (!owner.compositorMoved() or child == null or !child.?.visible) try owner.hide(false);
         }
+    }
+
+    fn selected(self: *Pump) !void {
+        const owner = self.popup_owner orelse return;
+        const pending = try self.popup.dispatch(self.mode.desktop);
+        if (self.popup.handle != null) return;
+        defer self.mode.desktop.menuActive(0);
+        try self.releasePopupOwner(owner);
         const dialog = pending orelse return;
         // ShowModal pumps GLib too. Suppress recursive ticks, menu requests
         // and canvas input while the chooser owns the gesture.
@@ -1027,99 +1094,216 @@ const Pump = struct {
             // An xdg-toplevel has no usable desktop coordinates.
             if (!input.can_position) return;
             const shell = w.rectangle(w.at);
-            const m = if (w.placement) |placement| placement.monitor else try self.monitor(monitorPoint(shell));
+            const m = try self.monitor(monitorPoint(shell));
             const display = for (observed.view().displays) |output| {
                 if (output.id == @intFromPtr(m)) break output;
-            } else continue;
+            } else {
+                if (observed.display_count == geometry.max_displays) continue;
+                return error.NoMonitor;
+            };
             const rect = primaryRelative(shell, origin);
-            const relative = w.placement != null and w.placement.?.reference != .output;
+            const relative = self.layer != null and w.reference != .output;
             // Work-relative windows and the measured work extent share
             // a local origin. Absolute moves can only use known edges.
-            const clipped = clipsShell(if (relative or display.work_origin_known) display.work else display.bounds, rect);
+            const clipped = clipsShell(if (relative or display.work_origin_known) display.work else display.bounds, shell);
             observed.addWindow(.{
                 .scope = w.id.scope,
                 .rect = rect,
                 .surface_base = w.surface_base,
-                .relative_to = if (relative and !display.work_origin_known) display.bounds else null,
+                .relative_to = if (relative and !display.work_origin_known) primaryRelative(display.bounds, origin) else null,
                 .clipped = clipped,
             }, @intFromPtr(m));
             input.offscreen = input.offscreen or clipped;
         }
     }
 
-    fn tick(self: *Pump) !void {
-        const native_shell = if (self.find(.{})) |w| gtk.api.gtk_widget_get_window(w.widget) else null;
-        try self.lifecycle.poll(self.mode.desktop, self.screen, native_shell, self.api.g_get_monotonic_time());
-        if (self.raised and self.focused == null) self.raiseLayers(false);
-        if (self.x11) {
-            self.work = null;
-            for (self.order[0..self.count], 0..) |w, i| {
-                if (self.minimized or !w.configured or !w.visible) continue;
-                // Do not feed an asynchronous WM acknowledgement back into
-                // the active grab as another (older) pointer position.
-                if (w.buttons.dragging or (w.id.part == .balloon and self.order[i - 1].buttons.dragging)) continue;
-                w.configured = false;
-                // A queued ConfigureNotify may describe an earlier move.
-                // Query the server only after a configure, not on every tick.
-                var pos: t.Point = undefined;
-                const native = gtk.api.gtk_widget_get_window(w.widget) orelse continue;
-                if (self.api.gdk_window_get_origin(native, &pos.x, &pos.y) == 0 or std.meta.eql(pos, w.at)) continue;
-                w.at = pos;
-                try w.reposition(pos, .{ .x = pos.x, .y = pos.y });
-                if (self.done) return;
-            }
+    fn correctPositions(self: *Pump) !void {
+        for (self.order[0..self.count], 0..) |w, i| {
+            if (self.minimized or !w.configured or !w.visible) continue;
+            // A queued ConfigureNotify may describe an earlier move. Don't
+            // feed it back into an active grab or query idle windows.
+            if (w.buttons.dragging or (w.id.part == .balloon and self.order[i - 1].buttons.dragging)) continue;
+            w.configured = false;
+            var pos: t.Point = undefined;
+            const native = gtk.api.gtk_widget_get_window(w.widget) orelse continue;
+            if (self.api.gdk_window_get_origin(native, &pos.x, &pos.y) == 0 or std.meta.eql(pos, w.at)) continue;
+            try w.reposition(pos, .{ .x = pos.x, .y = pos.y }, true);
+            if (self.done or self.suspended) return;
         }
-        const resized = if (self.layer) |layer| try self.refreshOutputs(layer) else false;
-        const front_window = self.front();
+    }
+
+    fn sampleOutputs(self: *Pump, input: *t.Input, observed: *geometry.Storage) !bool {
+        const n = self.api.gdk_display_get_n_monitors(self.display);
+        if (n <= 0) return error.NoMonitor;
+        const count: usize = @intCast(n);
         const primary = try self.api.primaryMonitor(self.display);
-        const current = if (front_window) |w|
-            if (self.x11) try self.monitor(monitorPoint(w.rectangle(w.at))) else try self.widgetMonitor(w.widget)
-        else
-            primary;
-        var area: Rect = undefined;
-        self.api.gdk_monitor_get_geometry(primary, &area);
-        const origin = t.Point{ .x = area.x, .y = area.y };
-        const bounds_now = self.bounds(current);
-        var input: t.Input = .{
-            .kind = .tick,
-            // Before mapping, GTK will choose the target output's scale.
-            .display_dpi = if (front_window) |w| w.displayDpi(current) else 96,
-            .screen = .{ .x = area.w, .y = area.h },
-            .area = workArea(bounds_now),
-            .primary = workArea(if (current == primary) bounds_now else self.bounds(primary)),
-            .can_position = self.x11 or self.layer != null,
-            // Layer-shell can pin a layer, not perform a one-shot restack.
-            .can_restack = self.x11,
-            .idle_ms = if (self.x11 and self.mode == .desktop) gtk.x11IdleMs(self.display) else null,
-            .cursor = self.cursorPosition(origin),
-        };
-        var observed: geometry.Storage = .{};
+        // Validate the whole list before creating any work-area probes.
+        // The desktop snapshot is capped, but placement can use any output.
+        const displays = if (count <= geometry.max_displays) observed.displays[0..count] else try self.gpa.alloc(geometry.Display, count);
+        defer if (count > geometry.max_displays) self.gpa.free(displays);
         const depth = self.api.gdk_visual_get_depth(self.api.gdk_screen_get_system_visual(self.screen));
-        const count: usize = @intCast(self.api.gdk_display_get_n_monitors(self.display));
-        for (0..@min(count, geometry.max_displays)) |i| {
-            const m = self.api.gdk_display_get_monitor(self.display, @intCast(i)) orelse continue;
-            var output_rect: Rect = undefined;
-            self.api.gdk_monitor_get_geometry(m, &output_rect);
-            const work = if (m == primary) input.primary else if (m == current) input.area else workArea(self.bounds(m));
-            observed.displays[observed.display_count] = .{
+        var primary_index: ?usize = null;
+        for (displays, 0..) |*display, i| {
+            const m = self.api.gdk_display_get_monitor(self.display, @intCast(i)) orelse return error.NoMonitor;
+            var rect: Rect = undefined;
+            self.api.gdk_monitor_get_geometry(m, &rect);
+            if (rect.w <= 0 or rect.h <= 0) return error.NoMonitor;
+            if (m == primary) primary_index = i;
+            display.* = .{
                 .id = @intFromPtr(m),
-                .bounds = primaryRelative(workArea(output_rect), origin),
-                .work = primaryRelative(work, origin),
-                .work_origin_known = self.layer == null or self.outputs.items[i].origin_known,
+                .bounds = workArea(rect),
+                .work = workArea(try self.reportedBounds(m)),
                 .depth = depth,
                 .primary = m == primary,
             };
-            observed.display_count += 1;
         }
-        try self.observeShells(&input, &observed, origin);
+        if (primary_index == null or self.api.gdk_display_get_n_monitors(self.display) != n) return error.NoMonitor;
+
+        // WM acknowledgements can change both the front monitor and the
+        // rectangles that drive offscreen and overlap notifications.
+        if (self.x11 and !self.suspended) {
+            try self.correctPositions();
+            if (self.done) return false;
+            if (self.suspended) return error.NoMonitor;
+        }
+        const front_window = self.front();
+        const current = if (front_window) |w|
+            if (self.x11 or self.layer != null) try self.monitor(monitorPoint(w.rectangle(w.at))) else try self.widgetMonitor(w.widget)
+        else
+            primary;
+        const current_index = for (displays, 0..) |*display, i| {
+            if (display.id == @intFromPtr(current)) break i;
+        } else return error.NoMonitor;
+        const resized = if (self.layer) |layer| try self.refreshOutputs(layer, displays) else false;
+        const main = &displays[primary_index.?];
+        const origin = t.Point{ .x = main.bounds.x, .y = main.bounds.y };
+        input.screen = .{ .x = main.bounds.w, .y = main.bounds.h };
+        input.primary = main.work;
+        input.area = displays[current_index].work;
+        observed.display_count = @min(count, geometry.max_displays);
+        if (count > geometry.max_displays) @memcpy(&observed.displays, displays[0..geometry.max_displays]);
+        input.can_position = self.x11 or self.layer != null;
+        input.can_restack = self.x11;
+        try self.observeShells(input, observed, origin);
+        input.display_dpi = if (front_window) |w| w.displayDpi(current) else 96;
+        input.cursor = self.cursorPosition(origin);
+        for (observed.displays[0..observed.display_count], 0..) |*output, i| {
+            self.areas[i] = .{ .bounds = output.bounds, .work = output.work };
+            output.bounds = primaryRelative(output.bounds, origin);
+            output.work = primaryRelative(output.work, origin);
+        }
+        self.area_count = observed.display_count;
+        return resized;
+    }
+
+    fn suspendDisplay(self: *Pump) void {
+        const updating = self.updating;
+        self.updating = true;
+        defer self.updating = updating;
+        while (self.outputs.pop()) |output| output.deinit();
+        if (self.suspended) return;
+        self.suspended = true;
+        self.mode.desktop.trace.log(.warning, .render, "display.suspended", "reason=NoMonitor", .{});
+        for (self.order[0..self.count]) |w| {
+            if (w.buttons.down != 0) {
+                self.lost_captures[self.lost_count] = w.id;
+                self.lost_count += 1;
+            }
+            w.clearButtons();
+        }
+        if (self.popup_owner) |owner| {
+            self.popup.deinit();
+            self.mode.desktop.menuActive(0);
+            self.releasePopupOwner(owner) catch |err| self.fail(err);
+        }
+        for (self.order[0..self.count]) |w| {
+            w.dpi = null;
+            w.configured = false;
+            if (self.layer) |layer| {
+                if (w.mapped) {
+                    self.api.gtk_widget_hide(w.widget);
+                    w.mapped = false;
+                    w.show_pending = true;
+                }
+                if (w.placement != null) layer.gtk_layer_set_monitor(w.widget, null);
+                w.placement = null;
+            }
+        }
+    }
+
+    fn flushPointerLoss(self: *Pump) !void {
+        // focus_lost cancels the driver's press, slider and layout drag.
+        // A drag_end would commit a partial placement to personal settings.
+        while (self.lost_count != 0) {
+            self.lost_count -= 1;
+            try self.send(.{ .kind = .focus_lost, .pointer_only = true, .window = self.lost_captures[self.lost_count] });
+        }
+    }
+
+    fn mapDeferred(self: *Pump) void {
+        for (0..self.count) |i| {
+            const w = self.order[self.mapIndex(i)];
+            if (w.show_pending) w.show();
+            if (w.activation_pending and w.visible) w.activate();
+        }
+        if (self.task) |*task| {
+            if (task.show_pending) task.show();
+            if (task.activation_pending) task.activate();
+        }
+    }
+
+    fn tick(self: *Pump) !void {
+        if (self.mode.desktop.stopping()) {
+            self.done = true;
+            return;
+        }
+        const native_shell = if (self.find(.{})) |w| gtk.api.gtk_widget_get_window(w.widget) else null;
+        try self.lifecycle.poll(self.mode.desktop, self.screen, native_shell, self.api.g_get_monotonic_time());
+        if (self.raised and self.focused == null) self.raiseLayers(false);
+        var input = t.Input{ .kind = .tick };
+        var observed: geometry.Storage = .{};
+        const resized = self.sampleOutputs(&input, &observed) catch |err| switch (err) {
+            error.NoMonitor => {
+                self.suspendDisplay();
+                try self.flushPointerLoss();
+                // Keep consuming queued frames against the last usable layout.
+                // Before the first sample, leave the snapshot in the mailbox.
+                if (self.last_tick) |*last| {
+                    last.shell_visible = false;
+                    try self.send(last.*);
+                }
+                return;
+            },
+            else => return err,
+        };
+        if (self.done) return;
+        const resuming = self.suspended;
+        self.suspended = false;
+        if (resuming) self.stack.refresh = true;
+        self.last_tick = input;
         input.geometry = observed.view();
+        if (self.x11) input.idle_ms = gtk.x11IdleMs(self.display);
+        // A position-only update can skip the Shell but touch its Balloon.
+        // Finish applying the snapshot before mapping either window.
+        self.defer_maps = resuming;
         try self.send(input);
+        self.defer_maps = false;
+        if (self.done or self.suspended) return;
         gtk.refreshIcons();
         // A new output origin can change native margins without changing
         // logical positions, including when only a secondary output moved.
-        if (resized and !self.done) for (self.order[0..self.count]) |w| {
-            if (w.visible) try w.placeLayer(w.placement.?.reference);
+        if (resized or resuming) for (self.order[0..self.count]) |w| {
+            if (resuming) w.configured = false;
+            if (w.visible) {
+                if (self.layer != null) w.placeLayer();
+                if (self.x11) w.move(.{ .x = w.at.x, .y = w.at.y });
+            }
+            if (self.suspended) return;
         };
+        if (resuming) {
+            self.mapDeferred();
+            self.mode.desktop.trace.log(.info, .render, "display.resumed", "monitors={d} screen={d}x{d}", .{ observed.display_count, input.screen.x, input.screen.y });
+        }
     }
 
     fn timeout(self: *Pump) callconv(.c) c_int {
@@ -1206,7 +1390,7 @@ const Pump = struct {
                 self.count = 1;
                 const size = Size.from(image);
                 if (self.x11) {
-                    const area = self.bounds(try self.api.primaryMonitor(self.display));
+                    const area = try self.bounds(try self.api.primaryMonitor(self.display));
                     w.move(area.place(area.center(), size));
                 }
                 try w.present(.{ .image = image, .size = size }, null);
@@ -1229,10 +1413,11 @@ const Pump = struct {
             _ = self.api.g_source_remove(timer);
         };
         const size: Size = if (self.front()) |w| w.size else .{ .w = 0, .h = 0 };
-        common.announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", size);
+        if (!self.suspended) common.announce(io, diagnostics, @tagName(self.mode), if (self.x11) "x11" else "wayland", size);
         if (desktop) self.mode.desktop.presented.set(io);
         while (!self.done) {
             _ = gtk.api.g_main_context_iteration(null, 1);
+            try self.flushPointerLoss();
             if (desktop and !self.done) try self.selected();
             try self.flushKeyLoss();
         }
@@ -1256,6 +1441,7 @@ const Window = struct {
     wheel: f32 = 0,
     at: t.Point = .{},
     placement: ?Layer.Placement = null,
+    reference: @FieldType(t.Frame, "reference") = .top,
     surface_base: ?t.Point = null,
     relative: t.Point = .{},
     buttons: Buttons = .{},
@@ -1268,6 +1454,7 @@ const Window = struct {
     selection: DragSelection = .{},
     visible: bool = false,
     mapped: bool = false,
+    show_pending: bool = false,
     configured: bool = false,
     iconified: bool = false,
     is_task: bool = false,
@@ -1350,11 +1537,8 @@ const Window = struct {
     }
 
     fn activate(self: *Window) void {
-        if (self.layer_phase != .ready) {
-            self.activation_pending = true;
-            return;
-        }
-        gtk.api.gtk_window_present(self.widget);
+        self.activation_pending = self.pump.suspended or self.pump.defer_maps or self.layer_phase != .ready;
+        if (!self.activation_pending) gtk.api.gtk_window_present(self.widget);
     }
 
     fn layerUnmapped(widget: *W, self: *Window) callconv(.c) void {
@@ -1374,10 +1558,7 @@ const Window = struct {
         }
         self.layer_phase = .ready;
         self.setTopmost();
-        if (self.activation_pending) {
-            self.activation_pending = false;
-            self.activate();
-        }
+        if (self.activation_pending) self.activate();
         return 0;
     }
 
@@ -1506,6 +1687,8 @@ const Window = struct {
 
     fn show(self: *Window) void {
         if (self.mapped) return;
+        self.show_pending = self.pump.suspended or self.pump.defer_maps;
+        if (self.show_pending) return;
         // Track requested visibility even while the group is minimized:
         // hidden parents may still be needed for a Balloon subsurface.
         self.mapped = true;
@@ -1513,7 +1696,11 @@ const Window = struct {
             if (!self.iconOwner()) return;
             self.api.gtk_window_iconify(self.widget);
         }
+        // GDK refuses to map a TEMP window with two negative coordinates.
+        // Map at the parent origin and set the real offset before painting.
+        if (self.subsurface()) self.move(.{ .x = 0, .y = 0 });
         gtk.api.gtk_widget_show(self.widget);
+        if (self.subsurface()) self.move(.{ .x = self.relative.x, .y = self.relative.y });
         // GDK can hold the first motion queued with a press until another
         // event arrives. PendingDrag already coalesces moves per commit.
         if (!self.pump.x11 and self.pump.mode == .desktop) {
@@ -1537,6 +1724,7 @@ const Window = struct {
 
     fn hide(self: *Window, keep_mapped: bool) !void {
         self.clearButtons();
+        self.show_pending = false;
         if (self.has_pointer) self.setPointer(.{ .window = self.id });
         // A script can hide the primary Shell while its partners are
         // minimized. Keep its taskbar entry available until restore.
@@ -1549,18 +1737,22 @@ const Window = struct {
         self.visible = false;
     }
 
-    fn placeLayer(self: *Window, reference: @FieldType(t.Frame, "reference")) !void {
+    fn placeLayer(self: *Window) void {
+        const pump = self.pump;
+        if (pump.suspended) return;
         const rect = self.rectangle(self.at);
-        const monitor = try self.pump.monitor(monitorPoint(rect));
-        var area: Rect = undefined;
-        if (reference == .output)
-            self.api.gdk_monitor_get_geometry(monitor, &area)
-        else
-            area = self.pump.bounds(monitor);
+        const monitor = pump.monitor(monitorPoint(rect)) catch return pump.suspendDisplay();
+        // An event can arrive between removal and the next timeout. Only
+        // bind a monitor that still has a reconciled work-area probe.
+        var area = pump.bounds(monitor) catch return pump.suspendDisplay();
+        if (self.reference == .output) {
+            self.api.gdk_monitor_get_geometry(monitor, &area);
+            if (area.w <= 0 or area.h <= 0) return pump.suspendDisplay();
+        }
         const pos = Layer.Placement{
             .monitor = monitor,
-            .margin = layerMargins(area, rect, reference != .bottom),
-            .reference = reference,
+            .margin = layerMargins(area, rect, self.reference != .bottom),
+            .reference = self.reference,
         };
         if (self.placement) |old| if (std.meta.eql(old, pos)) return;
         self.pump.layer.?.place(self.widget, pos);
@@ -1580,22 +1772,14 @@ const Window = struct {
             self.uploaded = frame.bitmap_id;
         }
         if (self.subsurface()) {
-            // GDK refuses to map a TEMP window when both coordinates are
-            // negative. Map at the parent origin first, then set the real
-            // (possibly negative) wl_subsurface position before painting.
             const offset = relativePosition(self.at, parent.?.at);
-            if (!self.mapped or !std.meta.eql(offset, self.relative)) {
-                if (!self.mapped) {
-                    self.move(.{ .x = 0, .y = 0 });
-                    self.show();
-                }
-                self.move(.{ .x = offset.x, .y = offset.y });
-                self.relative = offset;
-            }
+            if (self.mapped and !std.meta.eql(offset, self.relative)) self.move(.{ .x = offset.x, .y = offset.y });
+            self.relative = offset;
         } else if (self.pump.layer != null) {
-            if (moved or resized or self.placement.?.reference != frame.reference)
-                try self.placeLayer(frame.reference);
-        } else if (moved and self.pump.x11) {
+            self.reference = frame.reference;
+            if (moved or resized or self.placement == null or self.placement.?.reference != frame.reference)
+                self.placeLayer();
+        } else if (moved and self.pump.x11 and !self.pump.suspended) {
             self.move(.{ .x = self.at.x, .y = self.at.y });
         }
         self.show();
@@ -1683,7 +1867,8 @@ const Window = struct {
         if (self.pump.x11) {
             const p = self.position();
             const old: Rect = .{ .x = p.x, .y = p.y, .w = @intCast(self.size.w), .h = @intCast(self.size.h) };
-            self.move(self.pump.bounds(try self.pump.widgetMonitor(self.widget)).place(old.center(), size));
+            const area = try self.pump.bounds(try self.pump.widgetMonitor(self.widget));
+            self.move(area.place(old.center(), size));
         }
         try self.present(.{ .image = image, .size = size }, null);
     }
@@ -1754,9 +1939,14 @@ const Window = struct {
         return result;
     }
 
-    fn reposition(self: *Window, pos: t.Point, pointer: Point) !void {
-        const monitor = try self.pump.monitor(pointer);
-        try self.send(.{ .kind = .reposition, .point = pos, .area = workArea(self.pump.bounds(monitor)) });
+    fn reposition(self: *Window, pos: t.Point, pointer: Point, from_wm: bool) !void {
+        const pump = self.pump;
+        if (pump.suspended) return;
+        const monitor = pump.monitor(pointer) catch return pump.suspendDisplay();
+        if (!pump.api.includesMonitor(pump.display, monitor)) return pump.suspendDisplay();
+        const area = pump.bounds(monitor) catch return pump.suspendDisplay();
+        if (from_wm) self.at = pos;
+        try self.send(.{ .kind = .reposition, .point = pos, .area = workArea(area) });
     }
 
     fn flushDrag(self: *Window) !void {
@@ -1764,7 +1954,7 @@ const Window = struct {
         const pos = self.pending.take(if (self.pump.x11) .{} else self.at, self.press.client).?;
         if (std.meta.eql(pos, self.at)) return;
         const pointer = if (self.pump.x11) Point{ .x = sample_point.x, .y = sample_point.y } else monitorPoint(self.rectangle(pos));
-        try self.reposition(pos, pointer);
+        try self.reposition(pos, pointer, false);
     }
 
     fn dragTick(_: *W, _: Handle, self: *Window) callconv(.c) c_int {
@@ -1799,9 +1989,11 @@ const Window = struct {
             const root = current.root orelse return;
             const pos = relativePosition(root, anchor);
             const pointer: Point = .{ .x = root.x, .y = root.y };
-            self.move(pump.bounds(try pump.monitor(pointer)).fit(.{ .x = pos.x, .y = pos.y }, self.size));
+            const area = try pump.bounds(try pump.monitor(pointer));
+            self.move(area.fit(.{ .x = pos.x, .y = pos.y }, self.size));
             return;
         }
+        if (pump.suspended) return;
         if (self.pending.stage(if (pump.x11) current.root orelse return else point)) {
             // wl_subsurface.set_position is applied on the parent's commit.
             const target = if (self.subsurface()) pump.find(.{ .scope = self.id.scope }).? else self;
@@ -1875,6 +2067,12 @@ const Window = struct {
         const pump = self.pump;
         switch (e.kind) {
             .delete => { // the resident decides when to exit
+                // A compositor also closes its layers when an output goes
+                // away. That isn't a user request to close the Ghost.
+                if (pump.layer != null and !self.is_task) {
+                    if (pump.suspended or self.api.gdk_display_get_n_monitors(pump.display) <= 0) return true;
+                    if (self.placement) |placement| if (!self.api.includesMonitor(pump.display, placement.monitor)) return true;
+                }
                 if (pump.mode == .preview) pump.done = true else try self.send(.{ .kind = .close });
                 return true;
             },
@@ -1912,6 +2110,7 @@ const Window = struct {
         // pointer stream. Check the physical source, not the virtual master.
         switch (e.kind) {
             .motion, .button_press, .double_press, .button_release, .scroll => {
+                if (pump.suspended) return false;
                 self.touch = if (self.api.gdk_event_get_source_device(e)) |device|
                     self.api.gdk_device_get_source(device) == 5 // GDK_SOURCE_TOUCHSCREEN
                 else
@@ -2034,6 +2233,441 @@ pub fn live(io: std.Io, gpa: std.mem.Allocator, driver: t.Driver) !void {
 
 test {
     _ = common;
+}
+
+// Drive the real pump without a display server. A missing slot models GDK
+// updating its monitor list in stages as the compositor wakes up.
+const DisplayFixture = struct {
+    count: c_int = 1,
+    missing: ?c_int = null,
+    areas: [2]Rect = .{
+        .{ .x = 0, .y = 0, .w = 1280, .h = 720 },
+        .{ .x = -800, .y = 0, .w = 800, .h = 600 },
+    },
+    ticks: usize = 0,
+    screen: t.Point = .{},
+    primary: t.Area = .{},
+    samples: usize = 0,
+    displays: usize = 0,
+    visible: bool = false,
+    lost: ?t.WindowId = null,
+    reply: t.Update = .{},
+    maps: [4]t.WindowId = undefined,
+    mapped: usize = 0,
+    moved: t.Point = .{},
+    fail_update: bool = false,
+    ended: std.Io.Event = .unset,
+
+    fn instance(ctx: Handle) *DisplayFixture {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn countMonitors(ctx: Handle) callconv(.c) c_int {
+        return instance(ctx).count;
+    }
+
+    fn monitor(ctx: Handle, i: c_int) callconv(.c) ?Handle {
+        const self = instance(ctx);
+        std.debug.assert(i >= 0 and i < self.count);
+        return if (self.missing == i) null else &self.areas[@intCast(i)];
+    }
+
+    fn primaryMonitor(ctx: Handle) callconv(.c) ?Handle {
+        return monitor(ctx, 0);
+    }
+
+    fn readArea(handle: Handle, rect: *Rect) callconv(.c) void {
+        const area: *Rect = @ptrCast(@alignCast(handle));
+        rect.* = area.*;
+    }
+
+    fn visual(ctx: Handle) callconv(.c) Handle {
+        return ctx;
+    }
+
+    fn depth(_: Handle) callconv(.c) c_int {
+        return 24;
+    }
+
+    fn clock() callconv(.c) i64 {
+        return 0;
+    }
+
+    fn scale(_: Handle) callconv(.c) c_int {
+        return 1;
+    }
+
+    fn backing(_: *W) callconv(.c) c_int {
+        return 1;
+    }
+
+    fn native(widget: *W) callconv(.c) ?Handle {
+        const w: *Window = @ptrCast(@alignCast(widget));
+        return if (w.pump.x11) widget else null;
+    }
+
+    fn show(widget: *W) callconv(.c) void {
+        const w: *Window = @ptrCast(@alignCast(widget));
+        const self = instance(w.pump.display);
+        self.maps[self.mapped] = w.id;
+        self.mapped += 1;
+    }
+
+    fn move(widget: *W, x: c_int, y: c_int) callconv(.c) void {
+        const w: *Window = @ptrCast(@alignCast(widget));
+        instance(w.pump.display).moved = .{ .x = x, .y = y };
+    }
+
+    fn pending(p: *Pump, windows: []Window, frames: []const t.Frame) void {
+        for (windows, frames, 0..) |*w, frame, i| {
+            w.* = .{
+                .pump = p,
+                .api = p.api,
+                .widget = @ptrCast(w),
+                .id = frame.id,
+                .at = frame.position,
+                .size = Size.from(frame.bitmap.?),
+                .uploaded = frame.bitmap_id,
+                .visible = true,
+                .show_pending = true,
+            };
+            p.order[i] = w;
+        }
+        p.count = windows.len;
+    }
+
+    fn update(ctx: Handle, input: t.Input) !t.Update {
+        const self = instance(ctx);
+        if (self.fail_update) return error.ImageSurfaceFailed;
+        if (input.kind == .focus_lost) {
+            if (!input.pointer_only or self.lost != null) return error.UnexpectedFocusLoss;
+            self.lost = input.window;
+            return .{};
+        }
+        if (input.kind == .reposition) return .{};
+        if (input.kind != .tick) return error.UnexpectedInput;
+        self.ticks += 1;
+        self.visible = input.shell_visible;
+        self.screen = input.screen;
+        self.primary = input.primary;
+        if (input.geometry) |sample| {
+            self.samples += 1;
+            self.displays = sample.displays.len;
+        }
+        defer self.reply = .{};
+        return self.reply;
+    }
+
+    fn acknowledge(_: Handle) void {}
+
+    fn pump(self: *DisplayFixture, api: *Api) Pump {
+        api.gdk_display_get_n_monitors = countMonitors;
+        api.gdk_display_get_monitor = monitor;
+        api.gdk_display_get_primary_monitor = primaryMonitor;
+        api.gdk_monitor_get_geometry = readArea;
+        api.gdk_monitor_get_workarea = readArea;
+        api.gdk_monitor_get_scale_factor = scale;
+        api.gtk_widget_get_scale_factor = backing;
+        api.gtk_window_move = move;
+        api.gdk_screen_get_system_visual = visual;
+        api.gdk_visual_get_depth = depth;
+        api.g_get_monotonic_time = clock;
+        return .{
+            .gpa = std.testing.allocator,
+            .api = api,
+            .display = self,
+            .screen = self,
+            .x11 = false,
+            .layer = null,
+            .mode = .{ .desktop = .{
+                .title = "",
+                .context = self,
+                .update = update,
+                .acknowledge = acknowledge,
+                .command = undefined,
+                .os_change = undefined,
+                .presented = undefined,
+                .ended = &self.ended,
+            } },
+        };
+    }
+};
+
+test "GTK keeps ticking on the last complete desktop until every monitor returns" {
+    const testing = std.testing;
+    var journal = @import("../runtime_log.zig").Journal.init(testing.io, testing.allocator, .{ .enabled = true });
+    defer journal.deinit();
+    var fixture = DisplayFixture{ .count = 2 };
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    pump.mode.desktop.trace = journal.trace();
+    try pump.tick();
+    try testing.expectEqual(2, fixture.displays);
+    fixture.count = 0;
+    try pump.tick();
+    fixture.count = 2;
+    fixture.missing = 1;
+    fixture.areas[0].w = 1920;
+    try testing.expectEqual(t.Point{}, api.initialSize(&fixture));
+    try pump.tick();
+    fixture.missing = null;
+    fixture.areas[1].h = 0;
+    try pump.tick();
+    try testing.expectEqual(4, fixture.ticks);
+    try testing.expectEqual(1, fixture.samples);
+    try testing.expectEqual(800, Pump.monitorArea(&pump, .{ .x = -390, .y = 30 }).?.w);
+    try testing.expectEqual(1280, Pump.monitorArea(&pump, .{ .x = 30, .y = 30 }).?.w);
+    try testing.expectEqual(1280, fixture.primary.w);
+    try testing.expectEqual(720, fixture.screen.y);
+    fixture.areas[1].h = 600;
+    try pump.tick();
+    try pump.tick();
+    try testing.expectEqual(3, fixture.samples);
+    try testing.expectEqual(1920, fixture.screen.x);
+    try testing.expectEqual(2, fixture.displays);
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const log = journal.report(pool.allocator(), "");
+    try testing.expectEqual(2, std.mem.countScalar(u8, log, '\n'));
+    try testing.expect(std.mem.find(u8, log, "display.suspended") != null);
+    try testing.expect(std.mem.find(u8, log, "display.resumed") != null);
+    fixture.count = 0;
+    fixture.fail_update = true;
+    try testing.expectError(error.ImageSurfaceFailed, pump.tick());
+}
+
+test "GTK offline ticks retire visibility and dismiss popups without replacing pending artwork" {
+    const testing = std.testing;
+    var fixture = DisplayFixture{};
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    const saved = gtk.api;
+    defer gtk.api = saved;
+    gtk.api.gtk_widget_get_window = DisplayFixture.native;
+    var shell = Window{ .pump = &pump, .api = &api, .widget = undefined, .id = .{}, .visible = true, .mapped = true, .size = .{ .w = 87, .h = 140 } };
+    shell.widget = @ptrCast(&shell);
+    pump.order[0] = &shell;
+    pump.count = 1;
+    try pump.tick();
+    try testing.expect(fixture.visible);
+
+    fixture.count = 0;
+    shell.mapped = false;
+    shell.show_pending = true;
+    var active = std.atomic.Value(u64).init(0);
+    pump.mode.desktop.active_menu = &active;
+    const pack: t.Pack = .{ .name = "", .path = "", .folder = "" };
+    fixture.reply.popup = .{ .point = .{}, .options = .{
+        .scope = 0,
+        .popup_serial = 17,
+        .io = testing.io,
+        .ghost = pack,
+        .shell = pack,
+        .balloon = pack,
+        .ghosts = &.{},
+        .shells = &.{},
+        .balloons = &.{},
+        .dress = &.{},
+        .resources = &.{},
+        .shell_scale = 100,
+        .balloon_scale = 100,
+        .topmost = false,
+    } };
+    const popup = fixture.reply.popup;
+    try pump.tick();
+    try testing.expect(!fixture.visible);
+    try testing.expectEqual(1280, fixture.primary.w);
+    try testing.expectEqual(1, fixture.samples);
+    try testing.expectEqual(0, active.load(.acquire));
+    try testing.expectEqual(Size{ .w = 87, .h = 140 }, shell.size);
+    gtk.api.gtk_widget_show = DisplayFixture.show;
+    fixture.count = 1;
+    fixture.reply.popup = popup;
+    try pump.tick();
+    try testing.expect(fixture.visible);
+    try testing.expectEqual(0, active.load(.acquire));
+    try testing.expectEqual(Size{ .w = 87, .h = 140 }, shell.size);
+    try testing.expectEqualSlices(t.WindowId, &.{.{}}, fixture.maps[0..fixture.mapped]);
+}
+
+test "Wayland resume maps a pending parent before a position-only Balloon update" {
+    const saved = gtk.api;
+    defer gtk.api = saved;
+    gtk.api.gtk_widget_get_window = DisplayFixture.native;
+    gtk.api.gtk_widget_show = DisplayFixture.show;
+    var fixture = DisplayFixture{};
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    pump.suspended = true;
+    var pixels: [1]model.Pixel = undefined;
+    const image: Bitmap = .{ .width = 1, .height = 1, .pixels = &pixels };
+    var frames = [_]t.Frame{
+        .{ .id = .{}, .bitmap = image, .position = .{ .x = 100, .y = 200 } },
+        .{ .id = .{ .part = .balloon }, .bitmap = image },
+    };
+    var windows: [2]Window = undefined;
+    DisplayFixture.pending(&pump, &windows, &frames);
+    frames[1].position = .{ .x = 50, .y = 60 };
+    fixture.reply.frames = &frames;
+    try pump.tick();
+    try std.testing.expectEqualSlices(t.WindowId, &.{ .{}, .{ .part = .balloon } }, fixture.maps[0..fixture.mapped]);
+    try std.testing.expectEqual(t.Point{ .x = -50, .y = -140 }, fixture.moved);
+}
+
+test "idle Wayland remap retains back-to-front scope order and Shell before Balloon" {
+    const saved = gtk.api;
+    defer gtk.api = saved;
+    gtk.api.gtk_widget_get_window = DisplayFixture.native;
+    gtk.api.gtk_widget_show = DisplayFixture.show;
+    var fixture = DisplayFixture{};
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    var layer: Layer = undefined;
+    pump.layer = &layer;
+    pump.suspended = true;
+    var pixels: [1]model.Pixel = undefined;
+    const image: Bitmap = .{ .width = 1, .height = 1, .pixels = &pixels };
+    const frames = [_]t.Frame{
+        .{ .id = .{}, .bitmap = image, .bitmap_id = 1 },
+        .{ .id = .{ .part = .balloon }, .bitmap = image, .bitmap_id = 2 },
+        .{ .id = .{ .scope = 42 }, .bitmap = image, .bitmap_id = 3 },
+        .{ .id = .{ .scope = 42, .part = .balloon }, .bitmap = image, .bitmap_id = 4 },
+    };
+    var windows: [4]Window = undefined;
+    DisplayFixture.pending(&pump, &windows, &frames);
+    const configured = groups.Groups.descriptor("seriko.zorder,0,42\n");
+    fixture.reply = .{ .frames = &frames, .repaint = true, .zorder = &configured.zorder };
+    try pump.send(.{ .kind = .tick });
+    try pump.send(.{ .kind = .tick });
+    try std.testing.expectEqual(0, fixture.mapped);
+    pump.suspended = false;
+    pump.mapDeferred();
+    try std.testing.expectEqualSlices(t.WindowId, &.{ frames[2].id, frames[3].id, frames[0].id, frames[1].id }, fixture.maps[0..fixture.mapped]);
+}
+
+test "Wayland incomplete output lists do not change earlier work-area probes" {
+    const Native = struct {
+        fn valid(_: Handle, rect: *Rect) callconv(.c) void {
+            rect.* = .{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+        }
+    };
+    var fixture = DisplayFixture{ .count = 2 };
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    var layer: Layer = undefined;
+    pump.layer = &layer;
+    const original: Rect = .{ .x = 0, .y = 0, .w = 1200, .h = 690 };
+    defer pump.outputs.deinit(pump.gpa);
+    try pump.outputs.append(pump.gpa, .{ .monitor = &fixture.areas[0], .horizontal = @ptrCast(&fixture), .vertical = @ptrCast(&fixture), .bounds = original });
+    api.gtk_widget_get_allocated_width = DisplayFixture.backing;
+    api.gtk_widget_get_allocated_height = DisplayFixture.backing;
+    fixture.areas[1].h = 0;
+    for (0..2) |i| {
+        api.gdk_monitor_get_geometry = if (i == 0) DisplayFixture.readArea else Native.valid;
+        api.gdk_monitor_get_workarea = if (i == 0) Native.valid else DisplayFixture.readArea;
+        var input: t.Input = .{ .kind = .tick };
+        var observed: geometry.Storage = .{};
+        try std.testing.expectError(error.NoMonitor, pump.sampleOutputs(&input, &observed));
+        try std.testing.expectEqual(original, try pump.bounds(&fixture.areas[0]));
+    }
+}
+
+test "X11 tick observes the corrected Shell rectangle before publishing offscreen state" {
+    const Native = struct {
+        fn at(ctx: Handle, _: c_int, _: c_int) callconv(.c) ?Handle {
+            return DisplayFixture.primaryMonitor(ctx);
+        }
+
+        fn dimension(_: Handle) callconv(.c) c_int {
+            return 1280;
+        }
+
+        fn origin(_: Handle, x: *c_int, y: *c_int) callconv(.c) c_int {
+            x.* = 120;
+            y.* = 60;
+            return 1;
+        }
+
+        fn noSeat(_: Handle) callconv(.c) ?Handle {
+            return null;
+        }
+    };
+    const saved = gtk.api;
+    defer gtk.api = saved;
+    gtk.api.gtk_widget_get_window = DisplayFixture.native;
+    var fixture = DisplayFixture{};
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    pump.x11 = true;
+    api.gdk_display_get_monitor_at_point = Native.at;
+    api.gdk_screen_get_root_window = DisplayFixture.visual;
+    api.gdk_window_get_width = Native.dimension;
+    api.gdk_window_get_height = Native.dimension;
+    api.gdk_window_get_origin = Native.origin;
+    api.gdk_display_get_default_seat = Native.noSeat;
+    var shell = Window{ .pump = &pump, .api = &api, .widget = undefined, .id = .{}, .visible = true, .mapped = true, .configured = true, .at = .{ .x = -60 }, .size = .{ .w = 80, .h = 100 } };
+    shell.widget = @ptrCast(&shell);
+    pump.order[0] = &shell;
+    pump.count = 1;
+    var input: t.Input = .{ .kind = .tick };
+    var observed: geometry.Storage = .{};
+    _ = try pump.sampleOutputs(&input, &observed);
+    try std.testing.expect(!input.offscreen);
+    try std.testing.expectEqual(t.Area{ .x = 120, .y = 60, .w = 80, .h = 100 }, observed.view().windows[0].rect);
+}
+
+test "GTK monitor loss between a drag and its release preserves the last window position" {
+    const testing = std.testing;
+    var fixture = DisplayFixture{};
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    try pump.tick();
+    const before = t.Point{ .x = 360, .y = 110 };
+    var shell = Window{ .pump = &pump, .api = &api, .widget = undefined, .id = .{}, .at = before };
+    pump.order[0] = &shell;
+    pump.count = 1;
+    fixture.count = 0;
+    shell.buttons.press(0, .{}, .draggable);
+    _ = shell.buttons.move(.{ .x = 50 });
+    _ = shell.pending.stage(.{ .x = 410, .y = 130 });
+    pump.updating = true;
+    try shell.flushDrag();
+    try testing.expect(fixture.lost == null);
+    pump.updating = false;
+    try pump.flushPointerLoss();
+    try testing.expectEqual(shell.id, fixture.lost.?);
+    try testing.expect(shell.buttons.release(0, .{}) == null);
+    try shell.reposition(.{}, .{ .x = 0, .y = 0 }, true);
+    try testing.expectEqual(before, shell.at);
+    try testing.expectEqual(1, fixture.ticks);
+    fixture.count = 1;
+    try pump.tick();
+    try testing.expectEqual(2, fixture.samples);
+    try testing.expectEqual(before, shell.at);
+}
+
+test "GTK waits for the first desktop without inventing geometry and can stop while waiting" {
+    const testing = std.testing;
+    var fixture = DisplayFixture{ .count = 0 };
+    var api: Api = undefined;
+    var pump = fixture.pump(&api);
+    try testing.expectError(error.NoMonitor, api.primaryMonitor(&fixture));
+    try testing.expectEqual(t.Point{}, api.initialSize(&fixture));
+    try pump.tick();
+    try testing.expect(!pump.done);
+    try testing.expectEqual(0, fixture.ticks);
+    fixture.count = 1;
+    try pump.tick();
+    try testing.expectEqual(1, fixture.samples);
+    try testing.expectEqual(1280, fixture.screen.x);
+
+    fixture.count = 0;
+    pump = fixture.pump(&api);
+    try pump.tick();
+    fixture.ended.set(testing.io);
+    try pump.tick();
+    try testing.expect(pump.done);
+    try testing.expectEqual(1, fixture.ticks);
 }
 
 test "GTK programmatic activation restores a transparent icon owner but only presents visible artwork" {
