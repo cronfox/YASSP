@@ -15,7 +15,7 @@ pub const Origin = struct {
     trace: @import("../runtime_log.zig").Trace = .{},
     track: u64 = 0,
     legacy: bool = false,
-    granted: bool = false,
+    route: Access.Route = .package,
     private: bool = false,
 };
 
@@ -26,15 +26,14 @@ extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) c_uint;
 
 fn resolve(io: Io, paths: Paths, name: Bytes, origin: Origin) !Assets.LocalFile {
     const legacy = origin.legacy;
-    const granted = origin.granted;
     var scratch: [4096]u8 = undefined;
     const path = Access.nativePath(name, &scratch);
     for ([_]Bytes{ ".m3u", ".m3u8", ".pls", ".asx", ".wpl", ".wax", ".wvx", ".xspf", ".mpd", ".smil", ".cue" }) |ext| {
         if (std.ascii.endsWithIgnoreCase(path, ext)) return error.UnsafePath;
     }
     if (legacy and !std.ascii.endsWithIgnoreCase(path, ".wav") and !std.ascii.endsWithIgnoreCase(path, ".wave")) return error.UnsafePath;
-    if (granted) {
-        // Only names matched by Access.allows at enqueue reach this branch.
+    if (origin.route != .package) {
+        // Only canonical names authorized by Access.route reach this branch.
         if (legacy or !std.fs.path.isAbsolute(path)) return error.UnsafePath;
         if (builtin.os.tag == .windows) {
             const root = [_:0]u16{ path[0], ':', '\\' };
@@ -43,9 +42,9 @@ fn resolve(io: Io, paths: Paths, name: Bytes, origin: Origin) !Assets.LocalFile 
                 else => return error.UnsafePath,
             }
         }
-        const selected = try Assets.openSelected(io, path);
-        origin.trace.log(.verbose, .sound, "asset.open", "track={d} base=selected bytes={d}", .{ origin.track, selected.size });
-        return selected;
+        const local = try Assets.openSelected(io, path);
+        origin.trace.log(.verbose, .sound, "asset.open", "track={d} base={s} bytes={d}", .{ origin.track, @tagName(origin.route), local.size });
+        return local;
     }
     var base = if (legacy) paths.root else paths.master;
     var relative = path;
@@ -283,6 +282,11 @@ test "local audio rejects disguised text playlists, executables and link substit
     try tmp.dir.symLink(io, "real/a.wav", "selected.wav", .{});
     const swapped = try std.fs.path.join(a, &.{ root, "selected.wav" });
     defer a.free(swapped);
-    try std.testing.expectError(error.UnsafePath, open(io, a, paths, swapped, .{ .granted = true }));
+    const playlist = try std.fs.path.join(a, &.{ root, "a.m3u8" });
+    defer a.free(playlist);
+    for ([_]Access.Route{ .selected, .local }) |route| {
+        try std.testing.expectError(error.UnsafePath, open(io, a, paths, swapped, .{ .route = route }));
+        try std.testing.expectError(error.UnsafePath, open(io, a, paths, playlist, .{ .route = route }));
+    }
     try std.testing.expectError(error.UnsafePath, open(io, a, paths, "alias/a.wav", .{}));
 }

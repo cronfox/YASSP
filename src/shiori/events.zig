@@ -303,6 +303,7 @@ pub const Observation = struct {
     response_charset: Bytes = "",
     elapsed_us: u64 = 0,
     malformed: ?anyerror = null,
+    response_headers: []const protocol.Header = &.{},
     external: bool = false,
     error_level: ?Bytes = null,
     error_description: ?Bytes = null,
@@ -424,6 +425,7 @@ pub const Client = struct {
         const msg = try decoded(a, response, if (bom) "UTF-8" else encoding, if (bom or external) null else self.startup_default, selected, error.InvalidShioriResponse);
         const status = msg.status orelse return error.InvalidShioriResponse;
         if (self.observation) |data| {
+            data.response_headers = msg.headers;
             data.error_level = msg.get("ErrorLevel");
             data.error_description = msg.get("ErrorDescription");
         }

@@ -243,9 +243,9 @@ pub const Span = struct {
     link_palette: ?*const @import("sakura/link_style.zig").Palette = null,
     layout: ?Inline = null,
 };
-/// Host-side playback remains private and restricted. Only a real local
-/// selection can retain the original SHIORI wire level across a choice.
-pub const AudioReceipt = struct { epoch: u64, local_origin: bool };
+/// The wire level is not permission to read arbitrary files. A drop or
+/// restricted selection cannot acquire SSP playback through its callback.
+pub const AudioReceipt = struct { epoch: u64, local_origin: bool, local_files: bool = false };
 pub const Link = struct {
     label: Bytes,
     id: Bytes,

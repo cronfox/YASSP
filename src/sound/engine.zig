@@ -6,6 +6,7 @@ const Access = @import("access.zig");
 const Source = @import("source.zig");
 const sakura = @import("../sakura.zig");
 const Event = @import("../live_types.zig").Event;
+const AudioReceipt = @import("../live_types.zig").AudioReceipt;
 const Trace = @import("../runtime_log.zig").Trace;
 const platform = if (@import("builtin").os.tag == .windows) @import("windows.zig") else @import("linux.zig");
 const Io = std.Io;
@@ -25,7 +26,8 @@ const Context = struct {
     depth: u8 = 0,
     confidential: bool = false,
     access: ?*const Access = null,
-    selected_only: bool = false,
+    continuation: ?AudioReceipt = null,
+    local_files: bool = false,
     trace: Trace = .{},
     suppress_log: bool = false,
 
@@ -35,8 +37,9 @@ const Context = struct {
     }
 
     fn scope(self: Context) Scope {
-        if (self.selected_only) return .selected;
-        return if (self.access == null) .package else .all;
+        if (self.access == null) return .package;
+        if (self.continuation != null) return if (self.local_files) .private else .selected;
+        return if (self.local_files) .all else .restricted;
     }
 };
 
@@ -46,23 +49,32 @@ const Worker = struct { io: Io, gpa: Allocator, wake: *Io.Event, paths: Paths };
 const Scope = enum {
     package,
     selected,
+    private,
+    restricted,
     all,
 
-    fn includes(self: Scope, granted: bool) bool {
-        return self == .all or (self == .selected) == granted;
+    fn includes(self: Scope, route: Access.Route) bool {
+        return switch (self) {
+            .package => route == .package,
+            .selected => route == .selected,
+            .private => route != .package,
+            .restricted => route != .local,
+            .all => true,
+        };
     }
 };
 
 pub const Wait = struct { serial: u64, scope: Scope };
 const Result = union(enum) { end, close, missing, failure: anyerror };
-const Completion = struct { event: Event, depth: u8, granted: bool, trace: Trace = .{} };
-const Notification = struct { result: Result, name: Bytes, depth: u8, confidential: bool, suppress_log: bool, granted: bool, trace: Trace };
+const Completion = struct { event: Event, depth: u8, receipt: ?AudioReceipt, trace: Trace = .{} };
+const Notification = struct { result: Result, name: Bytes, depth: u8, confidential: bool, suppress_log: bool, receipt: ?AudioReceipt, trace: Trace };
 const Track = struct {
     id: u64,
     asset: u64,
     name: Bytes,
     legacy: bool,
-    granted: bool,
+    route: Access.Route = .package,
+    receipt: ?AudioReceipt = null,
     depth: u8,
     confidential: bool,
     playing: bool,
@@ -75,7 +87,7 @@ const Track = struct {
     clip: ?*pcm.Clip = null, // borrowed from the decoder worker under the lock
     final_frame: ?u64 = null,
     // A load during playback reserves this same clip for the next play.
-    preload: ?struct { name: Bytes, depth: u8, confidential: bool, trace: Trace, private: bool, options: pcm.Options = .{} } = null,
+    preload: ?struct { name: Bytes, depth: u8, confidential: bool, trace: Trace, private: bool, route: Access.Route, receipt: ?AudioReceipt, options: pcm.Options = .{} } = null,
 
     fn logOptions(self: *const Track, trace: Trace, action: Bytes) void {
         if (self.private) return;
@@ -100,13 +112,8 @@ const Track = struct {
     }
 
     fn matches(self: *const Track, name: Bytes) bool {
-        if (!self.granted) return std.ascii.eqlIgnoreCase(self.name, name);
-        var left: [4096]u8 = undefined;
-        var right: [4096]u8 = undefined;
-        const a = Access.nativePath(self.name, &left);
-        const b = Access.nativePath(name, &right);
-        if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(a, b);
-        return eql(u8, a, b);
+        if (self.route == .package) return std.ascii.eqlIgnoreCase(self.name, name);
+        return Access.sameFile(self.name, name);
     }
 };
 
@@ -227,7 +234,7 @@ pub const Engine = struct {
             .depth = track.depth,
             .confidential = track.confidential,
             .suppress_log = track.private,
-            .granted = track.granted,
+            .receipt = track.receipt,
             .result = result,
             .trace = track.trace,
         };
@@ -237,6 +244,8 @@ pub const Engine = struct {
             track.name = next.name;
             track.depth = next.depth;
             track.confidential = next.confidential;
+            track.route = next.route;
+            track.receipt = next.receipt;
             track.trace = next.trace;
             track.private = next.private;
             track.trace.log(.verbose, .sound, "preload.resume", "track={d} asset={d}", .{ track.id, track.asset });
@@ -398,7 +407,7 @@ pub const Engine = struct {
 
     fn pending(self: *Engine, wait: Wait) bool {
         for (&self.tracks) |*item| if (item.*) |*t| {
-            if (t.id <= wait.serial and t.playing and !t.loop and wait.scope.includes(t.granted)) return true;
+            if (t.id <= wait.serial and t.playing and !t.loop and wait.scope.includes(t.route)) return true;
         };
         return false;
     }
@@ -421,10 +430,14 @@ pub const Engine = struct {
         const name = if (index < args.len) args[index] else "";
         if (name.len > 4096 or std.mem.findAny(u8, name, "\x00\r\n") != null) return ctx.reject("invalid-name");
         const legacy = eql(u8, token.name, "8");
-        const granted = !legacy and name.len != 0 and ctx.access != null and ctx.access.?.allows(name);
-        if (ctx.selected_only and (ctx.access == null or (name.len != 0 and !granted))) return ctx.reject("selection-required");
+        const route: Access.Route = if (!legacy and name.len != 0 and ctx.access != null)
+            ctx.access.?.route(name, if (ctx.local_files) ctx.paths.root else null)
+        else
+            .package;
+        if (ctx.continuation != null and (ctx.access == null or (name.len != 0 and route == .package))) return ctx.reject("selection-required");
         const scope = ctx.scope();
-        const private = ctx.confidential or ctx.suppress_log or granted or ctx.selected_only;
+        const confidential = ctx.confidential or route != .package;
+        const private = confidential or ctx.suppress_log or Access.absolute(name);
         for ([_]Bytes{ "play", "loop", "load", "stop", "pause", "resume", "option", "wait", "cdplay" }) |known| {
             if (eql(u8, cmd, known)) break;
         } else return ctx.reject("unknown-command");
@@ -438,7 +451,7 @@ pub const Engine = struct {
             return if (blocked) wait else null;
         }
         if (eql(u8, cmd, "cdplay")) {
-            if (ctx.selected_only or !self.disc_allowed) return ctx.reject("disc-disabled");
+            if (ctx.continuation != null or !self.disc_allowed) return ctx.reject("disc-disabled");
             if (self.disc_track != 0) return ctx.reject("disc-busy");
             if (args.len != 3 or std.mem.findNone(u8, name, "0123456789") != null) return ctx.reject("invalid-track");
             const number = std.fmt.parseUnsigned(u8, name, 10) catch return ctx.reject("invalid-track");
@@ -451,11 +464,16 @@ pub const Engine = struct {
             self.disc_wake.set(ctx.io);
             return null;
         }
-        if (name.len == 0 and eql(u8, cmd, "stop") and !ctx.selected_only) self.stopDiscLocked(ctx.io);
+        if (name.len == 0 and eql(u8, cmd, "stop") and ctx.continuation == null) self.stopDiscLocked(ctx.io);
         const loop = eql(u8, cmd, "loop");
         const preload = eql(u8, cmd, "load");
         const start = loop or preload or eql(u8, cmd, "play");
         if (start and name.len == 0) return ctx.reject("missing-name");
+        const receipt: ?AudioReceipt = if (route == .package) null else .{
+            .epoch = ctx.access.?.epoch,
+            .local_origin = if (ctx.continuation) |caller| caller.local_origin else true,
+            .local_files = ctx.local_files,
+        };
         var matches: usize = 0;
         var slot: ?*?Track = null;
         defer self.updateVisible();
@@ -466,15 +484,17 @@ pub const Engine = struct {
                 if (slot == null) slot = item;
                 continue;
             };
-            if (!scope.includes(t.granted)) continue;
-            if (name.len != 0 and (t.granted != granted or !t.matches(name))) continue;
+            if (!scope.includes(t.route)) continue;
+            if (name.len != 0 and ((t.route == .package) != (route == .package) or !t.matches(name))) continue;
             if (start) {
                 if (legacy != t.legacy) continue;
                 if (preload and t.playing) {
                     if (t.preload == null) t.preload = .{
                         .name = try ctx.gpa.dupe(u8, name),
                         .depth = ctx.depth,
-                        .confidential = ctx.confidential or granted,
+                        .confidential = confidential,
+                        .route = route,
+                        .receipt = receipt,
                         .trace = ctx.trace,
                         .private = private,
                     };
@@ -521,8 +541,9 @@ pub const Engine = struct {
             .playing = !preload,
             .loop = loop,
             .legacy = legacy,
-            .granted = granted,
-            .confidential = granted or ctx.confidential,
+            .route = route,
+            .receipt = receipt,
+            .confidential = confidential,
             .depth = ctx.depth,
             .trace = ctx.trace,
             .private = private,
@@ -571,7 +592,7 @@ pub const Engine = struct {
                 .confidential = note.confidential,
             };
         event.suppress_log = note.suppress_log;
-        return .{ .event = event, .depth = note.depth, .granted = note.granted, .trace = note.trace };
+        return .{ .event = event, .depth = note.depth, .receipt = note.receipt, .trace = note.trace };
     }
 
     fn decodeWorker(self: *Engine, ctx: Worker) void {
@@ -618,7 +639,7 @@ pub const Engine = struct {
             @memcpy(name, t.name);
             const asset = t.asset;
             const id = t.id;
-            const origin: Source.Origin = .{ .trace = t.trace, .track = id, .legacy = t.legacy, .granted = t.granted, .private = t.private };
+            const origin: Source.Origin = .{ .trace = t.trace, .track = id, .legacy = t.legacy, .route = t.route, .private = t.private };
             self.mutex.unlock(ctx.io);
             const opened = Decoder.init(ctx, asset, name, origin);
             self.mutex.lockUncancelable(ctx.io);
@@ -628,7 +649,7 @@ pub const Engine = struct {
                 if (item.* != null and item.*.?.asset == asset) item.*.?.clip = &slot.*.?.clip;
             } else |err| {
                 if (item.* != null and item.*.?.id == id)
-                    self.finish(ctx.io, ctx.wake, item, if (err == error.FileNotFound and !origin.granted) .missing else .{ .failure = err });
+                    self.finish(ctx.io, ctx.wake, item, if (err == error.FileNotFound and origin.route != .selected) .missing else .{ .failure = err });
             }
             return true;
         }
@@ -1109,7 +1130,6 @@ test "early seek into a short loop primes its beginning even at maximum speed" {
         .asset = 1,
         .name = try a.dupe(u8, "loop.wav"),
         .legacy = false,
-        .granted = false,
         .confidential = false,
         .depth = 0,
         .playing = true,
@@ -1159,7 +1179,6 @@ test "a retained streamed tail rewinds for preload and refills across an early l
             .asset = 1,
             .name = try a.dupe(u8, "long.wav"),
             .legacy = false,
-            .granted = false,
             .confidential = false,
             .depth = 0,
             .playing = true,
@@ -1212,7 +1231,6 @@ test "a failed read cannot end playback after a newer seek" {
         .asset = 1,
         .name = try a.dupe(u8, "sample"),
         .legacy = false,
-        .granted = false,
         .confidential = false,
         .depth = 0,
         .playing = true,
@@ -1251,7 +1269,6 @@ test "downstream latency does not stop mixing or complete a track before its las
         .asset = 1,
         .name = try a.dupe(u8, "voice/Effect.wav"),
         .legacy = false,
-        .granted = false,
         .confidential = false,
         .depth = 0,
         .playing = true,
@@ -1297,7 +1314,6 @@ test "failed writes belong to submitted tracks, not their replacements or the ne
         .asset = 1 + i,
         .name = try a.dupe(u8, if (i == 0) "first" else "second"),
         .legacy = false,
-        .granted = false,
         .confidential = false,
         .depth = 0,
         .playing = true,
@@ -1344,7 +1360,7 @@ test "selected playback and global controls do not cross private and package sco
     const local: Context = .{ .io = io, .gpa = a, .paths = .{ .master = root, .root = root }, .wake = &wake };
     var selected = local;
     selected.access = &access;
-    selected.selected_only = true;
+    selected.continuation = .{ .epoch = access.epoch, .local_origin = false };
     var cmd: sakura.Token = .{ .offset = 0, .raw = "", .kind = .command, .name = "!", .args = &.{ "sound", "play", "test", "--rate=1", "--window=true" } };
     _ = try engine.command(local, &cmd);
     cmd.args = &.{ "sound", "play", alias, "--rate=1", "--window=true" };
@@ -1365,8 +1381,52 @@ test "selected playback and global controls do not cross private and package sco
     _ = try engine.command(selected, &cmd);
     try wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
     const note = (try engine.take(io, a, arena.allocator())).?;
-    try std.testing.expect(note.granted and note.event.confidential);
+    try std.testing.expect(note.receipt != null and !note.receipt.?.local_files and note.event.confidential);
     try std.testing.expectEqualStrings("OnSoundStop", note.event.id);
     try std.testing.expectEqualStrings(alias, note.event.refs[0].?);
     try std.testing.expect(!engine.waiting(io, wait_private));
+
+    var restored = local;
+    restored.access = &access;
+    restored.local_files = true;
+    cmd.args = &.{ "sound", "play", alias, "--rate=1" };
+    _ = try engine.command(selected, &cmd);
+    cmd.args = &.{ "sound", "wait" };
+    const dropped = (try engine.command(selected, &cmd)).?;
+    cmd.args = &.{ "sound", "stop", alias[2..] };
+    _ = try engine.command(restored, &cmd);
+    try std.testing.expect(!engine.waiting(io, dropped));
+
+    // Without a grant, a private drop callback must neither start nor
+    // stop a restored SSP track, even via the nameless control forms.
+    access.revoke(a);
+    cmd.args = &.{ "sound", "play", alias, "--rate=1" };
+    _ = try engine.command(selected, &cmd);
+    cmd.args = &.{ "sound", "wait" };
+    try std.testing.expect(try engine.command(restored, &cmd) == null);
+    cmd.args = &.{ "sound", "play", alias, "--rate=1" };
+    _ = try engine.command(restored, &cmd);
+    cmd.args = &.{ "sound", "pause", path };
+    _ = try engine.command(restored, &cmd);
+    cmd.args = &.{ "sound", "stop" };
+    _ = try engine.command(selected, &cmd);
+    _ = try engine.command(local, &cmd);
+    cmd.args = &.{ "sound", "wait" };
+    try std.testing.expect(try engine.command(selected, &cmd) == null);
+    const pending_local = (try engine.command(restored, &cmd)).?;
+    cmd.args = &.{ "sound", "stop", path };
+    _ = try engine.command(restored, &cmd);
+    try std.testing.expect(!engine.waiting(io, pending_local));
+
+    // A picker receipt preserves the callback for a file removed after
+    // selection, even when ordinary SSP playback is available too.
+    try std.testing.expect(try access.grant(a, path, .file));
+    try tmp.dir.deleteFile(io, "outside.wav");
+    wake.reset();
+    cmd.args = &.{ "sound", "load", alias };
+    _ = try engine.command(restored, &cmd);
+    try wake.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const failure = (try engine.take(io, a, arena.allocator())).?;
+    try std.testing.expectEqualStrings("OnSoundError", failure.event.id);
+    try std.testing.expectEqualStrings("FileNotFound", failure.event.refs[3].?);
 }

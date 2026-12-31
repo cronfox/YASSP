@@ -22,21 +22,22 @@ fn reserved(id: Bytes) bool {
     return false;
 }
 
-fn selected(access: *const Access, text: Bytes) bool {
-    return access.allows(text) or access.mentions(text);
-}
-
 fn protected(data: *const events.Observation, ev: t.Event, answer: t.Answer, access: *const Access, capture: bool) bool {
     if (ev.external or answer.external or data.external or ev.wire != null or ev.confidential or ev.suppress_log or ev.confine_reply or
         !std.mem.eql(u8, std.mem.sliceTo(ev.sender_type, ','), "internal") or reserved(ev.id)) return true;
     if (std.mem.eql(u8, ev.id, "OnTranslate") and ev.refs.len > 2 and reserved(ev.refs[2] orelse "")) return true;
     if (!capture and data.error_level == null) return false;
     if (sensitive(data.request) or sensitive(data.response)) return true;
-    if (access.entries.items.len == 0) return false;
-    for (ev.refs) |ref| if (selected(access, ref orelse continue)) return true;
-    for (answer.extras) |ref| if (selected(access, ref orelse continue)) return true;
-    for (answer.notifies) |text| if (selected(access, text)) return true;
-    return selected(access, answer.script orelse "") or selected(access, answer.value orelse "") or selected(access, answer.target orelse "");
+    for (ev.refs) |ref| if (access.privateValue(ref orelse continue)) return true;
+    // Check decoded fields even when later validation discarded the answer.
+    // A malformed frame without headers may still contain a visible script.
+    for (data.response_headers) |header| if (access.privateValue(header.value)) return true;
+    if (data.response_headers.len == 0 and data.malformed != null and access.mentions(data.response)) return true;
+    if (data.error_description) |description| {
+        var words = std.mem.tokenizeAny(u8, description, " \t=\"'(\x01");
+        while (words.next()) |word| if (Access.absolute(word)) return true;
+    }
+    return false;
 }
 
 fn diagnostics(trace: log.Trace, state: u64, data: *const events.Observation, private: bool) void {
@@ -156,6 +157,34 @@ test "runtime log captures real request failure bytes and honors response downgr
         try testing.expect(item.packet == .private and item.wire == null);
         try testing.expectEqualStrings("[private]", (try relay.decode(relay.Notice, a, lines.next().?)).log_entry.?.detail);
     }
+    // A saved playlist can return after the session that picked it ended.
+    // Its script, callback and error diagnostics must still be private.
+    const track = "Z:\\music\\Disc 1\\song.mp3";
+    for ([_]t.Event{
+        .{ .id = "OnPlay" },
+        .{ .id = "OnSoundError", .refs = &.{ "play", "1", track, "UnsafePath" } },
+    }, 0..) |ev, i| {
+        peer.response = if (i == 0) "SHIORI/3.0 200 OK\r\nValue: \\![sound,play,\"" ++ track ++ "\"]\r\n\r\n" else "SHIORI/3.0 400 Bad Request\r\n\r\n";
+        _ = try request(testing.io, a, &client, journal.begin().child(), ev, null, false, &access);
+        const row = (try relay.decode(relay.Notice, a, journal.report(a, ""))).log_entry.?;
+        try testing.expect(row.packet == .private and row.wire == null);
+        try testing.expectEqual(if (i == 0) @as(u16, 200) else 400, row.status);
+    }
+    for ([_]Bytes{
+        "Value: \\q[Play,\"script:\\![sound,play," ++ track ++ "]\"]\r\nAge: invalid",
+        "ErrorLevel: error\r\nErrorDescription: Cannot play " ++ track,
+    }) |fields| {
+        peer.response = try a.print("SHIORI/3.0 200 OK\r\n{s}\r\n\r\n", .{fields});
+        _ = try request(testing.io, a, &client, journal.begin().child(), .{ .id = "OnPlay", .optional_reply = true }, null, false, &access);
+        const report = journal.report(a, "");
+        var rows = std.mem.tokenizeScalar(u8, report, '\n');
+        const row = (try relay.decode(relay.Notice, a, rows.next().?)).log_entry.?;
+        try testing.expect(row.packet == .private and row.wire == null);
+        if (rows.next()) |line| try testing.expectEqualStrings("[private]", (try relay.decode(relay.Notice, a, line)).log_entry.?.detail);
+    }
+    peer.response = "SHIORI/3.0 200 OK\r\nValue: \\q[A,OnA]/\\q[B,OnB]\r\n\r\n";
+    _ = try request(testing.io, a, &client, journal.begin().child(), .{ .id = "OnGhostCalling", .refs = &.{ "name", "manual", "peer", "/ghost/peer" } }, null, false, &access);
+    try testing.expect((try relay.decode(relay.Notice, a, journal.report(a, ""))).log_entry.?.wire != null);
     peer.response = "\xff\r\n";
     const result = request(testing.io, a, &client, journal.begin().child(), .{ .id = "OnTap" }, null, false, &access);
     if (result) |_| return error.ExpectedInvalidResponse else |_| {}
