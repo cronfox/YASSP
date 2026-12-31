@@ -322,7 +322,7 @@
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
-| E165 | [`OnExecuteHTTPComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPComplete) | HTTP 请求成功，返回正文或文件路径及响应头 | 是 | Ninix | 否 | 部分 | 仅经确认的 HTTP(S)，返回标识、状态及正文或文件；不转交 Cookie 和敏感响应头 |
+| E165 | [`OnExecuteHTTPComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPComplete) | HTTP 请求成功，返回正文或文件路径及响应头 | 是 | Ninix | 否 | 部分 | 按[程序与联网权限](usage.md#ghost-启动程序)请求。本地 Ghost 的 HTTP 回调使用 `internal` / `local`，返回脚本仍受限；不转交 Cookie 和敏感响应头 |
 | E166 | [`OnExecuteHTTPFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPFailure) | HTTP 请求失败，返回原因或状态码 | 是 | Ninix | 否 | 部分 | 报告被拒绝、超时、传输或写入失败，受支持的参数范围小于 SSP |
 | E167 | [`OnExecuteHTTPProgress`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPProgress) | 指定 `--progress-notify` 时报告 HTTP 进度 | 2.6.44 | — | 否 | 支持 | 授权传输的进度按顺序交付，文件在完成后原子发布 |
 | — | [`OnExecuteHTTPStreaming`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPStreaming) | 指定 `--streaming` 时分段返回 HTTP 数据 | 2.8.14 | — | 否 | 未实现 | — |

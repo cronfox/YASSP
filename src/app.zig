@@ -1183,11 +1183,13 @@ const RecentRequest = struct {
 };
 
 fn launchPreferences(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Settings.DisplayRevision) struct { choices: personal.Personal, unavailable: bool } {
-    const choices = personal.load(io, a, base, root, revision) catch |err| {
+    var choices = personal.load(io, a, base, root, revision) catch |err| {
         std.log.warn("cannot read Ghost preferences: {t}", .{err});
         // Display defaults are safe, but the Ghost may remember private fields.
         return .{ .choices = .{}, .unavailable = true };
     };
+    // Only the supervisor consults grants. Never send the list to a resident.
+    choices.web_origins = null;
     return .{ .choices = choices, .unavailable = false };
 }
 
@@ -1300,6 +1302,13 @@ const Instance = struct {
         return true;
     }
 
+    fn matchesWebOwner(self: *const Instance, a: Allocator, owner: user.Owner) !bool {
+        // Owner.current stats the directory but hashes the supplied descriptor.
+        // Refresh that too: a replacement in place can keep the same inode.
+        const current = try ghost.appearance(self.io, a, &self.g, null, "");
+        return std.meta.eql(owner, try user.Owner.current(self.io, &current));
+    }
+
     fn matchesRecent(self: *const Instance, key: t.RecentKey) bool {
         const bound = self.installed orelse return false;
         return bound.inode == key.inode and is(self.g.name, key.name) and library.samePath(self.g.descriptorDir(), key.ghost_dir) and
@@ -1317,11 +1326,12 @@ const Instance = struct {
     fn settingsFor(self: *const Instance, next: Settings, include_final: bool) ?Settings {
         if (self.disconnected) return null;
         if (self.canResume()) return next;
-        // A final farewell or same-path reload must never acquire the drive,
-        // even when a tracing change needs to reach the departing Ghost.
+        // A final farewell or same-path reload must not gain new permissions
+        // when a revocation or tracing change reaches the departing Ghost.
         if (!include_final) return null;
         var final = next;
         final.audio_cd = false;
+        final.program_mode = .restricted;
         return final;
     }
 
@@ -3037,8 +3047,9 @@ const App = struct {
             if (self.chat) |*window| window.dirty = true;
         }
         if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
-        const notify_ghosts = switching or tracing_changed or before.audio_cd != next.audio_cd or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
-        const include_final = tracing_changed or (before.audio_cd and !next.audio_cd);
+        const program_changed = before.program_mode != next.program_mode;
+        const notify_ghosts = switching or tracing_changed or program_changed or before.audio_cd != next.audio_cd or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
+        const include_final = tracing_changed or program_changed or (before.audio_cd and !next.audio_cd);
         for (self.instances[0..self.count]) |inst| {
             if (!next.developer) inst.closeInspector();
             const snapshot = inst.settingsFor(next, include_final) orelse continue;
@@ -3302,6 +3313,34 @@ const App = struct {
         if (!try context.run(a, request, host)) inst.desktop_after = relay.time(self.io) +| 10_000;
     }
 
+    fn allowWeb(self: *App, a: Allocator, inst: *Instance, msg: *const relay.Notice) !bool {
+        if (inst.permission_mode != .ssp or self.settings.program_mode == .restricted) return false;
+        const origin = msg.web_origin orelse {
+            // Peer and other one-shot prompts cannot consume or create grants.
+            if (ui == void or self.opts.headless) return false;
+            const guard = self.beginResidentPrompt(inst);
+            defer guard.end();
+            return try ui.dialogs.confirmWeb(msg.target) and self.settings.program_mode != .restricted;
+        };
+        if (self.settings.program_mode != .ghost_path or origin.len == 0) return false;
+        const owner = inst.profile_owner orelse return false;
+        const saved = try personal.load(self.io, a, self.base, inst.g.root, self.settings.display_revision);
+        if (saved.allowsWebOrigin(owner, origin)) return inst.matchesWebOwner(a, owner);
+        if (ui == void or self.opts.headless or !try inst.matchesWebOwner(a, owner)) return false;
+
+        const guard = self.beginResidentPrompt(inst);
+        defer guard.end();
+        if (!try ui.dialogs.confirmWebOrigin(a, origin, msg.target)) return false;
+        // The prompt can outlive the resident, the talk or the installation.
+        if (self.quitting or self.settings.program_mode != .ghost_path) return false;
+        const live = self.instances[self.residentIndex(guard.owner) orelse return false];
+        if (live != inst or live.permission_mode != .ssp or !try live.matchesWebOwner(a, owner)) return false;
+        const check = try relay.encode(a, relay.Notice{ .kind = .web_current, .scope = msg.scope });
+        if (!is(try live.call(a, .signal, check), "current")) return false;
+        try personal.grantWebOrigin(self.io, a, self.base, live.g.root, owner, origin);
+        return true;
+    }
+
     fn syncManagerProxy(self: *const App, a: Allocator, inst: *Instance) void {
         if (inst.closing or inst.disconnected) return;
         const enabled = self.manager.proxyState() orelse return;
@@ -3398,10 +3437,17 @@ const App = struct {
                 }
             },
             .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
-                const allowed = if (ui == void or self.opts.headless) false else consent: {
+                const allowed = if (msg.kind == .web_permission) web: {
+                    const id = inst.id;
+                    const accepted = self.allowWeb(a, inst, &msg) catch |err| blk: {
+                        std.log.warn("web consent: {t}", .{err});
+                        break :blk false;
+                    };
+                    if (self.quitting or self.instances[self.residentIndex(id) orelse return false] != inst) return false;
+                    break :web accepted;
+                } else if (ui == void or self.opts.headless) false else consent: {
                     const guard = self.beginResidentPrompt(inst);
                     defer guard.end();
-                    if (msg.kind == .web_permission) break :consent ui.dialogs.confirmWeb(msg.target) catch false;
                     break :consent ui.dialogs.confirmSntp(msg.target, msg.kind == .sntp_correct) catch false;
                 };
                 // The resident can exit while the modal is open. Never retry
@@ -6441,14 +6487,106 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     try std.testing.expect(!child.settingsFor(tracing, true).?.audio_cd);
 }
 
+test "headless web consent reuses only a live installation's exact origin and respects program mode changes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    const descriptor = "ghost/master/descript.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Test\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
+    var inst: Instance = undefined;
+    inst.io = io;
+    inst.id = @splat('a');
+    inst.closing = false;
+    inst.disconnected = false;
+    inst.inspector = null;
+    inst.permission_mode = .ssp;
+    inst.g = try ghost.load(io, a, base);
+    inst.profile_owner = try user.Owner.current(io, &inst.g);
+    const origin = "http://localhost:8181";
+    try personal.grantWebOrigin(io, a, base, inst.g.root, inst.profile_owner.?, origin);
+    try std.testing.expect(launchPreferences(io, a, base, inst.g.root, .{}).choices.web_origins == null);
+
+    const cases = [_]struct { origin: ?Bytes, allowed: bool }{
+        .{ .origin = origin, .allowed = true },
+        .{ .origin = "http://localhost:8182", .allowed = false },
+        .{ .origin = null, .allowed = false },
+    };
+    {
+        const replies = try tmp.dir.createFile(io, "replies", .{});
+        defer replies.close(io);
+        for (0..cases.len + 4) |_| try ipc.send(io, replies, .response, "");
+    }
+    const replies = try tmp.dir.openFile(io, "replies", .{});
+    defer replies.close(io);
+    const signals = try tmp.dir.createFile(io, "signals", .{});
+    defer signals.close(io);
+    inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
+    inst.client.child.id = null;
+    inst.client.child.stdin = signals;
+    inst.client.child.stdout = replies;
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.opts = .{ .headless = true };
+    app.settings = .{ .language = lang.currentCode() };
+    app.saved = app.settings;
+    app.cached = null;
+    app.unsaved = false;
+    app.ghost_window = null;
+    app.instances[0] = &inst;
+    app.count = 1;
+    app.quitting = false;
+    var net: Network = undefined;
+    var request = relay.Notice{ .kind = .web_permission, .scope = 12, .target = origin };
+    for (cases) |case| {
+        request.web_origin = case.origin;
+        _ = try app.message(&net, a, 0, request);
+    }
+    request.web_origin = origin;
+    inst.permission_mode = .restricted;
+    _ = try app.message(&net, a, 0, request);
+    inst.permission_mode = .ssp;
+    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Replacement\n" });
+    _ = try app.message(&net, a, 0, request);
+    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Test\n" });
+    var draft = app.settings;
+    draft.program_mode = .restricted;
+    app.applySettings(a, .{ .apply = draft });
+    _ = try app.message(&net, a, 0, request);
+
+    const file = try tmp.dir.openFile(io, "signals", .{});
+    defer file.close(io);
+    for (0..cases.len + 4) |i| {
+        const frame = try ipc.receive(io, a, file) orelse return error.MissingConsent;
+        const notice = try relay.decode(relay.Notice, a, frame.payload);
+        if (i == cases.len + 2) {
+            try std.testing.expectEqual(.settings, notice.kind);
+            try std.testing.expectEqual(.restricted, notice.settings.?.program_mode);
+        } else {
+            try std.testing.expectEqual(.web_decision, notice.kind);
+            try std.testing.expectEqual(request.scope, notice.scope);
+            try std.testing.expectEqual(i < cases.len and cases[i].allowed, notice.web_allowed.?);
+        }
+    }
+}
+
 test "web consent reply to a stopped resident does not interrupt a second resident's notices" {
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
     var stopped: Instance = undefined;
     stopped.io = std.testing.io;
+    stopped.id = @splat('a');
     stopped.closing = false;
     stopped.disconnected = false;
+    stopped.permission_mode = .ssp;
     stopped.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true, .aborted = true };
     var second: Instance = undefined;
     var app: App = undefined;
@@ -6457,6 +6595,7 @@ test "web consent reply to a stopped resident does not interrupt a second reside
     app.count = 2;
     app.quitting = false;
     app.opts = .{ .headless = true };
+    app.settings = .{};
     app.manager.dirty = false;
     var net: Network = undefined;
     try std.testing.expect(!try app.message(&net, a, 0, .{ .kind = .web_permission, .scope = 12 }));

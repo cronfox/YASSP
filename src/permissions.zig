@@ -39,6 +39,13 @@ test "policy: local compatibility never overrides an external downgrade or unrea
     const ordinary = Mode.resolve(.ssp, null, false);
     const limited = Mode.resolve(.ssp, .restricted, false);
     try testing.expectEqual(.allow, ordinary.decide(.http, .ghost));
+    for (std.enums.values(Source)) |source| {
+        try testing.expectEqual(.deny, limited.decide(.http, source));
+        try testing.expectEqual(.deny, ProgramMode.restricted.web(ordinary, source));
+    }
+    try testing.expectEqual(.confirm, ProgramMode.ghost_path.web(ordinary, .ghost));
+    try testing.expectEqual(.deny, ProgramMode.ghost_path.web(ordinary, .external));
+    try testing.expectEqual(.confirm, ProgramMode.ssp.web(ordinary, .peer));
     try testing.expectEqual(.allow, Mode.resolve(.restricted, .ssp, false).decide(.desktop, .ghost));
     try testing.expectEqual(.confirm, limited.decide(.wallpaper, .ghost));
     try testing.expectEqual(.confirm, Mode.resolve(.ssp, null, true).decide(.update, .ghost));
@@ -60,11 +67,17 @@ fn parseMode(comptime T: type, a: std.mem.Allocator, source: anytype, options: s
     return std.meta.stringToEnum(T, name) orelse .restricted;
 }
 
-/// Additional limit on direct program launches, independent of desktop permissions.
+/// Shared limit on direct program launches and script HTTP/RSS.
 pub const ProgramMode = enum {
     ghost_path,
     ssp,
     restricted,
+
+    pub fn web(self: ProgramMode, policy: Mode, source: Source) Decision {
+        const base = policy.decide(.http, source);
+        if (base == .deny or self == .restricted) return .deny;
+        return if (self == .ghost_path) .confirm else base;
+    }
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !ProgramMode {
         return parseMode(ProgramMode, a, source, options);
@@ -86,6 +99,7 @@ pub const Mode = enum {
     /// Only applies to already-supported operations. Resource validation,
     /// terms, data sharing and OS permissions are independent prerequisites.
     pub fn decide(self: Mode, action: Action, source: Source) Decision {
+        if (action == .http and self == .restricted) return .deny;
         switch (source) {
             .external => return .deny,
             .local_sstp => if (self == .restricted or action == .recycle_bin or action == .sntp_correct) return .deny,

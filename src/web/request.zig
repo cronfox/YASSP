@@ -34,6 +34,7 @@ pub const Request = struct {
     nodescript: bool = false,
     loopback_port: ?u16 = null,
     filename: ?Bytes = null,
+    explicit_file: bool = false,
     encoding: Bytes = "UTF-8",
     body: []u8 = &.{},
     content_type: Bytes = form_type,
@@ -42,6 +43,19 @@ pub const Request = struct {
     pub fn limit(self: Request) usize {
         if (self.rss) return 2 << 20;
         return if (self.filename == null) 128 << 10 else 8 << 20;
+    }
+
+    // Only called for a validated target. Never persist paths, parameters or
+    // credentials; nonstandard loopback ports identify different services.
+    pub fn origin(self: Request, a: Allocator) !Bytes {
+        const uri = try http.parse(self.url);
+        const host = uri.host.?.percent_encoded;
+        const key = if (self.loopback_port) |port|
+            try a.print("{s}://{s}:{d}", .{ uri.scheme, host, port })
+        else
+            try a.print("{s}://{s}", .{ uri.scheme, host });
+        for (key) |*c| c.* = std.ascii.toLower(c.*);
+        return key;
     }
 
     pub fn describe(self: Request, a: Allocator, ghost: Bytes) !Bytes {
@@ -173,6 +187,7 @@ pub fn parse(a: Allocator, args: []const Bytes, policy: Mode) !Request {
         } else if (eql(name, "file")) {
             if (!safeName(value) or req.filename != null or nofile or req.rss or req.method == .HEAD) return error.InvalidOption;
             req.filename = value;
+            req.explicit_file = true;
         } else if (eql(name, "nofile")) {
             if (req.filename != null) return error.InvalidOption;
             nofile = true;
@@ -255,6 +270,22 @@ test "web SSP permits explicit localhost HTTP ports without relaxing option or U
     }
     for ([_]Bytes{ "--file=../other.txt", "--header=Authorization: no", "--param=password=x", "--nodescript=yes" }) |opt| {
         try testing.expectError(error.InvalidOption, parse(a, &.{ "http-post", "http://localhost:8080/", opt }, .ssp));
+    }
+}
+
+test "web origin grants omit paths and queries but separate schemes, subdomains and loopback ports" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]Bytes{
+        "HTTPS://News.Example:443/feed?topic=one", "https://news.example/other", "http://news.example/",
+        "https://sub.news.example/",               "http://LOCALHOST:18080/",    "http://localhost:18081/",
+    }, [_]Bytes{
+        "https://news.example",     "https://news.example",   "http://news.example",
+        "https://sub.news.example", "http://localhost:18080", "http://localhost:18081",
+    }) |url, expected| {
+        const req = try parse(a, &.{ "http-get", url }, .ssp);
+        try testing.expectEqualStrings(expected, try req.origin(a));
     }
 }
 

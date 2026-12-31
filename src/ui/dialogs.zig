@@ -38,14 +38,23 @@ pub fn confirmWeb(text: []const u8) !bool {
     return confirmOnce("YASSP - HTTP (×1)", .ex_confirm_network, text);
 }
 
+pub fn confirmWebOrigin(a: std.mem.Allocator, origin: []const u8, text: []const u8) !bool {
+    const details = try a.print("{s}\n\n{s}", .{ origin, text });
+    return confirmAction("YASSP - HTTP / RSS", .web_trust_origin, .web_allow_origin, details);
+}
+
 pub fn confirmSntp(text: []const u8, correction: bool) !bool {
     const prompt: lang.Key = if (!correction) .sntp_query else if (builtin.os.tag == .windows) .sntp_correct_windows else .sntp_correct_linux;
     return confirmOnce("YASSP - SNTP (×1)", prompt, text);
 }
 
 pub fn confirmOnce(title: [:0]const u8, heading: lang.Key, text: []const u8) !bool {
+    return confirmAction(title, heading, .accept, text);
+}
+
+fn confirmAction(title: [:0]const u8, heading: lang.Key, positive: lang.Key, text: []const u8) !bool {
     if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
-    var labels = try termsLabels(lang.text(.decline), lang.text(.accept));
+    var labels = try termsLabels(lang.text(.decline), lang.text(positive));
     labels.title = title.ptr;
     labels.heading = lang.text(heading).ptr;
     const api = try wx.get();

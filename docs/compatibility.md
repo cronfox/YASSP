@@ -60,6 +60,7 @@
 | [缩略图预览](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 切换菜单选中项及管理器悬停行时显示对应包的 PNG 或 PNR 缩略图 | 暂不读取 JPEG；无 layer-shell 时相对于所属窗口定位 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 调用 SHIORI、SAORI、PLUGIN、HEADLINE；管理器可启停插件、发送 `OnMenuExec`、获取 Headline、RSS 和 Atom | 不广播全部插件事件，不提供自动订阅轮询或通过 DirectSSTP 任意调用 SAORI |
 | [日历](https://ukatech.shillest.net/ukadoc-ssp/functions/calendar/) | 日历缓存、手动订阅、五分钟前提醒、日期悬停和[向外部 PIM 投递单条日程](usage.md#邮箱和日历提供方) | 不自建 PIM，不展开周期规则，不运行旧式日历插件。写入本地收件目录不等于日历应用已导入 |
+| [Ghost HTTP/RSS](usage.md#ghost-启动程序) | GhostPath 按 Ghost 和站点记住允许的决定；SSP 直接访问；受限时禁止。HTTP 完成回调可使用本地 Ghost 指定的事件名 | 无界面不新增授权；不跟随重定向。只允许本地 Ghost 用 `--file` 刷新指定的普通文件，网络回复不取得本地脚本权限 |
 | [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。[本地级别](usage.md#ghost-脚本权限)同时取决于传输来源、显式 `SecurityLevel`、HTTP Origin 与目标策略；不实现 Owned SSTP |
 | Windows DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面自动发布消息窗口；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送 | `parse-fmo` 在各平台只离线解析 Windows 映射 |
 | [Linux DirectSSTP](usage.md#linuxninix-directsstp) | `--direct` 或 `--direct=ninixw` 发布 Ninix 端点；按名称或 UUID 收发，复用现有 SSTP 路由 | 是传输层适配，不是 SSP 的 Unix 规范。`/ninix` 只能有一个发布者，需要匹配的本机 ABI；不实现未评审的项目草案 |

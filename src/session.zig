@@ -7445,7 +7445,7 @@ test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions 
     try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[replies.ids.items.len - 1]);
 }
 
-test "resident web consent pauses only sync playback, rejects stale answers and preserves external authority" {
+test "resident web consent pauses only sync playback, rejects stale answers and preserves callback origin" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -7453,7 +7453,7 @@ test "resident web consent pauses only sync playback, rejects stale answers and 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
+    fixture.bridge.config.settings.program_mode = .ghost_path;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
@@ -7461,7 +7461,8 @@ test "resident web consent pauses only sync playback, rejects stale answers and 
         fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null) {
-                try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+                const level = if (self.calls == 1) "SecurityLevel: external\r\n" else "SecurityLevel: local\r\n";
+                try std.testing.expect(std.mem.find(u8, raw, level) != null);
                 try std.testing.expect(std.mem.find(u8, raw, "Reference4: artificial\r\n") != null);
                 self.calls += 1;
                 return "SHIORI/3.0 200 OK\r\nValue: failed\\e\r\n\r\n";
@@ -7496,7 +7497,7 @@ test "resident web consent pauses only sync playback, rejects stale answers and 
     try s.notice(a, .{ .kind = .web_decision, .scope = second.scope });
     try s.scheduled(a, relay.time(s.io));
     try std.testing.expectEqual(2, replies.calls);
-    fixture.bridge.config.headless = true;
+    fixture.bridge.config.settings.permission_mode = .restricted;
     try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
     try s.advance(relay.time(s.io));
     try std.testing.expectEqual(3, replies.calls);
@@ -7511,7 +7512,7 @@ test "resident web sync plays each progress reply before the next one and before
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
+    fixture.bridge.config.settings.program_mode = .ghost_path;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
@@ -7593,7 +7594,7 @@ test "resident web progress pages finish before completion and never adopt an in
         var replies: Replies = .{};
         var fixture: ExplorerTest = undefined;
         try fixture.init(a, tmp.dir);
-        fixture.bridge.config.settings.permission_mode = .restricted;
+        fixture.bridge.config.settings.program_mode = .ghost_path;
         defer fixture.deinit();
         const s = &fixture.session;
         const player = &s.stage.player;
@@ -17667,6 +17668,9 @@ const Session = struct {
                 const marker = if (answer.marker_send) |label| (if (label.len <= 4096 and !privateScript(label)) label else null) else null;
                 try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .marker = marker, .sender_type = "external,communicate", .external = ev.external, .suppress_log = ev.suppress_log } });
             };
+            // OnTranslate inherits the callback's wire origin. HTTP reply
+            // playback stays confined independently of that header.
+            if (mode == .web_reply) ev.external = request.external or answer.external;
             try self.play(a, ev, script, mode, depth);
         }
         return answer;
@@ -17675,6 +17679,7 @@ const Session = struct {
     const Translation = struct {
         owner: *Session,
         external: bool,
+        local_web: bool = false,
         confidential: bool,
         depth: u8,
         status: Bytes,
@@ -17727,7 +17732,7 @@ const Session = struct {
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             var request = event;
-            request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external;
+            request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external and !self.local_web;
             request.confidential = self.confidential or self.owner.private_username;
             const parent_trace = self.owner.log_context;
             self.owner.log_context = self.owner.flowTrace().child();
@@ -17758,7 +17763,8 @@ const Session = struct {
     }
 
     fn preparePlayback(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
-        if (text.len > @import("player.zig").scriptLimit(ev.external)) return error.ScriptLimit;
+        const confined = ev.external or mode == .web_reply;
+        if (text.len > @import("player.zig").scriptLimit(confined)) return error.ScriptLimit;
         const old_suppression = self.suppress_log;
         self.suppress_log = old_suppression or ev.suppress_log;
         defer self.suppress_log = old_suppression;
@@ -17769,7 +17775,14 @@ const Session = struct {
         self.confidential_context = prior_private or ev.confidential or ev.confine_reply or sensitive;
         defer self.confidential_context = prior_private;
         const inherited = mode == .restart and !ev.external and self.profileContinuation();
-        var state: Translation = .{ .owner = self, .external = ev.external, .depth = depth, .status = ev.status, .confidential = if (inherited) sensitive else self.confidential_context };
+        var state: Translation = .{
+            .owner = self,
+            .external = confined,
+            .local_web = mode == .web_reply and !ev.external,
+            .depth = depth,
+            .status = ev.status,
+            .confidential = if (inherited) sensitive else self.confidential_context,
+        };
         var script = text;
         const modern = !self.stage.info.legacy and self.online();
         if (!modern or translate.isScript(ev)) {
@@ -17799,6 +17812,7 @@ const Session = struct {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
             var event = ev;
+            if (mode == .web_reply) event.external = true;
             event.confidential = private;
             event.update_talk = self.update_context or ev.update_talk;
             event.suppress_log = self.suppress_log;
@@ -20195,6 +20209,7 @@ const Session = struct {
 
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
         const settings = update.settings;
+        self.web.setMode(settings.program_mode);
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
         self.plugins.developer = settings.developer;
         self.inspector.unlocked = settings.developer and !self.bridge.config.headless;
@@ -20795,6 +20810,10 @@ const Session = struct {
                     if (!self.online()) return error.ShioriUnloaded;
                     const cmd = msg.inspector orelse return error.InvalidWorkerCommand;
                     return self.inspector.execute(a, self.inspectorAllocator(), self.inspectorDispatcher(), cmd, self.stage.info.shell, &self.stage.outfit.definitions, self.stage.player.surface(cmd.scope));
+                }
+                if (msg.kind == .web_current) {
+                    if (self.done or self.close_by != null or self.bridge.stop.isSet()) return "";
+                    return if (self.web.isCurrent(self.stage.generation, msg.scope)) "current" else "";
                 }
                 if (msg.kind == .desktop_current) {
                     return if (self.desktopCurrent() and msg.desktop_generation == self.desktopToken()) "current" else "";

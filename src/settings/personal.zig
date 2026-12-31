@@ -101,8 +101,19 @@ pub const Personal = struct {
     baseware_version: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
+    web_origins: ?struct { owner: user.Owner, origins: []const Bytes } = null,
     permission_mode: ?@import("../permissions.zig").Mode = null,
     encoding: Bytes = "",
+
+    fn webOriginsFor(self: *const Personal, owner: user.Owner) []const Bytes {
+        const grant = self.web_origins orelse return &.{};
+        return if (std.meta.eql(grant.owner, owner)) grant.origins else &.{};
+    }
+
+    pub fn allowsWebOrigin(self: *const Personal, owner: user.Owner, origin: Bytes) bool {
+        for (self.webOriginsFor(owner)) |saved| if (std.mem.eql(u8, saved, origin)) return true;
+        return false;
+    }
 
     pub fn movementFor(self: *const Personal, shell: Bytes) t.Movement {
         for (self.movements) |entry| if (same(entry.shell, shell)) return entry.mode;
@@ -240,6 +251,47 @@ test "invalid Ghost permission modes never become explicit or inherited SSP" {
         try testing.expectEqual(.restricted, (try load(io, a, base, root, .{})).permission_mode.?);
     try testing.expectError(error.InvalidGhostPreferences, load(io, a, base, "duplicate", .{}));
     try testing.expectError(error.InvalidGhostPreferences, recordBaseware(io, a, base, "duplicate", "1.0"));
+}
+
+test "web origin grants persist only for the same root and owner without overwriting other choices" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const owner = user.Owner.init(10, "name,One");
+    const replacement = user.Owner.init(11, "name,One");
+    const first = "https://example.test";
+    const second = "http://localhost:8181";
+    try testing.expectError(error.InvalidGhostPreferences, grantWebOrigin(io, a, base, "", owner, first));
+    try grantWebOrigin(io, a, base, "one", owner, first);
+    try grantWebOrigin(io, a, base, "two", owner, second);
+    _ = try applyOptions(io, a, base, "one", null, "/wine/one", .{ .owner = owner, .info = .{ .nickname = "Pat" } });
+    try grantWebOrigin(io, a, base, "one", owner, second);
+    try grantWebOrigin(io, a, base, "one", owner, first);
+    try remember(io, a, base, "one", .{ .quiet = true }, .{});
+
+    const one = try load(io, a, base, "one", .{});
+    try testing.expect(one.quiet);
+    try testing.expectEqualStrings("/wine/one", one.wine_prefix);
+    try testing.expectEqualStrings("Pat", one.user_info.?.authorized(owner).?.nickname);
+    try testing.expectEqual(2, one.web_origins.?.origins.len);
+    try testing.expect(one.allowsWebOrigin(owner, first));
+    try testing.expect(one.allowsWebOrigin(owner, second));
+    for ([_]Bytes{ "http://example.test", "https://example.test:8443", "https://sub.example.test", "http://localhost" }) |other|
+        try testing.expect(!one.allowsWebOrigin(owner, other));
+    try testing.expect(!one.allowsWebOrigin(replacement, first));
+    try testing.expect(!one.allowsWebOrigin(.init(10, "name,Two"), first));
+    const two = try load(io, a, base, "two", .{});
+    try testing.expect(!two.allowsWebOrigin(owner, first));
+    try testing.expect(two.allowsWebOrigin(owner, second));
+
+    try grantWebOrigin(io, a, base, "one", replacement, second);
+    const new = try load(io, a, base, "one", .{});
+    try testing.expect(new.allowsWebOrigin(replacement, second));
+    try testing.expect(!new.allowsWebOrigin(replacement, first));
 }
 
 test "user profile grants stay bound to the selected Ghost and revocation erases the saved fields" {
@@ -737,6 +789,22 @@ pub fn recordBaseware(io: Io, a: Allocator, base: Bytes, root: Bytes, version: B
     const index = try find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
     choices.baseware_version = version;
+    try store(io, a, base, data, index, .{ .root = root, .choices = choices });
+}
+
+/// A supervisor confirmation grants just this canonical origin. Re-read
+/// after the dialog so another choice made while it was open survives.
+pub fn grantWebOrigin(io: Io, a: Allocator, base: Bytes, root: Bytes, owner: user.Owner, origin: Bytes) !void {
+    if (root.len == 0 or origin.len == 0) return error.InvalidGhostPreferences;
+    const data = try records(io, a, base);
+    const index = try find(data, root);
+    var choices: Personal = if (index) |i| data[i].choices else .{};
+    if (choices.allowsWebOrigin(owner, origin)) return;
+    const old = choices.webOriginsFor(owner);
+    const origins = try a.alloc(Bytes, old.len + 1);
+    @memcpy(origins[0..old.len], old);
+    origins[old.len] = origin;
+    choices.web_origins = .{ .owner = owner, .origins = origins };
     try store(io, a, base, data, index, .{ .root = root, .choices = choices });
 }
 
