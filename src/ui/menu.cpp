@@ -68,7 +68,10 @@ struct Builder {
         while (next != end && next->depth >= depth) {
             const auto& row = *next++;
             if (row.depth != depth) return false;
-            if (row.divider && !menu.AppendSeparator()) return false;
+            if (row.divider) {
+                if (!menu.AppendSeparator()) return false;
+                if (row.id == 0 && row.length == 0) continue;
+            }
             const wxString label = caption(row, text);
             wxMenuItem* item;
             if (row.id == 0) {

@@ -453,7 +453,7 @@
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
 | E221 | [`OnKeyPress`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnKeyPress) | 角色窗口激活时按键 | 是 | Materia、CROW、Ninix | **是** | 支持 | 发送键名、虚拟键码、重复次数、焦点角色和修饰键；菜单、输入框和保留快捷键优先处理 |
-| E222 | [`OnRecommendsiteChoice`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecommendsiteChoice) | 在菜单中选择推荐或门户网站 | 是 | Materia、CROW、Ninix | **是** | 支持 | 实际选择推荐或门户条目时发送名称、目标、横幅、类型、角色类别和从 0 开始的索引 |
+| E222 | [`OnRecommendsiteChoice`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecommendsiteChoice) | 在菜单中选择推荐或门户网站 | 是 | Materia、CROW、Ninix | **是** | 支持 | 选择链接时发送名称、目标、横幅、类型、角色类别和从 0 开始的索引。无链接文字和分隔线计入索引，但不触发事件 |
 | E223 | [`OnTranslate`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnTranslate) | 将展开变量后的脚本交回 SHIORI 翻译 | 是 | Materia、CROW、Ninix | **是** | 部分 | 附原事件、引用及可得的发送者标志；不递归翻译，不将外部自报 `Owned` 当作已认证身份 |
 | E224 | [`OnAITalk`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnAITalk) | 执行 `\a` 等操作请求随机对话 | 是 | — | 否 | 支持 | 脚本 `\a` 请求对话；旧规格辅助模式可由本体在空闲时请求，忙时不打断 |
 | E225 | [`OnOtherGhostTalk`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnOtherGhostTalk) | 开启监听后收到其他 Ghost 的发言 | 是 | Ninix | 否 | 部分 | 按请求在发言前或后通知同一控制器的其他 Ghost，保留中断、通信、插件和外部来源；不转发私密会话，不自行认定 Owned SSTP |

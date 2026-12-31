@@ -6,7 +6,9 @@ const webAddress = @import("../explorer/model.zig").webAddress;
 const Bytes = t.Bytes;
 
 pub const max_bytes = 256 * 1024;
-pub const Entries = [512]struct { raw: Bytes, label: Bytes };
+// Headings and separators occupy a Reference5 slot but have no command.
+pub const Entries = [512]struct { raw: ?Bytes = null, label: Bytes };
+const Record = union(enum) { link: Site, heading: Bytes, separator };
 
 pub const Site = struct {
     name: Bytes,
@@ -14,20 +16,28 @@ pub const Site = struct {
     banner: Bytes,
     talk: Bytes,
 
+    /// Only actionable records may reach a thumbnail, SHIORI or the browser.
     pub fn parse(raw: Bytes) ?Site {
+        const row = record(raw) orelse return null;
+        return if (row == .link) row.link else null;
+    }
+
+    fn record(raw: Bytes) ?Record {
         if (raw.len > max_bytes or std.mem.findAny(u8, raw, "\r\n\x00\x02") != null) return null;
         var fields = std.mem.splitScalar(u8, raw, 1);
         const site = Site{
             .name = std.mem.trim(u8, fields.next().?, " \t"),
-            .target = fields.next() orelse return null,
+            .target = fields.next() orelse "",
             .banner = fields.next() orelse "",
             .talk = fields.next() orelse "",
         };
-        if (fields.next() != null or site.name.len == 0 or std.mem.findScalar(u8, site.name, '\t') != null) return null;
+        if (fields.next() != null or std.mem.findScalar(u8, site.name, '\t') != null) return null;
+        if (site.name.len == 0 or std.mem.eql(u8, site.name, "-")) return .separator;
+        if (std.mem.trim(u8, site.target, " \t").len == 0) return .{ .heading = site.name };
         if (site.script()) |text| {
             if (std.mem.trim(u8, text, " \t").len == 0) return null;
         } else if (!webAddress(site.target)) return null;
-        return site;
+        return .{ .link = site };
     }
 
     pub fn script(self: Site) ?Bytes {
@@ -47,8 +57,11 @@ pub fn collect(out: *Entries, value: Bytes) usize {
     var records = std.mem.tokenizeScalar(u8, value, 2);
     var len: usize = 0;
     while (records.next()) |raw| {
-        const site = Site.parse(raw) orelse continue;
-        out[len] = .{ .raw = raw, .label = site.name };
+        out[len] = switch (Site.record(raw) orelse continue) {
+            .link => |site| .{ .raw = raw, .label = site.name },
+            .heading => |label| .{ .label = label },
+            .separator => .{ .label = "" },
+        };
         len += 1;
         if (len == out.len) break;
     }

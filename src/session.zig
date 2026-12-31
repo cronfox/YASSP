@@ -10680,7 +10680,7 @@ test "site menus carry a snapshot through the input queue and use the choice rep
             if (std.mem.find(u8, frame, "ID: sakura.recommendsites\r\n") != null)
                 return "SHIORI/3.0 200 OK\r\nValue: Junk\x01file:///x\x02First\x01https://a.example/\x01" ++ @as([1100]u8, @splat('a')) ++ "\x02Second\x01https://b.example/\x01banner.png\x01\\0Fallback\r\n\r\n";
             if (std.mem.find(u8, frame, "ID: sakura.portalsites\r\n") != null)
-                return "SHIORI/3.0 200 OK\r\nValue: Run\x01script:\\0Script\r\n\r\n";
+                return "SHIORI/3.0 200 OK\r\nValue: - Section -\x01\x01\x01\x02NoUrl\x01\x02Talk\x01\x01\x01\\0Ignored\x02Run\x01script:\\0Script\r\n\r\n";
             if (std.mem.find(u8, frame, "ID: OnRecommendsiteChoice\r\n") != null) {
                 self.chosen = try a.dupe(u8, frame);
                 if (self.reply == .direct) return "SHIORI/3.0 200 OK\r\nValue: \\0Reply\r\n\r\n";
@@ -10742,7 +10742,7 @@ test "site menus carry a snapshot through the input queue and use the choice rep
             const kind: @FieldType(t.Control, "kind") = if (i == 2) .portal else .recommend;
             for (root.rows) |row| {
                 if (row.action.kind != kind) continue;
-                const choice = row.submenu.?.at(if (kind == .recommend) 1 else 0);
+                const choice = row.submenu.?.at(if (kind == .recommend) 1 else 3);
                 try fixture.bridge.post(.{ .input = .{ .kind = .tick }, .control = choice.action });
                 break;
             } else return error.MissingSite;
@@ -10762,7 +10762,7 @@ test "site menus carry a snapshot through the input queue and use the choice rep
         try session.advance(relay.time(std.testing.io));
         try std.testing.expectEqualStrings(expected, (try session.stage.player.actors(a))[0].text);
         const refs_text = if (i == 2)
-            "Reference0: Run\r\nReference1: script:\\0Script\r\nReference2: \r\nReference3: portal\r\nReference4: 0\r\nReference5: 0\r\n"
+            "Reference0: Run\r\nReference1: script:\\0Script\r\nReference2: \r\nReference3: portal\r\nReference4: 0\r\nReference5: 3\r\n"
         else
             "Reference0: Second\r\nReference1: https://b.example/\r\nReference2: banner.png\r\nReference3: recommend\r\nReference4: 0\r\nReference5: 1\r\n";
         try std.testing.expect(std.mem.find(u8, server.chosen, refs_text) != null);
@@ -10863,7 +10863,9 @@ test "site menus keep untrusted resources out of local scripts and execute a sel
     var snapshot = fixture.bridge.take() orelse return error.MissingMenu;
     defer snapshot.memory.deinit();
     for (snapshot.resources) |r| try std.testing.expect(!is(r.id, "sakura.portalsites"));
-    try std.testing.expect(!session.stage.player.busy);
+    // A disabled row has no action, even if a stale native click carries its raw record.
+    try session.gesture(a, .{ .input = .{ .kind = .tick }, .control = .{ .kind = .portal, .value = "Credits\x01\x01\x01\\0Ignored" } });
+    try std.testing.expect(server.choice.len == 0 and !session.stage.player.busy);
     const record = "Run\x01script:\\![raise,OnRun]";
     try session.stage.publish(&session.properties, .{}, 1, &.{.{ .id = "kero.recommendsites", .value = record }});
     var partner = fixture.bridge.take().?;

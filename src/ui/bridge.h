@@ -43,9 +43,9 @@ typedef struct {
     size_t length;
     const char *hint;
     size_t hint_length;
-    int id;             // positive action, zero submenu
+    int id;             // positive action, zero submenu or standalone divider
     unsigned depth;     // preorder, root depth 0
-    int divider;
+    int divider;        // before the row; alone when both id and length are zero
     int enabled;
     int checkable;
     int checked;

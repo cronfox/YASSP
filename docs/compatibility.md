@@ -45,7 +45,7 @@
 | 协议报文 | `parse-message` 解析单条 CRLF 报文：SHIORI/2.x 与 3.0、SSTP/1.x、SAORI/1.0、PLUGIN/2.0、HEADLINE/2.0。保留头部顺序、重复项和空值，区分 `ReferenceN`、`Value`、`ValueNotify` 等 | 输入是协议本身，不是外层 HTTP 请求。能读出方法和字段不代表实现了对应服务；不实现未定稿的 SHIORI/4 传输 |
 | [SHIORI/2.x](https://usada.sakura.vg/contents/shiori.html) | 识别旧方法与载荷，常驻模式可按 `shiori.version` 发送 `GET Sentence`、`GET Word`、资源、通知、交谈和教学请求 | 不自动试探降级；仅有 `request` 的短时诊断仍以 3.0 启动 |
 | [SHIORI/3.0](https://ukatech.shillest.net/ukadoc-spec/spec/shiori3/index.md) 与 Ghost | 启动、切换、热恢复、关闭、销毁、消灭、设备状态、对话、输入、选择、翻译和多 Ghost 通知 | [事件表](shiori-events.md)区分参数、回退和来源。无法获知系统空闲状态时按本会话计算空闲时间 |
-| [SHIORI Resource](ssp-2025.md#shiori-resource) | 引擎资料、称呼、推荐站点、提示、菜单标题与显隐、AI 状态 | 数据不等于指令。保留固定的 Language 入口、解除对话限制和敏感操作确认 |
+| [SHIORI Resource](ssp-2025.md#shiori-resource) | 引擎资料、称呼、推荐与门户站点（含无链接标题和分隔线）、提示、菜单标题与显隐、AI 状态 | 数据不等于指令。保留固定的 Language 入口、解除对话限制和敏感操作确认 |
 | [Property System](ssp-2025.md#property-system) | 通过 `%property[...]` 和脚本回调查询系统、角色、包、布局、使用历史，支持指定的可写属性 | 无法取得的窗口绝对坐标不伪造。缺失值与已知空值不同；扩展属性只请求当前 Ghost |
 | [本地消息、资料](usage.md#ghost-私有设置和本地消息)和[邮件](usage.md#邮箱和日历提供方) | 向当前实例发送单行消息；按授权提供资料或离线邮件统计 | 不读取系统登录名、不登录邮箱，不自动联系网络消息服务 |
 | [离线语音](usage.md#离线朗读和识别)与[本地音乐](usage.md#ghost-音效和本地音乐) | 用户选择朗读或识别单个 WAV；按本机解码能力播放包内音效（相对 `ghost/master` 或绝对路径）及用户选择的本地音频，支持长曲目、暂停、循环、等待和静音 | 不录麦克风，不跟随播放列表或网络音源；包外播放授权仅限当前 Ghost 会话 |

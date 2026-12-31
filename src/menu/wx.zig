@@ -61,7 +61,7 @@ const Actions = struct {
                 .length = row.label.len,
                 .hint = hint.ptr,
                 .hint_length = hint.len,
-                .id = if (row.submenu == null) try self.retain(arena, row, dress, master) else 0,
+                .id = if (row.submenu != null or (row.divider and row.label.len == 0)) 0 else try self.retain(arena, row, dress, master),
                 .depth = depth,
                 .divider = @intFromBool(row.divider),
                 .enabled = @intFromBool(row.enabled),
@@ -303,7 +303,7 @@ test "site menus retain the selected record and local banner after frame replace
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(a);
     var master = "/ghost/master".*;
-    var data = "One\x01https://one.example/\x01art/one.png\x01\\0Hello\x02Two\x01script:\\0Two\x01https://two.example/banner.png".*;
+    var data = "One\x01https://one.example/\x01art/one.png\x01\\0Hello\x02-\x01\x02Section\x01\x01art/disabled.png\x01\\0Ignored\x02Two\x01script:\\0Two\x01https://two.example/banner.png".*;
     const pack = t.Pack{ .path = "/ghost", .name = "Test" };
     var model = menu.Popup{ .point = .{}, .options = .{
         .scope = 1,
@@ -330,9 +330,13 @@ test "site menus retain the selected record and local banner after frame replace
     const previews = actions.entries.items(.source);
     try std.testing.expectEqualStrings("/ghost/master", previews[0].path);
     try std.testing.expectEqualStrings("art/one.png", previews[0].filename.?);
+    try std.testing.expect(rows.items[2].divider != 0 and rows.items[2].length == 0);
+    try std.testing.expect(actions.lookup(rows.items[2].id) == null);
+    try std.testing.expect(rows.items[3].enabled == 0 and actions.lookup(rows.items[3].id) == null);
     try std.testing.expectEqualStrings("", previews[1].path);
-    const next = actions.lookup(rows.items[2].id).?;
-    try std.testing.expectEqual(1, next.number);
+    try std.testing.expectEqualStrings("", previews[2].path);
+    const next = actions.lookup(rows.items[4].id).?;
+    try std.testing.expectEqual(3, next.number);
     try std.testing.expectEqual(1, next.scope);
     try std.testing.expectEqualStrings("Two\x01script:\\0Two\x01https://two.example/banner.png", next.value);
 }

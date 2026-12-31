@@ -447,9 +447,14 @@ pub const List = struct {
             },
             .portal, .recommend => {
                 const entry = self.sites.?[i];
+                action.value = entry.raw orelse return .{
+                    .label = entry.label,
+                    .action = .{ .kind = .none },
+                    .enabled = false,
+                    .divider = entry.label.len == 0,
+                };
                 action.number = @intCast(i);
                 action.site_serial = o.popup_serial;
-                action.value = entry.raw;
                 return .{ .action = action, .label = entry.label };
             },
             .dress => {
@@ -709,10 +714,13 @@ test "site menus validate targets, count visible choices and keep per-character 
     const portal = byLabel(main, "&Links").?;
     try std.testing.expect(portal.mnemonic);
     const sites = portal.submenu.?;
-    try std.testing.expectEqual(2, sites.len);
-    try std.testing.expectEqualStrings("A&B", sites.at(0).label);
-    try std.testing.expect(!sites.at(0).mnemonic);
-    try std.testing.expectEqualDeep(t.Control{ .kind = .portal, .number = 1, .value = "Next\x01script:\\![raise,OnGo]" }, sites.at(1).action);
+    try std.testing.expectEqual(4, sites.len);
+    try std.testing.expectEqualStrings("No link", sites.at(0).label);
+    try std.testing.expect(!sites.at(0).enabled);
+    try std.testing.expect(sites.at(1).divider and !sites.at(1).enabled);
+    try std.testing.expectEqualStrings("A&B", sites.at(2).label);
+    try std.testing.expect(!sites.at(2).mnemonic);
+    try std.testing.expectEqualDeep(t.Control{ .kind = .portal, .number = 3, .value = "Next\x01script:\\![raise,OnGo]" }, sites.at(3).action);
 
     for ([_]t.Bytes{ "&Kero", "&Two" }, 1..) |label, scope| {
         o.scope = @intCast(scope);
@@ -727,6 +735,22 @@ test "site menus validate targets, count visible choices and keep per-character 
         .{ .id = "char2.recommendsites.visible", .value = "0" },
     };
     try std.testing.expect(find(rootList(&rows, &o), .recommend) == null);
+}
+
+test "site menus remain readable when every item is an unlinked credit" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.scope = 2;
+    o.resources = &.{.{ .id = "char2.recommendsites", .value = "- 作者相關 -\x01\x01\x01\x02SAORI「gomi.dll」\x01 \t\x01\x01\x02" }};
+    const parent = find(rootList(&rows, &o), .recommend).?;
+    try std.testing.expect(parent.enabled);
+    const credits = parent.submenu.?;
+    try std.testing.expectEqual(2, credits.len);
+    for ([_]Bytes{ "- 作者相關 -", "SAORI「gomi.dll」" }, 0..) |label, i| {
+        const row = credits.at(i);
+        try std.testing.expectEqualStrings(label, row.label);
+        try std.testing.expect(!row.enabled and !row.divider and row.action.kind == .none);
+    }
 }
 
 test "site menus use scoped titles before shared defaults and route optional commands" {
