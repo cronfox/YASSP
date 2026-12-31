@@ -136,6 +136,7 @@ pub fn build(b: *Build) void {
     if (target.result.os.tag == .windows) {
         core.addCSourceFile(.{ .file = b.path("src/platform/status_windows.c") });
         core.linkSystemLibrary("oleaut32", .{});
+        core.linkSystemLibrary("bcrypt", .{});
     }
     const release = b.addOptions();
     const saori_proof = b.option(bool, "saori-proof", "Enable the isolated Wine CPUID experiment") orelse false;

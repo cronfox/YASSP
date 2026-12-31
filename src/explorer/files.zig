@@ -199,9 +199,19 @@ fn publish(io: Io, a: Allocator, held: Entry, inode: u64, op: Operation) !void {
     }
 }
 
+extern "bcrypt" fn BCryptGenRandom(?*anyopaque, [*]u8, u32, u32) callconv(.winapi) i32;
+
 fn transfer(io: Io, a: Allocator, src: Entry, inode: u64, op: Operation) !void {
     var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
+    if (builtin.os.tag == .windows) {
+        // Wine supports BCrypt even when Zig cannot open \Device\CNG.
+        try io.checkCancel();
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002;
+        if (BCryptGenRandom(null, &nonce, nonce.len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+            return error.EntropyUnavailable;
+    } else {
+        try io.randomSecure(&nonce);
+    }
     const id = std.fmt.bytesToHex(nonce, .lower);
     const slot = ".yassp-hold-" ++ id;
     const windows_bin = builtin.os.tag == .windows and op == .recycle;
