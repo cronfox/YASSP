@@ -131,6 +131,9 @@ const Api = struct {
     gdk_event_free: *const fn (*Event) callconv(.c) void,
     gdk_cursor_new_from_name: *const fn (Handle, [*:0]const u8) callconv(.c) ?Handle,
     gdk_cursor_new_from_pixbuf: *const fn (Handle, Handle, c_int, c_int) callconv(.c) ?Handle,
+    gdk_pixbuf_get_width: *const fn (Handle) callconv(.c) c_int,
+    gdk_pixbuf_get_height: *const fn (Handle) callconv(.c) c_int,
+    gdk_pixbuf_get_option: *const fn (Handle, [*:0]const u8) callconv(.c) ?[*:0]const u8,
     gdk_pixbuf_loader_new_with_type: *const fn ([*:0]const u8, ?Handle) callconv(.c) ?Handle,
     gdk_pixbuf_loader_write: *const fn (Handle, [*]const u8, usize, ?Handle) callconv(.c) c_int,
     gdk_pixbuf_loader_close: *const fn (Handle, ?Handle) callconv(.c) c_int,
@@ -200,6 +203,44 @@ pub fn initialScreen() !t.Point {
     var area: Rect = undefined;
     api.gdk_monitor_get_geometry(primary, &area);
     return .{ .x = area.w, .y = area.h };
+}
+
+test "GTK uses the decoded CUR size when the loader omits the hotspot" {
+    // Two CUR directory entries, one for each size. An absent hotspot
+    // cannot be forwarded as -1 to XRenderCreateCursor.
+    const size_and_offset = "\x00\x00\x00\x00\x00\x00\x00\x00";
+    const dir = "\x00\x00\x02\x00\x02\x00" ++
+        "\x10\x10\x00\x00\x05\x00\x07\x00" ++ size_and_offset ++
+        "\x20\x20\x00\x00\x0a\x00\x0b\x00" ++ size_and_offset;
+    try std.testing.expectEqual(t.Point{ .x = 10, .y = 11 }, cursorHotspot(dir, 32, 32, null, null));
+    try std.testing.expectEqual(t.Point{ .x = 5, .y = 7 }, cursorHotspot(dir, 16, 16, null, null));
+    try std.testing.expectEqual(t.Point{}, cursorHotspot(dir, 48, 48, null, null));
+    try std.testing.expectEqual(t.Point{ .x = 2, .y = 4 }, cursorHotspot("", 16, 16, "2", "4"));
+    try std.testing.expectEqual(t.Point{}, cursorHotspot("", 16, 16, "16", "4"));
+    try std.testing.expectEqual(t.Point{}, cursorHotspot("", 16, 16, null, null));
+}
+
+fn cursorHotspot(data: []const u8, width: i32, height: i32, hot_x: ?[*:0]const u8, hot_y: ?[*:0]const u8) t.Point {
+    if (hot_x != null and hot_y != null) {
+        const x = std.fmt.parseUnsigned(u16, std.mem.span(hot_x.?), 10) catch return .{};
+        const y = std.fmt.parseUnsigned(u16, std.mem.span(hot_y.?), 10) catch return .{};
+        if (x < width and y < height) return .{ .x = x, .y = y };
+    }
+    // Some GdkPixbuf ICO loaders omit x_hot/y_hot even for valid CURs.
+    // Use the matching directory entry, not the first size in the file.
+    if (data.len < 6 or !std.mem.startsWith(u8, data, "\x00\x00\x02\x00")) return .{};
+    const count = std.mem.readInt(u16, data[4..6], .little);
+    if (count > (data.len - 6) / 16) return .{};
+    for (0..count) |i| {
+        const entry = data[6 + i * 16 ..][0..16];
+        const w: i32 = if (entry[0] == 0) 256 else entry[0];
+        const h: i32 = if (entry[1] == 0) 256 else entry[1];
+        if (w != width or h != height) continue;
+        const x = std.mem.readInt(u16, entry[4..6], .little);
+        const y = std.mem.readInt(u16, entry[6..8], .little);
+        if (x < width and y < height) return .{ .x = x, .y = y };
+    }
+    return .{};
 }
 
 fn zoomKey(key: u32) ?Zoom.Action {
@@ -1348,6 +1389,12 @@ const Window = struct {
         }
     }
 
+    fn pixelCursor(self: *Window, pixels: Handle, data: []const u8) ?Handle {
+        const api = self.api;
+        const hot = cursorHotspot(data, api.gdk_pixbuf_get_width(pixels), api.gdk_pixbuf_get_height(pixels), api.gdk_pixbuf_get_option(pixels, "x_hot"), api.gdk_pixbuf_get_option(pixels, "y_hot"));
+        return api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, hot.x, hot.y);
+    }
+
     fn customCursor(self: *Window, data: []const u8) ?Handle {
         const api = self.api;
         const kind: [*:0]const u8 = if (std.mem.startsWith(u8, data, "RIFF")) "ani" else "ico";
@@ -1356,8 +1403,7 @@ const Window = struct {
         const ok = api.gdk_pixbuf_loader_write(loader, data.ptr, data.len, null);
         if (api.gdk_pixbuf_loader_close(loader, null) == 0 or ok == 0) return null;
         const pixels = api.gdk_pixbuf_loader_get_pixbuf(loader) orelse return null;
-        // -1 selects the hotspot recorded in the CUR pixbuf options.
-        const cursor = api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1) orelse return null;
+        const cursor = self.pixelCursor(pixels, data) orelse return null;
         if (kind[0] == 'a') {
             if (api.gdk_pixbuf_loader_get_animation(loader)) |animation| {
                 self.animation = api.gdk_pixbuf_animation_get_iter(animation, null);
@@ -1371,7 +1417,7 @@ const Window = struct {
         if (self.api.gdk_pixbuf_animation_iter_advance(iter, null) == 0) return;
         const native = gtk.api.gtk_widget_get_window(self.widget) orelse return;
         const pixels = self.api.gdk_pixbuf_animation_iter_get_pixbuf(iter) orelse return;
-        const cursor = self.api.gdk_cursor_new_from_pixbuf(self.pump.display, pixels, -1, -1) orelse return;
+        const cursor = self.pixelCursor(pixels, "") orelse return;
         defer gtk.api.g_object_unref(cursor);
         self.api.gdk_window_set_cursor(native, cursor);
     }
