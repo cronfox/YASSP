@@ -1,6 +1,6 @@
 # YASSP 上手指南
 
-本文适用于 [YASSP v0.4.1](https://github.com/cronfox/YASSP/releases/tag/v0.4.1)。Linux 可直接运行[单文件 AppImage](#linux-预编译包)。使用 `.tar.gz` 或 `.zip` 时请完整解压到新目录，保留可执行文件旁的界面库、包装器、`i18n/` 和 Linux 包中的 `data/`。版本差异见[更新日志](../CHANGELOGS.MD#041)。
+本文适用于 [YASSP v0.5.0](https://github.com/cronfox/YASSP/releases/tag/v0.5.0)。Linux 可直接运行[单文件 AppImage](#linux-预编译包)。使用 `.tar.gz` 或 `.zip` 时请完整解压到新目录，保留可执行文件旁的界面库、包装器、`i18n/` 和 Linux 包中的 `data/`。版本差异见[更新日志](../CHANGELOGS.MD#050)。
 
 **双击 `yassp` / `yassp.exe` 即启动桌面角色，不需要子命令。** 只看立绘用 `render` 或 `preview`，排入自己指定的文字用 [`balloon`](balloon.md)。这三个工具不启动 Ghost。`boot`、`request`、`snapshot` 是短时诊断，保留原始回复，不会播放对话。各项 SSP 兼容程度和验证方法见[兼容性说明](compatibility.md)。
 
@@ -196,7 +196,7 @@ Windows 和 X11 的窗口图标随界面语言和主题切换。原生 Wayland �
 
 ### 关于与开发者选项
 
-「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.4.1+0123abcd`，测试构建（Zig `debug`）为 `YASSP v0.4.1-dev+0123abcd`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
+「关于」显示构建时的版本和 Git 提交号前 8 位。正式版示例为 `YASSP v0.5.0+0123abcd`，测试构建（Zig `debug`）为 `YASSP v0.5.0-dev+0123abcd`。第二行依次显示目标、编译配置和 Zig 版本，例如 `x86_64-linux-gnu-safe-Zig 0.17.1`。
 
 提交或切换版本后重新运行 `zig build` 即可刷新提交号，无需清理缓存。从不含 Git 信息的源码包构建时显示 `+unknown`。运行时不需要 Git。
 
@@ -387,7 +387,7 @@ Windows 可用 `.\zig-out\bin\yassp.exe --install "C:\Downloads\ghost.nar"`，�
 **AppImage** 适用于 x86-64（`x86_64`）和 ARM64（`aarch64`），已包含 GTK 3.24、PangoCairo、Cairo、GLib、GdkPixbuf 等运行库。下载对应架构的文件后，在下载目录执行：
 
 ```sh
-image="./YASSP-v0.4.1-linux-$(uname -m).AppImage"
+image="./YASSP-v0.5.0-linux-$(uname -m).AppImage"
 chmod +x "$image"
 "$image"
 ```
