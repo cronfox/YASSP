@@ -11808,6 +11808,52 @@ test "Balloon live Ghost UUID survives borrowed metadata and a question cannot s
     try std.testing.expectEqualStrings("Own", s.stage.info.balloon.name);
 }
 
+test "private Balloon selectors and properties survive supervisor refresh, partial reload and cache restore" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/one/balloon/local");
+    try tmp.dir.createDirPath(io, "balloon/global");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/one/balloon/local/descript.txt", .data = "name,Local" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/global/descript.txt", .data = "name,Global" });
+    const dir = try tmp.dir.openDir(io, "ghost/one", .{});
+    defer dir.close(io);
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    fixture.bridge.config.base = base;
+    const shared = try library.inventory(io, a, base);
+    try s.stage.refresh(&shared, .{ .items = &.{} });
+    try std.testing.expect(try s.control(a, .{ .kind = .balloon, .value = "Local" }));
+    const local = try tmp.dir.realPathFileAlloc(io, "ghost/one/balloon/local", a);
+    try std.testing.expectEqualStrings(local, s.stage.info.balloon.path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/one/balloon/local/descript.txt", .data = "name,Revised" });
+    try s.stage.reread(a, .{ .plugin = true }, .descriptors, 1);
+    try std.testing.expectEqualStrings("Local", s.stage.info.balloon.name);
+    try std.testing.expectEqual(2, s.stage.info.balloons.len);
+    try s.stage.reread(a, .{ .balloon = true }, .descriptors, 2);
+    try std.testing.expectEqualStrings("Revised", s.stage.info.balloon.name);
+    try std.testing.expect(try s.control(a, .{ .kind = .balloon, .value = "Global" }));
+    try s.park(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/one/balloon/local/descript.txt", .data = "name,Restored" });
+    try s.notice(a, .{ .kind = .cache_restore, .inventory = &shared });
+    try std.testing.expectEqualStrings("Global", s.stage.info.balloon.name);
+    try std.testing.expectEqualStrings("2/Restored", try translate.expand(a, "%property[balloonlist.count]/%property[balloonlist.index(0).name]", try s.variables(a, false, null)));
+    try std.testing.expect(try s.control(a, .{ .kind = .balloon, .value = "Restored" }));
+    try std.testing.expectEqualStrings(local, s.stage.info.balloon.path);
+    try s.park(a);
+    try tmp.dir.deleteTree(io, "ghost/one/balloon/local");
+    try tmp.dir.writeFile(io, .{ .sub_path = "balloon/global/balloons2.png", .data = "" });
+    try s.notice(a, .{ .kind = .cache_restore, .inventory = &shared });
+    try std.testing.expectEqualStrings("Global", s.stage.info.balloon.name);
+    try std.testing.expectEqualStrings("0:2", s.stage.info.balloon_ids);
+}
+
 test "Balloon mismatch decisions bind the package and never revive a stale or declined change" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -19623,6 +19669,9 @@ const Session = struct {
             .manager_proxy => self.stage.manager_proxy = msg.manager_proxy,
             .cache_restore => {
                 if (!self.cached) return error.GhostNotCached;
+                // Parked residents miss catalog broadcasts. Rebuild their own
+                // scoped choices before OnCacheRestore can query or change them.
+                try self.stage.refresh(msg.inventory, .{ .items = &.{} });
                 const names_changed = try self.replacePeers(msg);
                 try self.replaceUpdates(msg);
                 self.stage.manager_proxy = msg.manager_proxy;

@@ -141,6 +141,8 @@ K=zig-out/examples/kitsune/shell/master
 
 ### 选择、说明与移除
 
+Ghost 根目录下的 `balloon/<目录名>/descript.txt` 可定义随 Ghost 更新的专用气球。它只出现在所属 Ghost 的气球列表里，不安装到公共目录。启动时优先使用 `--balloon`、该 Ghost 已保存的选择或声明的推荐气球；都没有时先选专用气球，再用本体默认气球。要恢复「梵鐘」自带的气球，可在该 Ghost 的气球菜单中选择「梵鐘」。
+
 在气球菜单或管理器中选择条目可预览 `thumbnail.png`、`thumbnail.pnr` 或 JPEG。PNR 会把与左上角像素 RGB 相同的所有像素设为透明。「信息 → 关于此气球」会打开当前包内的说明。优先使用 `readme` 指定的文件，再依次尝试 `readme.md`、`readme.rtf` 和 `readme.txt`。RTF 只提取可读文字，不执行嵌入对象。`readme.charset` 优先于「常规」中的说明文件编码。修改这两个编码选项后重启生效。
 
 `recommended.ghost` 接受 Ghost 名或 UUID，`recommended.ghost.path` 接受相对目录。若不匹配，桌面会先显示警告，拒绝保留原选择；启动时改用相容气球，没有则使用内置气球。无界面启动不自动确认不匹配的选择。移除 Ghost 后，只有不再匹配其他安装、未被占用的专属气球才会列入单独的回收站询问。

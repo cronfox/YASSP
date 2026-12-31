@@ -415,6 +415,7 @@ pub const Stage = struct {
             const a = catalog.allocator();
             const data = try library.inventory(bridge.io, a, bridge.config.base);
             data.apply(&info);
+            try library.scopeBalloons(bridge.io, a, bridge.config.base, g.root, &info);
             info.shells = try library.list(bridge.io, a, g.root, .shell);
         }
         const settings = &bridge.config.settings;
@@ -555,13 +556,12 @@ pub const Stage = struct {
             .paths = info.paths,
         });
         inventory.apply(&info);
+        // Unselected categories already contain the previous private entries.
+        if (selection.balloon) try library.scopeBalloons(io, a, base, self.g.root, &info);
         const installed = try self.last_installed.updated(a, .{ .items = &.{} });
         info.shells = if (selection.shell) try library.list(io, a, self.g.root, .shell) else try library.copyList(a, info.shells);
         info.shell = library.match(info.shells, info.shell.path) orelse try library.copyPack(a, info.shell);
-        info.balloon = if (selection.balloon and info.balloon.path.len != 0)
-            try library.resolve(io, a, null, info.balloons, info.balloon.path)
-        else
-            library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
+        info.balloon = try self.refreshedBalloon(a, &info, selection.balloon);
 
         // Character names borrow descriptor bytes. When replacing the Ghost
         // arena, build them only from the replacement, even on a Shell reload.
@@ -700,6 +700,22 @@ pub const Stage = struct {
         trace.log(.verbose, .render, "snapshot.park", "generation={d} actors={d}", .{ self.generation, actors.len });
     }
 
+    fn refreshedBalloon(self: *const Stage, a: Allocator, info: *const t.Identity, reload_loose: bool) !t.Pack {
+        const current = info.balloon;
+        if (library.match(info.balloons, current.path)) |pack| return pack;
+        if (library.isGhostBalloon(self.g.root, current.path)) {
+            // A parked Ghost can lose part of its own tree during an update.
+            // Never reopen a path rejected by the new scoped inventory.
+            return @import("balloon/recommend.zig").compatible(info.balloons, .{
+                .name = info.name,
+                .path = self.g.root,
+                .metadata = info.metadata,
+            }, self.bridge.config.reserved_packages);
+        }
+        if (reload_loose and current.path.len != 0) return library.resolve(self.bridge.io, a, null, info.balloons, current.path);
+        return library.copyPack(a, current);
+    }
+
     pub fn refresh(self: *Stage, snapshot: ?*const t.Inventory, installed: @import("nar/types.zig").Result) !void {
         var next = Arena.init(self.bridge.gpa);
         errdefer next.deinit();
@@ -723,13 +739,21 @@ pub const Stage = struct {
             const data = try library.inventory(io, a, base);
             data.apply(&info);
         }
+        try library.scopeBalloons(io, a, base, self.g.root, &info);
         info.shells = try library.list(io, a, self.g.root, .shell);
         info.shell = library.match(info.shells, info.shell.path) orelse try library.copyPack(a, info.shell);
-        info.balloon = library.match(info.balloons, info.balloon.path) orelse try library.copyPack(a, info.balloon);
-        self.last_installed = try self.last_installed.updated(a, installed);
+        info.balloon = try self.refreshedBalloon(a, &info, false);
+        const updated = try self.last_installed.updated(a, installed);
+        const changed = !library.samePath(info.balloon.path, self.info.balloon.path);
+        if (changed) {
+            info.balloon_ids = try lists.balloon(io, self.bridge.gpa, info.balloon.path);
+            self.bridge.gpa.free(self.info.balloon_ids);
+        }
+        self.last_installed = updated;
         self.catalog.deinit();
         self.catalog = next;
         self.info = info;
+        if (changed) self.loadBalloonCursors();
         self.balloon_metrics = .{};
         self.dirty = true;
     }

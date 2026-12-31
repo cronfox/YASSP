@@ -4,7 +4,8 @@ const t = @import("../live_types.zig");
 const Bytes = t.Bytes;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const same = @import("../library.zig").samePath;
+const library = @import("../library.zig");
+const same = library.samePath;
 const Settings = @import("../settings.zig");
 const user = @import("user_info.zig");
 const Fallback = @import("../charset.zig").Fallback;
@@ -800,6 +801,10 @@ pub fn moved(io: Io, a: Allocator, base: Bytes, source: Bytes, destination: Byte
             if (std.mem.eql(u8, record.root, source)) {
                 changed = true;
                 next.root = destination;
+                const balloon = record.choices.balloon;
+                if (library.balloonRoot(balloon)) |root| {
+                    if (same(root, source)) next.choices.balloon = try std.mem.concat(a, u8, &.{ destination, balloon[root.len..] });
+                }
                 next.choices.shell = try movedShell(a, source, destination, record.choices.shell);
                 const choices = try a.dupe(Dress, record.choices.dress);
                 for (choices) |*item| item.shell = try movedShell(a, source, destination, item.shell);
@@ -861,6 +866,36 @@ test "moving a Ghost carries its per-Shell selections and forgets a previous occ
     try testing.expectEqual(.ghost, saved.movementFor(red));
     try testing.expect(ShellRender.findIn(saved.shell_render, saved.shell).?.defined_only);
     try testing.expectEqualStrings("", (try load(io, a, base, from, .{})).shell);
+}
+
+test "a Ghost group move keeps its second private Balloon choice and leaves shared choices alone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const join = std.fs.path.join;
+    const from = try join(a, &.{ base, "ghost", "one" });
+    const to = try join(a, &.{ base, "groups", "A", "ghost", "one" });
+    const other = try join(a, &.{ base, "ghost", "two" });
+    const shared = try join(a, &.{ base, "balloon", "second" });
+    try remember(io, a, base, to, .{ .balloon = try join(a, &.{ to, "Balloon", "first" }) }, .{});
+    try remember(io, a, base, from, .{ .balloon = try join(a, &.{ from, "Balloon", "second" }) }, .{});
+    try remember(io, a, base, other, .{ .balloon = shared }, .{});
+    try moved(io, a, base, from, to, true);
+    try testing.expectEqualStrings(try join(a, &.{ to, "Balloon", "second" }), (try load(io, a, base, to, .{})).balloon);
+    try testing.expectEqualStrings("", (try load(io, a, base, from, .{})).balloon);
+    try testing.expectEqualStrings(shared, (try load(io, a, base, other, .{})).balloon);
+
+    try remember(io, a, base, to, .{ .balloon = shared }, .{});
+    try moved(io, a, base, to, from, true);
+    try testing.expectEqualStrings(shared, (try load(io, a, base, from, .{})).balloon);
+    const grouped = try join(a, &.{ base, "groups", "A", "balloon", "second" });
+    try moved(io, a, base, shared, grouped, false);
+    try testing.expectEqualStrings(grouped, (try load(io, a, base, from, .{})).balloon);
+    try testing.expectEqualStrings(grouped, (try load(io, a, base, other, .{})).balloon);
 }
 
 pub fn current(change: Change, sent: Revision, now: Revision) bool {

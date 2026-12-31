@@ -332,6 +332,88 @@ test "temporary Ghost first boot records the visit but only keeping its instance
     try std.testing.expectEqualStrings(temporary, (try library.last(io, a, base)).?);
 }
 
+test "private Balloon launch honors explicit and saved paths before local defaults and keeps bundled destinations global" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    inline for (.{ "ghost/one/balloon/blue", "balloon/blue", "balloon/default" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/descript.txt", .data = "name,Blue" });
+    }
+    try tmp.dir.createDirPath(io, "ghost/one/ghost/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/one/ghost/master/descript.txt", .data = "name,One" });
+    try tmp.dir.createDirPath(io, "ghost/two");
+    const other = try tmp.dir.realPathFileAlloc(io, "ghost/two", a);
+    const root = try tmp.dir.realPathFileAlloc(io, "ghost/one", a);
+    const local = try tmp.dir.realPathFileAlloc(io, "ghost/one/balloon/blue", a);
+    const shared = try tmp.dir.realPathFileAlloc(io, "balloon/blue", a);
+    const generic = try tmp.dir.realPathFileAlloc(io, "balloon/default", a);
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.selected = null;
+    app.inventory = try library.inventory(io, a, base);
+    app.manager.store.data = .{ .balloon = generic };
+    var scoped = app.inventory;
+    try library.scopeBalloons(io, a, base, root, &scoped);
+    try std.testing.expectEqualStrings(local, (try app.launchBalloon(a, root, scoped.balloons, "", null)).path);
+    try std.testing.expectEqualStrings(local, (try app.launchBalloon(a, root, scoped.balloons, "missing", "Blue")).path);
+    try std.testing.expectEqualStrings(shared, (try app.launchBalloon(a, root, scoped.balloons, shared, "Blue")).path);
+    app.selected = try ExplicitBalloon.resolve(io, a, base, app.inventory, shared);
+    try std.testing.expectEqualStrings(shared, (try app.launchBalloon(a, root, scoped.balloons, local, "Blue")).path);
+    app.selected = try ExplicitBalloon.resolve(io, a, base, app.inventory, local);
+    try std.testing.expectEqualStrings(local, (try app.launchBalloon(a, root, scoped.balloons, shared, null)).path);
+    app.inventory.ghosts = &.{};
+    try std.testing.expectEqualStrings(generic, (try app.launchBalloon(a, other, app.inventory.balloons, local, null)).path);
+    app.selected = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/one/install.txt", .data = "type,ghost\nname,One\ndirectory,one\nballoon.directory,blue\n" });
+    try std.testing.expectEqualStrings(shared, (try app.launchBalloon(a, root, scoped.balloons, "", null)).path);
+    try std.testing.expectEqualStrings(local, (try app.launchBalloon(a, root, scoped.balloons, local, null)).path);
+}
+
+test "private Balloon supplied for an unpacked Ghost stays private even when its peer launches first" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    inline for (.{ "A/ghost/master", "B/ghost/master" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/descript.txt", .data = "name,Twin" });
+    }
+    inline for (.{ "A/Balloon/local", "profile/balloon/shared", "profile/groups/G/balloon/group", "loose/balloon/custom" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/descript.txt", .data = "name,Blue" });
+    }
+    const base = try tmp.dir.realPathFileAlloc(io, "profile", a);
+    var app: App = undefined;
+    app.io = io;
+    app.base = base;
+    app.inventory = try library.inventory(io, a, base);
+    app.manager.store.data = .{};
+    const owner = try tmp.dir.realPathFileAlloc(io, "A", a);
+    const other = try tmp.dir.realPathFileAlloc(io, "B", a);
+    const local = try tmp.dir.realPathFileAlloc(io, "A/Balloon/local", a);
+    const shared = try tmp.dir.realPathFileAlloc(io, "profile/balloon/shared", a);
+    var scoped = app.inventory;
+    try library.scopeBalloons(io, a, base, owner, &scoped);
+    app.selected = try ExplicitBalloon.resolve(io, a, base, app.inventory, local);
+    try std.testing.expectEqualStrings(shared, (try app.launchBalloon(a, other, app.inventory.balloons, shared, null)).path);
+    try std.testing.expectEqualStrings(local, (try app.launchBalloon(a, owner, scoped.balloons, shared, null)).path);
+
+    for ([_]Bytes{ "profile/balloon/shared", "profile/groups/G/balloon/group", "loose/balloon/custom" }) |dir| {
+        const path = try tmp.dir.realPathFileAlloc(io, dir, a);
+        app.selected = try ExplicitBalloon.resolve(io, a, base, app.inventory, path);
+        try std.testing.expectEqualStrings(path, (try app.launchBalloon(a, owner, scoped.balloons, local, null)).path);
+        try std.testing.expectEqualStrings(path, (try app.launchBalloon(a, other, app.inventory.balloons, "", null)).path);
+    }
+}
+
 test "temporary Ghost reload and failed switch preserve restart history until Keep or a new call" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
@@ -417,7 +499,7 @@ test "temporary Ghost reload and failed switch preserve restart history until Ke
     try app.open(packs[1], call);
     // The explicit launch path may have been trashed after switching to a
     // different Balloon. A stale argument must not abort reload or rollback.
-    app.selected = .{ .name = "Removed", .path = try std.fs.path.join(a, &.{ base, "balloon", "removed" }) };
+    app.selected = .{ .pack = .{ .name = "Removed", .path = try std.fs.path.join(a, &.{ base, "balloon", "removed" }) } };
     for ([_]relay.Notice{
         .{ .kind = .reload },
         .{ .kind = .switch_ghost, .target = temporary },
@@ -1519,6 +1601,29 @@ test "dialogue mode protects a passive peer and the listener from ordinary Quit 
     try std.testing.expect(next.stop.load(.acquire));
 }
 
+const ExplicitBalloon = struct {
+    pack: t.Pack,
+    owner: ?Bytes = null,
+
+    fn resolve(io: Io, a: Allocator, base: Bytes, inventory: t.Inventory, selector: Bytes) !ExplicitBalloon {
+        const pack = try library.resolve(io, a, null, inventory.balloons, selector);
+        const shared: ExplicitBalloon = .{ .pack = pack };
+        const root = library.balloonRoot(pack.path) orelse return shared;
+        if (library.samePath(root, base) or App.remembered(inventory.balloons, pack.path) != null) return shared;
+
+        // An unpacked Ghost may launch after its peers or never appear in
+        // the catalog. Resolve its descriptor once, not on every launch.
+        var scratch = Arena.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const owner = library.resolve(io, scratch.allocator(), base, inventory.ghosts, root) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.InvalidDescriptor => return shared,
+            else => return err,
+        };
+        if (owner.ghost_dir.len == 0) return shared;
+        return .{ .pack = pack, .owner = root };
+    }
+};
+
 const App = struct {
     io: Io,
     gpa: Allocator,
@@ -1531,7 +1636,7 @@ const App = struct {
     last_installed: @import("stage/appearance.zig").Installed = .{},
     inventory: t.Inventory,
     last_installed_ghost: Bytes = "",
-    selected: ?t.Pack,
+    selected: ?ExplicitBalloon,
     env: *const std.process.Environ.Map,
     ghost_window: ?GhostOptions = null,
     ghost_usage: GraphWindow = .{},
@@ -1631,7 +1736,8 @@ const App = struct {
             .kind = .cache_restore,
             .origin = options.origin,
             .temporary = options.temporary,
-            .activity = self.activity.view(),
+            .inventory = &self.inventory,
+            .activity = try self.activity.view().forGhost(a, cached.g.root),
             .manager_proxy = self.manager.proxyState(),
             .others = try self.peers(a, null),
             .active = try self.activeGhosts(a, null),
@@ -1821,18 +1927,9 @@ const App = struct {
             std.log.warn("Ghost halt history: {t}", .{err});
             break :blk null;
         };
-        const declared = g.preferred_balloon orelse (nar.preferredBalloon(self.io, a, g.root) catch null);
-        const balloons = self.inventory.balloons;
-        const preferred = if (declared) |name| library.match(balloons, name) else null;
-        // --balloon was validated at startup. A later removal should fall
-        // through to the saved or recommended pack, not strand a switch.
-        const selected = if (self.selected) |explicit| library.resolve(self.io, a, null, balloons, explicit.path) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => null,
-            else => return err,
-        } else null;
-        var balloon = selected orelse remembered(balloons, choices.balloon) orelse preferred orelse
-            remembered(balloons, self.manager.store.data.balloon) orelse
-            if (balloons.len > 0) balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
+        var scoped = self.inventory;
+        try library.scopeBalloons(self.io, a, self.base, g.root, &scoped);
+        var balloon = try self.launchBalloon(a, g.root, scoped.balloons, choices.balloon, g.preferred_balloon);
         const owner_pack = t.Pack{ .name = g.name, .path = g.root, .metadata = &.{ .package_uuid = g.package_uuid } };
         if (!advice.matches(balloon, owner_pack)) {
             const accepted = blk: {
@@ -1846,7 +1943,7 @@ const App = struct {
                 }
                 break :blk ui.dialogs.confirmOnce("YASSP - Balloon", .balloon_mismatch, details) catch false;
             };
-            if (!accepted) balloon = advice.compatible(balloons, owner_pack, self.reserved_packages);
+            if (!accepted) balloon = advice.compatible(scoped.balloons, owner_pack, self.reserved_packages);
         }
         if (self.manager.reserved(balloon.path)) return error.PackageBusy;
         inst.pins = choices.pinned;
@@ -1868,7 +1965,7 @@ const App = struct {
             if (try @import("wine.zig").deferred(self.io, a, .{ .base = self.base, .root = g.root }, self.env)) |prefix|
                 inst.wine_prefix = try inst.arena.allocator().dupe(u8, prefix);
         }
-        var config = relay.Config{ .activity = self.activity.view(), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .wine_shiori = wine_shiori, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
+        var config = relay.Config{ .activity = try self.activity.view().forGhost(a, g.root), .base = self.base, .last_installed = self.last_installed, .settings = self.settings, .personal = choices, .deferred_languages = try lang.deferredLanguages(a), .language_snapshot = try lang.snapshot(a, self.settings.language), .reserved_packages = self.reserved_packages, .wine_prefix = inst.wine_prefix, .wine_shiori = wine_shiori, .headless = self.opts.headless, .trace = self.opts.trace, .identity = .{
             .root = g.root,
             .ghost_dir = g.descriptorDir(),
             .selfname2 = g.selfname2,
@@ -1903,7 +2000,7 @@ const App = struct {
         inst.bin_history = .{ .previous = config.bin_snapshot };
         config.direct_enabled = !self.opts.headless and self.opts.direct != .off;
         config.manager_proxy = self.manager.proxyState();
-        self.inventory.apply(&config.identity);
+        scoped.apply(&config.identity);
         self.status_source.opening(self.io, self.gpa, self.exe);
         const started = relay.time(self.io);
         try self.start_resident(inst, self.gpa, a, self.exe, &config);
@@ -1921,6 +2018,33 @@ const App = struct {
         // not consume the next successful boot's version transition.
         if (!is(choices.baseware_version, upgrade.current))
             personal.recordBaseware(self.io, a, self.base, g.root, upgrade.current) catch |err| std.log.warn("baseware history: {t}", .{err});
+    }
+
+    fn explicitBalloon(self: *const App, root: Bytes) ?t.Pack {
+        const selected = self.selected orelse return null;
+        if (selected.owner) |owner| if (!library.samePath(root, owner)) return null;
+        return selected.pack;
+    }
+
+    fn launchBalloon(self: *const App, a: Allocator, root: Bytes, balloons: []const t.Pack, saved: Bytes, declared: ?Bytes) !t.Pack {
+        // --balloon was validated at startup. A later removal should fall
+        // through to the saved or recommended pack, not strand a switch.
+        if (self.explicitBalloon(root)) |explicit| {
+            if (library.reloadBalloon(self.io, a, root, balloons, explicit.path)) |pack| return pack else |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => return err,
+            }
+        }
+        if (remembered(balloons, saved)) |pack| return pack;
+        if (declared) |name| {
+            if (library.match(balloons, name)) |pack| return pack;
+        } else if (nar.preferredBalloon(self.io, a, root) catch null) |folder| {
+            // install.txt names a shared destination, not a private source.
+            if (library.match(self.inventory.balloons, folder)) |pack| return pack;
+        }
+        if (balloons.len > self.inventory.balloons.len) return balloons[0];
+        return remembered(balloons, self.manager.store.data.balloon) orelse
+            if (balloons.len > 0) balloons[0] else t.Pack{ .name = "YASSP", .path = "" };
     }
 
     fn remembered(packs: []const t.Pack, path: Bytes) ?t.Pack {
@@ -2081,21 +2205,34 @@ const App = struct {
         }
     }
 
-    // Collapse a batch of changes into one atomic save and one shared IPC
-    // payload. No writes or broadcasts on timer ticks or surface changes.
+    // Share the encoded history except with owners of private Balloons.
     fn flushActivity(self: *App, a: Allocator) void {
         if (!self.activity.dirty and !self.activity.resync) return;
         if (self.activity_writable and self.activity.dirty) self.activity.save(self.io, a, self.base) catch |err| std.log.warn("saving usage: {t}", .{err});
         self.activity.dirty = false;
         self.activity.resync = false;
         if (self.quitting or self.count == 0) return;
-        const data = relay.encode(a, relay.Notice{ .kind = .activity, .activity = self.activity.view() }) catch |err| {
+        const activity = self.activity.view();
+        const public = activity.forGhost(a, "") catch |err| {
             std.log.warn("sharing usage: {t}", .{err});
             return;
         };
+        var shared: ?Bytes = null;
         for (self.instances[0..self.count]) |inst| {
             if (inst.closing or inst.disconnected) continue;
-            _ = inst.call(a, .signal, data) catch |err| {
+            if (public.balloon.len != activity.balloon.len and activity.hasPrivateBalloon(inst.g.root)) {
+                const scoped = activity.forGhost(a, inst.g.root) catch |err| {
+                    std.log.warn("sharing usage: {t}", .{err});
+                    continue;
+                };
+                inst.send(a, .{ .kind = .activity, .activity = scoped }) catch |err| std.log.warn("sharing usage: {t}", .{err});
+                continue;
+            }
+            if (shared == null) shared = relay.encode(a, relay.Notice{ .kind = .activity, .activity = public }) catch |err| {
+                std.log.warn("sharing usage: {t}", .{err});
+                return;
+            };
+            _ = inst.call(a, .signal, shared.?) catch |err| {
                 std.log.warn("sharing usage: {t}", .{err});
                 continue;
             };
@@ -3001,7 +3138,7 @@ const App = struct {
         var paths: std.ArrayList(Bytes) = .empty;
         for (balloons) |pack| {
             if (!advice.associated(pack, removed, remaining) or !requests.displayable(pack.path)) continue;
-            if (self.selected) |selected| if (library.samePath(selected.path, pack.path)) continue;
+            if (self.selected) |selected| if (library.samePath(selected.pack.path, pack.path)) continue;
             if (model.protected(active, pack.path)) continue;
             try offered.append(a, try vanish.Bound.capture(self.io, &.{pack}, pack.path));
             try paths.append(a, pack.path);
@@ -3271,7 +3408,11 @@ const App = struct {
                     try inst.send(a, .{ .kind = .asset_done, .scope = msg.scope });
                 } else try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
             },
-            .used => if (msg.used) |used| try self.activity.record(self.gpa, used, history.moment(self.io)),
+            .used => if (msg.used) |report| {
+                var used = report;
+                if (used.kind == .balloon and library.isGhostBalloon(inst.g.root, used.entry.pack.path)) used.entry.private_balloon = true;
+                try self.activity.record(self.gpa, used, history.moment(self.io));
+            },
             .personal => if (msg.personal) |edit| {
                 if (edit == .encoding and (inst.closing or inst.disconnected or self.quitting or self.opts.headless)) return false;
                 const revision = self.settings.display_revision;
@@ -3464,7 +3605,12 @@ const App = struct {
             },
             .open_balloon_readme => if (!inst.closing and !inst.disconnected and !self.quitting and !self.opts.headless) {
                 const pack = remembered(self.inventory.balloons, msg.target) orelse blk: {
-                    const loose = self.selected orelse return false;
+                    if (library.isGhostBalloon(inst.g.root, msg.target)) {
+                        var local: t.Inventory = .{};
+                        try library.scopeBalloons(self.io, a, self.base, inst.g.root, &local);
+                        break :blk remembered(local.balloons, msg.target) orelse return false;
+                    }
+                    const loose = self.explicitBalloon(inst.g.root) orelse return false;
                     if (!library.samePath(loose.path, msg.target)) return false;
                     break :blk loose;
                 };
@@ -3572,7 +3718,7 @@ const App = struct {
                 self.syncManagerProxy(a, inst);
                 if (!inst.disconnected) inst.send(a, .{
                     .kind = .activity,
-                    .activity = self.activity.view(),
+                    .activity = try self.activity.view().forGhost(a, inst.g.root),
                     .updates = self.manager.store.data.results,
                 }) catch |err| std.log.warn("sharing usage: {t}", .{err});
             },
@@ -5343,6 +5489,7 @@ test "manager proxy resynchronizes a cancelled switch and a restored resident wi
     app.quitting = false;
     app.activity = .{};
     defer app.activity.deinit(a);
+    app.inventory = .{};
     app.manager = try .init(io, a, base, "");
     defer app.manager.deinit();
     app.manager.proxy = @import("explorer/http.zig").Proxy.fromEnvironment(&env);
@@ -6709,7 +6856,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .saved = saved,
         .settings = saved.forLaunch(opts.share_media),
         .logs = .init(io, gpa, saved.developer and !opts.headless, opts.verbose, opts.log_shiori),
-        .selected = if (opts.balloon) |b| try library.resolve(io, a, null, inventory.balloons, b) else null,
+        .selected = if (opts.balloon) |b| try ExplicitBalloon.resolve(io, a, base, inventory, b) else null,
         .manager = try .init(io, gpa, base, exe),
     };
     defer app.logs.deinit();

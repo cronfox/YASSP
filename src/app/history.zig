@@ -35,6 +35,28 @@ pub const View = struct {
     balloon: []const Entry = &.{},
     headline: []const Entry = &.{},
     plugin: []const Entry = &.{},
+
+    /// The empty root selects the public portion for shared broadcasts.
+    pub fn forGhost(self: View, a: Allocator, root: Bytes) !View {
+        const first = for (self.balloon, 0..) |row, i| {
+            if (!row.visibleTo(root)) break i;
+        } else return self;
+        var result = self;
+        var kept: std.ArrayList(Entry) = .empty;
+        try kept.appendSlice(a, self.balloon[0..first]);
+        for (self.balloon[first + 1 ..]) |row| {
+            if (row.visibleTo(root)) try kept.append(a, row);
+        }
+        result.balloon = kept.items;
+        return result;
+    }
+
+    pub fn hasPrivateBalloon(self: View, root: Bytes) bool {
+        for (self.balloon) |row| {
+            if (row.private_balloon == true and library.isGhostBalloon(root, row.pack.path)) return true;
+        }
+        return false;
+    }
 };
 
 /// Never retain script selectors, arguments, user names, or plugin responses.
@@ -45,6 +67,13 @@ pub const Entry = struct {
     ms: u64 = 0,
     started: ?u64 = null,
     observed_ns: ?u64 = null,
+    // Keep ownership even after removal or expiry of the Ghost's own MRU
+    // entry. A loose --balloon path need not belong to a Ghost at all.
+    private_balloon: ?bool = null,
+
+    fn visibleTo(self: Entry, root: Bytes) bool {
+        return self.private_balloon != true or library.isGhostBalloon(root, self.pack.path);
+    }
 
     fn valid(self: Entry) bool {
         if (!std.fs.path.isAbsolute(self.pack.path) or self.pack.name.len == 0) return false;
@@ -61,12 +90,12 @@ pub const Entry = struct {
     }
 
     fn same(self: Entry, other: Entry) bool {
-        return eql(u8, self.pack.name, other.pack.name) and eql(u8, self.pack.path, other.pack.path) and
+        return self.private_balloon == other.private_balloon and eql(u8, self.pack.name, other.pack.name) and eql(u8, self.pack.path, other.pack.path) and
             eql(u8, self.pack.sakura, other.pack.sakura) and eql(u8, self.pack.kero, other.pack.kero) and eql(u8, self.id, other.id);
     }
 
     fn copy(self: Entry, a: Allocator) !Entry {
-        var result: Entry = .{ .pack = .{ .path = "", .name = "" }, .boots = self.boots, .ms = self.ms, .started = self.started, .observed_ns = self.observed_ns };
+        var result: Entry = .{ .pack = .{ .path = "", .name = "" }, .boots = self.boots, .ms = self.ms, .started = self.started, .observed_ns = self.observed_ns, .private_balloon = self.private_balloon };
         errdefer result.deinit(a);
         inline for (.{ "path", "name", "sakura", "kero" }) |key|
             @field(result.pack, key) = try a.dupe(u8, @field(self.pack, key));
@@ -205,7 +234,7 @@ pub const Store = struct {
         if (rows.len != 0 and (rows[0].observed_ns orelse 0) > at) self.resync = true;
         switch (used.kind) {
             .ghost => return, // Only a successful launch changes this list.
-            .balloon => try self.selectBalloon(gpa, used.entry.pack, false, at),
+            .balloon => try self.selectBalloon(gpa, used.entry.pack, used.entry.private_balloon, false, at),
             .plugin, .headline => _ = try self.use(gpa, used.kind, .{ .pack = used.entry.pack, .id = used.entry.id, .observed_ns = at }),
         }
     }
@@ -238,7 +267,7 @@ pub const Store = struct {
                     return false;
                 }
                 std.mem.copyBackwards(Entry, list.items[pos + 1 .. i + 1], list.items[pos..i]);
-                list.items[pos] = .{ .pack = old.pack, .id = old.id, .boots = row.boots, .ms = row.ms, .started = row.started, .observed_ns = row.observed_ns };
+                list.items[pos] = .{ .pack = old.pack, .id = old.id, .boots = row.boots, .ms = row.ms, .started = row.started, .observed_ns = row.observed_ns, .private_balloon = old.private_balloon };
                 self.dirty = true;
                 return true;
             }
@@ -260,14 +289,14 @@ pub const Store = struct {
             row.boots = if (reload and prior.boots != 0) prior.boots else prior.boots +| 1;
         }
         _ = try self.use(gpa, .ghost, row);
-        try self.selectBalloon(gpa, balloon, reload, now *| std.time.ns_per_ms);
+        try self.selectBalloon(gpa, balloon, if (library.isGhostBalloon(ghost.path, balloon.path)) true else null, reload, now *| std.time.ns_per_ms);
     }
 
-    fn selectBalloon(self: *Store, gpa: Allocator, pack: t.Pack, reload: bool, at_ns: u64) !void {
+    fn selectBalloon(self: *Store, gpa: Allocator, pack: t.Pack, private: ?bool, reload: bool, at_ns: u64) !void {
         if (pack.path.len == 0) return;
         const rows = self.view().balloon;
         const count = if (index(rows, pack.path)) |i| rows[i].boots else 0;
-        _ = try self.use(gpa, .balloon, .{ .pack = pack, .boots = if (reload and count != 0) count else count +| 1, .observed_ns = at_ns });
+        _ = try self.use(gpa, .balloon, .{ .pack = pack, .boots = if (reload and count != 0) count else count +| 1, .observed_ns = at_ns, .private_balloon = private });
     }
 
     pub fn stop(self: *Store, path: Bytes, now: u64) void {
@@ -282,16 +311,29 @@ pub const Store = struct {
     pub fn move(self: *Store, gpa: Allocator, from: Bytes, to: Bytes) !void {
         if (library.samePath(from, to)) return;
         for (&self.lists, 0..) |*list, k| {
-            if (index(list.items, to)) |i| {
-                list.orderedRemove(i).deinit(gpa);
+            const kind: Kind = @fromBackingInt(@intCast(k));
+            var rebased = false;
+            var i = list.items.len;
+            while (i > 0) {
+                i -= 1;
+                const row = &list.items[i];
+                const path = row.pack.path;
+                // Private packages move with their owner, even if the Ghost
+                // itself has already fallen out of the history.
+                const root = if (kind == .balloon and row.private_balloon == true)
+                    library.balloonRoot(path) orelse continue
+                else
+                    path;
+                if (library.samePath(root, to)) {
+                    list.orderedRemove(i).deinit(gpa);
+                } else if (library.samePath(root, from)) {
+                    row.pack.path = try std.mem.concat(gpa, u8, &.{ to, path[root.len..] });
+                    gpa.free(path);
+                    rebased = true;
+                } else continue;
                 self.dirty = true;
             }
-            const row = &list.items[index(list.items, from) orelse continue];
-            const path = try gpa.dupe(u8, to);
-            gpa.free(row.pack.path);
-            row.pack.path = path;
-            trim(gpa, list, @fromBackingInt(@intCast(k)));
-            self.dirty = true;
+            if (rebased) trim(gpa, list, kind);
         }
     }
 };
@@ -410,6 +452,79 @@ test "profile activity counts real balloon selections across Ghosts without reco
     try log.boot(gpa, ghost, balloon, false, 90_100);
     try testing.expectEqual(2, log.view().balloon[0].boots);
     try testing.expectEqual(2, log.view().ghost[0].boots);
+}
+
+test "private Balloon history remains visible only to its owner after a profile reopen" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const join = std.fs.path.join;
+    const owner: t.Pack = .{ .name = "Twin", .path = try join(a, &.{ base, "ghost", "a" }) };
+    const other: t.Pack = .{ .name = "Twin", .path = try join(a, &.{ base, "ghost", "b" }) };
+    const shared: t.Pack = .{ .name = "Sky", .path = try join(a, &.{ base, "balloon", "sky" }) };
+    const local: t.Pack = .{ .name = "Sky", .path = try join(a, &.{ owner.path, "Balloon", "sky" }) };
+    var log: Store = .{};
+    defer log.deinit(gpa);
+    try log.boot(gpa, other, shared, false, 1);
+    try log.boot(gpa, owner, local, false, 2);
+    try log.boot(gpa, owner, local, true, 3);
+    try log.save(io, a, base);
+    try log.load(io, gpa, a, base, &.{ owner, other });
+    const mine = try log.view().forGhost(a, owner.path);
+    try testing.expectEqual(2, mine.balloon.len);
+    try testing.expectEqualStrings(local.path, mine.balloon[0].pack.path);
+    const theirs = try log.view().forGhost(a, other.path);
+    try testing.expectEqual(1, theirs.balloon.len);
+    try testing.expectEqualStrings(shared.path, theirs.balloon[0].pack.path);
+}
+
+test "group moves keep private Balloon MRU order and ownership even without a Ghost history row" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(gpa);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const join = std.fs.path.join;
+    const from = try join(a, &.{ base, "ghost", "one" });
+    const to = try join(a, &.{ base, "groups", "A", "ghost", "one" });
+    const other = try join(a, &.{ base, "ghost", "one-more", "balloon", "second" });
+    const shared = try join(a, &.{ base, "balloon", "second" });
+    const second = try join(a, &.{ to, "Balloon", "second" });
+    var log: Store = .{};
+    defer log.deinit(gpa);
+    try log.replace(gpa, .{ .balloon = &.{
+        .{ .pack = .{ .name = "Stale", .path = second }, .private_balloon = true, .boots = 9 },
+        .{ .pack = .{ .name = "Second", .path = try join(a, &.{ from, "Balloon", "second" }) }, .private_balloon = true, .boots = 3 },
+        .{ .pack = .{ .name = "Shared", .path = shared } },
+        .{ .pack = .{ .name = "Other", .path = other }, .private_balloon = true },
+        .{ .pack = .{ .name = "First", .path = try join(a, &.{ from, "Balloon", "first" }) }, .private_balloon = true },
+        .{ .pack = .{ .name = "Gone", .path = try join(a, &.{ to, "Balloon", "gone" }) }, .private_balloon = true },
+    } });
+    try log.move(gpa, from, to);
+    try testing.expect(log.dirty);
+    const rows = log.view().balloon;
+    try testing.expectEqual(4, rows.len);
+    try testing.expectEqualStrings(second, rows[0].pack.path);
+    try testing.expectEqual(3, rows[0].boots);
+    try testing.expectEqualStrings(shared, rows[1].pack.path);
+    try testing.expectEqualStrings(other, rows[2].pack.path);
+    try testing.expectEqualStrings(try join(a, &.{ to, "Balloon", "first" }), rows[3].pack.path);
+    try testing.expectEqual(3, (try log.view().forGhost(a, to)).balloon.len);
+    const old = try log.view().forGhost(a, from);
+    try testing.expectEqual(1, old.balloon.len);
+    try testing.expectEqualStrings(shared, old.balloon[0].pack.path);
+
+    const grouped = try join(a, &.{ base, "groups", "A", "balloon", "second" });
+    try log.move(gpa, shared, grouped);
+    try testing.expectEqualStrings(grouped, log.view().balloon[1].pack.path);
+    try testing.expectEqualStrings(second, log.view().balloon[0].pack.path);
 }
 
 test "profile activity late reports retain balloon counts and do not evict newer uses at the list limit" {

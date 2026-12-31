@@ -638,6 +638,45 @@ pub fn list(io: Io, a: Allocator, base: Bytes, kind: Kind) ![]const t.Pack {
     }, null);
 }
 
+/// Add only this Ghost's direct balloon/* packages to a resident's copy of
+/// the profile Inventory or Identity. The shared catalog remains untouched.
+pub fn scopeBalloons(io: Io, a: Allocator, base: Bytes, root: Bytes, target: anytype) !void {
+    if (samePath(root, base)) return;
+    const ghost = try profileRoot(io, root) orelse return;
+    defer ghost.dir.close(io);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const storage = try ghost.child(io, temp, "balloon") orelse return;
+    defer storage.dir.close(io);
+    // A retained Ghost path can acquire a linked ancestor between scans.
+    if (!samePath(storage.root, try storage.dir.realPathFileAlloc(io, ".", temp))) return;
+    var packs: std.ArrayList(t.Pack) = .empty;
+    try scanPackages(t.Pack, io, a, temp, storage, "", .balloon, &packs);
+    if (packs.items.len == 0) return;
+    const parent = path.dirname(packs.items[0].path).?;
+    try packs.appendSlice(a, target.balloons);
+    target.balloons = packs.items;
+    target.paths.balloon = try std.mem.concat(a, Bytes, &.{ &.{parent}, target.paths.balloon });
+}
+
+pub fn balloonRoot(package: Bytes) ?Bytes {
+    const parent = path.dirname(package) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(path.basename(parent), "balloon")) return null;
+    return path.dirname(parent);
+}
+
+pub fn isGhostBalloon(root: Bytes, package: Bytes) bool {
+    return samePath(balloonRoot(package) orelse return false, root);
+}
+
+/// A missing private package may have failed the no-follow or uniqueness
+/// checks above. Only loose user selections may be opened outside discovery.
+pub fn reloadBalloon(io: Io, a: Allocator, root: Bytes, packs: []const t.Pack, selected: Bytes) !t.Pack {
+    if (isGhostBalloon(root, selected)) return match(packs, selected) orelse error.FileNotFound;
+    return resolve(io, a, null, packs, selected);
+}
+
 /// Both operands must already use native separators and actual directory spelling.
 pub fn samePath(left: Bytes, right: Bytes) bool {
     if (@import("builtin").os.tag == .windows) return std.os.windows.eqlIgnoreCaseWtf8(left, right);
@@ -1373,6 +1412,65 @@ test "installed catalog stays inside the profile and selects shells relative to 
     try testing.expectEqualStrings("blue", (try resolve(io, a, null, balloons, "Blue Sky")).folder);
     try testing.expectEqualStrings("Blue Sky", (try resolve(io, a, null, &.{}, balloons[0].path)).name);
     try testing.expect(match(ghosts, balloons[0].path) == null);
+}
+
+test "private Balloon discovery isolates grouped namesakes and keeps shared selectors addressable" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "ghost/twin/ghost/master", "name,Twin");
+    try fixture(tmp.dir, "groups/G/ghost/twin/ghost/master", "name,Twin");
+    try fixture(tmp.dir, "groups/G/ghost/twin/Balloon/blue", "name,Blue\nid,Private");
+    try fixture(tmp.dir, "groups/G/ghost/twin/groups/other/balloon/wrong", "name,Wrong");
+    try fixture(tmp.dir, "balloon/blue", "name,Blue\nid,Shared");
+    const shared = try inventory(io, a, base);
+    const root = try tmp.dir.realPathFileAlloc(io, "groups/G/ghost/twin", a);
+    const local = try tmp.dir.realPathFileAlloc(io, "groups/G/ghost/twin/Balloon/blue", a);
+    var owner = shared;
+    try scopeBalloons(io, a, base, root, &owner);
+    try testing.expectEqual(2, owner.balloons.len);
+    try testing.expectEqualStrings(local, match(owner.balloons, "Blue").?.path);
+    try testing.expectEqualStrings(local, match(owner.balloons, "Private").?.path);
+    try testing.expectEqualStrings(shared.balloons[0].path, match(owner.balloons, "Shared").?.path);
+    try testing.expectEqual(null, matchIndex(owner.balloons, "Blue", .unique));
+    try testing.expectEqualStrings(path.dirname(local).?, owner.paths.balloon[0]);
+    try testing.expectEqual(1, shared.paths.balloon.len);
+    try testing.expectEqual(1, shared.balloons.len);
+    var peer = shared;
+    try scopeBalloons(io, a, base, try tmp.dir.realPathFileAlloc(io, "ghost/twin", a), &peer);
+    try testing.expect(match(peer.balloons, local) == null);
+    try testing.expectEqualStrings(shared.balloons[0].path, match(peer.balloons, "Blue").?.path);
+}
+
+test "private Balloon discovery never bypasses folded collisions or a replaced storage directory" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try fixture(tmp.dir, "ghost/one/balloon/Sky", "name,Sky");
+    try fixture(tmp.dir, "ghost/one/balloon/sky", "name,Duplicate");
+    try fixture(tmp.dir, "ghost/one/balloon/safe", "name,Safe");
+    try fixture(tmp.dir, "other/safe", "name,Outside");
+    try tmp.dir.symLink(io, "../../../other/safe", "ghost/one/balloon/link", .{ .is_directory = true });
+    const root = try tmp.dir.realPathFileAlloc(io, "ghost/one", a);
+    var before: t.Inventory = .{};
+    try scopeBalloons(io, a, base, root, &before);
+    try testing.expectEqual(1, before.balloons.len);
+    try testing.expectEqualStrings("Safe", before.balloons[0].name);
+    try tmp.dir.rename("ghost/one/balloon", tmp.dir, "old", io);
+    try tmp.dir.symLink(io, "../../other", "ghost/one/balloon", .{ .is_directory = true });
+    var after: t.Inventory = .{};
+    try scopeBalloons(io, a, base, root, &after);
+    try testing.expectEqual(0, after.balloons.len);
+    try testing.expectError(error.FileNotFound, reloadBalloon(io, a, root, after.balloons, before.balloons[0].path));
 }
 
 test "grouped launches and add-ons use the selected Ghost even when folders match" {
