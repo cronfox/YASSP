@@ -9,11 +9,13 @@ const testing = std.testing;
 const eq = std.ascii.eqlIgnoreCase;
 const Role = enum { volume, tasks, editor, paint, calculator, files, settings, recorder, magnifier };
 
-/// Let the desktop choose its registered handlers, including applications
-/// that have no directly invocable binary in /usr/bin.
+/// Operands are still in the script's namespace. The supervisor resolves
+/// and checks them before handing a single local path to the application.
 pub const Target = union(enum) {
     file_manager: Bytes,
-    text_editor,
+    reveal: Bytes,
+    text_editor: Bytes,
+    paint: struct { program: Bytes, image: Bytes },
     program: []const Bytes,
 };
 
@@ -46,6 +48,16 @@ fn roleFor(name: Bytes) ?Role {
         .{ "magnify", .magnifier },
     }) |tool| if (eq(exe, tool[0])) return tool[1];
     return null;
+}
+
+// Explorer's switch comma can also be a SakuraScript field separator.
+// Do not reinterpret extra fields for arbitrary programs.
+pub fn splitExplorerTail(name: Bytes, fields: []const Bytes) bool {
+    if (fields.len < 2 or fields.len > 3 or roleFor(name) != .files) return false;
+    for (fields[0 .. fields.len - 1]) |field| {
+        if (field.len < 2 or field[0] != '/' or std.mem.findNone(u8, field[1..], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != null) return false;
+    }
+    return true;
 }
 
 const Desktop = enum {
@@ -124,6 +136,7 @@ fn unavailable(err: anyerror) bool {
 const Request = struct {
     role: Role,
     destination: ?Bytes = null,
+    select: bool = false,
 
     fn argv(self: Request, io: Io, env: *const Environ, bin: Dir) !?[]const Bytes {
         const desktop = Desktop.current(env);
@@ -176,54 +189,73 @@ fn documents(io: Io, a: Allocator, env: *const Environ) !?Bytes {
     return try Dir.path.join(a, &.{ home, "Documents" });
 }
 
-fn request(io: Io, a: Allocator, env: *const Environ, prefix: ?Bytes, name: Bytes, args: []const Bytes) !?Request {
-    const role = roleFor(name) orelse return null;
-    if (args.len == 0) return .{ .role = role };
-    if (role != .files) return error.InvalidArguments;
-
-    // No arbitrary namespace, URI, file association or option forwarding.
-    // Some Ghosts pass an unquoted folder path in the Windows command tail.
-    for (args) |arg| if (arg.len == 0 or std.mem.findAny(u8, arg, "\x00\r\n") != null) return error.InvalidArguments;
-    const target = if (args.len == 1) args[0] else try std.mem.join(a, " ", args);
-    const pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-    const control = "::{21EC2020-3AEA-1069-A2DD-08002B30309D}";
-    if (eq(target, pc)) return .{ .role = .files, .destination = "/" };
-    if (eq(target, control) or eq(target, pc ++ "\\" ++ control)) return .{ .role = .settings };
-    if (eq(target, "::{645FF040-5081-101B-9F08-00AA002F954E}")) return .{ .role = .files, .destination = "trash:///" };
-    const docs = eq(target, "::{450D8FBA-AD25-11D0-98A8-0800361B1103}");
-    var parts = std.mem.splitAny(u8, target, "/\\");
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidArguments;
-    const path = if (docs)
-        try documents(io, a, env) orelse return null
-    else
-        @import("paths.zig").host(io, a, prefix, target) catch |err| switch (err) {
-            error.UnsafePath => return error.InvalidArguments,
-            else => return err,
-        };
-    if (!absolute(path)) return error.InvalidArguments;
-    const dir = Dir.openDirAbsolute(io, path, .{}) catch |err| {
-        if (unavailable(err)) return if (docs) null else error.InvalidArguments;
-        return err;
-    };
-    defer dir.close(io);
-    var buf: [Dir.max_path_bytes]u8 = undefined;
-    const resolved = buf[0..try dir.realPath(io, &buf)];
-    return .{ .role = .files, .destination = if (std.mem.eql(u8, path, resolved)) path else try a.dupe(u8, resolved) };
+fn afterSwitch(tail: Bytes, flag: Bytes) ?Bytes {
+    if (!std.ascii.startsWithIgnoreCase(tail, flag)) return null;
+    const rest = std.mem.trimStart(u8, tail[flag.len..], " \t");
+    if (rest.len == 0) return "";
+    if (rest[0] != ',') return null;
+    return std.mem.trimStart(u8, rest[1..], " \t");
 }
 
-/// The caller enforces launch policy and owns the request arena. Null allows
-/// its normal fallback; malformed arguments to known tools must not fall back.
-pub fn resolve(io: Io, a: Allocator, env: *const Environ, prefix: ?Bytes, name: Bytes, args: []const Bytes) !?Target {
+// These tools take one filename, often unquoted even when it contains spaces.
+// Preserve it verbatim after the Explorer switches. Never pass Windows flags
+// to a Linux application; only the SSP policy may retry them under Wine.
+fn request(io: Io, a: Allocator, env: *const Environ, name: Bytes, params: Bytes) !?Request {
+    const role = roleFor(name) orelse return null;
+    var target = std.mem.trim(u8, params, " \t");
+    if (target.len == 0) return .{ .role = role };
+    if (std.mem.findAny(u8, target, "\x00\r\n") != null) return error.InvalidArguments;
+    if (role != .files and role != .editor and role != .paint) return error.UnsupportedArguments;
+    var select = false;
+    if (role == .files) {
+        if (afterSwitch(target, "/e")) |rest| {
+            if (rest.len == 0) return .{ .role = .files };
+            target = rest;
+        }
+        if (afterSwitch(target, "/select")) |rest| {
+            if (rest.len == 0) return error.InvalidArguments;
+            select = true;
+            target = rest;
+        }
+    }
+    if (target[0] == '"') {
+        if (target.len < 2 or target[target.len - 1] != '"') return error.InvalidArguments;
+        target = target[1 .. target.len - 1];
+    }
+    if (target.len == 0 or std.mem.startsWith(u8, target, "\\\\") or std.mem.startsWith(u8, target, "//") or
+        std.mem.find(u8, target, "://") != null) return error.InvalidArguments;
+    if (target[0] == '-' or std.mem.findScalar(u8, target, '"') != null) return error.UnsupportedArguments;
+    if (role == .files and !select) {
+        const pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        const control = "::{21EC2020-3AEA-1069-A2DD-08002B30309D}";
+        if (eq(target, pc)) return .{ .role = .files, .destination = "/" };
+        if (eq(target, control) or eq(target, pc ++ "\\" ++ control)) return .{ .role = .settings };
+        if (eq(target, "::{645FF040-5081-101B-9F08-00AA002F954E}")) return .{ .role = .files, .destination = "trash:///" };
+        if (eq(target, "::{450D8FBA-AD25-11D0-98A8-0800361B1103}"))
+            return .{ .role = .files, .destination = try documents(io, a, env) orelse return null };
+    }
+    if (std.mem.startsWith(u8, target, "::")) return error.InvalidArguments;
+    return .{ .role = role, .destination = target, .select = select };
+}
+
+fn resolveTool(req: Request, io: Io, env: *const Environ, bin: Dir) !?Target {
+    const argv = try req.argv(io, env, bin) orelse return null;
+    if (req.role == .paint) if (req.destination) |image|
+        return .{ .paint = .{ .program = argv[0], .image = image } };
+    return .{ .program = argv };
+}
+
+pub fn resolve(io: Io, a: Allocator, env: *const Environ, name: Bytes, params: Bytes) !?Target {
     if (@import("builtin").os.tag != .linux) return null;
-    const req = try request(io, a, env, prefix, name, args) orelse return null;
+    const req = try request(io, a, env, name, params) orelse return null;
     switch (req.role) {
-        .files => return .{ .file_manager = req.destination orelse "" },
-        .editor => return .text_editor,
+        .files => return if (req.select) .{ .reveal = req.destination.? } else .{ .file_manager = req.destination orelse "" },
+        .editor => return .{ .text_editor = req.destination orelse "" },
         else => {},
     }
     const bin = Dir.openDirAbsolute(io, "/usr/bin", .{}) catch |err| if (unavailable(err)) return null else return err;
     defer bin.close(io);
-    return .{ .program = try req.argv(io, env, bin) orelse return null };
+    return resolveTool(req, io, env, bin);
 }
 
 test "Windows tools map by exact basename and system directory, never a lookalike" {
@@ -249,19 +281,19 @@ test "Windows tools map by exact basename and system directory, never a lookalik
     }) |name| try testing.expect(roleFor(name) == null);
 }
 
-test "Windows mappings reject switches, documents and unknown Explorer destinations before lookup" {
+test "Windows mappings distinguish unsupported switches from malformed and remote destinations" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const env = Environ.init(a);
     for ([_]struct { Bytes, Bytes }{
-        .{ "calc", "--help" },                                       .{ "notepad", "/etc/passwd" },  .{ "mspaint", "Z:\\tmp\\image.png" },
-        .{ "control", "evil.cpl" },                                  .{ "explorer", "" },            .{ "explorer", "--launch" },
-        .{ "explorer", "::{208D2C60-3AEA-1069-A2D7-08002B30309D}" }, .{ "explorer", "file:///etc" }, .{ "explorer", "trash:///" },
-        .{ "explorer", "\\\\host\\share" },                          .{ "explorer", "/tmp/.." },
-    }) |case| try testing.expectError(error.InvalidArguments, resolve(testing.io, a, &env, null, case[0], &.{case[1]}));
-    try testing.expect(try resolve(testing.io, a, &env, null, "cmd.exe", &.{"/c"}) == null);
+        .{ "calc", "--help" },              .{ "control", "extra.cpl" }, .{ "explorer", "--launch" },
+        .{ "notepad", "/p \"notes.ini\"" }, .{ "mspaint", "-option" },
+    }) |case| try testing.expectError(error.UnsupportedArguments, resolve(testing.io, a, &env, case[0], case[1]));
+    for ([_]Bytes{ "/select,", "\"\"", "::{208D2C60-3AEA-1069-A2D7-08002B30309D}", "file:///etc", "trash:///", "\\\\host\\share", "/select,https://example.org/a" }) |tail|
+        try testing.expectError(error.InvalidArguments, resolve(testing.io, a, &env, "explorer", tail));
+    try testing.expect(try resolve(testing.io, a, &env, "cmd.exe", "/c") == null);
 }
 
 test "Windows volume prefers the installed desktop panel, with fixed argv and no PATH search" {
@@ -275,7 +307,7 @@ test "Windows volume prefers the installed desktop panel, with fixed argv and no
     var env = Environ.init(a);
     try env.put("XDG_CURRENT_DESKTOP", "ubuntu:GNOME");
     try env.put("PATH", "/tmp");
-    const req = (try request(io, a, &env, null, "SndVol32.exe", &.{})).?;
+    const req = (try request(io, a, &env, "SndVol32.exe", "")).?;
     try tmp.dir.writeFile(io, .{ .sub_path = "gnome-control-center", .data = "" });
     try testing.expect(try req.argv(io, &env, tmp.dir) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "pavucontrol", .data = "", .flags = .{ .permissions = .executable_file } });
@@ -294,20 +326,24 @@ test "Paint can use GIMP or Krita alone but prefers a lightweight drawing tool" 
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     const env = Environ.init(testing.allocator);
-    const req = (try request(io, testing.allocator, &env, null, "mspaint.exe", &.{})).?;
+    const req = (try request(io, testing.allocator, &env, "mspaint.exe", "")).?;
     for ([_]Bytes{ "gimp", "krita" }) |exe| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = exe, .data = "", .flags = .{ .permissions = .executable_file } });
         const fallback = (try req.argv(io, &env, tmp.dir)).?;
         try testing.expectEqualStrings(exe, Dir.path.basename(fallback[0]));
+        const edit = (try request(io, testing.allocator, &env, "mspaint.exe", "\"images\\my drawing.png\"")).?;
+        const chosen = (try resolveTool(edit, io, &env, tmp.dir)).?.paint;
+        try testing.expectEqualStrings(fallback[0], chosen.program);
+        try testing.expectEqualStrings("images\\my drawing.png", chosen.image);
         try tmp.dir.writeFile(io, .{ .sub_path = "pinta", .data = "", .flags = .{ .permissions = .executable_file } });
         const preferred = (try req.argv(io, &env, tmp.dir)).?;
         try testing.expectEqualStrings("/usr/bin/pinta", preferred[0]);
     }
 }
 
-test "Explorer maps only local directories and the known Taromati2 namespace IDs" {
+test "Explorer maps Taromati2 namespace IDs and keeps commas inside a selected filename" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -321,20 +357,16 @@ test "Explorer maps only local directories and the known Taromati2 namespace IDs
     try tmp.dir.createDirPath(io, "My 文档");
     try tmp.dir.createDirPath(io, ".config");
     try tmp.dir.writeFile(io, .{ .sub_path = ".config/user-dirs.dirs", .data = "XDG_DOCUMENTS_DIR=\"$HOME/My 文档\"\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "document.txt", .data = "not a folder" });
     const folder = try a.print("{s}/My 文档", .{home});
-    const dos = try a.print("Z:{s}/My", .{home});
-    std.mem.replaceScalar(u8, dos, '/', '\\');
-    for ([_][]const Bytes{ &.{folder}, &.{ dos, "文档" }, &.{"::{450D8FBA-AD25-11D0-98A8-0800361B1103}"} }) |args| {
-        const target = (try resolve(io, a, &env, null, "explorer", args)).?;
-        try testing.expectEqualStrings(folder, target.file_manager);
-    }
-    try testing.expectError(error.InvalidArguments, resolve(io, a, &env, null, "explorer", &.{try a.print("{s}/document.txt", .{home})}));
+    const docs = (try resolve(io, a, &env, "explorer", "::{450D8FBA-AD25-11D0-98A8-0800361B1103}")).?;
+    try testing.expectEqualStrings(folder, docs.file_manager);
+    const selected = (try resolve(io, a, &env, "explorer", "/E, /SELECT, \"D:\\My 文档\\a, b.txt\"")).?;
+    try testing.expectEqualStrings("D:\\My 文档\\a, b.txt", selected.reveal);
     const pc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-    const root = (try resolve(io, a, &env, null, "explorer", &.{pc})).?;
+    const root = (try resolve(io, a, &env, "explorer", pc)).?;
     try testing.expectEqualStrings("/", root.file_manager);
-    const trash = (try resolve(io, a, &env, null, "explorer", &.{"::{645FF040-5081-101B-9F08-00AA002F954E}"})).?;
+    const trash = (try resolve(io, a, &env, "explorer", "::{645FF040-5081-101B-9F08-00AA002F954E}")).?;
     try testing.expectEqualStrings("trash:///", trash.file_manager);
-    const panel = (try request(io, a, &env, null, "explorer", &.{pc ++ "\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"})).?;
+    const panel = (try request(io, a, &env, "explorer", pc ++ "\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}")).?;
     try testing.expectEqual(Role.settings, panel.role);
 }

@@ -299,9 +299,22 @@ playback=媒体通知
 
 Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Linux 程序」。关闭映射不会额外授予运行 Wine 程序的权限。
 
-- `explorer.exe` 和 `notepad.exe` 分别使用桌面为目录（`inode/directory`）和纯文本（`text/plain`）设置的 XDG 默认应用。不带参数时直接启动应用，不创建临时文件。
-- `mspaint.exe` 优先使用轻量画图工具，找不到时依次尝试 GIMP 和 Krita，不会打开默认看图软件。
+- `explorer.exe` 使用 XDG 默认文件管理器。可直接指定目录，`/e,` 忽略资源管理器的布局要求，`/select,` 请求选中目标。桌面不支持选中时只打开父目录，不执行目标文件。
+- `notepad.exe` 使用 `text/plain` 的默认应用编辑已有文本，即使 `.ini` 或 `.dic` 关联了别的程序。不带文件名时启动空白编辑器，不创建临时文件。
+- `mspaint.exe` 可直接打开已有的 PNG、JPEG、GIF、WebP、BMP 或 TIFF 图片。优先使用轻量画图工具，找不到时依次尝试 GIMP 和 Krita，不会打开默认看图软件。
 - 音量控制、计算器等没有通用默认关联的工具按桌面环境和已安装的软件选择。
+
+文件参数支持 POSIX 路径、Wine 盘符和相对于 `ghost/master` 的路径。参数里的逗号可用 SakuraScript 双引号包住。例如：
+
+```text
+\![open,file,explorer.exe,"/e,D:\Music"]
+\![open,file,explorer.exe,/select,"D:\Music\Disc 1\曲, 2.mp3"]
+\![open,file,notepad.exe,config.ini]
+\![open,file,notepad.exe,"Z:\home\me\My Ghost\notes.dic"]
+\![open,file,mspaint.exe,images\drawing.png]
+```
+
+Linux 映射不会把未知 Windows 选项转交给本机应用。GhostPath 拒绝这类请求，SSP 模式交给 Wine 运行原程序并保留参数，受限模式禁用程序启动和映射。选择 SSP 并不代表 Wine 一定支持该程序或选项。
 
 ### 时间比较和系统操作
 

@@ -1243,7 +1243,12 @@ int openTarget(const char *path, int mode) noexcept try {
         return wxLaunchDefaultApplication(target);
 #endif
     }
-    if (!wxFileExists(target)) return 0;
+    if (!wxFileExists(target) && !(mode == 4 && wxDirExists(target))) return 0;
+#ifdef __WXGTK3__
+    // A Notepad command explicitly requests a text editor even for .dic
+    // and .ini files. Never dispatch by the document's own association.
+    if (mode == 5) return launchFile(path, "text/plain");
+#endif
     if (mode == 2 && !name.GetExt().CmpNoCase("ics")) return wxLaunchDefaultApplication(target);
     if (mode == 4) {
 #ifdef __WXGTK3__

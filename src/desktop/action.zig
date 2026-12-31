@@ -37,7 +37,7 @@ pub const Request = struct {
     kind: enum { browser, mailer, editor, explorer, file, file_uri, shortcut },
     package: ?enum { ghost, shell, balloon, headline, plugin } = null,
     value: Bytes = "",
-    parameters: Bytes = "",
+    parameters: []const Bytes = &.{},
 
     pub fn jump(id: Bytes) ?Request {
         if (!visible(id)) return null;
@@ -50,15 +50,16 @@ pub const Request = struct {
 
     pub fn parse(args: []const Bytes) ?Request {
         if (args.len == 2 and is(args[0], "create") and is(args[1], "shortcut")) return .{ .kind = .shortcut };
-        if (args.len < 3 or args.len > 4 or !is(args[0], "open") or !visible(args[2])) return null;
+        if (args.len < 3 or !is(args[0], "open") or !visible(args[2])) return null;
         const kind = std.meta.stringToEnum(@FieldType(Request, "kind"), args[1]) orelse return null;
         if (kind == .shortcut or kind == .file_uri) return null;
+        if (kind == .file) {
+            if (args.len > 4 and !@import("../wine/wellknown_mapping.zig").splitExplorerTail(args[2], args[3..])) return null;
+            for (args[3..]) |arg| if (arg.len != 0 and !visible(arg)) return null;
+            return .{ .kind = kind, .value = args[2], .parameters = args[3..] };
+        }
+        if (args.len > 4) return null;
         if (args.len == 4) switch (kind) {
-            .file => return .{
-                .kind = kind,
-                .value = args[2],
-                .parameters = if (args[3].len == 0 or visible(args[3])) args[3] else return null,
-            },
             .explorer => return .{
                 .kind = kind,
                 .package = std.meta.stringToEnum(std.meta.Child(@FieldType(Request, "package")), args[2]) orelse return null,
@@ -150,10 +151,7 @@ fn document(io: Io, dir: Io.Dir, name: Bytes, before: Io.File.Stat, editor: bool
     const valid = switch (mode) {
         .text => std.mem.findScalar(u8, bytes, 0) == null and !prefix(u8, bytes, "MZ") and !prefix(u8, bytes, "#!") and
             !prefix(u8, bytes, "\x7fELF") and !prefix(u8, bytes, "[Desktop Entry]"),
-        .png => prefix(u8, bytes, "\x89PNG\r\n\x1a\n"),
-        .jpeg => prefix(u8, bytes, "\xff\xd8\xff"),
-        .gif => prefix(u8, bytes, "GIF87a") or prefix(u8, bytes, "GIF89a"),
-        .webp => prefix(u8, bytes, "RIFF") and bytes.len >= 12 and is(bytes[8..12], "WEBP"),
+        inline .png, .jpeg, .gif, .webp => |image| open_file.imageFormat(bytes) == @field(open_file.Image, @tagName(image)),
         else => unreachable,
     };
     if (!valid) return error.UnsafePath;
@@ -260,7 +258,12 @@ pub const Context = struct {
     pub fn run(self: Context, a: Allocator, req: Request, host: anytype) !bool {
         if (!visible(self.name) or !visible(self.root)) return error.UnsafePath;
         if (req.kind == .file) {
-            if (req.package != null or !visible(req.value) or (req.parameters.len != 0 and !visible(req.parameters))) return error.UnsafePath;
+            const tail = switch (req.parameters.len) {
+                0 => "",
+                1 => req.parameters[0],
+                else => try std.mem.join(a, ",", req.parameters),
+            };
+            if (req.package != null or !visible(req.value) or (tail.len != 0 and !visible(tail))) return error.UnsafePath;
             const plan = try open_file.resolve(self.io, a, .{
                 .mode = self.program_mode,
                 .map_windows_programs = self.map_windows_programs,
@@ -268,7 +271,7 @@ pub const Context = struct {
                 .env = self.env,
                 .root = self.root,
                 .master = self.master,
-            }, req.value, req.parameters);
+            }, req.value, tail);
             try host.openFile(a, plan);
             return true;
         }
@@ -301,7 +304,7 @@ test "desktop actions reject ambiguous requests, startup and unsafe URI authorit
         &.{ "open", "browser" },                      &.{ "open", "mailer", "" },
         &.{ "open", "file", "  " },                   &.{ "open", "explorer", "system", "name" },
         &.{ "open", "editor", "notes.txt", "--run" }, &.{ "open", "file", "tool.exe", "bad\narg" },
-        &.{ "open", "explorer", "ghost", "" },
+        &.{ "open", "explorer", "ghost", "" },        &.{ "open", "file", "program.exe", "/select", "file.txt" },
     }) |args| try testing.expect(Request.parse(args) == null);
     for ([_]Bytes{ "", "file:///", "file://host/path", "ftp://example.org", "javascript:alert(1)", "script:foo" }) |id|
         try testing.expect(Request.jump(id) == null);
@@ -451,6 +454,34 @@ test "open,file sends ordinary files to the default app without a program confir
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(testing.io, "ghost/A/ghost/master/docs/a b.txt", a), host.opened.?.path);
     const extra = Request.parse(&.{ "open", "file", "docs\\a b.txt", "--run" }).?;
     try testing.expectError(error.InvalidArguments, f.context.run(a, extra, &host));
+}
+
+test "open,file preserves Explorer switch commas across SakuraScript field quoting and IPC" {
+    if (windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var host: TestHost = .{ .dir = f.tmp.dir };
+    const relay = @import("../relay.zig");
+    const name = "ghost/A/ghost/master/docs/a, b.dic";
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "dictionary" });
+    const real = try f.tmp.dir.realPathFileAlloc(testing.io, name, a);
+    for ([_]Bytes{
+        \\\![open,file,explorer.exe,"/select,""docs\a, b.dic"""]
+        ,
+        \\\![open,file,explorer.exe,/select,"docs\a, b.dic"]
+        ,
+        \\\![open,file,explorer.exe,/e,/select,"docs\a, b.dic"]
+        ,
+    }) |source| {
+        const script = try @import("../sakura.zig").parse(a, source);
+        const req = Request.parse(script[0].args) orelse return error.MissingRequest;
+        const received = try relay.decode(Request, a, try relay.encode(a, req));
+        try testing.expect(try f.context.run(a, received, &host));
+        try testing.expectEqual(.reveal, host.opened.?.kind);
+        try testing.expectEqualStrings(real, host.opened.?.path);
+    }
 }
 
 test "desktop actions in restricted mode discard refused, stale and replaced targets instead of caching approval" {

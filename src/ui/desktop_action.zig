@@ -20,8 +20,13 @@ const Linux = struct {
     fn launchFile(io: std.Io, a: Allocator, env: *const Environ, plan: Plan, master: Bytes, prefix: ?Bytes) !void {
         const explorer: *const wx.c.YasspExplorerApi = (try wx.get()).explorer;
         const helper: ?Bytes = switch (plan.kind) {
-            .file_manager, .text_editor => {
-                const mode: action.Mode = if (plan.kind == .file_manager) .folder else .text;
+            .file_manager, .reveal, .text_editor => {
+                const mode: action.Mode = switch (plan.kind) {
+                    .file_manager => .folder,
+                    .reveal => .reveal,
+                    .text_editor => .text,
+                    else => unreachable,
+                };
                 const path: [*:0]const u8 = if (plan.path.len == 0) "" else try z(a, plan.path);
                 if (explorer.open.?(path, @backingInt(mode)) != 1) return error.OpenFailed;
                 return;

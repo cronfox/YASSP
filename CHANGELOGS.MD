@@ -11,6 +11,7 @@
 - 支持 Ghost 包内 `balloon/<目录名>` 下的专用气球，只在所属 Ghost 中选择和使用
 - 本体设置可为 `open,file` 选择 GhostPath（默认）、SSP 或受限模式。普通文件和目录用系统默认应用打开
 - Linux 默认启用 Windows 系统工具映射。资源管理器和记事本遵循 XDG 默认应用，画图优先使用轻量工具，也支持 GIMP 和 Krita
+- Linux 上的 `open,file` 支持资源管理器 `/e` 打开目录、`/select` 定位文件，以及记事本和画图的文件参数。无法映射的 Windows 选项仅在 SSP 程序权限下交回 Wine
 
 ### Fixed
 
