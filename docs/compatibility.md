@@ -52,7 +52,7 @@
 | [时间和系统服务](usage.md#时间比较和系统操作) | 通过指定的 SNTP 服务比时；校时优先请求系统对时，明确失败时按有效时差回退。根据系统可用信息通知电源、会话、回收站等变化 | 校时需另行配置和系统权限，受限模式分别确认比时和校时 |
 | [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、帮助与页面定位、界面语言、播放通知、窗口层次、缩放、文字速度与超时 | 设置、菜单及对话框统一使用 [wxWidgets](usage.md#wxwidgets-桌面依赖)。保留应用、确定和取消，不直接解析 SSP 语言包 |
 | [任务栏与切换器](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 可在「显示」开启每个 Ghost 的主角色任务栏入口。每个实例有独立的托盘图标、快捷菜单和通知；最小化时依次选用 `icon.minimize`、正常图标、本体默认图标 | 描述文件图标支持 ICO。实际展示和定位由系统面板、通知服务及合成器决定；没有可用的还原途径时不提供最小化 |
-| [Ghost 设置](https://ukatech.shillest.net/ukadoc-ssp/config/eachghost/) | 按 Ghost 固定倍率、置顶、换装、默认编码、资料授权和 Linux [Wine 前缀](usage.md#linuxwine-前缀)；按 Shell 保存移动与渲染选项 | 个人资料默认不共享；选择默认编码不会覆盖 BOM 或明确声明。Wine 前缀为 YASSP 扩展 |
+| [Ghost 设置](https://ukatech.shillest.net/ukadoc-ssp/config/eachghost/) | 按 Ghost 固定倍率、置顶、换装、默认编码、资料授权和 Linux [Wine 前缀](usage.md#linuxwine-前缀)；按 Shell 保存移动与渲染选项 | 个人资料默认不共享。定义文件的 `charset` 无法解码时，先自动检测，再用默认编码；未设置时以 CP932 兜底。Wine 前缀为 YASSP 扩展 |
 | [开发者选项](usage.md#关于与开发者选项) | 在「关于」点击版本号 7 次解锁；`Ctrl+Shift+I` 打开 SHIORI 工具，`Ctrl+L` 打开[运行日志](usage.md#运行日志)，可跟踪内部流程和查看实际 SHIORI 收发报文 | 报文捕获需单独开启，不导出原始报文，不从日志重放脚本；手动请求的回复只作文本 |
 | [播放器通知](#播放器通知) | 分开控制音乐及视频播放通知、扩展事件和旧版回退 | 无封面；视频分类和可用字段取决于播放器及平台 |
 | [管理器](https://ukatech.shillest.net/ukadoc-ssp/functions/explorer/) | [启动选择、切换、呼叫、换装、检索、收藏、分组移动、回收站、默认项、快捷方式与登录启动](usage.md#管理器) | 使用配置根内的分组，不导入 SSP 的任意外部搜索目录、图标或收藏数据库 |

@@ -203,8 +203,8 @@ fn describe(io: Io, a: Allocator, scratch: Allocator, dir: Io.Dir, kind: ?n.Kind
     const bytes = try descriptor(io, scratch, if (source) |s| s.dir else dir);
     const is_balloon = kind == .balloon;
     const balloon = @import("balloon/descriptor.zig");
-    const selected = if (is_ghost) try encoding.selected(scratch, bytes) else null;
-    const decoded = selected orelse (if (is_balloon) balloon.decode(scratch, bytes) else charset.text(scratch, bytes)) catch |err| switch (err) {
+    const fallback = if (is_ghost) encoding else charset.Fallback.automatic;
+    const decoded = (if (is_balloon) balloon.decode(scratch, bytes) else fallback.file(scratch, bytes)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDescriptor,
     };
@@ -1140,10 +1140,12 @@ test "locale menu discovery uses the exact profile and Ghost root for inventory,
     try fixture(tmp.dir, "groups/Old/ghost/Twin/ghost/master", "\u{feff}name,表\n");
     try testing.expectEqualStrings("表", (try resolve(io, a, base, &.{}, root)).name);
     try fixture(tmp.dir, "groups/Old/ghost/Twin/ghost/master", "charset,UTF-8\n" ++ legacy);
-    try testing.expectEqual(1, (try list(io, a, base, .ghost)).len);
+    const recovered = try resolve(io, a, base, &.{}, root);
+    try testing.expectEqualStrings("\u{10000}", recovered.name);
+    try testing.expectEqualStrings(recovered.name, (try @import("ghost.zig").loadConfigured(io, a, root, settings.encoding)).name);
 }
 
-test "locale menu package validation confines a fallback to undeclared Ghost definitions" {
+test "locale menu fallback is scoped to Ghost definitions including unreadable declarations" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1159,7 +1161,7 @@ test "locale menu package validation confines a fallback to undeclared Ghost def
     try validatePackage(io, a, dir, .ghost, .gb18030);
     try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .shell, .gb18030));
     try fixture(tmp.dir, "ghost/master", "charset,UTF-8\n" ++ legacy);
-    try testing.expectError(error.InvalidDescriptor, validatePackage(io, a, dir, .ghost, .gb18030));
+    try validatePackage(io, a, dir, .ghost, .gb18030);
 }
 
 test "portable catalog is flat, ordered by folder, and excludes missing, invalid and linked descriptors" {

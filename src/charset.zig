@@ -93,33 +93,92 @@ pub const Fallback = enum {
         return null;
     }
 
-    /// Discovery and launch must decode the same unmarked Ghost descriptor.
-    /// A mismatched saved page must not displace working automatic detection.
-    pub fn selected(self: Fallback, arena: Allocator, bytes: Bytes) !?Bytes {
-        if (self == .automatic or declared(bytes) != null) return null;
-        return decode(arena, bytes, self.label()) catch |err| switch (err) {
-            error.InvalidEncoding, error.InvalidUtf8 => null,
-            else => return err,
-        };
+    /// A saved preference has priority only on unmarked files. For a bad
+    /// declaration it is the last resort, after detection on the same bytes.
+    pub fn file(self: Fallback, arena: Allocator, bytes: Bytes) !Bytes {
+        if (try identified(arena, bytes)) |value| return value;
+        return self.defaultText(arena, bytes);
+    }
+
+    pub fn defaultText(self: Fallback, arena: Allocator, bytes: Bytes) !Bytes {
+        const body = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
+        if (self != .automatic) {
+            if (try attempt(arena, body, try Page.parse(self.label()))) |value| return value;
+        }
+        return unmarked(arena, body);
+    }
+
+    pub fn labeled(self: Fallback, arena: Allocator, bytes: Bytes, charset: Bytes) !Bytes {
+        return try identify(arena, bytes, charset) orelse self.defaultText(arena, bytes);
     }
 };
 
-/// A definition's first line and BOM take precedence over any preference.
-pub fn declared(bytes: Bytes) ?Bytes {
-    const contents = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
+/// Return null only when the file needs the caller's default. A bare BOM
+/// still identifies UTF-8; it is not a legacy charset declaration.
+pub fn identified(arena: Allocator, bytes: Bytes) !?Bytes {
+    const body = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
+    if (firstLineCharset(body)) |charset| return identify(arena, body, charset);
+    if (body.len != bytes.len) return try convert(arena, body, .utf8, .utf8);
+    return null;
+}
+
+fn identify(arena: Allocator, bytes: Bytes, charset: Bytes) !?Bytes {
+    const stated = Page.parse(charset) catch null;
+    if (stated) |page| {
+        if (try attempt(arena, bytes, page)) |value| return value;
+    }
+
+    // Valid UTF-8 wins outright. Skip scoring all legacy encodings for
+    // large UTF-8 surfaces whose first line still says Shift_JIS.
+    if (stated != .utf8 and std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    var detector: enc.Detector = .init();
+    detector.feed(bytes);
+    const guessed: Page = switch (detector.guess(.{ .allow_utf8 = false }).encoding) {
+        .shift_jis => .cp932,
+        .gbk => .gb18030, // The detector groups these two encodings.
+        .big5 => .cp950,
+        .euc_kr => .cp949,
+        else => return null,
+    };
+    if (guessed == stated) return null;
+    return attempt(arena, bytes, guessed);
+}
+
+fn attempt(arena: Allocator, bytes: Bytes, page: Page) !?Bytes {
+    return convert(arena, bytes, page, .utf8) catch |err| switch (err) {
+        error.InvalidEncoding, error.InvalidUtf8 => null,
+        else => return err,
+    };
+}
+
+fn firstLineCharset(contents: Bytes) ?Bytes {
     const first = contents[0 .. std.mem.findAny(u8, contents, "\r\n") orelse contents.len];
     if (std.mem.cutScalar(u8, first, ',')) |pair| {
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, pair[0], " \t"), "charset"))
             return pair[1];
     }
-    return if (contents.len != bytes.len) "UTF-8" else null;
+    return null;
+}
+
+pub fn declared(bytes: Bytes) ?Bytes {
+    const contents = std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes;
+    return firstLineCharset(contents) orelse if (contents.len != bytes.len) "UTF-8" else null;
+}
+
+fn unmarked(arena: Allocator, bytes: Bytes) !Bytes {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return convert(arena, bytes, .cp932, .utf8);
+}
+
+/// Do not guess past a declaration in agreements or control files.
+pub fn strictText(arena: Allocator, bytes: Bytes) !Bytes {
+    if (declared(bytes)) |label| return decode(arena, std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes, label);
+    return unmarked(arena, bytes);
 }
 
 /// Decode a definition file, preserving the declaration for descriptor parsers.
 pub fn text(arena: Allocator, bytes: Bytes) !Bytes {
-    if (declared(bytes)) |label| return decode(arena, std.mem.cutPrefix(u8, bytes, "\u{feff}") orelse bytes, label);
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return convert(arena, bytes, .cp932, .utf8);
+    return Fallback.automatic.file(arena, bytes);
 }
 
 test "short CP932 kana can expand past 128 bytes and back without loss" {
@@ -275,7 +334,21 @@ test "file charset is first-line only; declaration and line endings are retained
     try std.testing.expectEqualStrings("name,±\ncharset,sjis", try text(a, "name,±\ncharset,sjis"));
     try std.testing.expectEqualStrings("name,あ", try text(a, "name,\x82\xa0"));
     try std.testing.expectEqualStrings("charset,UTF-8\r名", try text(a, "\u{feff}charset,UTF-8\r名"));
-    try std.testing.expectError(error.UnsupportedCharset, text(a, "\u{feff}charset,unknown"));
     try std.testing.expectError(error.InvalidUtf8, text(a, "\u{feff}\x82\xa0"));
-    try std.testing.expectError(error.InvalidUtf8, text(a, "charset,utf8\r\n\x82\xa0"));
+}
+
+test "mislabeled definitions detect the original bytes before using the default page" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const jp = "charset,UTF-8\r\ncraftmanw,笙はくさむのぶもり\r\n";
+    try std.testing.expectEqualStrings(jp, try Fallback.gbk.file(a, try encode(a, jp, "CP932")));
+    const utf8 = "charset,Shift_JIS\r\n//微笑\r\nsurface1\r\n";
+    try std.testing.expectEqualStrings(utf8, try text(a, utf8));
+    try std.testing.expectEqualStrings("charset,unknown\nname,雪", try text(a, "\u{feff}charset,unknown\nname,雪"));
+    try std.testing.expectEqualStrings("charset,utf8\r\nあ", try text(a, "charset,utf8\r\n\x82\xa0"));
+    try std.testing.expectEqualStrings("charset,UTF-8\nname,ｱ", try text(a, "charset,UTF-8\nname,\xb1"));
+    try std.testing.expectError(error.InvalidEncoding, text(a, "charset,UTF-8\nname,\x81\x30"));
+    try std.testing.expectError(error.OutOfMemory, text(std.testing.failing_allocator, "charset,Shift_JIS\n//微笑"));
+    try std.testing.expectError(error.InvalidUtf8, strictText(a, "charset,utf8\r\n\x82\xa0"));
 }

@@ -157,7 +157,7 @@ pub const Rules = struct {
             const raw = try self.a.alloc(u8, @intCast(actual.size));
             self.remaining -= raw.len;
             if (try file.readPositionalAll(self.io, raw, 0) != raw.len) return error.InvalidFilter;
-            const text = try charset.text(self.a, raw);
+            const text = try charset.strictText(self.a, raw);
             if (mem.findScalar(u8, text, 0) != null) return error.InvalidFilter;
             var lines = mem.tokenizeAny(u8, text, "\r\n");
             while (lines.next()) |line| {

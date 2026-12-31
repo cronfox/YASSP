@@ -68,7 +68,8 @@ fn lookup(io: Io, scratch: Allocator, dir: Io.Dir, name: Bytes, kind: Io.File.Ki
     return found;
 }
 
-fn readText(io: Io, scratch: Allocator, dir: Io.Dir, actual: Bytes, limit: usize, comptime invalid: anyerror) !Bytes {
+fn readText(io: Io, scratch: Allocator, dir: Io.Dir, actual: Bytes, limit: usize, comptime kind: enum { install, descriptor, terms }) !Bytes {
+    const invalid = if (kind == .install) error.InvalidInstallTxt else error.InvalidPackage;
     const file = try dir.openFile(io, actual, .{ .follow_symlinks = false });
     defer file.close(io);
     const stat = try file.stat(io);
@@ -76,7 +77,8 @@ fn readText(io: Io, scratch: Allocator, dir: Io.Dir, actual: Bytes, limit: usize
     if (stat.size > limit) return error.PackageTooLarge;
     const raw = try scratch.alloc(u8, @intCast(stat.size));
     if (try file.readPositionalAll(io, raw, 0) != raw.len) return invalid;
-    const text = charset.text(scratch, raw) catch |err| switch (err) {
+    const decode = if (kind == .descriptor) charset.text else charset.strictText;
+    const text = decode(scratch, raw) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return invalid,
     };
@@ -91,7 +93,7 @@ fn definition(io: Io, scratch: Allocator, dir: Io.Dir, comptime manifest: bool) 
     const invalid = if (manifest) error.InvalidInstallTxt else error.InvalidPackage;
     const actual = try lookup(io, scratch, dir, filename, .file) orelse
         return if (manifest) error.MissingInstallTxt else error.InvalidPackage;
-    const text = try readText(io, scratch, dir, actual, if (manifest) 256 * 1024 else 4 * 1024 * 1024, invalid);
+    const text = try readText(io, scratch, dir, actual, if (manifest) 256 * 1024 else 4 * 1024 * 1024, if (manifest) .install else .descriptor);
     if (std.mem.findScalar(u8, text, 0) != null) return invalid;
     var fields: Fields = .empty;
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
@@ -270,7 +272,7 @@ fn termsBody(text: Bytes) Bytes {
 /// installation separately assembles its own list of package agreements.
 pub fn readTermsFile(io: Io, scratch: Allocator, dir: Io.Dir, filename: Bytes) !?Bytes {
     const actual = try lookup(io, scratch, dir, filename, .file) orelse return null;
-    const body = termsBody(try readText(io, scratch, dir, actual, max_terms, error.InvalidPackage));
+    const body = termsBody(try readText(io, scratch, dir, actual, max_terms, .terms));
     if (std.mem.trim(u8, body, " \t\r\n").len == 0) return null;
     if (!displayable(body, true)) return error.InvalidPackage;
     return body;

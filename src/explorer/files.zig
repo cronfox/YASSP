@@ -307,9 +307,9 @@ pub fn readmeWithFallback(io: Io, a: Allocator, path: Bytes, filename: Bytes, en
         const label = if (encoding.len != 0) encoding else if (unmarked.len != bytes.len) "UTF-8" else fallback.label();
         break :blk try @import("rtf.zig").decode(a, body, label);
     } else if (encoding.len != 0)
-        try charset.decode(a, bytes, encoding)
+        try fallback.labeled(a, unmarked, encoding)
     else
-        try fallback.selected(a, bytes) orelse try charset.text(a, bytes);
+        try fallback.file(a, bytes);
     const plain = std.mem.cutPrefix(u8, text, "\u{feff}") orelse text;
     for (plain) |b| if (std.ascii.isControl(b) and b != '\n' and b != '\r' and b != '\t') return error.InvalidText;
     return plain;
@@ -484,7 +484,7 @@ test "Explorer rejects linked groups, linked package contents and linked README 
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "groups", .{}));
 }
 
-test "Balloon README fallback applies only to unmarked files without an explicit charset" {
+test "Balloon README fallback respects valid declarations and recovers from mismatches" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -500,6 +500,8 @@ test "Balloon README fallback applies only to unmarked files without an explicit
     try testing.expectEqualStrings("charset,GBK\n中", try readmeWithFallback(io, a, root, file, "", .shift_jis));
     try tmp.dir.writeFile(io, .{ .sub_path = "README.txt", .data = "\u{feff}±" });
     try testing.expectEqualStrings("±", try readmeWithFallback(io, a, root, file, "", .shift_jis));
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.txt", .data = "微笑" });
+    try testing.expectEqualStrings("微笑", try readmeWithFallback(io, a, root, file, "Shift_JIS", .gbk));
 }
 
 test "Explorer README decodes declared and legacy text but rejects binary and traversal" {

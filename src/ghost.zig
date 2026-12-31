@@ -116,14 +116,16 @@ const Descriptor = struct {
 
         fn read(io: Io, a: Allocator, dir: Bytes, encoding: charset.Fallback) !Master {
             const bytes = try Descriptor.readBytes(io, a, dir);
-            const selected = try encoding.selected(a, bytes);
+            if (try charset.identified(a, bytes)) |value|
+                return .{ .original = value, .display = value, .declared = true };
             // A preference changes display names, not the module, transport,
             // Shell or identity to which the user entrusted a profile.
-            const original = charset.text(a, bytes) catch |err| switch (err) {
-                error.InvalidEncoding => selected orelse return err,
+            const display = try encoding.defaultText(a, bytes);
+            const original = if (encoding == .automatic) display else charset.Fallback.automatic.defaultText(a, bytes) catch |err| switch (err) {
+                error.InvalidEncoding => display,
                 else => return err,
             };
-            return .{ .original = original, .display = selected orelse original, .declared = charset.declared(bytes) != null };
+            return .{ .original = original, .display = display, .declared = false };
         }
 
         fn profile(self: Master) ?Bytes {
@@ -319,7 +321,7 @@ const LinkCommand = struct {
 
 fn readShiolink(io: Io, arena: Allocator, master: Bytes, ini: Bytes) !LinkCommand {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, ini, arena, .limited(1024 * 1024));
-    var lines = std.mem.tokenizeAny(u8, try charset.text(arena, bytes), "\r\n");
+    var lines = std.mem.tokenizeAny(u8, try charset.strictText(arena, bytes), "\r\n");
     var active = false;
     var command: Bytes = "";
     var mode: Bytes = "";

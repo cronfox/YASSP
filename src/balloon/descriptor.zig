@@ -14,7 +14,7 @@ pub fn configure(encoding: charset.Fallback) void {
 }
 
 pub fn decode(arena: Allocator, bytes: Bytes) !Bytes {
-    return try preferred_encoding.selected(arena, bytes) orelse charset.text(arena, bytes);
+    return preferred_encoding.file(arena, bytes);
 }
 
 test "Balloon descriptor strings cannot supply executable tags or hide inherited text" {

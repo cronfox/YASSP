@@ -94,7 +94,7 @@ fn readLocal(io: Io, a: Allocator, dir: Dir, path: Bytes, limit: usize) !Bytes {
 }
 
 fn markDeleted(a: Allocator, files: *tree.Inventory, data: Bytes) !void {
-    var lines = std.mem.tokenizeAny(u8, try charset.text(a, data), "\r\n");
+    var lines = std.mem.tokenizeAny(u8, try charset.strictText(a, data), "\r\n");
     while (lines.next()) |line| {
         if (std.ascii.startsWithIgnoreCase(line, "charset,")) continue;
         const path = try a.dupe(u8, line);

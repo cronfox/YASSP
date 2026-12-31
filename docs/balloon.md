@@ -95,7 +95,7 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 
 ### 逐图配置与状态图
 
-- 文件按自身的 BOM、`charset` 和「常规」中的气球定义编码读取。未声明且未配置时，先尝试 UTF-8，再用日文兼容编码。值开头的 `\` 与 `%` 需写成 `\\` 与 `\%`，它们不会作为脚本或环境变量执行。
+- 每个文件按自身的 `charset` 读取；解码失败时先自动检测，再用「常规」中的气球定义编码兜底。没有声明时优先识别 UTF-8 BOM；无 BOM 且未配置时，先尝试 UTF-8，再用 CP932。值开头的 `\` 与 `%` 需写成 `\\` 与 `\%`，它们不会作为脚本或环境变量执行。
 - `name`、作者与更新地址、`dpi`、`mousecursor.*` 和透明设置只读包级定义。`number.font`、`sstpmessage.font`、`communicatebox.font` 的默认字体名在包级确定；只改逐图正文不改变它们。只在逐图文件启用竖排时，坐标默认值仍来自包级的横排布局。
 - `use_self_alpha` 为 `1` 时启用内嵌透明度，无透明通道或遮罩时仍使用色键；`full` 可使无透明通道的图片全不透明。`paint_transparent_region_black` 控制仍可见的透明键色是否转为黑色。输入框半透明还须启用 `use_input_alpha`，编辑区域背景保持不透明。`overlay_outside_balloon,1` 允许配件越过轮廓，必要时扩展画布；定位仍以底图为准。
 - 逐图 `arrow.filename`、`marker.filename`、`sstpmarker.filename`、`onlinemarker.filename`、`clickwaitmarker.filename` 填不带扩展名的文件主名。未指定时先找当前角色的配件（例如 `arrowp2def0.png`、`markerk.png`），再查全局主名。`sstp` 先试 `_new`，正文标记缺图可借用旧 `sstp.png`。
