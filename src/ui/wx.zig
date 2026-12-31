@@ -22,6 +22,7 @@ var sound_window: ?SoundWindow = null;
 const Diagnostics = *const c.YasspWxDiagnostics;
 var diagnostics_dialog: ?Diagnostics = null;
 var script_inspector: ?*const c.YasspInspectorApi = null;
+var log_api: ?*const c.YasspLogApi = null;
 pub const Choice = *const c.YasspWxChoice;
 var choice_api: ?Choice = null;
 
@@ -33,6 +34,11 @@ pub fn choice() ?Choice {
 pub fn diagnostics() ?Diagnostics {
     _ = get() catch return null;
     return diagnostics_dialog;
+}
+
+pub fn runtimeLog() ?*const c.YasspLogApi {
+    _ = get() catch return null;
+    return log_api;
 }
 
 pub fn scriptInspector() ?*const c.YasspInspectorApi {
@@ -130,6 +136,8 @@ fn load(dir: []const u8) !Api {
     choice_api = library.lookup(Choice, "yassp_wx_choice_v1");
     if (library.lookup(*const fn () callconv(.c) ?*const c.YasspInspectorApi, "yassp_wx_inspector_v2")) |inspector|
         script_inspector = inspector();
+    if (library.lookup(*const fn () callconv(.c) ?*const c.YasspLogApi, "yassp_wx_log_v1")) |api_fn|
+        log_api = api_fn();
     wallpaper_api = library.lookup(*const Wallpaper, "yassp_wx_wallpaper_v1");
     return api;
 }

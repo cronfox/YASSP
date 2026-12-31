@@ -43,6 +43,10 @@ test {
     _ = @import("desktop/window_move.zig");
     _ = @import("preview/win32.zig");
     _ = @import("relay.zig");
+    _ = @import("runtime_log.zig");
+    _ = @import("runtime_log/window.zig");
+    _ = @import("runtime_log/history.zig");
+    _ = @import("runtime_log/shiori.zig");
     _ = @import("session.zig");
     _ = @import("stage.zig");
     _ = @import("sstp/roster.zig");

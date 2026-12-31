@@ -10,6 +10,7 @@ const directives = @import("sakura/directives.zig");
 const Settings = @import("settings.zig");
 const Shell = @import("surface/model.zig").Shell;
 const BalloonCaptions = @import("balloon/captions.zig");
+const Trace = @import("runtime_log.zig").Trace;
 
 const balloon = @import("balloon.zig");
 const max_metadata = 256 * 1024;
@@ -127,6 +128,7 @@ const Program = struct {
     arena: std.heap.ArenaAllocator,
     source: Bytes,
     tokens: []const sakura.Token,
+    trace: Trace = .{},
     pc: usize = 0,
     byte: usize = 0,
     parent_confidential: bool = false,
@@ -737,6 +739,9 @@ pub const Player = struct {
     current: usize = 0,
     sync: t.ScopeMask = 0,
     programs: [16]Program = undefined,
+    background_trace: Trace = .{},
+    final_trace: ?Trace = null,
+    sync_pending: bool = false,
     web_parent: ?struct { depth: usize, external: bool } = null,
     reading: @import("voice.zig").Reading = .{},
     suppress_log: bool = false,
@@ -788,6 +793,28 @@ pub const Player = struct {
         return p;
     }
 
+    /// Session attaches the producing exchange after installing a program.
+    /// A web reply has already been trimmed to its executable prefix here.
+    pub fn attachTrace(p: *Player, trace: Trace) void {
+        const program = &p.programs[p.depth - 1];
+        program.trace = trace;
+        // A script started while capture was disabled has no exchange.
+        // Turning it on mid-talk can still explain the next blocking tag.
+        if (program.trace.journal == null) program.trace.journal = p.background_trace.journal;
+        if (!program.trace.verbose()) return;
+        const web = if (p.web_parent) |parent| parent.depth + 1 == p.depth else false;
+        program.trace.log(.verbose, .player, "program.parsed", "depth={d} parent_exchange={d} web={} external={} bytes={d} tokens={d}", .{
+            p.depth, if (p.depth > 1) p.programs[p.depth - 2].trace.exchange else 0, web, p.external, program.source.len, program.tokens.len,
+        });
+    }
+
+    /// A step can return through several callers or terminate the whole
+    /// stack. The terminating exchange owns the effect and last publication.
+    pub fn currentTrace(p: *const Player) Trace {
+        if (p.depth != 0) return p.programs[p.depth - 1].trace;
+        return p.final_trace orelse p.background_trace;
+    }
+
     /// Snapshot these only at start: even a later reset or embed in the
     /// current talk must keep using that talk's original timing.
     pub fn configure(p: *Player, settings: *const Settings) void {
@@ -835,6 +862,7 @@ pub const Player = struct {
     pub fn setSurface(p: *Player, scope: u32, id: i32) !void {
         const s = &p.scopes[try p.slot(scope)];
         if (s.pose != id) {
+            p.currentTrace().log(.verbose, .player, "surface.change", "scope={d} from={d} to={d}", .{ scope, s.pose, id });
             s.pose = id;
             p.revision +%= 1;
         }
@@ -859,6 +887,7 @@ pub const Player = struct {
             if (candidate % 2 == 0) try next.append(p.gpa, candidate);
         };
         if (!s.replaceFallbacks(p.gpa, next) and s.balloon == id) return;
+        p.currentTrace().log(.verbose, .player, "balloon.change", "scope={d} from={d} to={d}", .{ scope, s.balloon, id });
         if (id < 0 and s.shownLinks().len != 0) s.link_revision +%= 1;
         if (s.text.items.len != s.position_bytes or s.marker or s.decorations.shown or (p.waiting and i == p.current) or
             (i == 0 and p.online_mode) or p.traffic.at(scope) != null) p.revision +%= 1;
@@ -983,6 +1012,7 @@ pub const Player = struct {
     /// replace this page or keep it with \C. Only this occurrence is visited.
     pub fn activateLink(p: *Player, scope: u32, n: u32) ?t.Link {
         const clicked = p.link(scope, n) orelse return null;
+        p.currentTrace().log(.verbose, .player, "link.activate", "scope={d} index={d} anchor={} revision={d}", .{ scope, n, clicked.anchor, clicked.revision });
         if (clicked.anchor and !clicked.visited) {
             p.scopes[p.index(scope).?].links.items[n].visited = true;
             p.revision +%= 1;
@@ -1083,10 +1113,16 @@ pub const Player = struct {
 
     pub fn stop(p: *Player) void {
         p.reading.discard();
-        p.complete();
+        p.complete(.stopped);
     }
 
-    fn complete(p: *Player) void {
+    fn complete(p: *Player, reason: enum { finished, stopped }) void {
+        if (p.depth != 0) {
+            const top = &p.programs[p.depth - 1];
+            p.final_trace = top.trace;
+            top.trace.log(.verbose, .player, "program.end", "reason={t} depth={d} pc={d}/{d} revision={d}", .{ reason, p.depth, top.pc, top.tokens.len, p.revision });
+        }
+        p.sync_pending = false;
         p.sync_wait.cancel();
         p.releaseScriptLocks();
         p.reading.muted = false;
@@ -1118,6 +1154,7 @@ pub const Player = struct {
 
     pub fn clear(p: *Player) void {
         p.stop();
+        p.final_trace = null;
         p.clearHeader();
         p.desktop_allowed = false;
         p.resetPage();
@@ -1129,6 +1166,7 @@ pub const Player = struct {
         // The replacement may itself be a script: target in the old balloon.
         const program = try Program.init(p.gpa, script, external);
         p.stop();
+        p.final_trace = null;
         p.clearHeader();
         p.gpa.free(p.source);
         if (program.tokens.len == 0 or !is(program.tokens[0].name, "C")) {
@@ -1143,6 +1181,7 @@ pub const Player = struct {
         // program actually appends dialogue, even across a repaint lock.
         p.speech = .{ .serial = p.speech.serial +% 1 };
         p.programs[0] = program;
+        p.programs[0].trace = p.background_trace;
         p.depth = 1;
         p.source = program.source;
         p.busy = true;
@@ -1200,8 +1239,11 @@ pub const Player = struct {
             if (script.len > remaining) return error.ScriptLimit;
         }
         const restricted = p.external or external;
-        const program = try Program.init(p.gpa, script, restricted);
+        var program = try Program.init(p.gpa, script, restricted);
+        program.trace = p.currentTrace();
         if (restart) {
+            program.trace.log(.verbose, .player, "program.restart", "replaced_depth={d}", .{p.depth});
+            p.sync_pending = false;
             p.sync_wait.cancel();
             p.releaseScriptLocks();
             p.reading.discard();
@@ -1224,6 +1266,7 @@ pub const Player = struct {
 
     pub fn advance(p: *Player, now: u64) void {
         if (!p.waiting) return;
+        p.currentTrace().log(.verbose, .player, "page.advance", "scope={d} clear={}", .{ p.scopes[p.current].id, !p.noclear });
         if (p.scopes[p.current].balloon >= 0) p.revision +%= 1;
         p.waiting = false;
         if (!p.noclear) p.resetPage();
@@ -1280,11 +1323,13 @@ pub const Player = struct {
     fn links(p: *Player, token: *const sakura.Token) !void {
         const args = token.args;
         const single = token.name[0] == 'q';
+        const anchor = is(token.name, "_a");
         if (single and args.len >= 2 and !p.external and !p.confidential) try p.reading.append(p.gpa, args[@intFromBool(token.legacy_choice)]);
         var targets = p.targetMask();
         while (targets != 0) : (targets &= targets - 1) {
             const s = &p.scopes[@ctz(targets)];
             if (args.len == 0) {
+                if (s.active) |link_index| p.currentTrace().log(.verbose, .player, "link.end", "scope={d} index={d}", .{ s.id, link_index });
                 s.endLink();
                 continue;
             }
@@ -1293,7 +1338,7 @@ pub const Player = struct {
                 .label = "",
                 .id = id,
                 .refs = args[if (single) @as(usize, 2) else 1..],
-                .anchor = is(token.name, "_a"),
+                .anchor = anchor,
                 .legacy = token.legacy_choice,
                 .external = p.external,
                 .biff = p.biff,
@@ -1306,6 +1351,7 @@ pub const Player = struct {
                 .selected_audio = p.programs[p.depth - 1].selected_audio,
                 .authority = p.authority,
             });
+            p.currentTrace().log(.verbose, .player, "link.begin", "scope={d} index={d} anchor={} inline={}", .{ s.id, s.active.?, anchor, single });
             if (single) {
                 const label = args[@intFromBool(token.legacy_choice)];
                 if (label.len != 0) {
@@ -1386,6 +1432,7 @@ pub const Player = struct {
         } else if (is(name, "x")) {
             p.waiting = true;
             p.noclear = is(first, "noclear");
+            p.currentTrace().log(.verbose, .player, "wait.page", "scope={d} keep={}", .{ s.id, p.noclear });
             if (!s.visible()) s.speech = p.speech;
             try p.markSpeaker(s);
             if (s.balloon >= 0) p.revision +%= 1;
@@ -1396,7 +1443,7 @@ pub const Player = struct {
         } else if (is(name, "*")) {
             p.choice_timeout = null;
         } else if (is(name, "e") or is(name, "z")) {
-            p.complete();
+            p.complete(.finished);
             return .finished;
         } else if (is(name, "!")) {
             if (is(first, "sound") and (!p.external or p.programs[p.depth - 1].selected_audio != null)) return .{ .sound = token };
@@ -1556,13 +1603,44 @@ pub const Player = struct {
         restarted: bool,
     };
 
+    fn traceToken(p: *const Player, program: *const Program, token: *const sakura.Token) void {
+        if (!program.trace.verbose()) return;
+        // Only catalog commands have a fixed spelling. Never print an
+        // extension, a variable name, or the numeric suffix of legacy \q.
+        const name: Bytes = switch (token.kind) {
+            .command => if (token.name[0] == 'q') "q" else token.name,
+            else => @tagName(token.kind),
+        };
+        const category = if (token.kind == .command) @import("sakura/catalog.zig").classify(name, token.args) else null;
+        program.trace.log(.verbose, .player, "token", "pc={d}/{d} offset={d} scope={d} tag={s} kind={s}", .{
+            program.pc, program.tokens.len, token.offset, p.scopes[p.current].id, if (category != null) name else @tagName(token.kind), if (category) |kind| @tagName(kind) else @tagName(token.kind),
+        });
+    }
+
     // Borrow only for this step: a yielded effect may replace the Shell.
     pub fn stepWithSurfaces(p: *Player, now: u64, defined_only: ?*const Shell, frame: ?Frame) !?t.Effect {
-        errdefer p.stop();
-        switch (p.sync_wait.poll()) {
+        return p.play(now, defined_only, frame) catch |err| {
+            const program = &p.programs[p.depth - 1];
+            program.trace.log(.err, .player, "step.failed", "error={t} depth={d} pc={d}/{d} scope={d}", .{ err, p.depth, program.pc, program.tokens.len, p.scopes[p.current].id });
+            p.stop();
+            return err;
+        };
+    }
+
+    fn play(p: *Player, now: u64, defined_only: ?*const Shell, frame: ?Frame) !?t.Effect {
+        const sync_result = p.sync_wait.poll();
+        switch (sync_result) {
             .inactive => {},
-            .pending => return null,
-            .signaled, .timed_out, .failed => p.due = now,
+            .pending => {
+                if (!p.sync_pending) p.currentTrace().log(.verbose, .player, "wait.sync", "state=pending", .{});
+                p.sync_pending = true;
+                return null;
+            },
+            .signaled, .timed_out, .failed => {
+                p.currentTrace().log(if (sync_result == .failed) .warning else .verbose, .player, "wait.sync", "state={t}", .{sync_result});
+                p.sync_pending = false;
+                p.due = now;
+            },
         }
         var budget: usize = 2048;
         var instant: usize = 192 * 1024;
@@ -1571,6 +1649,8 @@ pub const Player = struct {
             if (program.pc == program.tokens.len) {
                 if (p.depth > 1) {
                     const callback = p.web_parent != null;
+                    const caller = &p.programs[p.depth - 2];
+                    program.trace.log(.verbose, .player, "program.return", "depth={d} caller_exchange={d} caller_pc={d}", .{ p.depth, caller.trace.exchange, caller.pc });
                     p.confidential = program.parent_confidential;
                     p.suppress_log = program.parent_suppress_log;
                     p.pop();
@@ -1579,7 +1659,7 @@ pub const Player = struct {
                     if (callback and p.web_parent == null) return null;
                     continue;
                 }
-                p.complete();
+                p.complete(.finished);
                 return .finished;
             }
             const token = &program.tokens[program.pc];
@@ -1587,7 +1667,11 @@ pub const Player = struct {
             // turn. A control may already have flushed this pass's speech.
             if (frame) |live| {
                 if (program.timed and p.depth == 1 and is(token.name, "!") and is(arg(token.args, 0), "embedrestart") and
-                    (live.restarted or live.drew.* or live.speech_revision != p.revision)) break;
+                    (live.restarted or live.drew.* or live.speech_revision != p.revision))
+                {
+                    program.trace.log(.verbose, .player, "yield.restart", "offset={d} restarted={}", .{ token.offset, live.restarted });
+                    break;
+                }
             }
             // Pure animation triggers need no callback, new event arena or
             // intermediate snapshot. Keep the entire burst on one clock.
@@ -1596,6 +1680,7 @@ pub const Player = struct {
             if (frame) |live| if (!p.external and live.speech_revision == p.revision) {
                 if (token.numericAnimation()) |id| {
                     if (try live.motion.triggerVisual(p.scopes[p.current].id, id, live.motion_now)) {
+                        p.traceToken(program, token);
                         live.dirty.* = true;
                         live.drew.* = true;
                         program.pc += 1;
@@ -1625,13 +1710,19 @@ pub const Player = struct {
                     }
                 }
                 try p.write(text[cursor..program.byte], null);
-                if (program.byte < text.len) break;
+                if (program.byte < text.len) {
+                    if (cursor == 0 and token.kind == .text) program.trace.log(.verbose, .player, "wait.pacing", "offset={d} bytes={d}/{d} glyph_ms={d}", .{ token.offset, program.byte, text.len, p.glyph_ms });
+                    break;
+                }
                 program.byte = 0;
-            }
+            } else p.traceToken(program, token);
             program.pc += 1;
             if (visible == null and token.kind == .command) {
                 const before = p.due;
+                const prior_scope = p.current;
                 if (try p.command(token, defined_only)) |effect| return effect;
+                if (p.current != prior_scope) program.trace.log(.verbose, .player, "scope.change", "from={d} to={d}", .{ p.scopes[prior_scope].id, p.scopes[p.current].id });
+                if (p.due > before) program.trace.log(.verbose, .player, "wait.clock", "delay_ms={d} remaining_ms={d} absolute={}", .{ p.due - before, p.due -| now, is(token.name, "__w") });
                 // A late absolute wait still separates visual frames. Publish
                 // before asking SHIORI for the next one, not after parsing it.
                 if (frame) |live| {
@@ -1639,6 +1730,7 @@ pub const Player = struct {
                 }
             }
         }
+        if (budget == 0 or instant == 0) p.currentTrace().log(.verbose, .player, "yield.quantum", "pc={d} revision={d}", .{ p.programs[p.depth - 1].pc, p.revision });
         return null;
     }
 };
@@ -2600,6 +2692,76 @@ test "wallpaper eligibility follows each link, not the spent talk allowance" {
     try p.start("\\![set,wallpaper]", false, 0);
     p.wallpaper_script = true;
     try testing.expect(p.claimWallpaper());
+}
+
+test "verbose playback trace omits glyphs, extension names, paths and legacy link IDs" {
+    var journal = @import("runtime_log.zig").Journal.init(testing.io, testing.allocator, .{ .enabled = true, .verbose = true });
+    defer journal.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    p.configure(&.{ .text_speed = 10 });
+    try p.start("SecretText\\SecretExtension[SecretValue]\\q987654321[SecretTarget][SecretLabel]\\_v[SecretPath]\\e", false, 0);
+    p.attachTrace(journal.begin().child());
+    try testing.expect(try p.step(0) == null);
+    const initial = journal.report(arena.allocator(), "");
+    try testing.expect(std.mem.find(u8, initial, "Secret") == null);
+    for (1..9) |i| try testing.expect(try p.step(i * 10) == null);
+    try testing.expectEqualStrings("", journal.report(arena.allocator(), ""));
+    _ = try expectStep(&p, 100, .sound);
+    try expectStep(&p, 100, .finished);
+    const rows = journal.report(arena.allocator(), "");
+    try testing.expect(std.mem.find(u8, rows, "link.begin") != null);
+    try testing.expect(std.mem.find(u8, rows, "Secret") == null);
+    try testing.expect(std.mem.find(u8, rows, "q987654321") == null);
+}
+
+test "playback trace follows nested returns and the web barrier back to the executing caller" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\![embed,First]\\![raise,Root]", false, 0);
+    p.attachTrace(.{ .flow = 5, .exchange = 10 });
+    _ = try expectStep(&p, 0, .directive);
+    try p.embed("\\![embed,Second]\\![execute,http-get,https://example.invalid]", false, false);
+    p.attachTrace(.{ .flow = 5, .exchange = 11 });
+    _ = try expectStep(&p, 0, .directive);
+    try p.embed("\\_w[10]", false, false);
+    p.attachTrace(.{ .flow = 5, .exchange = 12 });
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqual(12, p.currentTrace().exchange);
+    try testing.expectEqual(.web_request, (try expectStep(&p, 10, .control)).kind);
+    try testing.expectEqual(11, p.currentTrace().exchange);
+    try p.webReply("\\_w[5]\\e\\![raise,Unreachable]");
+    p.attachTrace(.{ .flow = 6, .exchange = 13 });
+    try testing.expect(try p.step(10) == null);
+    try testing.expectEqual(6, p.currentTrace().flow);
+    try testing.expect(try p.step(15) == null);
+    try testing.expectEqual(11, p.currentTrace().exchange);
+    try testing.expectEqualStrings("Root", (try expectStep(&p, 15, .directive)).id);
+    try testing.expectEqual(10, p.currentTrace().exchange);
+    try expectStep(&p, 15, .finished);
+    try testing.expectEqual(5, p.currentTrace().flow);
+}
+
+test "playback trace survives failed replacement but never revives a caller after restart or stop" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\x", false, 0);
+    p.attachTrace(.{ .flow = 2, .exchange = 20 });
+    try p.embed("\\![embedrestart,Again]", false, false);
+    p.attachTrace(.{ .flow = 2, .exchange = 21 });
+    _ = try expectStep(&p, 0, .directive);
+    try testing.expectError(error.InvalidUtf8, p.embed("\xff", false, true));
+    try testing.expectEqual(21, p.currentTrace().exchange);
+    try p.embed("\\_w[5]", false, true);
+    p.attachTrace(.{ .flow = 2, .exchange = 22 });
+    try testing.expect(try p.step(0) == null);
+    p.stop();
+    try testing.expectEqual(22, p.currentTrace().exchange);
+    try p.start("\\e", false, 1);
+    try expectStep(&p, 1, .finished);
+    try testing.expectEqual(0, p.currentTrace().flow);
 }
 
 test "web reply restores only the caller and retains external link and timer provenance" {

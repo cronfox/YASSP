@@ -81,6 +81,7 @@ pub const Options = struct {
     popup_serial: u64 = 0,
     diagnostics_available: bool = false,
     script_log_available: bool = false,
+    runtime_log_available: bool = false,
     direct_enabled: bool = false,
     temporary: bool = false,
     shell_scale: u32,
@@ -140,6 +141,7 @@ const items = [_]Item{
         .{ .kind = .address_bar, .id = button("addressbarbutton"), .label = .menu_address_bar },
         .{ .kind = .purge_ghost_cache, .id = button("purgeghostcachebutton"), .label = .menu_purge_ghost_cache },
         .{ .kind = .reload_info, .id = button("reloadinfobutton"), .label = .menu_reload_info },
+        .{ .kind = .open_inspector, .value = "runtime_log", .id = null, .label = .runtime_log },
         .{ .kind = .voice_synthesis, .id = button("texttospeechbutton"), .label = .menu_voice_synthesis },
         .{ .kind = .voice_recognition, .id = button("dictationbutton"), .label = .menu_voice_recognition },
         .{ .kind = .messenger, .id = button("messengerbutton"), .label = .menu_messenger },
@@ -327,6 +329,7 @@ pub const Row = struct {
     pub fn hint(self: Row) t.Bytes {
         return switch (self.action.kind) {
             .settings => "Ctrl+,",
+            .open_inspector => if (eq(u8, self.action.value, "runtime_log")) "Ctrl+L" else "",
             .explorer => if (eq(u8, self.action.value, "calendar")) "Ctrl+D" else if (self.action.value.len == 0) "Ctrl+E" else "",
             .close => "Ctrl+W",
             .quit => "Ctrl+Q",
@@ -336,9 +339,9 @@ pub const Row = struct {
     }
 };
 
-// Resource pairs, Language, two escape actions and the temporary status row.
+// Resource pairs, Language, runtime log, two escape actions and temporary status.
 pub const Rows = struct {
-    commands: [button_ids.len / 2 + 4]Row,
+    commands: [button_ids.len / 2 + 5]Row,
     portals: site_list.Entries,
     recommendations: site_list.Entries,
 };
@@ -568,7 +571,8 @@ fn commandList(storage: *Rows, space: *[]Row, o: *const Options, entries: []cons
             else => {},
         };
         if (item.kind == .system_info and !o.diagnostics_available) continue;
-        if (item.kind == .open_inspector and (!o.script_log_available or !std.mem.eql(u8, resource(o.resources, "yassp.developer"), "1"))) continue;
+        if (item.label == .runtime_log and (!o.runtime_log_available or !o.developer)) continue;
+        if (item.label == .inspector_scripts and (!o.script_log_available or !eq(u8, resource(o.resources, "yassp.developer"), "1"))) continue;
         if (item.kind == .ghost_terms and !std.mem.eql(u8, resource(o.resources, "yassp.terms"), "1")) continue;
         const synthesis = item.kind == .voice_synthesis and std.mem.eql(u8, resource(o.resources, "yassp.synthesis"), "1");
         const label = caption(o, item, synthesis) orelse continue;
@@ -1302,6 +1306,22 @@ test "information menu preserves custom captions and scoped targets without gran
     const unlocked = byLabel(rootList(&rows, &o), "&Info").?.submenu.?;
     try std.testing.expectEqual(.ghost_terms, byLabel(unlocked, "Agreement").?.action.kind);
     try std.testing.expectEqualDeep(t.Control{ .kind = .open_inspector, .value = "scriptlog", .scope = 3 }, byLabel(unlocked, "Scripts").?.action);
+}
+
+test "runtime log menu requires both a native viewer and a local developer setting" {
+    var rows: Rows = undefined;
+    var o = test_options;
+    o.resources = &.{.{ .id = "yassp.developer", .value = "1" }};
+    for ([_]bool{ false, true, true }, [_]bool{ true, false, true }) |developer, available| {
+        o.developer = developer;
+        o.runtime_log_available = available;
+        const tools = byLabel(rootList(&rows, &o), lang.text(.menu_functions)).?.submenu.?;
+        const item = byLabel(tools, lang.text(.runtime_log));
+        if (developer and available) {
+            try std.testing.expectEqualStrings("Ctrl+L", item.?.hint());
+            try std.testing.expectEqualStrings("runtime_log", item.?.action.value);
+        } else try std.testing.expect(item == null);
+    }
 }
 
 test "information menu suppresses hidden parents, hidden developer logs and empty branches" {

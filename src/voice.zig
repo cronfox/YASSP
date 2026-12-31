@@ -20,6 +20,8 @@ pub const Replies = struct {
         script: Bytes,
         external: bool,
         depth: u8,
+        log_flow: u64 = 0,
+        log_exchange: u64 = 0,
     };
 
     memory: std.heap.ArenaAllocator,
@@ -30,7 +32,7 @@ pub const Replies = struct {
     next: usize = 0,
     remaining: usize = @import("ipc.zig").max_payload,
 
-    pub fn enqueue(self: *Replies, ev: t.Event, script: Bytes, external: bool, depth: u8) !void {
+    pub fn enqueue(self: *Replies, ev: t.Event, script: Bytes, external: bool, depth: u8, trace: @import("runtime_log.zig").Trace) !void {
         var size = script.len +| ev.id.len +| ev.sender_type.len;
         for (ev.refs) |ref| if (ref) |value| {
             size +|= value.len;
@@ -52,6 +54,8 @@ pub const Replies = struct {
             .script = try a.dupe(u8, script),
             .external = external,
             .depth = depth,
+            .log_flow = trace.flow,
+            .log_exchange = trace.exchange,
         });
     }
 };

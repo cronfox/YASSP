@@ -26,7 +26,7 @@ fn checkId(id: Bytes) !void {
 
 // Parse first so an untrusted encoding label cannot affect frame boundaries.
 // All supported code pages preserve ASCII; avoid a second parse for UTF-8.
-fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, startup_default: ?Bytes, comptime invalid: anyerror) !protocol.Message {
+fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, startup_default: ?Bytes, selected: ?*Bytes, comptime invalid: anyerror) !protocol.Message {
     const msg = try protocol.parse(a, raw);
     if (msg.protocol != .shiori) return invalid;
     var label: ?Bytes = null;
@@ -35,10 +35,12 @@ fn decoded(a: Allocator, raw: Bytes, fallback: Bytes, startup_default: ?Bytes, c
         if (label != null) return invalid;
         label = h.value;
     }
+    if (selected) |out| out.* = label orelse fallback;
     const utf8 = charset.decode(a, raw, label orelse fallback) catch |err| retry: {
         if (label != null or (err != error.InvalidEncoding and err != error.InvalidUtf8)) return err;
         const automatic = startup_default orelse return err;
         if (is(automatic, fallback)) return err;
+        if (selected) |out| out.* = automatic;
         break :retry try charset.decode(a, raw, automatic);
     };
     return if (utf8.ptr == raw.ptr) msg else protocol.parse(a, utf8);
@@ -177,7 +179,7 @@ const Incoming = struct {
     verbatim: bool,
 
     fn parse(a: Allocator, raw: Bytes, fallback: Bytes, local_sstp: bool) !Incoming {
-        const msg = try decoded(a, raw, fallback, null, error.InvalidShioriRequest);
+        const msg = try decoded(a, raw, fallback, null, null, error.InvalidShioriRequest);
         const method = wire.classify(msg.version, msg.method orelse return error.InvalidShioriRequest) orelse
             return error.InvalidShioriRequest;
         // These fields feed one event slot each. Entry, Ghost and pass-through
@@ -290,6 +292,22 @@ const Incoming = struct {
     }
 };
 
+/// Borrowed until the caller's request arena is reset. The Session decides
+/// whether the pair can be retained *after* inspecting the decoded response.
+pub const Observation = struct {
+    io: std.Io,
+    method: Bytes = "",
+    request: Bytes = "",
+    response: Bytes = "",
+    request_charset: Bytes = "",
+    response_charset: Bytes = "",
+    elapsed_us: u64 = 0,
+    malformed: ?anyerror = null,
+    external: bool = false,
+    error_level: ?Bytes = null,
+    error_description: ?Bytes = null,
+};
+
 /// One synchronous exchange. The caller owns the arena and all scheduling;
 /// this layer never plays a script, translates it or requests a continuation.
 pub const Client = struct {
@@ -298,6 +316,7 @@ pub const Client = struct {
     charset: Bytes,
     legacy: ?Bytes = null,
     trace: bool = false,
+    observation: ?*Observation = null,
     // Only set during initial notifications for a user-selected default.
     // Never relax explicit encodings, external frames or later input checks.
     startup_default: ?Bytes = null,
@@ -375,8 +394,21 @@ pub const Client = struct {
 
     fn exchange(self: *Client, a: Allocator, frame: Bytes, method: Bytes, req: reply.Request, encoding: Bytes, external: bool, optional_reply: bool) !t.Answer {
         if (self.trace) std.debug.print("SHIORI {s} {s}\n", .{ method, req.id });
-        const raw = try self.call(self.context, a, frame);
+        const started = if (self.observation) |data| blk: {
+            data.method = method;
+            data.request = frame;
+            data.request_charset = encoding;
+            data.response_charset = encoding;
+            break :blk std.Io.Clock.awake.now(data.io);
+        } else null;
+        const result = self.call(self.context, a, frame);
+        if (self.observation) |data| {
+            data.elapsed_us = @intCast(@max(0, started.?.durationTo(std.Io.Clock.awake.now(data.io)).toMicroseconds()));
+            data.response = result catch "";
+        }
+        const raw = try result;
         return self.parseAnswer(a, raw, req, encoding, external) catch |err| {
+            if (self.observation) |data| data.malformed = err;
             if (!optional_reply or err == error.OutOfMemory) return err;
             // The peer did respond. Keep the received bytes in the session's
             // event budget, but never play a partially decoded reply.
@@ -388,13 +420,22 @@ pub const Client = struct {
     fn parseAnswer(self: *const Client, a: Allocator, raw: Bytes, req: reply.Request, encoding: Bytes, external: bool) !t.Answer {
         const response = std.mem.cutPrefix(u8, raw, "\u{feff}") orelse raw;
         const bom = response.len != raw.len;
-        const msg = try decoded(a, response, if (bom) "UTF-8" else encoding, if (bom or external) null else self.startup_default, error.InvalidShioriResponse);
+        const selected = if (self.observation) |data| &data.response_charset else null;
+        const msg = try decoded(a, response, if (bom) "UTF-8" else encoding, if (bom or external) null else self.startup_default, selected, error.InvalidShioriResponse);
         const status = msg.status orelse return error.InvalidShioriResponse;
+        if (self.observation) |data| {
+            data.error_level = msg.get("ErrorLevel");
+            data.error_description = msg.get("ErrorDescription");
+        }
         const success = status >= 200 and status < 300;
         var answer: t.Answer = .{ .raw = raw, .status = status, .external = external };
         var notifies: std.ArrayList(Bytes) = .empty;
         for (msg.headers) |h| {
-            if (is(h.name, "SecurityLevel") and !is(h.value, "local")) answer.external = true;
+            if (is(h.name, "SecurityLevel") and !is(h.value, "local")) {
+                answer.external = true;
+                // Later validation of Age or Reference can still fail.
+                if (self.observation) |data| data.external = true;
+            }
             if (req.method != .word and success and is(h.name, "ValueNotify")) try notifies.append(a, h.value);
         }
         answer.notifies = notifies.items;
@@ -455,6 +496,30 @@ const Peer = struct {
         return .{ .context = self, .call = call, .charset = "UTF-8" };
     }
 };
+
+test "runtime log observes actual legacy wire, duplicate fields, BOM and malformed optional responses" {
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var peer = Peer{ .response = "\u{feff}SHIORI/2.3 200 OK\r\nSentence: 語\r\nValueNotify: a\r\nValueNotify: b\r\n\r\n" };
+    var client = peer.client();
+    client.legacy = "2.3";
+    client.charset = "CP932";
+    var data = Observation{ .io = testing.io };
+    client.observation = &data;
+    const answer = try client.request(a, .{ .id = "OnTap", .refs = &.{"表"} });
+    try expectText("語", answer.script);
+    try testing.expectEqualStrings("GET Sentence", data.method);
+    try testing.expectEqualStrings("CP932", data.request_charset);
+    try testing.expect(std.mem.endsWith(u8, data.request, "Reference0: \x95\x5c\r\n\r\n"));
+    try testing.expectEqualStrings("UTF-8", data.response_charset);
+    try testing.expectEqualStrings(peer.response, data.response);
+    peer.response = "not a frame";
+    data = .{ .io = testing.io };
+    _ = try client.request(a, .{ .id = "OnTap", .optional_reply = true });
+    try testing.expect(data.malformed != null);
+    try testing.expectEqualStrings("not a frame", data.response);
+}
 
 test "locale menu respects a UTF-8 BOM or an explicit Charset on a legacy resource reply" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);

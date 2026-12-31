@@ -7,6 +7,7 @@ const dialogs = @import("desktop/dialog.zig");
 const screen = @import("desktop/screen.zig");
 const messenger = @import("session/messenger.zig");
 const Menu = @import("menu.zig");
+const runtime_log = @import("runtime_log.zig");
 const lang = @import("i18n.zig");
 const Settings = @import("settings.zig");
 const personal = @import("settings/personal.zig");
@@ -42,6 +43,7 @@ pub const Config = struct {
     direct_enabled: bool = false,
     headless: bool,
     trace: bool,
+    logging: runtime_log.Options = .{},
 
     pub fn permissions(self: *const Config) @import("permissions.zig").Mode {
         return .resolve(self.settings.permission_mode, self.personal.permission_mode, self.preferences_unavailable);
@@ -66,7 +68,9 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, pad_interest, pad_button, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, pad_interest, pad_button, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, runtime_log, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    logging: ?runtime_log.Options = null,
+    log_entry: ?*const runtime_log.Entry = null,
     pad_mask: ?[4]u64 = null,
     pad_key: ?u8 = null,
     pad_down: bool = false,
@@ -352,6 +356,7 @@ test "inspector reset survives developer mode being re-enabled before the interp
 /// catalog names are borrowed from Config, which outlives both threads.
 pub const Snapshot = struct {
     memory: Arena,
+    trace: runtime_log.Trace = .{},
     scene: t.Scene,
     groups: @import("desktop/window_groups.zig").Groups = .{},
     shell: t.Pack,
@@ -553,6 +558,7 @@ pub const Bridge = struct {
     io: Io,
     gpa: Allocator,
     config: Config,
+    journal: runtime_log.Journal = .{},
     // The mutex protects the bounded FIFO and pending out-of-band updates.
     jobs: std.Deque(Job),
     closed: bool = false,
@@ -625,6 +631,7 @@ pub const Bridge = struct {
 
     pub fn deinit(self: *Bridge) void {
         self.sound.deinit(self.io, self.gpa);
+        self.journal.deinit();
         self.calendar.deinit();
         if (self.pending_message) |queued| self.gpa.free(queued.request.body);
         self.deferred.discard(self.gpa);

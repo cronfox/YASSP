@@ -102,6 +102,7 @@ fn representable(ev: t.Event, encoding: Bytes) bool {
 }
 
 const Job = struct {
+    trace: @import("runtime_log.zig").Trace = .{},
     memory: Arena,
     request: request.Request,
     command: Bytes = "",
@@ -123,6 +124,9 @@ const Job = struct {
     started: u64 = 0,
     last: std.atomic.Value(u64) = .init(0),
     reason: ?Bytes = null,
+    // Worker-side processing errors can turn a 2xx response into a failure.
+    // The interpreter reads this only after joining the worker.
+    response_failure: ?Bytes = null,
     reported_timeout: bool = false,
     done: Io.Event = .unset,
     pending: Io.Event = .unset,
@@ -146,8 +150,30 @@ const Job = struct {
         return event(a, if (self.request.rss) "OnExecuteRSS_SSLInfo" else "OnExecuteHTTPSSLInfo", &.{ self.request.id, self.request.url, try a.print("{d}", .{r.status}), r.version, r.cipher, "", "", "", "", "" });
     }
 
-    fn failed(self: *const Job, a: Allocator, reason: Bytes) !t.Event {
+    fn failed(self: *Job, a: Allocator, reason: Bytes) !t.Event {
+        self.response_failure = reason;
         return httpEvent(a, self.request, .failure, reason, "", "");
+    }
+
+    fn traceDelivery(self: *const Job, now: u64) void {
+        const token = self.trace.token();
+        if (token == 0) return;
+        const status = self.response.status;
+        const success = self.response_failure == null and status >= 200 and status < 300;
+        var buf: [128]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "job={d} method={t} rss={} result={s}", .{
+            self.id, self.request.method, self.request.rss, self.response_failure orelse if (success) "ok" else "http",
+        }) catch return;
+        self.trace.write(token, .{
+            .category = .network,
+            .level = if (success) .info else .warning,
+            .event = if (success) "request.complete" else "request.failed",
+            .detail = detail,
+            .status = status,
+            .request_bytes = if (status != 0) @intCast(self.request.body.len) else 0,
+            .response_bytes = self.received.load(.monotonic),
+            .elapsed_us = if (self.started != 0) (now -| self.started) *| 1000 else 0,
+        });
     }
 
     fn progress(self: *const Job, a: Allocator, body: Bytes) !t.Event {
@@ -165,13 +191,18 @@ const Job = struct {
             const refs = rssRefs(a, req.url, body) catch return self.failed(a, "parse");
             const ev = try event(a, try callback(a, req, .success), refs);
             if (!representable(ev, encoding)) return self.failed(a, "parse");
+            self.trace.log(.verbose, .network, "rss.parsed", "job={d} items={d}", .{ self.id, refs.len });
             return ev;
         }
         var content: Bytes = "";
         if (req.filename) |name| {
             if (success) {
                 charset.check(self.path, encoding) catch return self.failed(a, "fileio");
-                save(self.bridge.io, self.root, self.master, name, body) catch return self.failed(a, "fileio");
+                save(self.bridge.io, self.root, self.master, name, body) catch |err| {
+                    self.trace.log(.verbose, .network, "file.failed", "job={d} error={t}", .{ self.id, err });
+                    return self.failed(a, "fileio");
+                };
+                self.trace.log(.verbose, .network, "file.saved", "job={d} bytes={d}", .{ self.id, body.len });
                 content = self.path;
             }
         } else if (!req.rss) {
@@ -186,7 +217,10 @@ const Job = struct {
     }
 
     fn publish(self: *Job, ev: t.Event) !void {
-        if (!representable(ev, self.encoding)) return;
+        if (!representable(ev, self.encoding)) {
+            self.trace.log(.verbose, .network, "interim.skipped", "job={d} reason=encoding", .{self.id});
+            return;
+        }
         const io = self.bridge.io;
         self.interim = ev;
         self.ack.reset();
@@ -199,7 +233,13 @@ const Job = struct {
     pub fn head(self: *Job, response: transport.Response) !void {
         self.response = response;
         self.total.store(std.math.cast(u32, response.content_length orelse 0) orelse 0, .monotonic);
-        self.last.store(relay.time(self.bridge.io), .release);
+        const now = relay.time(self.bridge.io);
+        self.last.store(now, .release);
+        self.trace.log(.verbose, .network, "response.head", "job={d} status={d} tls={} length={?d} elapsed_ms={d}", .{ self.id, response.status, response.version.len != 0, response.content_length, now -| self.started });
+        switch (response.status) {
+            300...303, 305, 307, 308 => self.trace.log(.verbose, .network, "redirect.blocked", "job={d} status={d}", .{ self.id, response.status }),
+            else => {},
+        }
         if (response.version.len != 0) try self.publish(try self.ssl(self.memory.allocator()));
     }
 
@@ -208,8 +248,10 @@ const Job = struct {
         if (self.bytes.items.len + bytes.len > self.request.limit()) return error.StreamTooLong;
         try self.bytes.appendSlice(self.bridge.gpa, bytes);
         self.received.store(@intCast(self.bytes.items.len), .monotonic);
-        if (self.request.progress and self.bytes.items.len >= self.next_progress) {
+        if (self.bytes.items.len >= self.next_progress) {
             self.next_progress = self.bytes.items.len + self.request.limit() / 16;
+            self.trace.log(.verbose, .network, "response.progress", "job={d} received={d} total={?d} notify={}", .{ self.id, self.bytes.items.len, self.response.content_length, self.request.progress });
+            if (!self.request.progress) return;
             var scratch = Arena.init(self.bridge.gpa);
             defer scratch.deinit();
             try self.publish(try self.progress(scratch.allocator(), self.bytes.items));
@@ -220,7 +262,9 @@ const Job = struct {
         const io = self.bridge.io;
         self.started = relay.time(io);
         self.last.store(self.started, .release);
-        self.future = io.concurrent(Job.run, .{ self, exe }) catch {
+        self.trace.log(.info, .network, "request.start", "job={d} method={t} rss={} sync={} timeout_s={d} body_bytes={d} limit={d}", .{ self.id, self.request.method, self.request.rss, self.request.sync, self.request.timeout, self.request.body.len, self.request.limit() });
+        self.future = io.concurrent(Job.run, .{ self, exe }) catch |err| {
+            self.trace.log(.verbose, .network, "worker.failed", "job={d} error={t}", .{ self.id, err });
             self.reason = "network";
             return;
         };
@@ -232,7 +276,11 @@ const Job = struct {
             self.bridge.wake.set(self.bridge.io);
         }
         const a = self.memory.allocator();
-        try transport.run(self.bridge.io, a, exe, self.command, self);
+        transport.run(self.bridge.io, a, exe, self.command, self) catch |err| {
+            self.trace.log(.verbose, .network, "worker.failed", "job={d} error={t}", .{ self.id, err });
+            return err;
+        };
+        if (self.trace.verbose()) self.trace.log(.verbose, .network, "transfer.end", "job={d} bytes={d} elapsed_ms={d}", .{ self.id, self.bytes.items.len, relay.time(self.bridge.io) -| self.started });
         return self.complete(a, self.bytes.items, self.encoding);
     }
 
@@ -277,11 +325,13 @@ test "Balloon web counters follow only active jobs, respect nodescript and stop 
 }
 
 pub const Manager = struct {
+    trace: @import("runtime_log.zig").Trace = .{},
     jobs: [@typeInfo(Traffic.Downloads).array.len]?*Job = @splat(null),
     serial: u32 = 0,
 
     pub fn deinit(self: *Manager) void {
         for (&self.jobs) |*slot| if (slot.*) |job| {
+            job.trace.log(.notice, .network, "request.discarded", "job={d} received={d}", .{ job.id, job.received.load(.monotonic) });
             job.destroy();
             slot.* = null;
         };
@@ -331,15 +381,20 @@ pub const Manager = struct {
         var moved = false;
         defer if (!moved) memory.deinit();
         const owner = memory.allocator();
-        const decision = bridge.config.permissions().decide(.http, source);
+        errdefer self.trace.log(.warning, .network, "admission.failed", "source={t}", .{source});
+        const policy = bridge.config.permissions();
+        const decision = policy.decide(.http, source);
+        self.trace.log(.verbose, .network, "request.policy", "source={t} policy={t} decision={t} headless={}", .{ source, policy, decision, bridge.config.headless });
         const mode: @import("permissions.zig").Mode = if (decision == .allow) .ssp else .restricted;
         const command = try relay.encode(owner, transport.Command{ .mode = mode, .args = args });
-        const req = transport.decode(owner, command) catch {
+        const req = transport.decode(owner, command) catch |err| {
             var invalid = request.basic(args);
+            self.trace.log(.warning, .network, "request.invalid", "method={t} rss={} error={t}", .{ invalid.method, invalid.rss, err });
             if (request.commandTarget(a, invalid.url, mode)) |_| {} else |_| invalid.url = "";
             return try httpEvent(a, invalid, .failure, "paramerror", "", "");
         };
         if (decision == .deny or (decision == .confirm and bridge.config.headless) or slot == null) {
+            self.trace.log(.warning, .network, "request.rejected", "method={t} rss={} decision={t} headless={} busy={}", .{ req.method, req.rss, decision, bridge.config.headless, slot == null });
             var denied = request.basic(args);
             denied.url = try a.dupe(u8, req.url);
             return try httpEvent(a, denied, .failure, if (slot == null) "executing" else "artificial", "", "");
@@ -350,6 +405,7 @@ pub const Manager = struct {
         self.serial +%= 1;
         job.* = .{
             .memory = memory,
+            .trace = self.trace,
             .request = req,
             .command = command,
             .scope = scope,
@@ -366,6 +422,7 @@ pub const Manager = struct {
             // Do not start the network deadline while the native dialog is open.
             job.last.store(relay.time(bridge.io) +| 300_000, .release);
             try bridge.signal(a, .{ .kind = .web_permission, .target = try req.describe(a, ghost.name), .scope = job.id });
+            job.trace.log(.verbose, .network, "permission.pending", "job={d} method={t} rss={}", .{ job.id, req.method, req.rss });
         } else job.launch(exe);
         moved = true;
         slot.?.* = job;
@@ -378,8 +435,10 @@ pub const Manager = struct {
             const io = job.bridge.io;
             if (!allowed or job.bridge.config.headless or (job.request.sync and generation != job.generation) or relay.time(io) >= job.deadline()) {
                 job.reason = "artificial";
+                job.trace.log(.verbose, .network, "permission.rejected", "job={d}", .{job.id});
                 return;
             }
+            job.trace.log(.verbose, .network, "permission.granted", "job={d}", .{job.id});
             return job.launch(exe);
         };
     }
@@ -389,7 +448,10 @@ pub const Manager = struct {
             const job = slot.* orelse continue;
             const io = job.bridge.io;
             const stale = job.request.sync and job.generation != generation;
-            if (stale) job.reason = "artificial";
+            if (stale) {
+                if (job.reason == null) job.trace.log(.verbose, .network, "request.stale", "job={d}", .{job.id});
+                job.reason = "artificial";
+            }
             if (job.reason == null and job.pending.isSet()) {
                 if (playing) continue;
                 return .{ .job = job, .event = job.interim, .terminal = false, .depth = job.depth, .sync = job.request.sync };
@@ -397,6 +459,7 @@ pub const Manager = struct {
             if (job.reason == null and !job.done.isSet()) {
                 if (now < job.deadline()) continue;
                 job.reason = if (job.future == null) "artificial" else "timeout";
+                job.trace.log(.verbose, .network, if (job.future == null) "permission.expired" else "request.deadline", "job={d} timeout_s={d}", .{ job.id, job.request.timeout });
             }
             // A previous reply can still be displaying. Keep this event in
             // its owning job but enforce cancellation and deadlines even then.
@@ -427,12 +490,14 @@ pub const Manager = struct {
             if (!job.reported_timeout and job.reason != null and mem.eql(u8, job.reason.?, "timeout")) {
                 const heavy = try event(a, "OnNetworkHeavy", &.{ try a.print("{d}", .{job.request.timeout}), try a.print("{d}", .{(now -| job.started) / 1000}) });
                 job.reported_timeout = true;
+                job.trace.log(.verbose, .network, "request.timeout", "job={d} elapsed_ms={d} received={d}", .{ job.id, now -| job.started, job.received.load(.monotonic) });
                 return .{ .job = job, .event = heavy, .terminal = false, .depth = job.depth, .sync = job.request.sync };
             }
             slot.* = null;
             errdefer job.destroy();
             var ev = answer orelse try job.failed(a, job.reason.?);
             ev.notify = stale;
+            job.traceDelivery(now);
             return .{ .job = job, .event = ev, .terminal = true, .depth = job.depth, .sync = job.request.sync and !stale };
         }
         return null;
@@ -562,13 +627,18 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
     const a = pool.allocator();
     // A missing executable exercises real launch failure without contacting any server.
     const exe = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "missing.exe" });
+    var journal = @import("runtime_log.zig").Journal.init(io, testing.allocator, .{ .enabled = true, .verbose = true });
+    defer journal.deinit();
     var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
     defer bridge.deinit();
     var manager: Manager = .{};
     defer manager.deinit();
     for ([_]Bytes{ "http-get", "rss-get" }, [_]bool{ false, true }) |method, headless| {
         bridge.config.headless = headless;
-        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile" }, exe, .ghost) == null);
+        const initiating = journal.begin();
+        manager.trace = initiating;
+        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile", "--param=q=privateQuery", "--header=Accept: privateHeader" }, exe, .ghost) == null);
+        manager.trace = journal.begin();
         try testing.expectEqualStrings("", bridge.outbox.items);
         try testing.expect(manager.waiting(1));
         try manager.jobs[0].?.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
@@ -577,6 +647,17 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
         try testing.expectEqualStrings("OnReadFailure", result.event.id);
         try testing.expectEqualStrings("network", result.event.refs[4].?);
         try testing.expect(result.event.external and result.event.confidential);
+        const report = journal.report(a, "");
+        for ([_]Bytes{ "localhost", "/feed", "OnRead", "privateQuery", "privateHeader" }) |secret|
+            try testing.expect(mem.find(u8, report, secret) == null);
+        var lines = mem.tokenizeScalar(u8, report, '\n');
+        var failure = false;
+        while (lines.next()) |line| {
+            const row = (try relay.decode(relay.Notice, a, line)).log_entry.?;
+            try testing.expectEqual(initiating.flow, row.flow);
+            if (row.category == .network and row.level == .warning) failure = true;
+        }
+        try testing.expect(failure);
     }
 }
 

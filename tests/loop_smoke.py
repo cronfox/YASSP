@@ -127,6 +127,31 @@ def words(exe, root):
         raise AssertionError("successful word lookup dispatched a fallback or notification")
 
 
+def runtime_log(exe, root):
+    """Check cross-process correlation and the console's no-payload boundary."""
+    master = install(root, {
+        **SSTP_REPLIES,
+        "OnBoot": r"\0\_q\![timerraise,100,1,OnCheckReady,not-for-console]\e",
+        "OnCloseAll": FAREWELL,
+    })
+    with tempfile.TemporaryFile() as sink:
+        session(exe, root, master, verbose=sink)
+        sink.seek(0)
+        output = sink.read()
+    rows = [json.loads(line) for line in output.splitlines() if line.startswith(b"{")]
+    if b"not-for-console" in output or "wake雪".encode() in output or any("wire" in row for row in rows):
+        raise AssertionError("verbose stderr exposed a reference or raw packet")
+    boot, = [row for row in rows if row["event"] == "OnBoot" and row["category"] == "shiori"]
+    ready, = [row for row in rows if row["event"] == "OnCheckReady"]
+    if not (boot["status"] == 200 and boot["request_bytes"] and boot["response_bytes"]
+            and boot["flow"] and boot["flow"] == ready["flow"] and boot["source"] == ready["source"]
+            and boot["exchange"] != ready["exchange"] and ready["status"] == 204):
+        raise AssertionError((boot, ready))
+    if not any(row["level"] == "verbose" and row["category"] == "player" and
+               row["flow"] == boot["flow"] for row in rows):
+        raise AssertionError("no internal player trace for the boot talk")
+
+
 def update_after_replacement(exe, root):
     """Both manifest requests must use the running host, not its replaced file."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -329,7 +354,7 @@ def check(events, event, method="GET", *, source=None, **headers):
     return matches[0]
 
 
-def session(exe, root, master):
+def session(exe, root, master, *, verbose=None):
     from host_smoke import TIMEOUT, expect, listener_port, response, stop_session
 
     (master / "events.jsonl").unlink(missing_ok=True)
@@ -337,7 +362,9 @@ def session(exe, root, master):
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         env.pop(name, None)
     cmd = [exe, "--headless", "--sstp-listen", "0", "--limit", "2", "--ghost", "loop"]
-    with subprocess.Popen(cmd, cwd=root.parent, env=env, start_new_session=True) as proc:
+    if verbose is not None:
+        cmd.append("--verbose")
+    with subprocess.Popen(cmd, cwd=root.parent, env=env, start_new_session=True, stderr=verbose) as proc:
         try:
             port = listener_port(proc)
 
@@ -462,7 +489,7 @@ if __name__ == "__main__":
         engine()
     else:
         binary = Path(sys.argv[1]).resolve(strict=True)
-        for case in (playback, properties, words, update_after_replacement, mailbox, guarded, peers, cached_switch):
+        for case in (playback, properties, words, runtime_log, update_after_replacement, mailbox, guarded, peers, cached_switch):
             with tempfile.TemporaryDirectory(prefix="YASSP loop 雪 ") as directory:
                 case(binary, Path(directory) / "data")
             print(f"Headless {case.__name__} passed")

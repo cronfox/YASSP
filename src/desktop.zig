@@ -19,9 +19,10 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
     var ui = Desktop.init(bridge, .{ .path = g.root, .name = g.name, .sakura = g.sakura, .kero = g.kero });
     defer ui.deinit();
     ui.renderer.engine = @import("gpu.zig").Engine.desktop();
-    try Native.preview.live(bridge.io, bridge.gpa, .{
+    Native.preview.live(bridge.io, bridge.gpa, .{
         .context = &ui,
         .title = title,
+        .trace = bridge.journal.trace(),
         .update = Desktop.update,
         .acknowledge = Desktop.didPresent,
         .command = Desktop.command,
@@ -29,7 +30,10 @@ pub fn run(bridge: *relay.Bridge, g: *const ghost.Ghost) !void {
         .ended = &bridge.ended,
         .presented = &bridge.presented,
         .active_menu = &bridge.active_menu,
-    });
+    }) catch |err| {
+        bridge.journal.trace().log(.err, .render, "desktop.failed", "error={t}", .{err});
+        return err;
+    };
 }
 
 test "BIFF menu exposes only local aliases, respects both visibility switches and keeps All distinct" {
@@ -633,6 +637,9 @@ pub const Desktop = struct {
     screen: t.Point = .{},
     geometry: @import("desktop/screen.zig").Storage = .{},
     movement_presented: bool = false,
+    presentations: Stage.FrameSample = .{},
+    paint_us: i64 = 0,
+    frame_pending: bool = false,
     cursor: ?t.Point = null,
     handles: [t.max_scopes]t.WindowHandles = undefined,
     handle_count: usize = 0,
@@ -677,6 +684,20 @@ pub const Desktop = struct {
         // A native tick samples the *previously applied* windows. Release a
         // movement callback only after that tick reports its final rectangle.
         self.movement_presented = self.layout.completed_count != 0;
+        // Both native backends acknowledge idle updates too. Only an update
+        // carrying windows is a presentation, including motion-only frames.
+        if (!self.frame_pending) return;
+        self.frame_pending = false;
+        defer self.paint_us = 0;
+        const data = &self.current.?;
+        const skipped = self.presentations.take(self.bridge.io, data.trace, data.generation, false) orelse return;
+        var visible: usize = 0;
+        if (!self.suppressed) {
+            for (self.view.frames) |*frame| visible += @intFromBool(frame.bitmap != null);
+        }
+        data.trace.log(.verbose, .render, "frame.present", "generation={d} frame={d} windows={d} bitmaps={d} paint_us={d} skipped={d}", .{
+            data.generation, data.balloon_frame, self.view.frames.len, visible, self.paint_us, skipped,
+        });
     }
 
     fn command(context: *anyopaque, cmd: t.Control) !void {
@@ -701,6 +722,7 @@ pub const Desktop = struct {
             .skin_master = if (opening.ghost_menu) data.scene.master else null,
             .diagnostics_available = @import("ui/wx.zig").diagnostics() != null,
             .script_log_available = @import("ui/wx.zig").scriptInspector() != null,
+            .runtime_log_available = @import("ui/wx.zig").runtimeLog() != null,
             .developer = opening.developer,
             .render_policy = data.scene.render_policy,
             .ghost = self.pack,
@@ -760,7 +782,13 @@ pub const Desktop = struct {
             actors[i].balloon_right = side;
         }
         if (adjusted) state.actors = actors;
-        self.view = try self.bridge.selection_source.draw(&self.renderer, self.bridge.io, self.bridge.gpa, a, state);
+        const data = &self.current.?;
+        const started = if (data.trace.verbose()) std.Io.Clock.awake.now(self.bridge.io).toMicroseconds() else null;
+        self.view = self.bridge.selection_source.draw(&self.renderer, self.bridge.io, self.bridge.gpa, a, state) catch |err| {
+            data.trace.log(.err, .render, "frame.draw.failed", "generation={d} frame={d} actors={d} error={t}", .{ data.generation, data.balloon_frame, state.actors.len, err });
+            return err;
+        };
+        if (started) |start| self.paint_us += std.Io.Clock.awake.now(self.bridge.io).toMicroseconds() - start;
     }
 
     fn present(self: *Desktop, result: *t.Update) !void {
@@ -1031,6 +1059,7 @@ pub const Desktop = struct {
             }
         }
         if (input.kind == .tick and result.repaint) result.speech_order = self.speechOrder(input, &result);
+        if (result.frames != null) self.frame_pending = true;
         return result;
     }
 

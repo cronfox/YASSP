@@ -26,6 +26,7 @@ const user = @import("settings/user_info.zig");
 const GhostOptions = @import("settings/ghost.zig");
 const GraphWindow = @import("ui/statistics.zig");
 const InspectorWindow = @import("settings/inspector_window.zig");
+const RuntimeLog = @import("runtime_log/window.zig");
 const explorer = @import("explorer.zig");
 const model = @import("explorer/model.zig");
 const management = @import("explorer/live.zig");
@@ -133,6 +134,11 @@ test "unattended transport limits are explicit and ghost lists stop at flags" {
     try std.testing.expectError(error.DuplicateOption, Options.parse(a, &.{ "--media", "--no-media" }));
     try std.testing.expectError(error.MissingArgument, Options.parse(a, &.{ "--ghost", "--trace" }));
     try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--explorer", "--headless" }));
+    try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ "--headless", "--log-shiori" }));
+    const logs = try Options.parse(a, &.{ "--verbose", "--log-shiori" });
+    try std.testing.expect(logs.verbose and logs.log_window and logs.log_shiori and !logs.trace);
+    const plain = try Options.parse(a, &.{ "--headless", "--trace" });
+    try std.testing.expect(!plain.verbose and !plain.log_window and !plain.log_shiori);
     if (builtin.os.tag == .linux) {
         try std.testing.expectEqual(.off, (try Options.parse(a, &.{})).direct);
         const local = try Options.parse(a, &.{ "--headless", "--direct", "--limit", "2" });
@@ -819,6 +825,9 @@ const Options = struct {
     balloon: ?Bytes = null,
     headless: bool = false,
     trace: bool = false,
+    verbose: bool = false,
+    log_window: bool = false,
+    log_shiori: bool = false,
     port: ?u16 = 9801,
     direct: Network.Direct = .off,
     limit: ?usize = null,
@@ -851,6 +860,11 @@ const Options = struct {
                 opt.bin_gate.enabled = true;
             } else if (is(key, "--trace")) {
                 opt.trace = true;
+            } else if (is(key, "--verbose")) {
+                opt.verbose = true;
+            } else if (is(key, "--log-window") or is(key, "--log-shiori")) {
+                opt.log_window = true;
+                if (is(key, "--log-shiori")) opt.log_shiori = true;
             } else if (is(key, "--direct") or is(key, "--direct=ninix-kagari") or is(key, "--direct=ninixw")) {
                 if (opt.direct != .off) return error.ConflictingTransports;
                 opt.direct = switch (builtin.os.tag) {
@@ -882,7 +896,7 @@ const Options = struct {
                 }
             } else return error.UnknownOption;
         }
-        if (opt.headless and (opt.explorer or opt.bin_gate.enabled)) return error.ConflictingTransports;
+        if (opt.headless and (opt.explorer or opt.bin_gate.enabled or opt.log_window)) return error.ConflictingTransports;
         if (opt.headless and opt.direct != .off) {
             if (listen) return error.ConflictingTransports;
             opt.port = null;
@@ -1078,6 +1092,7 @@ const RecentRequest = struct {
         try row.verify(manager.io, a);
         const events = try headline.begin(a, sensor);
         job.action = .{ .headline = sensor };
+        if (manager.trace.journal) |journal| job.trace = journal.begin();
         try job.start();
         manager.job = job;
         manager.dirty = true;
@@ -1526,6 +1541,7 @@ const App = struct {
     unsaved: bool = false,
     lifetime: Allocator,
     settings_window: ?SettingsWindow = null,
+    logs: RuntimeLog = .{},
     prompt_depth: usize = 0,
     settings_owner: ?model.Id = null,
     last_settings_page: settings_help.Selection = .{},
@@ -1718,6 +1734,15 @@ const App = struct {
     }
 
     fn open(self: *App, pack: t.Pack, options: Launch) !void {
+        const trace = self.logs.host.begin();
+        trace.log(.info, .lifecycle, "ghost.open", "reload={} temporary={}", .{ options.reload, options.temporary });
+        return self.launchGhost(pack, options, trace) catch |err| {
+            trace.log(.err, .lifecycle, "ghost.failed", "{t}", .{err});
+            return err;
+        };
+    }
+
+    fn launchGhost(self: *App, pack: t.Pack, options: Launch, trace: @import("runtime_log.zig").Trace) !void {
         var scratch = Arena.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -1870,6 +1895,7 @@ const App = struct {
             .reload = options.reload,
         } };
         config.temporary = options.temporary;
+        config.logging = self.logs.options;
         config.preferences_unavailable = prefs.unavailable;
         const bin_now = relay.time(self.io);
         if (bin_now >= self.bin.next) _ = self.bin.refresh(self.io, bin_now);
@@ -1881,6 +1907,7 @@ const App = struct {
         self.status_source.opening(self.io, self.gpa, self.exe);
         const started = relay.time(self.io);
         try self.start_resident(inst, self.gpa, a, self.exe, &config);
+        trace.log(.info, .lifecycle, "ghost.ready", "id={s} transport={s} elapsed_ms={d}", .{ &inst.id, @tagName(g.transport), relay.time(self.io) -| started });
         inst.tray = self.openTray(inst);
         self.instances[self.count] = inst;
         self.count += 1;
@@ -2524,9 +2551,21 @@ const App = struct {
 
     fn openInspector(self: *App, a: Allocator, inst: *Instance, page: Bytes, scope: u32) !void {
         if (!self.settings.developer or self.opts.headless or self.quitting or inst.closing or inst.disconnected) return;
+        if (is(page, "runtime_log")) return self.logs.open();
         if (inst.inspector == null) inst.inspector = try InspectorWindow.create(a, inst.g.name);
         errdefer inst.closeInspector();
         try inst.inspector.?.show(a, inst, page, scope);
+    }
+
+    fn publishLogging(self: *App, a: Allocator) void {
+        const msg = relay.Notice{ .kind = .runtime_log, .logging = self.logs.options };
+        for (self.instances[0..self.count]) |inst| {
+            if (inst.disconnected) continue;
+            inst.send(a, msg) catch |err| std.log.warn("runtime log policy: {t}", .{err});
+        }
+        // A parked interpreter is not polled. Revoke pending raw data there
+        // too, before the same process can be restored under another menu.
+        if (self.cached) |inst| inst.send(a, msg) catch self.purgeCache();
     }
 
     fn pumpInspectors(self: *App, a: Allocator) void {
@@ -2852,6 +2891,10 @@ const App = struct {
             if (!std.meta.eql(before.display_revision, next.display_revision)) window.defaults(next);
         }
         const tracing_changed = before.trace_shiori != next.trace_shiori or before.developer != next.developer;
+        if (before.developer != next.developer and !self.opts.headless) {
+            self.logs.developerMode(next.developer);
+            self.publishLogging(a);
+        }
         if (switching or before.developer != next.developer) self.manager.dirty = true;
         if (switching) {
             if (self.chat) |*window| window.dirty = true;
@@ -3741,14 +3784,21 @@ const App = struct {
             }
             const route: Bytes = if (inst.tray) |*tray| if (tray.canRestore(relay.time(self.io))) relay.tray_route else "" else "";
             const report = inst.call(a, .poll, route) catch |err| {
+                self.logs.host.trace().log(.critical, .ipc, "resident.disconnected", "id={s} error={t}", .{ &inst.id, err });
                 std.log.err("{s} disconnected: {t}", .{ inst.g.name, err });
                 if (!try self.message(net, a, i, .{ .kind = .failed })) i += 1;
                 continue;
             };
-            if (report.len != 0) active = true;
             var lines = std.mem.tokenizeScalar(u8, report, '\n');
             while (lines.next()) |item| {
                 const msg = try relay.decode(relay.Notice, a, item);
+                // Trace traffic alone must not make the supervisor busy-loop.
+                if (msg.kind == .runtime_log) {
+                    if (msg.log_entry) |entry| self.logs.ingest(&inst.id, inst.g.name, entry.*);
+                    continue;
+                }
+                active = true;
+                self.logs.host.trace().log(.verbose, .ipc, @tagName(msg.kind), "from={s} bytes={d}", .{ &inst.id, item.len });
                 switch (msg.kind) {
                     .balloon_question, .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary, .pad_interest, .pad_button => if (relay.endedReport(report)) continue,
                     else => {},
@@ -3882,6 +3932,7 @@ const App = struct {
             error.SettingsOpen => .ex_refresh_required,
             else => .ex_failed,
         };
+        self.logs.host.trace().log(.err, .system, "explorer.failure", "{t}", .{err});
         std.log.warn("Explorer: {t}", .{err});
         if (!self.opts.headless) alert(std.fmt.allocPrint(a, "{s} ({t})", .{ lang.text(key), err }) catch lang.text(key));
     }
@@ -4075,6 +4126,7 @@ const App = struct {
                 };
             }
         }
+        plan.job.trace = self.logs.host.begin();
         try plan.start(a, guard);
         self.manager.job = plan.job;
         self.manager.dirty = true;
@@ -4107,6 +4159,7 @@ const App = struct {
         const inst = self.instances[self.residentIndex(pending.owner) orelse return error.GhostStopped];
         _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.begin(a, sensor) });
         job.action = .{ .headline = sensor };
+        job.trace = self.logs.host.begin();
         try job.start();
         self.manager.job = job;
         self.manager.dirty = true;
@@ -4156,6 +4209,7 @@ const App = struct {
             const current = self.instances[self.residentIndex(id) orelse return];
             try current.send(a, .{ .kind = .asset_ready, .scope = item.slot });
             try creating(self, a, job);
+            job.trace = self.logs.host.begin();
             try job.start();
             started = true;
             self.manager.job = job;
@@ -4425,7 +4479,7 @@ const App = struct {
     }
 
     fn windowsVisible(self: *App) bool {
-        if (self.settings_window != null or self.ghost_window != null or self.chat != null or self.manager.visible() or
+        if (self.logs.view != null or self.settings_window != null or self.ghost_window != null or self.chat != null or self.manager.visible() or
             self.readers.count != 0 or self.ghost_usage.visible() or self.balloon_usage.visible()) return true;
         for (self.instances[0..self.count]) |inst| if (inst.ai_graph.visible() or inst.inspector != null) return true;
         return false;
@@ -4665,7 +4719,15 @@ const App = struct {
         try self.pumpSettings(net, a);
         if (!self.quitting) try self.pumpGhostOptions(net, a);
         if (!self.quitting and self.count != 0 and !self.opts.headless) {
-            if (self.settings.developer) self.pumpInspectors(a);
+            if (self.settings.developer) {
+                self.pumpInspectors(a);
+                if (self.logs.view != null) {
+                    var modal = Modal{ .app = self, .net = net };
+                    if (self.logs.pump(a, .{ .context = &modal, .stop = Modal.stop })) self.publishLogging(a);
+                    if (modal.failure) |err| return err;
+                    if (self.quitting or self.count == 0) return;
+                }
+            }
             self.pumpStatistics(a);
         }
         if (!self.quitting and self.count != 0 and (!self.opts.headless or self.manager.job != null or self.pending_update != null or self.pending_headline != null or self.manager.rescan))
@@ -4704,6 +4766,7 @@ const App = struct {
         defer net.shutdown();
         try self.publish(&net, null);
         try self.sendPeers(pool.allocator());
+        if (self.opts.log_window) try self.logs.open();
         self.configureMedia();
         defer self.monitor.close(self.io);
         defer self.relations.deinit(self.gpa);
@@ -4718,6 +4781,7 @@ const App = struct {
             _ = pool.reset(.{ .retain_with_limit = 256 * 1024 });
             const a = pool.allocator();
             const active = try self.service(&net, a);
+            self.logs.collect(a);
             self.finishDownload(a) catch |err| std.log.warn("download: {t}", .{err});
             if (self.count == 0) break;
             if (!self.quitting) try self.pumpVoice(&net, a);
@@ -6045,6 +6109,7 @@ test "tray menu pulses deliver completed modal clicks across replacement and sto
     app.manager.raise = false;
     app.geometry_dirty = false;
     app.settings_window = null;
+    app.logs = .{};
     app.prompt_depth = 0;
     app.activity = .{};
     app.bin = .{ .next = std.math.maxInt(u64) };
@@ -6449,6 +6514,7 @@ test "inspector drops a stale open after revocation and forgets the old resident
     app.settings = .{};
     app.settings_window = null;
     app.ghost_window = null;
+    app.logs = .{};
     app.chat = null;
     app.manager.view = null;
     app.manager.calendar_open = false;
@@ -6616,6 +6682,7 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
             return err;
         };
     }
+    if (opts.log_window and !saved.developer) return error.DeveloperDisabled;
     if (opts.trace) std.debug.print("profile: {s}\n", .{base});
     var guard = try Guard.launch(io, base, opts.explorer) orelse {
         std.debug.print("YASSP already running: {s}\n", .{base});
@@ -6641,10 +6708,15 @@ pub fn launch(io: Io, gpa: Allocator, a: Allocator, env: *const std.process.Envi
         .inventory = inventory,
         .saved = saved,
         .settings = saved.forLaunch(opts.share_media),
+        .logs = .init(io, gpa, saved.developer and !opts.headless, opts.verbose, opts.log_shiori),
         .selected = if (opts.balloon) |b| try library.resolve(io, a, null, inventory.balloons, b) else null,
         .manager = try .init(io, gpa, base, exe),
     };
+    defer app.logs.deinit();
+    defer app.logs.collect(a);
     defer app.manager.deinit();
+    app.manager.trace = app.logs.host.trace();
+    app.manager.trace.log(.info, .system, "app.start", "headless={} installed={d}", .{ opts.headless, ghosts.len });
     defer app.status_source.close(io);
     defer if (app.pending_update) |*pending| pending.memory.deinit();
     app.readers.readme_fallback = saved.readme_encoding;

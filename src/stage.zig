@@ -29,6 +29,7 @@ const Arena = std.heap.ArenaAllocator;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = t.Bytes;
+const Trace = @import("runtime_log.zig").Trace;
 
 fn descriptor(io: Io, a: Allocator, path: Bytes, shell_cursors: ?*pointer.Defaults) !Bytes {
     const dir = try Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
@@ -217,6 +218,48 @@ test "an installed remembered Shell with unreadable resources falls back to the 
     try std.testing.expectError(error.FileTooBig, Stage.init(&bridge, &g));
 }
 
+test "an embedded terminator attributes only the final snapshot, not later idle redraws" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const shell: t.Pack = .{ .name = "Test", .path = path };
+    const g: Ghost = .{ .root = path, .name = "Test", .sakura = "A", .kero = "", .dll = "", .shell = path, .default_surface = 0, .charset = "UTF-8", .alpha = null };
+    var bridge: relay.Bridge = .{
+        .io = io,
+        .gpa = gpa,
+        .jobs = .empty,
+        .config = .{
+            .base = path,
+            .headless = false,
+            .trace = false,
+            .identity = .{ .name = g.name, .sakura = g.sakura, .id = "test", .shell = shell, .balloon = .{ .name = "", .path = "" } },
+        },
+    };
+    defer bridge.deinit();
+    var stage = try Stage.init(&bridge, &g);
+    defer stage.deinit();
+    try stage.start("\\_q\\![embed,Inner]tail", false, 0);
+    stage.player.attachTrace(.{ .flow = 8, .exchange = 80 });
+    try std.testing.expect((try stage.player.step(0)).? == .directive);
+    try stage.player.embed("inner\\e", false, false);
+    stage.player.attachTrace(.{ .flow = 8, .exchange = 81 });
+    try std.testing.expect((try stage.player.step(0)).? == .finished);
+    try stage.updateSpeech(0, true);
+    try stage.publish(&.{}, null, 0, &.{});
+    var last = bridge.take() orelse return error.MissingSnapshot;
+    defer last.memory.deinit();
+    try std.testing.expectEqualStrings("inner", last.scene.actors[0].text);
+    try std.testing.expectEqual(81, last.trace.exchange);
+    stage.dirty = true;
+    try stage.publish(&.{}, null, 0, &.{});
+    var idle = bridge.take() orelse return error.MissingSnapshot;
+    defer idle.memory.deinit();
+    try std.testing.expectEqual(0, idle.trace.flow);
+}
+
 test "disabling Ghost menus shows hidden shells and clothes without clearing Ghost policy" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -317,6 +360,40 @@ pub const Stage = struct {
     shell_revision: u64 = 0,
     artwork_revision: u64 = 0,
     waiting: ?union(enum) { animation: struct { scope: u32, id: u32 }, movement: u64, sound: @import("sound/engine.zig").Wait } = null,
+    gate: ?Gate = null,
+    gate_since: u64 = 0,
+    publications: FrameSample = .{},
+
+    const Gate = enum { stopping, animation, movement, sound };
+
+    /// Publication and presentation run on different threads. Sample each
+    /// separately: relay may coalesce frames, and the desktop can repaint
+    /// without a new snapshot. Always report a new producing exchange.
+    pub const FrameSample = struct {
+        generation: u64 = 0,
+        flow: u64 = 0,
+        exchange: u64 = 0,
+        next_ms: u64 = 0,
+        skipped: usize = 0,
+
+        pub fn take(self: *FrameSample, io: Io, trace: Trace, generation: u64, force: bool) ?usize {
+            if (!trace.verbose()) return null;
+            const now = relay.time(io);
+            const same = self.generation == generation and self.flow == trace.flow and self.exchange == trace.exchange;
+            if (same and !force and now < self.next_ms) {
+                self.skipped +|= 1;
+                return null;
+            }
+            const skipped = self.skipped;
+            self.* = .{
+                .generation = generation,
+                .flow = trace.flow,
+                .exchange = trace.exchange,
+                .next_ms = now +| @as(u64, if (trace.flow == 0) 1000 else 250),
+            };
+            return skipped;
+        }
+    };
 
     /// An implicit master Shell without a named descriptor can be used by
     /// its Ghost even though it isn't a selectable catalog item.
@@ -356,6 +433,7 @@ pub const Stage = struct {
         outfit.wardrobe.restore(info.shell.path, personal.dress);
         outfit.render_policy = preferences.ShellRender.findIn(personal.shell_render, info.shell.path) orelse .{};
         var player = Player.init(bridge.gpa, g.default_surface, g.partner_surface);
+        player.background_trace = bridge.journal.trace();
         player.configure(settings);
         var stage = Stage{
             .ghost_cursors = pointer.descriptor(g.balloon_descriptor),
@@ -595,12 +673,16 @@ pub const Stage = struct {
 
     pub fn hideCached(self: *Stage) !void {
         if (self.bridge.config.headless) return;
+        const trace = self.bridge.journal.trace();
         // Keep scope membership so GTK handles and per-scope desktop
         // positions survive the switch. No old text or images are published.
         const empty: t.Pack = .{ .name = "", .path = "" };
         var memory = Arena.init(self.bridge.gpa);
         errdefer memory.deinit();
-        const actors = try self.player.actors(memory.allocator());
+        const actors = self.player.actors(memory.allocator()) catch |err| {
+            trace.log(.err, .render, "snapshot.park.failed", "generation={d} error={t}", .{ self.generation, err });
+            return err;
+        };
         for (actors) |*actor| actor.* = .{
             .scope = actor.scope,
             .surface = -1,
@@ -609,11 +691,13 @@ pub const Stage = struct {
         };
         self.bridge.publish(.{
             .memory = memory,
+            .trace = trace,
             .scene = .{ .actors = actors, .selection_epoch = self.shell_modes.epoch, .shell = "", .balloon = "" },
             .shell = empty,
             .balloon = empty,
             .generation = self.generation,
         });
+        trace.log(.verbose, .render, "snapshot.park", "generation={d} actors={d}", .{ self.generation, actors.len });
     }
 
     pub fn refresh(self: *Stage, snapshot: ?*const t.Inventory, installed: @import("nar/types.zig").Result) !void {
@@ -761,6 +845,7 @@ pub const Stage = struct {
     }
 
     pub fn pose(self: *Stage, a: Allocator, scope: u32, id: i32, now: u64) !void {
+        errdefer self.player.currentTrace().log(.err, .render, "surface.failed", "scope={d} surface={d}", .{ scope, id });
         const def = if (id >= 0) self.outfit.definitions.surfaces.getPtr(@intCast(id)) else null;
         try self.outfit.motion.setSurface(self.bridge.gpa, scope, def, now);
         try self.outfit.poses.put(self.outfit.pool.allocator(), scope, id);
@@ -847,22 +932,35 @@ pub const Stage = struct {
         self.dirty = true;
     }
 
+    fn blocked(self: *Stage, gate: Gate, now: u64) bool {
+        if (self.gate != gate) {
+            self.gate = gate;
+            self.gate_since = now;
+            self.player.currentTrace().log(.verbose, .player, "wait.stage", "reason={t} generation={d}", .{ gate, self.generation });
+        }
+        return false;
+    }
+
     pub fn ready(self: *Stage, now: u64) bool {
         // This gate survives a talk interruption, unlike the synchronous
         // wait below: the display still owes the previous move's result.
-        if (self.moves.stopping()) return false;
+        if (self.moves.stopping()) return self.blocked(.stopping, now);
         if (self.waiting) |wait| {
             switch (wait) {
                 .animation => |anim| {
                     var buf: [10]u8 = undefined;
                     const id = std.fmt.bufPrint(&buf, "{d}", .{anim.id}) catch unreachable;
-                    if (self.outfit.motion.running(anim.scope, id)) return false;
+                    if (self.outfit.motion.running(anim.scope, id)) return self.blocked(.animation, now);
                 },
-                .movement => |serial| if (self.moves.running(serial)) return false,
-                .sound => |serial| if (self.bridge.sound.waiting(self.bridge.io, serial)) return false,
+                .movement => |serial| if (self.moves.running(serial)) return self.blocked(.movement, now),
+                .sound => |serial| if (self.bridge.sound.waiting(self.bridge.io, serial)) return self.blocked(.sound, now),
             }
             self.waiting = null;
             self.player.due = @max(self.player.due, now);
+        }
+        if (self.gate) |gate| {
+            self.player.currentTrace().log(.verbose, .player, "wait.resume", "reason={t} elapsed_ms={d}", .{ gate, now -| self.gate_since });
+            self.gate = null;
         }
         return true;
     }
@@ -871,6 +969,7 @@ pub const Stage = struct {
         try self.player.start(script, external, now);
         self.generation +%= 1;
         self.waiting = null;
+        self.gate = null;
         self.outfit.motion.interruptTalk();
     }
 
@@ -887,6 +986,7 @@ pub const Stage = struct {
         self.dirty = true;
         self.generation +%= 1;
         self.waiting = null;
+        self.gate = null;
         self.outfit.motion.interruptTalk();
     }
 
@@ -914,8 +1014,17 @@ pub const Stage = struct {
 
     pub fn publish(self: *Stage, properties: *const @import("session/properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
         if (self.bridge.config.headless or (!self.dirty and popup == null)) return;
+        const trace = self.player.currentTrace();
+        self.publishSnapshot(trace, properties, popup, scope, resources) catch |err| {
+            trace.log(.err, .render, "snapshot.failed", "generation={d} revision={d} error={t}", .{ self.generation, self.player.revision, err });
+            return err;
+        };
+    }
+
+    fn publishSnapshot(self: *Stage, trace: Trace, properties: *const @import("session/properties.zig").Properties, popup: ?t.Point, scope: u32, resources: []const t.Resource) !void {
         var data = relay.Snapshot{
             .memory = .init(self.bridge.gpa),
+            .trace = trace,
             .shell = self.info.shell,
             .balloon = self.info.balloon,
             .scene = .{
@@ -1037,6 +1146,14 @@ pub const Stage = struct {
         self.balloon_frame +%= 1;
         data.balloon_frame = self.balloon_frame;
         self.bridge.publish(data);
+        // The arena now belongs to relay, which may already have retired
+        // it. Read only VM state and values captured before publication.
+        if (self.publications.take(self.bridge.io, trace, self.generation, self.player.final_trace != null or popup != null)) |skipped| {
+            trace.log(.verbose, .render, "snapshot.publish", "generation={d} frame={d} revision={d} actors={d} busy={} shell_lock={t} balloon_lock={t} skipped={d}", .{
+                self.generation, self.balloon_frame, self.player.revision, actors.len, self.player.busy, self.player.shell_lock, self.player.balloon_lock, skipped,
+            });
+        }
+        self.player.final_trace = null;
         self.dirty = false;
         self.reset = false;
         self.reset_balloons = false;

@@ -47,6 +47,7 @@ pub const Options = struct {
 };
 
 pub const Progress = struct {
+    trace: @import("../../runtime_log.zig").Trace = .{},
     kind: Kind,
     check: bool = false,
     channel: ?*Channel = null,

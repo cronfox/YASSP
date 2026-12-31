@@ -20,10 +20,17 @@ fn handle(bridge: *relay.Bridge, arena: Allocator, frame: ipc.Frame) !Reply {
     switch (frame.kind) {
         .poll => {
             bridge.tray_available.store(std.mem.eql(u8, frame.payload, relay.tray_route), .release);
-            return .{ .payload = try bridge.poll(arena) };
+            return .{ .payload = bridge.journal.report(arena, try bridge.poll(arena)) };
         },
         .signal => {
             const msg = try relay.decode(relay.Notice, arena, frame.payload);
+            // Capture policy and revocation must not wait behind a slow DLL.
+            if (msg.kind == .runtime_log) {
+                const options = msg.logging orelse return error.InvalidWorkerCommand;
+                if (bridge.config.headless and options.packets) return error.DeveloperOnly;
+                bridge.journal.configure(options);
+                return .{};
+            }
             if (msg.kind == .messenger_send) {
                 try bridge.queueMessenger(msg.chat_request orelse return error.InvalidWorkerCommand);
                 return .{};
@@ -467,8 +474,9 @@ fn start(io: Io, gpa: Allocator, exe: Bytes, root: Bytes) !void {
     else
         try lang.init(io, a, exe, config.base, config.settings.language, config.deferred_languages);
     var jobs: [128]relay.Job = undefined;
-    var bridge: relay.Bridge = .{ .io = io, .gpa = gpa, .config = config, .jobs = .initBuffer(&jobs) };
+    var bridge: relay.Bridge = .{ .io = io, .gpa = gpa, .config = config, .jobs = .initBuffer(&jobs), .journal = .init(io, gpa, config.logging) };
     defer bridge.deinit();
+    bridge.journal.trace().log(.info, .lifecycle, "resident.start", "transport={s} headless={} Wine={}", .{ @tagName(g.transport), config.headless, config.wine_shiori });
     bridge.sound.allowDisc(io, !config.headless and config.settings.audio_cd);
     // Imported labels published by the engine can still be in use by the
     // desktop during teardown. Free them only after both threads have left.

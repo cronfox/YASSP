@@ -21,6 +21,9 @@ const help =
     \\YASSP | Yet Another SakuraScript Player
     \\
     \\  yassp [--profile ABSOLUTE_DIR] [--ghost NAME_OR_DIR ...] [--balloon NAME_OR_DIR] [--trace]
+    \\        [--verbose]                   structured runtime traces on stderr, no raw packets
+    \\        [--log-window]                open the developer runtime log at startup
+    \\        [--log-shiori]                also capture eligible SHIORI wire pairs in memory
     \\        [--explorer]                  choose one or more Ghosts in the desktop Explorer
     \\        [--sstp-listen PORT|none] [--headless [--limit N]] [--direct]
     \\        Linux: --direct[=ninix-kagari|ninixw] publishes /ninix; headless Direct excludes TCP

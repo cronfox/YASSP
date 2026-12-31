@@ -38,6 +38,7 @@ pub const Action = union(enum) {
 };
 
 pub const Job = struct {
+    trace: @import("../runtime_log.zig").Trace = .{},
     io: Io,
     base: Bytes,
     exe: Bytes,
@@ -126,7 +127,11 @@ pub const Job = struct {
     }
 
     pub fn start(self: *Job) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.trace.log(.info, .update, "job.start", "action={s} source={t} packages={d} test_only={} recovery={} proxy={}", .{ @tagName(self.action), self.options.source, self.packages.len, self.options.test_only, self.options.recovery, self.proxy != null });
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
+            self.trace.log(.warning, .update, "job.spawn_failed", "error={t}", .{err});
+            return err;
+        };
     }
 
     pub fn startCalendar(self: *Job, a: Allocator, name: Bytes, url: Bytes) !t.Event {
@@ -180,7 +185,9 @@ pub const Job = struct {
                 return update.run(self.io, a, self.base, p.path, stat.inode, p.address, progress, self.proxy);
             },
             .create => |req| {
+                self.trace.log(.verbose, .update, "archive.begin", "mode={t}", .{req.mode});
                 try publish.create(self.io, a, p.path, self.kind, req.mode, req.output);
+                self.trace.log(.verbose, .update, "archive.published", "mode={t}", .{req.mode});
                 return 1;
             },
             .dump => |req| return req.run(self.io, a, self.memory.child_allocator, p.path, &self.stop),
@@ -201,9 +208,13 @@ pub const Job = struct {
         const report = self.owner != null and (self.action == .update or self.action == .check);
         const memory = self.memory.allocator();
         var batch: Batch = .{};
-        const deadline = if (self.options.source == .explorer) null else @import("../relay.zig").time(self.io) +| 300_000;
+        const clock = @import("../relay.zig").time;
+        const started = if (self.options.source != .explorer or self.trace.enabled()) clock(self.io) else 0;
+        const deadline = if (self.options.source == .explorer) null else started +| 300_000;
         var recorded: usize = 0;
-        for (self.packages) |p| {
+        var succeeded: usize = 0;
+        var total: usize = 0;
+        for (self.packages, 1..) |p, index| {
             // Requests are bounded and serialized. Stop between items, never
             // tear down a thread halfway through a package publication.
             if (self.stop.load(.acquire)) {
@@ -216,7 +227,9 @@ pub const Job = struct {
             // Rejected selectors belong in the SHIORI batch, never in the
             // profile's persistent list of checked installations.
             if (p.rejected == null) recorded += 1;
+            self.trace.log(.verbose, .update, "package.begin", "index={d} occupied={} rejected={}", .{ index, p.occupied, p.rejected != null });
             var progress: events.Progress = .{
+                .trace = self.trace,
                 .kind = p.kind,
                 .check = self.action == .check,
                 .options = self.options,
@@ -225,12 +238,16 @@ pub const Job = struct {
                 .channel = if (report) &self.progress else null,
             };
             if (self.fetch(a, p, &progress)) |count| {
+                succeeded += 1;
+                total += count;
+                self.trace.log(.verbose, .update, "package.complete", "index={d} count={d}", .{ index, count });
                 result.* = .{ .path = p.path, .status = if (self.action == .check or self.options.test_only or p.occupied) .checked else .updated, .count = count };
                 if (report) {
                     progress.complete(self.io, count);
                     batch.add(memory, p.kind, p.name, .{ .count = count }) catch |err| std.log.warn("update result: {t}", .{err});
                 }
             } else |err| {
+                self.trace.log(.verbose, .update, "package.failed", "index={d} error={t}", .{ index, err });
                 result.* = .{ .path = p.path, .status = .failed, .reason = @errorName(err) };
                 if (self.failure == null) self.failure = err;
                 if (report) {
@@ -248,6 +265,12 @@ pub const Job = struct {
             if (self.options.source != .script) self.progress.send(self.io, batch.event(check, true));
             if (!check and self.options.source == .explorer)
                 self.progress.send(self.io, .{ .id = "OnUpdateResultExplorer", .refs = batch.short.items, .external = true });
+        }
+        if (self.trace.enabled()) {
+            const elapsed = if (started != 0) clock(self.io) -| started else 0;
+            self.trace.log(if (self.failure == null) .info else .warning, .update, if (self.failure == null) "job.complete" else "job.failed", "action={s} succeeded={d} packages={d} count={d} elapsed_ms={d} result={s}", .{
+                @tagName(self.action), succeeded, self.packages.len, total, elapsed, if (self.failure) |err| @errorName(err) else "ok",
+            });
         }
     }
 };

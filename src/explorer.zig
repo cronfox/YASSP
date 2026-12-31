@@ -80,10 +80,16 @@ fn describe(a: Allocator, selected: Selection, network: ?*const jobs.Job) !Bytes
 fn confirmNetwork(a: Allocator, job: *jobs.Job, action: Action, selected: Selection, guard: Guard, view: anytype) !bool {
     for (selected, 0..) |row, index| try update_request.address(a, job, index, row, guard);
     // The destination in the modal is the exact validated, job-owned one.
-    if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, job))) return false;
+    if (!try view.confirm(a, if (action == c.YEX_UPDATE) .ex_confirm_update else .ex_confirm_network, try describe(a, selected, job))) {
+        job.trace.log(.verbose, .update, "admission.cancelled", "stage=confirmation", .{});
+        return false;
+    }
     const owner = job.owner orelse return true;
     const handled = try guard.update_query(guard.context, a, owner, .{ .id = "OnUpdateProcessExec", .refs = &.{"manual"} });
-    if (handled.len != 0) return false;
+    if (handled.len != 0) {
+        job.trace.log(.verbose, .update, "admission.handled", "stage=process_exec", .{});
+        return false;
+    }
     if (action == c.YEX_UPDATE) job.options.origin1 = try update_request.origin1(a, owner, guard);
     return true;
 }
@@ -233,6 +239,7 @@ test "site menus never transfer readme or check requests to a different or disab
 }
 
 pub const Manager = struct {
+    trace: @import("runtime_log.zig").Trace = .{},
     io: Io,
     readme_fallback: @import("charset.zig").Fallback = .automatic,
     gpa: Allocator,
@@ -626,12 +633,16 @@ pub const Manager = struct {
 
     fn schedule(self: *Manager, a: Allocator, action: Action, selected: Selection, guard: Guard) !?Effect {
         const view = self.view.?;
+        const trace = if (self.trace.journal) |journal| journal.begin() else self.trace;
+        errdefer trace.log(.warning, .update, "admission.failed", "packages={d}", .{selected.len});
         const job = try jobs.Job.prepare(self.io, self.gpa, self.base, self.exe, self.owner, guard.owner_name, self.kind.package(), selected);
         defer if (self.job == null) job.destroy();
+        job.trace = trace;
         const memory = job.memory.allocator();
         var effect: Effect = .none;
         const work: jobs.Action = switch (action) {
             c.YEX_UPDATE, c.YEX_CHECK => blk: {
+                trace.log(.verbose, .update, "admission.begin", "check={} packages={d}", .{ action == c.YEX_CHECK, job.packages.len });
                 if (!try confirmNetwork(a, job, action, selected, guard, view)) return null;
                 if (action == c.YEX_UPDATE) try guard.check(guard.context, a, selected);
                 break :blk if (action == c.YEX_UPDATE) .update else .check;
@@ -698,8 +709,10 @@ pub const Manager = struct {
                 var draft = self.store.data;
                 const completed = std.Io.Clock.real.now(self.io).toSeconds();
                 for (job.results) |*result| result.time = completed;
+                errdefer job.trace.log(.warning, .update, "results.failed", "packages={d}", .{job.results.len});
                 try draft.record(a, job.results);
                 try self.store.save(draft);
+                job.trace.log(.verbose, .update, "results.saved", "packages={d}", .{job.results.len});
             },
             .calendar => if (job.failure == null) {
                 // Opening the calendar from a different resident during a

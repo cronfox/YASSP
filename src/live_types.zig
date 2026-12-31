@@ -133,6 +133,7 @@ pub const Dispatcher = struct {
 };
 pub const Directive = struct {
     authority: @import("permissions.zig").Source = .ghost,
+    log_flow: u64 = 0,
     kind: enum { raise, notify, embed, embedrestart },
     id: Bytes,
     refs: []const Bytes = &.{},
@@ -525,6 +526,7 @@ pub const Update = struct {
 pub const Driver = struct {
     context: *anyopaque,
     title: Bytes,
+    trace: @import("runtime_log.zig").Trace = .{},
     update: *const fn (*anyopaque, Input) anyerror!Update,
     acknowledge: *const fn (*anyopaque) void,
     command: *const fn (*anyopaque, Control) anyerror!void,

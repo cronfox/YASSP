@@ -46,10 +46,12 @@ const Manifest = struct {
     data: Bytes,
 
     fn get(io: Io, a: Allocator, prefix: Bytes, progress: *Progress, proxy: ?http.Proxy) !Manifest {
+        progress.trace.log(.verbose, .update, "manifest.request", "format=dau", .{});
         progress.file = "updates2.dau";
         const dau = try std.mem.concat(a, u8, &.{ prefix, progress.file });
         const data = http.getWithStatus(io, a, dau, max_manifest, &progress.status, proxy) catch |err| switch (err) {
             error.NotFound => {
+                progress.trace.log(.verbose, .update, "manifest.fallback", "status=404 format=txt", .{});
                 progress.file = "updates.txt";
                 const txt = try std.mem.concat(a, u8, &.{ prefix, progress.file });
                 return .{ .format = .txt, .data = try http.getWithStatus(io, a, txt, max_manifest, &progress.status, proxy) };
@@ -122,11 +124,21 @@ const Changes = struct {
         // Only the fixed download list participates in transfer numbering.
         progress.download(io, index, changes.downloads.items.len);
         try progress.checkpoint(io);
-        const body = try http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status, changes.proxy);
+        // Keep large manifests bounded in the journal. Always report a failed
+        // transfer, and include every verified byte in the package totals.
+        const count = changes.downloads.items.len;
+        const sample = index < 8 or index + 1 == count or (index + 1) % 256 == 0;
+        if (sample) progress.trace.log(.verbose, .update, "download.begin", "index={d} total={d} limit={d}", .{ index + 1, count, @min(limit, changes.remaining) });
+        const body = http.getWithStatus(io, a, url, @min(limit, changes.remaining), &progress.status, changes.proxy) catch |err| {
+            progress.trace.log(.verbose, .update, "download.failed", "index={d} error={t} status={d}", .{ index + 1, err, if (err == error.NotFound) @as(u16, 404) else progress.status });
+            return err;
+        };
+        errdefer progress.trace.log(.verbose, .update, "verification.failed", "index={d} bytes={d}", .{ index + 1, body.len });
         if (record.size) |size| if (body.len != size) return error.SizeMismatch;
         const actual = std.fmt.bytesToHex(Md5.hashResult(body), .lower);
         if (!progress.compare(io, record.md5, &actual)) return error.HashMismatch;
         changes.remaining -= body.len;
+        if (sample) progress.trace.log(.verbose, .update, "download.verified", "index={d} bytes={d} md5=match", .{ index + 1, body.len });
         return body;
     }
 
@@ -142,6 +154,7 @@ const Changes = struct {
         var list_budget: usize = policy.max_delete_bytes;
         var controls: usize = 0;
         var declared: u64 = 0;
+        var missing: usize = 0;
         for (records) |*record| {
             try progress.checkpoint(io);
             progress.file = manifest.format.name();
@@ -159,6 +172,7 @@ const Changes = struct {
                 }
                 continue;
             }
+            if (!present) missing += 1;
             declared += record.size orelse 0;
             if (declared > max_download) return error.FileTooBig;
             try changes.downloads.append(a, .{ .record = record });
@@ -175,6 +189,7 @@ const Changes = struct {
         // Script checks never fetch changed controls. Locally verified lists
         // still participate in the removal plan, even alongside new files.
         if (progress.occupied or (progress.check and progress.options.source != .explorer)) controls = 0;
+        progress.trace.log(.verbose, .update, "inventory.compared", "records={d} matched={d} changed={d} missing={d} control_fetches={d} declared_bytes={d}", .{ records.len, records.len - jobs.len, jobs.len - missing, missing, controls, declared });
         // Checks only fetch manifest-listed, hashed control files. Never
         // report payload or local inventory comparisons as downloads.
         for (jobs[0..controls], 0..) |*job, index| {
@@ -224,6 +239,7 @@ const Changes = struct {
             } else descriptor;
             return err;
         };
+        changes.progress.trace.log(.verbose, .update, "stage.validated", "removed={d} superseded={}", .{ changes.removals.items.len, changes.superseded != null });
     }
 };
 
@@ -233,6 +249,8 @@ fn stage(io: Io, dir: Dir, path: Bytes, data: Bytes) !void {
 }
 
 fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode, kind: nar.Kind, prefix: Bytes, manifest: Manifest, changes: *Changes) !void {
+    const trace = changes.progress.trace;
+    trace.log(.verbose, .update, "stage.begin", "downloads={d} removals={d}", .{ changes.downloads.items.len, changes.removals.items.len });
     const home = try Dir.openDirAbsolute(io, base, .{ .follow_symlinks = false });
     defer home.close(io);
     var nonce: [16]u8 = undefined;
@@ -271,13 +289,16 @@ fn publish(io: Io, a: Allocator, base: Bytes, dest: Bytes, inode: Io.File.INode,
         .exists = true,
         .item = .{ .kind = kind, .name = std.fs.path.basenamePosix(dest), .source = payload },
     };
+    trace.log(.verbose, .update, "publication.begin", "verified_bytes={d}", .{max_download - changes.remaining});
     commit.applyUpdate(io, gpa, base, work, target, inode, changes) catch |err| {
         if (err == error.RollbackFailed) {
             recover = true;
+            trace.log(.critical, .update, "rollback.failed", "recovery_retained=true", .{});
             std.log.err("retaining update recovery files at {s}", .{work});
         }
         return err;
     };
+    trace.log(.verbose, .update, "publication.complete", "downloads={d} removals={d}", .{ changes.downloads.items.len, changes.removals.items.len });
 }
 
 pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode, url: Bytes, progress: *Progress, proxy: ?http.Proxy) !usize {
@@ -292,11 +313,19 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
         var files: tree.Inventory = .{ .a = a };
         try files.scan(io, dir, "", 0);
         try progress.checkpoint(io);
-        const remote = try Manifest.get(io, a, prefix, progress, proxy);
-        try changes.plan(io, a, dir, prefix, remote, &files);
+        const remote = Manifest.get(io, a, prefix, progress, proxy) catch |err| {
+            progress.trace.log(.verbose, .update, "manifest.failed", "error={t} status={d}", .{ err, if (err == error.NotFound) @as(u16, 404) else progress.status });
+            return err;
+        };
+        progress.trace.log(.verbose, .update, "manifest.selected", "format={t} bytes={d}", .{ remote.format, remote.data.len });
+        changes.plan(io, a, dir, prefix, remote, &files) catch |err| {
+            progress.trace.log(.verbose, .update, "plan.failed", "error={t}", .{err});
+            return err;
+        };
         break :blk remote;
     };
     const count = changes.downloads.items.len + changes.removals.items.len;
+    progress.trace.log(.verbose, .update, "plan.ready", "downloads={d} removals={d} check={} test_only={}", .{ changes.downloads.items.len, changes.removals.items.len, progress.check, progress.options.test_only });
     // Ready and Complete describe the same plan, including only removals
     // verified against the previous inventory and unchanged local digest.
     if (progress.channel != null and count != 0) {
@@ -322,6 +351,7 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
     if (progress.check or progress.options.test_only or progress.occupied or count == 0) {
         const current = try tree.openRoot(io, a, base, dest, inode);
         current.close(io);
+        progress.trace.log(.verbose, .update, "publication.skipped", "check={} test_only={} occupied={} changes={d} verified_bytes={d}", .{ progress.check, progress.options.test_only, progress.occupied, count, max_download - changes.remaining });
     } else {
         // The private staged directory is not the profile key. Only the
         // already authorized destination can supply a Ghost's saved page.
@@ -331,7 +361,10 @@ pub fn run(io: Io, a: Allocator, base: Bytes, root: Bytes, inode: Io.File.INode,
             const pages = try @import("../settings/personal.zig").encodings(io, scratch.allocator(), base);
             changes.encoding = pages.get(root) orelse .automatic;
         }
-        try publish(io, a, base, dest, inode, kind, prefix, manifest, &changes);
+        publish(io, a, base, dest, inode, kind, prefix, manifest, &changes) catch |err| {
+            progress.trace.log(.verbose, .update, "publication.failed", "error={t}", .{err});
+            return err;
+        };
     }
     return count;
 }

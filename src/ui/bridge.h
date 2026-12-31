@@ -7,6 +7,7 @@
 #include "ghost.h"
 #include "statistics.h"
 #include "inspector.h"
+#include "runtime_log.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -203,6 +204,7 @@ YWX_EXPORT const YasspWxApi *yassp_wx_api_v8(void);
 
 // Optional capabilities. The v6 inspector predates the script log page.
 YWX_EXPORT const YasspInspectorApi *yassp_wx_inspector_v2(void);
+YWX_EXPORT const YasspLogApi *yassp_wx_log_v1(void);
 // Populate a YWX_CHOICE row. Read its zero-based selection with get_value.
 typedef int YasspWxChoice(YasspWxView *, const char *id, const char *const *names, int count, int selected);
 YWX_EXPORT YasspWxChoice yassp_wx_choice_v1;

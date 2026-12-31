@@ -13,6 +13,8 @@ const messenger = @import("session/messenger.zig");
 const sntp = @import("session/sntp.zig");
 const Change = @import("settings/personal.zig").Change;
 const inspector = @import("settings/inspector.zig");
+const runtime_log = @import("runtime_log.zig");
+const Trace = runtime_log.Trace;
 const profile_data = @import("settings/user_info.zig");
 const DisplayRevision = @import("settings.zig").DisplayRevision;
 const ipc = @import("ipc.zig");
@@ -12458,6 +12460,190 @@ test "script documents preserve page and package names only for local interactiv
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
+test "runtime log binds an event, translation and timer to one flow without publishing private input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const log = &fixture.bridge.journal;
+    log.* = .init(s.io, s.gpa, .{ .enabled = true, .verbose = true, .packets = true });
+    try s.applySettings(a, .{ .settings = .{ .developer = true, .text_speed = 0 } });
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnDemo\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\0hello\\![timerraise,50,1,OnDone]\\e\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnTranslate\r\n") != null and std.mem.find(u8, raw, "Reference2: OnDemo\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValueNotify: \\![notify,OnTranslated]\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnSecret\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: hidden\\![raise,OnHidden,hidden]\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    _ = try s.send(a, .{ .id = "OnDemo" });
+    try s.advance(s.stage.player.due);
+    const due = s.timers.next() orelse return error.MissingTimer;
+    s.clock_second = Io.Clock.real.now(s.io).toSeconds();
+    try s.scheduled(a, due);
+    var flow: ?u64 = null;
+    var root_exchange: ?u64 = null;
+    var translation_exchange: ?u64 = null;
+    var notified = false;
+    var timer = false;
+    var script = false;
+    var lines = std.mem.tokenizeScalar(u8, log.report(a, ""), '\n');
+    while (lines.next()) |line| {
+        const entry = (try relay.decode(relay.Notice, a, line)).log_entry.?;
+        if (is(entry.event, "OnDemo")) {
+            try std.testing.expect(entry.wire != null and entry.status == 200);
+            flow = entry.flow;
+            root_exchange = entry.exchange;
+        } else if (is(entry.event, "OnTranslate")) {
+            try std.testing.expect(entry.flow == flow.? and entry.exchange != root_exchange.?);
+            translation_exchange = entry.exchange;
+        } else if (entry.category == .script and is(entry.event, "notify")) {
+            try std.testing.expectEqual(flow.?, entry.flow);
+            try std.testing.expectEqual(translation_exchange.?, entry.exchange);
+            notified = true;
+        } else if (is(entry.event, "OnDone")) {
+            try std.testing.expectEqual(flow.?, entry.flow);
+            timer = true;
+        } else if (is(entry.event, "script.original")) {
+            try std.testing.expectEqual(root_exchange.?, entry.exchange);
+            try std.testing.expect(std.mem.find(u8, entry.detail, "hello") != null);
+            script = true;
+        }
+    }
+    try std.testing.expect(notified and script and timer);
+    _ = try s.send(a, .{ .id = "OnSecret", .refs = &.{"hidden"}, .suppress_log = true });
+    try s.advance(s.stage.player.due);
+    const private = log.report(a, "");
+    try std.testing.expect(std.mem.find(u8, private, "hidden") == null);
+    try std.testing.expect(std.mem.find(u8, private, "\"wire\"") == null);
+    try std.testing.expect(std.mem.find(u8, private, "\"packet\":\"private\"") != null);
+}
+
+test "runtime log keeps prompt choice tooltips private on a continued public page" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const player = &s.stage.player;
+    try s.play(a, .{ .id = "OnAnswer", .suppress_log = true, .notranslate = true }, "\\q[hidden,answer]", .replace, 0);
+    try s.advance(player.due);
+    try s.play(a, .{ .id = "OnTalk", .notranslate = true }, "\\C\\q[public,next]", .replace, 0);
+    try s.advance(player.due);
+    const log = &fixture.bridge.journal;
+    log.* = .init(s.io, s.gpa, .{ .enabled = true, .packets = true });
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            try std.testing.expect(std.mem.find(u8, raw, "ID: balloon_tooltip\r\n") != null);
+            return "SHIORI/3.0 200 OK\r\nValue: tip\r\n\r\n";
+        }
+    }.exchange;
+    for ([_]u32{ 0, 1 }) |index| {
+        try s.feedback(a, .{
+            .input = .{ .kind = .move },
+            .hit = .{ .part = .balloon, .label = index, .link_revision = player.linkRevision(0), .choice_revision = player.link(0, index).?.revision },
+            .generation = s.stage.generation,
+            .feedback_id = index + 1,
+        });
+        var feedback = fixture.bridge.takeFeedback() orelse return error.MissingFeedback;
+        defer feedback.memory.deinit();
+        try std.testing.expectEqualStrings("tip", feedback.tip);
+        const entry = (try relay.decode(relay.Notice, a, log.report(a, ""))).log_entry.?;
+        if (index == 0) {
+            try std.testing.expect(entry.packet == .private and entry.wire == null);
+        } else try std.testing.expect(entry.packet == .captured and entry.wire != null);
+    }
+}
+
+test "runtime log attributes delayed voice and installation playback to the producing exchange" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]bool{ false, true }) |install| {
+        var fixture: ExplorerTest = undefined;
+        try fixture.init(a, tmp.dir);
+        defer fixture.deinit();
+        const s = &fixture.session;
+        const log = &fixture.bridge.journal;
+        log.* = .init(s.io, s.gpa, .{ .enabled = true, .verbose = true });
+        s.client.call = struct {
+            fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+                if (std.mem.find(u8, raw, "ID: OnVoiceRecognitionWord\r\n") != null or
+                    std.mem.find(u8, raw, "ID: OnVoiceRecognitionStatus\r\nReference0: 0\r\n") != null or
+                    std.mem.find(u8, raw, "ID: OnInstallBegin\r\n") != null)
+                    return "SHIORI/3.0 200 OK\r\nValue: spoken\r\n\r\n";
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            }
+        }.exchange;
+        {
+            var request = Arena.init(std.testing.allocator);
+            defer request.deinit();
+            const arena = request.allocator();
+            _ = try s.handle(arena, .{ .signal = &.{ .kind = if (install) .install_begin else .voice_begin } });
+            _ = try s.handle(arena, .{ .signal = &.{ .kind = if (install) .install_begin else .voice_result, .target = "word" } });
+        }
+        try s.advance(s.stage.player.due);
+        const id: Bytes = if (install) "OnInstallBegin" else "OnVoiceRecognitionStatus";
+        var producer: ?*const runtime_log.Entry = null;
+        var lines = std.mem.tokenizeScalar(u8, log.report(a, ""), '\n');
+        while (lines.next()) |line| {
+            const entry = (try relay.decode(relay.Notice, a, line)).log_entry.?;
+            if (is(entry.event, id) and entry.status == 200) producer = entry;
+        }
+        const unrelated = log.begin().child();
+        s.log_context = unrelated;
+        _ = try s.send(a, .{ .id = "OnOther" });
+        const now = s.stage.player.due + 2000;
+        if (install) try s.resumeInstallation(a, now) else try s.resumeVoice(a, now);
+        try std.testing.expectEqual(unrelated.exchange, s.log_context.exchange);
+        lines = std.mem.tokenizeScalar(u8, log.report(a, ""), '\n');
+        while (lines.next()) |line| {
+            const entry = (try relay.decode(relay.Notice, a, line)).log_entry.?;
+            if (!is(entry.event, "program.parsed")) continue;
+            try std.testing.expectEqual(producer.?.flow, entry.flow);
+            try std.testing.expectEqual(producer.?.exchange, entry.exchange);
+            break;
+        } else return error.MissingPlayback;
+    }
+}
+
+test "runtime log shortcut opens only for the developer and skips an active editor" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var fixture: ExplorerTest = undefined;
+    try fixture.init(a, tmp.dir);
+    defer fixture.deinit();
+    const s = &fixture.session;
+    const key = relay.Gesture{ .input = .{ .kind = .key, .vk = 'L', .ctrl = true } };
+    try s.gesture(a, key);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try s.applySettings(a, .{ .settings = .{ .developer = true } });
+    try s.gesture(a, key);
+    const notice = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqual(.open_inspector, notice.kind);
+    try std.testing.expectEqualStrings("runtime_log", notice.target);
+    try s.stage.prompt.open(s.gpa, .{ .kind = .communicate }, 0, .{});
+    try s.gesture(a, key);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
 test "information menu script log excludes password initializers and their submitted callbacks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15909,7 +16095,10 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     defer bridge.finish();
     var channel = Channel.init(bridge.io, bridge.gpa);
     defer channel.deinit();
+    const boot_trace = bridge.journal.begin();
+    boot_trace.log(.info, .lifecycle, "engine.load", "transport={s} charset={s} protocol={s}", .{ @tagName(g.transport), g.charset, g.legacy orelse "3.0" });
     channel.load(lifetime, exe, g, bridge.config.wine_prefix) catch |err| {
+        boot_trace.log(.critical, .lifecycle, "engine.load.failed", "{t}", .{err});
         bridge.failure = err;
         return;
     };
@@ -15923,6 +16112,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
         .screen = initial_screen,
         .plugins = .{ .wine_prefix = bridge.config.wine_prefix, .developer = bridge.config.settings.developer },
         .inspector = .{ .unlocked = bridge.config.settings.developer and !bridge.config.headless },
+        .log_context = boot_trace,
         .client = .{
             .context = &channel,
             .call = Channel.exchange,
@@ -15940,18 +16130,23 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
     defer self.deinit();
     self.startup() catch |err| {
+        boot_trace.log(.critical, .lifecycle, "startup.failed", "{t}", .{err});
         bridge.failure = err;
         return;
     };
+    boot_trace.log(.info, .lifecycle, "startup.complete", "generation={d} quiet={}", .{ self.stage.generation, self.stage.quiet });
+    self.log_context = .{};
     self.client.startup_default = null;
     bridge.booted.set(bridge.io);
     self.loop() catch |err| {
         self.vanish.reset(self.gpa);
+        bridge.journal.trace().log(.critical, .lifecycle, "session.failed", "{t}", .{err});
         std.log.err("{s} session: {t}", .{ g.name, err });
         bridge.signal(lifetime, .{ .kind = .failed }) catch {};
     };
     if (self.vanish.phase != .finished) self.reportDeparture() catch |err| std.log.warn("Ghost departure: {t}", .{err});
     self.teardown(lifetime) catch |err| {
+        bridge.journal.trace().log(.err, .lifecycle, "engine.unload.failed", "{t}", .{err});
         std.log.warn("SHIORI teardown: {t}", .{err});
         if (self.vanish.phase == .finished) bridge.signal(lifetime, .{ .kind = .failed }) catch {};
     };
@@ -15978,6 +16173,7 @@ const Session = struct {
     plugins: Plugins = .{},
     inspector: inspector.State = .{},
     inspector_memory: ?Arena = null,
+    log_context: Trace = .{},
     timers: directives.Timers = .{},
     archives: @import("session/script_archive.zig").Queue = .{},
     web: @import("web.zig").Manager = .{},
@@ -16143,6 +16339,8 @@ const Session = struct {
     /// Always unload, even if OnDestroy failed. A normal-ended bridge alone
     /// is not permission to recycle; only successful teardown emits readiness.
     fn teardown(self: *Session, a: Allocator) !void {
+        self.log_context = self.bridge.journal.begin();
+        defer self.log_context = .{};
         const channel = self.channel.?;
         if (channel.disconnection == null and channel.loaded) self.inspector.reset(a, self.inspectorDispatcher());
         const destroyed: anyerror!void = if (channel.disconnection) |err|
@@ -16155,6 +16353,7 @@ const Session = struct {
         channel.loaded = false;
         try destroyed;
         try unloaded;
+        self.log_context.log(.info, .lifecycle, "engine.unloaded", "reload={}", .{self.reload});
         try self.vanish.report(self.bridge, a);
     }
 
@@ -16543,7 +16742,11 @@ const Session = struct {
         pending.next += 1;
         pending.due = null;
         errdefer self.cancelVoiceReply();
-        try self.replaceTalk(a, .{ .event = talk.event, .script = talk.script, .external = talk.external, .depth = talk.depth, .voice_generation = pending.generation });
+        try self.resumeTalk(a, .{
+            .talk = .{ .event = talk.event, .script = talk.script, .external = talk.external, .depth = talk.depth, .voice_generation = pending.generation },
+            .log_flow = talk.log_flow,
+            .log_exchange = talk.log_exchange,
+        });
         if (pending.next == pending.talks.items.len) self.cancelVoiceReply();
     }
 
@@ -16697,6 +16900,15 @@ const Session = struct {
         };
     }
 
+    fn flowTrace(self: *Session) Trace {
+        return if (self.log_context.flow != 0) self.log_context else self.bridge.journal.begin();
+    }
+
+    fn callShiori(self: *Session, a: Allocator, ev: t.Event, word: ?events.Word, trace: Trace) !t.Answer {
+        const private = self.private_username or self.confidential_context or self.suppress_log or self.authority != .ghost or self.selected_audio != null;
+        return @import("runtime_log/shiori.zig").request(self.io, a, &self.client, trace, ev, word, private, &self.sound_access);
+    }
+
     fn send(self: *Session, a: Allocator, event: t.Event) anyerror!t.Answer {
         return self.fire(a, event, .replace, self.cause);
     }
@@ -16712,10 +16924,10 @@ const Session = struct {
         if (self.cause > max_depth or self.nesting >= 8) return error.EventChainLimit;
         var ev = event;
         ev.status = try self.status(a);
-        return self.exchange(a, ev, .replace);
+        return self.exchange(a, ev, .replace, self.flowTrace().child());
     }
 
-    fn exchange(self: *Session, a: Allocator, ev: t.Event, mode: Mode) !t.Answer {
+    fn exchange(self: *Session, a: Allocator, ev: t.Event, mode: Mode, trace: Trace) !t.Answer {
         // A native popup walks a fixed set of keys, not a script-selected
         // event chain. Only those top-level reads are outside the causal
         // count. Response bytes and nested ValueNotify still share limits.
@@ -16725,7 +16937,7 @@ const Session = struct {
         }
         self.bridge.requesting_since.store(relay.time(self.io), .release);
         defer self.bridge.requesting_since.store(0, .release);
-        const answer = try self.client.request(a, ev);
+        const answer = try self.callShiori(a, ev, null, trace);
         if (answer.raw.len > self.bytes_left) return error.EventChainLimit;
         self.bytes_left -= answer.raw.len;
         return answer;
@@ -16737,6 +16949,10 @@ const Session = struct {
 
     fn fireScoped(self: *Session, a: Allocator, event: t.Event, mode: Mode, depth: u8, selected: ?t.AudioReceipt) anyerror!t.Answer {
         if (inspector.reserved(event.id)) return error.DeveloperOnly;
+        const parent_trace = self.log_context;
+        self.log_context = self.flowTrace().child();
+        defer self.log_context = parent_trace;
+        errdefer self.log_context.log(.err, .shiori, "event.failed", "depth={d} mode={s}", .{ depth, @tagName(mode) });
         // The supervisor's update outlives a SHIORI unload/reload cycle.
         if (event.update_started) self.stage.clearBalloonCaption(.number);
         if (self.stage.player.traffic.observe(event)) self.stage.dirty = true;
@@ -16780,7 +16996,7 @@ const Session = struct {
         // a separate event namespace). It is not host playback authority.
         var request = ev;
         if (selected) |receipt| request.external = !receipt.local_origin;
-        const answer = try self.exchange(a, request, mode);
+        const answer = try self.exchange(a, request, mode, self.log_context);
         const prior_audio = self.selected_audio;
         self.selected_audio = if (!request.external and answer.external) null else selected;
         defer self.selected_audio = prior_audio;
@@ -16827,7 +17043,7 @@ const Session = struct {
             const s = self.owner;
             if (self.external or s.bridge.stop.isSet()) return null;
             if (self.depth >= max_depth or s.nesting >= 8 or s.bytes_left == 0) return error.EventChainLimit;
-            const response = try s.exchange(a, .{ .id = id, .status = self.status }, .replace);
+            const response = try s.exchange(a, .{ .id = id, .status = self.status, .confidential = self.confidential }, .replace, s.flowTrace().child());
             self.external = response.external;
             if (response.status != 200) return null;
             const value = response.value orelse return null;
@@ -16848,7 +17064,7 @@ const Session = struct {
             if (self.depth >= max_depth or s.nesting >= 8 or s.exchanges_left == 0 or s.bytes_left == 0)
                 return error.EventChainLimit;
             s.exchanges_left -= 1;
-            const response = try s.client.word(a, kind);
+            const response = try s.callShiori(a, .{ .id = @tagName(kind), .confidential = self.confidential }, kind, s.flowTrace().child());
             if (response.raw.len > s.bytes_left) return error.EventChainLimit;
             s.bytes_left -= response.raw.len;
             self.external = response.external;
@@ -16871,7 +17087,10 @@ const Session = struct {
             var request = event;
             request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external;
             request.confidential = self.confidential or self.owner.private_username;
-            const response = try self.owner.client.request(a, request);
+            const parent_trace = self.owner.log_context;
+            self.owner.log_context = self.owner.flowTrace().child();
+            defer self.owner.log_context = parent_trace;
+            const response = try self.owner.callShiori(a, request, null, self.owner.log_context);
             if (!request.external and response.external) self.owner.selected_audio = null;
             self.external = self.external or response.external;
             for (response.notifies) |script| try self.owner.restricted(a, script, self.external, self.depth, request.confidential);
@@ -16887,6 +17106,16 @@ const Session = struct {
 
     fn play(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len == 0) return;
+        const previous_trace = self.log_context;
+        self.log_context = self.flowTrace();
+        defer self.log_context = previous_trace;
+        self.preparePlayback(a, ev, text, mode, depth) catch |err| {
+            self.log_context.log(.err, .script, "script.failed", "mode={s} error={t}", .{ @tagName(mode), err });
+            return err;
+        };
+    }
+
+    fn preparePlayback(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
         if (text.len > @import("player.zig").scriptLimit(ev.external)) return error.ScriptLimit;
         const old_suppression = self.suppress_log;
         self.suppress_log = old_suppression or ev.suppress_log;
@@ -16918,8 +17147,12 @@ const Session = struct {
         const profile_only = self.private_username and !sensitive_reply and !state.external;
         // Retain only the original local reply, not the expansion of user
         // variables, references, inspector input, or a remote script.
-        if (self.inspector.unlocked and self.close_by == null and !private and !private_audio and !self.suppress_log and !state.external and ev.id.len != 0)
+        self.log_context.log(.info, .script, "script.prepare", "mode={s} depth={d} bytes={d} final={d} translate={} external={}", .{ @tagName(mode), depth, text.len, script.len, modern and !ev.notranslate, state.external });
+        if (self.inspector.unlocked and self.close_by == null and !private and !private_audio and !self.suppress_log and !state.external and ev.id.len != 0) {
             try self.inspector.record(self.gpa, text);
+            if (self.authority == .ghost and text.len <= runtime_log.max_detail and !@import("runtime_log/shiori.zig").sensitive(text))
+                self.log_context.write(self.log_context.token(), .{ .category = .script, .event = "script.original", .detail = text });
+        }
         if (mode == .replace or mode == .restricted_link or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
@@ -16928,7 +17161,7 @@ const Session = struct {
             event.update_talk = self.update_context or ev.update_talk;
             event.suppress_log = self.suppress_log;
             if (self.voice_reply) |*pending| {
-                if (pending.collecting) return pending.enqueue(event, script, state.external, depth);
+                if (pending.collecting) return pending.enqueue(event, script, state.external, depth, self.log_context);
                 if (self.voice_origin != pending.generation) self.cancelVoiceReply();
             }
             return self.replaceTalk(a, .{
@@ -16950,6 +17183,7 @@ const Session = struct {
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
             try self.stage.player.webReply(script);
+            self.stage.player.attachTrace(self.log_context);
             if (ev.marker) |marker| try self.stage.player.attribute(null, marker);
             self.web_caller_confidential = self.stage.player.confidential;
             self.stage.player.confidential = true;
@@ -16962,6 +17196,7 @@ const Session = struct {
         if (!player.busy or script.len == 0) return;
         const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
+        player.attachTrace(self.log_context);
         player.programs[player.depth - 1].selected_audio = self.selected_audio;
         player.private_audio = player.private_audio or private_audio;
         if (mode == .restart) player.programs[0].profile_only = profile_only;
@@ -17003,11 +17238,27 @@ const Session = struct {
         kind: enum { dialogue, restricted_link, web, sntp } = .dialogue,
     };
 
+    // Installation feedback is serialized. Reattach the live journal only
+    // when the producing exchange's translated script is ready to run.
+    const QueuedPlayback = struct {
+        talk: Playback,
+        log_flow: u64,
+        log_exchange: u64,
+    };
+
+    fn resumeTalk(self: *Session, a: Allocator, queued: QueuedPlayback) !void {
+        const previous_trace = self.log_context;
+        self.log_context = .{ .journal = &self.bridge.journal, .flow = queued.log_flow, .exchange = queued.log_exchange };
+        defer self.log_context = previous_trace;
+        try self.replaceTalk(a, queued.talk);
+    }
+
     fn replaceTalk(self: *Session, a: Allocator, talk: Playback) !void {
         // Installation and active-Shell refresh must reach SHIORI before
         // the supervisor proceeds. Only the translated playback is delayed.
         if (self.capturing_install and (self.pending_drop != null or self.playing_install or self.install_feedback.len != 0)) {
-            const data = try relay.encode(a, talk);
+            const trace = self.flowTrace();
+            const data = try relay.encode(a, QueuedPlayback{ .talk = talk, .log_flow = trace.flow, .log_exchange = trace.exchange });
             if (data.len > ipc.max_payload - self.install_feedback_bytes) return error.OutboxFull;
             const owned = try self.gpa.dupe(u8, data);
             errdefer self.gpa.free(owned);
@@ -17019,6 +17270,7 @@ const Session = struct {
         try self.finishTalk(a, true);
         if (talk.external or confidential) try self.savePublic();
         try self.stage.start(talk.script, talk.external or talk.kind == .sntp, relay.time(self.io));
+        self.stage.player.attachTrace(self.flowTrace());
         self.stage.player.programs[0].event_depth = talk.depth;
         self.stage.player.programs[0].profile_only = talk.profile_only;
         self.stage.player.programs[0].selected_audio = talk.selected_audio;
@@ -17167,6 +17419,8 @@ const Session = struct {
 
     fn issue(self: *Session, a: Allocator, command: t.Directive, confidential: bool, depth: u8) anyerror!void {
         var d = command;
+        d.log_flow = self.log_context.flow;
+        self.log_context.log(.verbose, if (d.delay != null) .timer else if (d.plugin) .plugin else .script, @tagName(d.kind), "depth={d} refs={d} delay_ms={d} repeat={}", .{ depth, d.refs.len, d.delay orelse 0, d.repeat });
         d.authority = self.authority;
         d.confidential = confidential or self.confidential_context;
         d.suppress_log = d.suppress_log or self.suppress_log;
@@ -18101,6 +18355,7 @@ const Session = struct {
             },
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
+                self.web.trace = self.flowTrace();
                 if (try self.web.start(a, self.bridge, stage.g, stage.generation, c.scope, self.depth + 1, c.args[1..], self.exe, stage.player.authority)) |failure| {
                     _ = try self.fire(a, try detached(a, failure), .web_reply, self.depth + 1);
                 }
@@ -18378,6 +18633,7 @@ const Session = struct {
 
     fn openMenu(self: *Session, a: Allocator, point: t.Point, scope: u32) !void {
         if (self.bridge.config.headless) return;
+        self.log_context.log(.info, .menu, "menu.open", "scope={d} custom={}", .{ scope, self.stage.ghost_menu });
         const resources = if (self.stage.ghost_menu) try menu.query(a, self.gpa, .{ .context = self, .call = menuResource }, scope) else &.{};
         var local: [4]t.Resource = undefined;
         var flags = std.ArrayList(t.Resource).initBuffer(&local);
@@ -18691,6 +18947,17 @@ const Session = struct {
     }
 
     fn gesture(self: *Session, a: Allocator, g: relay.Gesture) !void {
+        const previous_trace = self.log_context;
+        self.log_context = self.bridge.journal.begin();
+        defer self.log_context = previous_trace;
+        errdefer self.log_context.log(.err, .input, "gesture.failed", "kind={s}", .{@tagName(g.input.kind)});
+        if (g.os_event) |event| {
+            self.log_context.log(.info, .lifecycle, @tagName(event.change), "", .{});
+        } else if (g.control) |cmd| {
+            self.log_context.log(.info, .menu, @tagName(cmd.kind), "scope={d}", .{cmd.scope});
+        } else if (!g.feedback_only and g.input.kind != .tick and g.input.kind != .text and g.editor_serial == 0) {
+            self.log_context.log(if (g.input.kind == .move) .verbose else .info, .input, @tagName(g.input.kind), "scope={d} part={s} generation={d}", .{ g.hit.scope, @tagName(g.hit.part), g.generation });
+        }
         if (g.pad_only) {
             if (self.close_by != null or self.done or self.cached) return;
             if (g.input.kind == .focus_lost) {
@@ -18851,6 +19118,10 @@ const Session = struct {
                     prompt.toggleSend();
                     if (self.stage.ghost_menu) prompt.position = try self.editorPosition(a, "scriptbox");
                     self.stage.dirty = true;
+                    return;
+                }
+                if (self.inspector.unlocked and input.ctrl and !input.shift and !input.alt and input.vk == 'L') {
+                    if (input.repeat == 1) try self.userControl(a, .{ .kind = .open_inspector, .scope = input.window.scope, .value = "runtime_log" });
                     return;
                 }
                 if (self.inspector.unlocked and input.ctrl and input.shift and !input.alt and input.vk == 'I')
@@ -19073,7 +19344,7 @@ const Session = struct {
         const data = self.install_feedback.popFront() orelse return;
         defer self.gpa.free(data);
         self.install_feedback_bytes -= data.len;
-        try self.replaceTalk(a, try relay.decode(Playback, a, data));
+        try self.resumeTalk(a, try relay.decode(QueuedPlayback, a, data));
         self.playing_install = true;
     }
 
@@ -19712,6 +19983,20 @@ const Session = struct {
     }
 
     fn handle(self: *Session, a: Allocator, command: relay.Command) !Bytes {
+        const previous_trace = self.log_context;
+        self.log_context = self.bridge.journal.begin();
+        defer self.log_context = previous_trace;
+        switch (command) {
+            .signal => |msg| self.log_context.log(.verbose, .ipc, @tagName(msg.kind), "scope={d} depth={d}", .{ msg.scope, msg.depth }),
+            .frame => |frame| self.log_context.log(.info, .network, "sstp.receive", "kind={s} bytes={d}", .{ @tagName(frame.kind), frame.payload.len }),
+        }
+        return self.dispatchCommand(a, command) catch |err| {
+            self.log_context.log(.err, .ipc, "command.failed", "{t}", .{err});
+            return err;
+        };
+    }
+
+    fn dispatchCommand(self: *Session, a: Allocator, command: relay.Command) !Bytes {
         if (self.cached and (command != .signal or command.signal.kind != .cache_restore)) return error.GhostStopped;
         const frame = switch (command) {
             .signal => |msg| {
@@ -19975,6 +20260,9 @@ const Session = struct {
         try self.sntp.poll(a, self.clockHost(), now);
         if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
             defer delivery.finish();
+            const previous_trace = self.log_context;
+            self.log_context = delivery.job.trace;
+            defer self.log_context = previous_trace;
             if (delivery.sync) self.stage.player.due = @max(now, self.stage.player.due);
             _ = try self.fire(a, delivery.event, .web_reply, delivery.depth);
         }
@@ -20030,6 +20318,10 @@ const Session = struct {
         // Bound any one pass even if several hundred timers expire together.
         for (0..16) |_| {
             const d = try self.timers.pop(self.gpa, a, now) orelse break;
+            const previous_trace = self.log_context;
+            self.log_context = if (d.log_flow != 0) .{ .journal = &self.bridge.journal, .flow = d.log_flow } else self.bridge.journal.begin();
+            defer self.log_context = previous_trace;
+            self.log_context.log(.verbose, .timer, "timer.fire", "kind={s} repeat={}", .{ @tagName(d.kind), d.repeat });
             try self.directive(a, d, 0, null);
         }
     }
@@ -20099,6 +20391,9 @@ const Session = struct {
                 return err;
             };
             self.invalidateStaleHover();
+            const previous_trace = self.log_context;
+            self.log_context = stage.player.currentTrace();
+            defer self.log_context = previous_trace;
             // step can pop multiple embeds and immediately return an effect
             // from their caller. Attribute it to the actual executing frame.
             if (stage.player.busy) self.depth = stage.player.programs[stage.player.depth - 1].event_depth;
@@ -20200,6 +20495,7 @@ const Session = struct {
                     };
                 },
                 .control => |c| {
+                    self.log_context.log(.verbose, .player, "control", "kind={s} scope={d}", .{ @tagName(c.kind), c.scope });
                     if (c.kind == .animation or c.kind == .surface) drew = true;
                     self.voice_origin = stage.player.voice_generation;
                     defer self.voice_origin = null;
@@ -20260,6 +20556,7 @@ const Session = struct {
 
     fn playback(self: *Session, a: Allocator) void {
         self.advance(relay.time(self.io)) catch |err| {
+            self.stage.player.currentTrace().log(.err, .player, "playback.failed", "{t}", .{err});
             std.log.warn("playback: {t}", .{err});
             self.boot_pending = false;
             self.abortVanish(a);

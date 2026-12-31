@@ -208,7 +208,12 @@ pub fn tooltip(a: Allocator, hit: t.Hit) !t.Event {
 }
 
 pub fn choiceTooltip(a: Allocator, link: t.Link) !t.Event {
-    return .{ .id = "balloon_tooltip", .refs = try linkRefs(a, link, false), .external = link.external };
+    return .{
+        .id = "balloon_tooltip",
+        .refs = try linkRefs(a, link, false),
+        .external = link.external,
+        .suppress_log = link.suppress_log,
+    };
 }
 
 pub fn mouse(a: Allocator, id: Bytes, input: t.Input, hit: t.Hit) !t.Event {
