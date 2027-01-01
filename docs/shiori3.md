@@ -23,7 +23,7 @@
 | 方法或标头 | SSP 用途 | YASSP | 核心 |
 | --- | --- | --- | --- |
 | `GET` | 期待通过 `Value` 得到结果 | 支持。按 ID 区分事件脚本和文本资源 | 未标注 |
-| `NOTIFY` | 不期待返回值，忽略普通 `Value`；同一 ID 可按情境改用 `GET` | 支持。启动通知以及忙时的秒、分钟事件用 `NOTIFY`；可以说话时后两者用 `GET`。另见 `ValueNotify` | 未标注 |
+| `NOTIFY` | 不期待返回值，忽略普通 `Value`；同一 ID 可按情境改用 `GET` | 支持。启动通知以及忙时的秒、分钟事件用 `NOTIFY`；可以说话时后两者用 `GET`。仅对 Materia 583 的 F.I.R.S.T. 3.0.661，包装器用 `GET` 交付通知，会话仍忽略普通 `Value`。另见 `ValueNotify` | 未标注 |
 | `Charset` | 声明编码，建议放在首个标头，至少在非 ASCII 内容前 | 支持。生成请求时首个标头为 Ghost 的编码，整条报文按此编码发送 | 未标注 |
 | `Sender` | 事件发送者 | 支持。默认 `YASSP`；跨 Ghost、插件回调和 SSTP 按来源填写。SSTP 缺 `Sender` 时可用 `User-Agent` | 未标注 |
 | `SenderType`（2.5.05 起） | 发送者属性，可用逗号组合；`OnTranslate` 继承原事件属性 | 部分。生成下表所列组合，翻译时沿用原属性；解析器按逗号拆项 | 否（SSP 扩展） |

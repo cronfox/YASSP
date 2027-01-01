@@ -101,6 +101,8 @@ PNA 遮罩按左上角对齐，不拉伸。与 PNG 尺寸不同时，超出部�
 - **Linux**：先按 `ghost/master/descript.txt` 的 [`shiori`](https://ukatech.shillest.net/ukadoc-spec/descript/ghost/descript-txt/shiori.md) 定位文件，未指定时才从已知候选中选择。检查实际文件头和架构，不凭后缀判断。若 PE 版本资源的 `ProductName` 对应 YAYA、里々或华和梨，检查该文件同目录的 `libaya5.so`、`libsatori.so` 或 `libshiori.so`。匹配宿主架构的 ELF 走原生 Wrapper；没有匹配项的 i386 DLL 需 Wine 和 i386 Wrapper。原生库选中后若初始化失败，不会自动重启另一份引擎。直接向 `module` 传入库文件可指定确切实现。
 - **标准输入输出**：独立的 `shiori_transport` 直接连接引擎子进程。SHIOLINK 使用 `*S:` 回显同步，实验性 [SHIORI-EXE](https://emily.shillest.net/specwiki/?SSP/仕様妄想メモ/SHIORI-EXE) 按函数名和字节数分帧。两者都传递 SHIORI/2.x 或 3.0 报文，复用 `shiori_wire` 方法与版本判定，不套用 DLL Wrapper 或内部 IPC 格式。
 
+**Materia 583 内置的「さくら」**：可直接选择解出的 `ghost/first` 目录。仅对随包的 `first.dll`（F.I.R.S.T. 3.0.661，文件指纹匹配）兼容其启动时的本体名检查，默认用 Shift_JIS 收发对话。无需运行 Materia、改名或修改原 DLL。同名的其他版本不适用。引擎仍会在包内写入存档。
+
 ## 桌面预览和验证范围
 
 `preview` 显示可拖动、缩放的透明静态窗口。核对标准错误中的 `preview:` 后端名，不要仅凭桌面会话类型判断实际路径。

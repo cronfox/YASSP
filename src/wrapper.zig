@@ -7,6 +7,7 @@ const testing = std.testing;
 const ipc = @import("ipc.zig");
 const protocol = @import("protocol.zig");
 const version = @import("wrapper/pe_version.zig");
+const first = @import("wrapper/first.zig");
 const windows = builtin.os.tag == .windows;
 const Machine = std.coff.IMAGE.FILE.MACHINE;
 
@@ -159,6 +160,16 @@ pub fn transfer(bytes: Bytes) ![*]u8 {
     return ptr;
 }
 
+// F.I.R.S.T. only understands GET. Keep the original request and its
+// notification semantics in the session; change just the DLL's owned copy.
+fn requestInput(payload: Bytes, materia_first: bool) ![]u8 {
+    const notify = materia_first and std.mem.startsWith(u8, payload, "NOTIFY SHIORI/3.0\r\n");
+    const bytes = if (notify) payload["NOTIFY".len - "GET".len ..] else payload;
+    const input = try transfer(bytes);
+    if (notify) input[0..3].* = "GET".*;
+    return input[0..bytes.len];
+}
+
 fn release(ptr: [*]const u8) void {
     if (windows) {
         _ = Win.GlobalFree(@constCast(ptr));
@@ -206,6 +217,7 @@ const Module = struct {
     request: Request,
     unload: ?Unload,
     retains_request: bool,
+    materia_first: bool,
 
     fn open(io: Io, allocator: Allocator, kind: Bytes, dll_path: Bytes) !Module {
         const headline = std.mem.eql(u8, kind, "headline");
@@ -225,11 +237,14 @@ const Module = struct {
         const loadu = lib.lookup(Load, "loadu");
         const load = loadu orelse lib.lookup(Load, "load");
         const unload = lib.lookup(Unload, "unload");
+        const materia_first = windows and builtin.cpu.arch == .x86 and std.mem.eql(u8, kind, "shiori") and try first.matches(io, path);
         // Stateless SAORIs and execute-only HEADLINE modules have no lifecycle.
         if (load) |init| {
             if (unload == null) return error.MissingUnload;
             const dir = path[0 .. path.len - Io.Dir.path.basename(path).len];
             const encoded = if (loadu != null) dir else try legacyDirectory(arena, dir);
+            const hook = if (materia_first) try first.LoadHook.install(lib.handle, init) else null;
+            defer if (hook) |active| active.restore();
             if (init(try transfer(encoded), @intCast(encoded.len)) == 0) return error.ModuleLoadFailed;
         } else if (unload != null or (!saori and !headline)) return error.MissingLoad;
 
@@ -240,6 +255,7 @@ const Module = struct {
             .library = lib,
             .request = request,
             .unload = unload,
+            .materia_first = materia_first,
             .retains_request = !windows and lib.lookup(*anyopaque, "CI_check_failed") != null and
                 lib.lookup(*anyopaque, "multi_CI_check_failed") != null,
         };
@@ -257,14 +273,16 @@ const Module = struct {
     fn close(self: Module) !void {
         const ok = if (self.unload) |unload| unload() != 0 else true;
         try self.library.unload();
-        if (!ok) return error.UnloadFailed;
+        // This Delphi build never initializes unload's Boolean result.
+        // Always run cleanup and check FreeLibrary, not that undefined byte.
+        if (!ok and !self.materia_first) return error.UnloadFailed;
     }
 
     fn call(self: Module, payload: Bytes) !Bytes {
-        var len: c_long = @intCast(payload.len);
-        const input = try transfer(payload);
-        const result = self.request(input, &len) orelse return error.NullModuleResponse;
-        if (self.retains_request and result != input) release(input);
+        const input = try requestInput(payload, self.materia_first);
+        var len: c_long = @intCast(input.len);
+        const result = self.request(input.ptr, &len) orelse return error.NullModuleResponse;
+        if (self.retains_request and result != input.ptr) release(input.ptr);
         errdefer release(result);
         return try responseBytes(result, len);
     }
@@ -500,6 +518,22 @@ test "native peer must be a regular same-architecture ELF beside the selected mo
     elf[18] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "engines/libshiori.so", .data = &elf });
     try testing.expectEqual(null, try nativePeer(io, arena, selected, .kawari));
+}
+
+test "F.I.R.S.T. receives GET for 3.0 notifications without losing security, references or the ABI terminator" {
+    const headers = " SHIORI/3.0\r\nSecurityLevel: external\r\nID: OnSecondChange\r\nReference0: \x95\x5c\r\n\r\n";
+    const notify = "NOTIFY" ++ headers;
+    for ([_]struct { bool, Bytes, Bytes }{
+        .{ true, notify, "GET" ++ headers },
+        .{ false, notify, notify },
+        .{ true, "GET" ++ headers, "GET" ++ headers },
+        .{ true, "NOTIFY OtherGhostName SHIORI/2.3\r\n\r\n", "NOTIFY OtherGhostName SHIORI/2.3\r\n\r\n" },
+    }) |case| {
+        const input = try requestInput(case[1], case[0]);
+        defer release(input.ptr);
+        try testing.expectEqualStrings(case[2], input);
+        try testing.expectEqual(0, input.ptr[input.len]);
+    }
 }
 
 test "ABI lengths preserve embedded zeros and reject negative or oversized replies" {

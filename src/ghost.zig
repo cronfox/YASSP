@@ -549,7 +549,9 @@ pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghos
     };
     const version = ghost.@"shiori.version" orelse "3.0";
     const legacy = @import("shiori_wire").legacy(version);
-    const automatic: Bytes = if (legacy) "Shift_JIS" else "UTF-8";
+    const dll = if (ini != null) link.executable else try shioriPath(io, arena, master, ghost.shiori, transport);
+    const materia_first = ini == null and transport == .dll and try @import("wrapper/first.zig").matches(io, dll);
+    const automatic: Bytes = if (legacy or materia_first) "Shift_JIS" else "UTF-8";
     const use_saved = ghost.@"shiori.encoding" == null and encoding != .automatic;
     var result: Ghost = .{
         .root = dir,
@@ -567,7 +569,7 @@ pub fn loadConfigured(io: Io, arena: Allocator, root: Bytes, saved: Bytes) !Ghos
         .balloon_descriptor = decoded.display,
         .profile_descriptor = decoded.profile(),
         .legacy = if (legacy) version else null,
-        .dll = if (ini != null) link.executable else try shioriPath(io, arena, master, ghost.shiori, transport),
+        .dll = dll,
         .shell = shell,
         .shell_name = try displayName(arena, skin.name orelse "default"),
         .charset = ghost.@"shiori.encoding" orelse if (use_saved) encoding.label() else automatic,
@@ -658,6 +660,23 @@ test "locale menu encoding survives reopening only its Ghost and never supersede
     try testing.expectEqualStrings("表", (try loadConfigured(io, a, root, saved.encoding)).name);
     try personal.remember(io, a, root, root, .{ .encoding = .automatic }, .{});
     try testing.expectEqualStrings("", (try personal.load(io, a, root, root, .{})).encoding);
+}
+
+test "an unrelated first.dll with the same size keeps the default SHIORI charset" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    try tmp.dir.createDirPath(io, "ghost/master");
+    try tmp.dir.createDirPath(io, "shell/master");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,さくら\nshiori,first.dll\nkero.name,うにゅう\n" });
+    const file = try tmp.dir.createFile(io, "ghost/master/first.dll", .{});
+    try file.setLength(io, 890880);
+    file.close(io);
+    const g = try load(io, a, try tmp.dir.realPathFileAlloc(io, ".", a));
+    try testing.expectEqualStrings("UTF-8", g.charset);
 }
 
 test "ghost: only the Ghost descriptor's identity metadata determines its package UUID" {
