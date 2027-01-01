@@ -1380,10 +1380,13 @@ pub const Player = struct {
             p.current = try p.slot(std.fmt.parseUnsigned(u32, first, 10) catch return null);
         } else if (is(name, "s")) {
             if (first.len == 0) return null;
-            const id = if (is(first, "default") or is(first, "reset")) p.defaultPose(s.id) else std.fmt.parseInt(i32, first, 10) catch {
+            var id = if (is(first, "default") or is(first, "reset")) p.defaultPose(s.id) else std.fmt.parseInt(i32, first, 10) catch {
                 if (p.external) return null;
                 return .{ .control = .{ .kind = .surface, .scope = s.id, .value = first, .args = args } };
             };
+            // SSP uses the partner range for \s0…\s9 on every nonzero
+            // scope. Bracketed IDs (including \s[0]) are absolute.
+            if (s.id != 0 and token.raw.len == "\\s0".len) id += 10;
             if (id < -1 or (s.pose == id and (id == -1 or p.external))) return null;
             if (defined_only) |shell| if (id >= 0 and !shell.hasDefinition(@intCast(id))) return null;
             try p.setSurface(s.id, id);
@@ -1924,6 +1927,19 @@ test "player leaves decoded commands and both kinds of literal regions inert thr
     try testing.expect(p.surface(1) == null);
 }
 
+test "short surfaces use the partner range on nonzero scopes but bracketed IDs stay absolute" {
+    var p = Player.init(testing.allocator, 0, 11);
+    defer p.deinit();
+    try p.start("\\1\\s0\\s[0]\\u\\s9\\p[1]\\s1\\0\\s2\\p[2]\\s2\\s[2]", false, 0);
+    for ([_]u32{ 10, 0, 19, 11, 2, 12, 2 }, [_]u32{ 1, 1, 1, 1, 0, 2, 2 }) |pose, scope| {
+        const change = try expectStep(&p, 0, .control);
+        try testing.expectEqual(scope, change.scope);
+        try testing.expectEqual(pose, change.number);
+        try testing.expectEqual(@as(i32, @intCast(pose)), p.surface(scope).?);
+    }
+    try expectStep(&p, 0, .finished);
+}
+
 test "player keeps character references on the selected scope across short and bracketed surface changes" {
     var p = Player.init(testing.allocator, 0, null);
     defer p.deinit();
@@ -1933,7 +1949,7 @@ test "player keeps character references on the selected scope across short and b
     const short = try expectStep(&p, 0, .control);
     try testing.expectEqual(.surface, short.kind);
     try testing.expectEqual(2, short.scope);
-    try testing.expectEqual(1, short.number);
+    try testing.expectEqual(11, short.number);
     const long = try expectStep(&p, 0, .control);
     try testing.expectEqual(12, long.scope);
     try testing.expectEqual(100, long.number);
