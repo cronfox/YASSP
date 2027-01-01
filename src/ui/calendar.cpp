@@ -5,6 +5,11 @@
 #include <wx/generic/calctrlg.h>
 #include <algorithm>
 #include <array>
+#ifndef __WXMSW__
+#include <ctime>
+#include <cwchar>
+#include <locale.h>
+#endif
 #include <memory>
 #include <string>
 #include <utility>
@@ -80,6 +85,39 @@ struct CalendarWindow {
     uint64_t generation = 0;
     bool submitting = false;
     std::string providerText, inboxText, titleText, timeText;
+
+#ifndef __WXMSW__
+    // Resolve LC_ALL / LC_TIME / LANG without changing the host's locale.
+    const locale_t timeLocale = newlocale(LC_TIME_MASK, "", nullptr);
+    ~CalendarWindow() {
+        if (timeLocale) freelocale(timeLocale);
+    }
+#endif
+
+    wxString shortDate(const wxDateTime& date) const {
+        // The picker supplies a civil date, not an instant to convert via UTC.
+        auto day = date.GetTm();
+        std::array<wchar_t, 128> text;
+#ifdef __WXMSW__
+        SYSTEMTIME selected{};
+        selected.wYear = static_cast<WORD>(day.year);
+        selected.wMonth = static_cast<WORD>(day.mon + 1);
+        selected.wDay = day.mday;
+        if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &selected, nullptr,
+                            text.data(), static_cast<int>(text.size()), nullptr))
+            return wxString(text.data());
+#else
+        std::tm selected{};
+        selected.tm_year = day.year - 1900;
+        selected.tm_mon = day.mon;
+        selected.tm_mday = day.mday;
+        selected.tm_wday = day.GetWeekDay();
+        selected.tm_yday = day.yday;
+        if (timeLocale && wcsftime_l(text.data(), text.size(), L"%x", &selected, timeLocale))
+            return wxString(text.data());
+#endif
+        return date.FormatISODate();
+    }
 
     void resetGrant() {
         authorized->SetValue(false);
@@ -185,7 +223,7 @@ struct CalendarWindow {
             for (unsigned i = 1; i <= 31; ++i) picker->Mark(i, (marks & (1u << i)) != 0);
             picker->Refresh();
         }
-        heading->SetLabelText(date.FormatDate());
+        heading->SetLabelText(shortDate(date));
         details->ChangeValue(schedule.text(date));
         details->ShowPosition(0);
     }
