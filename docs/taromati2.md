@@ -53,7 +53,7 @@ YASSP 通过 [Karikeiyaku](usage.md#karikeiyakuwine-下的-ghost-兼容补丁) �
 | 引擎内部扩展 | 部分通过 | 在独立的原引擎调用中观察到 `debeso.dll`、`lunar.dll` 和 `ChConverter.dll` 加载。已确认数据库文件创建，不把模块加载当作农历或转换结果正确的证明 |
 | Mini 音乐播放器 | 通过本地选曲检查 | 在隔离桌面的原版轻量包中用「添加文件」和「添加目录」选取包外的静音样本。实测 48 秒 MP3 的暂停、继续、停止和切歌，MP3 结束后可自动播放下一首 FLAC。使用空音频输出，未检查音箱音质或歌词同步 |
 
-默认 `ssp` 模式下，重载 Ghost 或重启后可以直接播放旧歌单中的本地文件，包括 Wine 的 `Z:\` 路径。受限模式不把歌单当成授权；请在播放器中重新选择文件或其所在目录。可用格式见[本地音乐](usage.md#ghost-音效和本地音乐)。
+重载 Ghost 或重启后可以直接播放旧歌单中的本地文件，包括 Wine 的 `Z:\` 路径。可用格式见[本地音乐](usage.md#ghost-音效和本地音乐)。
 
 SSP 2.9.53 的事件对照使用原创 SHIORI 探针和本地安装包，不是第三方 Ghost 存档测试。`OnCloseAll` 返回 `400` 或 `204` 后均收到 `OnClose`；`OnInstallCompleteEx` 返回这两种状态后均收到 `OnInstallComplete`。单包成功拖放也收到 `OnInstallCompleteAll`。这些是特定事件的兼容行为，不能将其他事件的 `400` 当作成功或空响应。
 

@@ -34,27 +34,24 @@ const startup = [_]Row{
     .{ .kind = .check, .id = "ghost_menu" },
 } ++ if (builtin.os.tag == .linux) [_]Row{.{ .kind = .button, .id = "wine_settings" }} else [_]Row{};
 
-const programs = [_]Row{
-    .{ .kind = .choice, .id = "program_mode" },
-    .{ .kind = .note, .id = "program_help" },
-    .{ .kind = .note, .id = "program_ssp_warning" },
-} ++ if (builtin.os.tag == .linux) [_]Row{
-    .{ .kind = .check, .id = "map_windows_programs" },
-    .{ .kind = .note, .id = "program_mapping_help" },
-} else [_]Row{};
+const general = [_]Section{
+    .{ .title = .interface_group, .rows = &.{
+        .{ .kind = .language, .id = "language", .other = "import_language" },
+        .{ .kind = .note, .id = "language_help" },
+        .{ .kind = .choice, .id = "balloon_encoding" },
+        .{ .kind = .choice, .id = "readme_encoding" },
+    } },
+    .{ .title = .menu_group, .rows = &startup },
+} ++ if (builtin.os.tag == .linux) [_]Section{
+    .{ .title = .program_group, .rows = &.{
+        .{ .kind = .check, .id = "map_windows_programs" },
+        .{ .kind = .note, .id = "program_mapping_help" },
+    } },
+} else [_]Section{};
 
 pub fn sections(comptime page: Page) []const Section {
     return switch (page) {
-        .general => &.{
-            .{ .title = .interface_group, .rows = &.{
-                .{ .kind = .language, .id = "language", .other = "import_language" },
-                .{ .kind = .note, .id = "language_help" },
-                .{ .kind = .choice, .id = "balloon_encoding" },
-                .{ .kind = .choice, .id = "readme_encoding" },
-            } },
-            .{ .title = .menu_group, .rows = &startup },
-            .{ .title = .program_group, .rows = &programs },
-        },
+        .general => &general,
         .playback => &.{
             .{ .title = .media_group, .rows = &.{
                 .{ .kind = .note, .id = "media_help" },

@@ -101,19 +101,7 @@ pub const Personal = struct {
     baseware_version: Bytes = "",
     talk: t.TalkOptions = .{},
     user_info: ?user.Grant = null,
-    web_origins: ?struct { owner: user.Owner, origins: []const Bytes } = null,
-    permission_mode: ?@import("../permissions.zig").Mode = null,
     encoding: Bytes = "",
-
-    fn webOriginsFor(self: *const Personal, owner: user.Owner) []const Bytes {
-        const grant = self.web_origins orelse return &.{};
-        return if (std.meta.eql(grant.owner, owner)) grant.origins else &.{};
-    }
-
-    pub fn allowsWebOrigin(self: *const Personal, owner: user.Owner, origin: Bytes) bool {
-        for (self.webOriginsFor(owner)) |saved| if (std.mem.eql(u8, saved, origin)) return true;
-        return false;
-    }
 
     pub fn movementFor(self: *const Personal, shell: Bytes) t.Movement {
         for (self.movements) |entry| if (same(entry.shell, shell)) return entry.mode;
@@ -194,66 +182,7 @@ const limit = 4 * 1024 * 1024;
 const Record = struct { root: Bytes, choices: Personal };
 const Revision = Settings.DisplayRevision;
 
-test "permission mode overrides are isolated by Ghost root and survive unrelated edits and moves" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool = std.heap.ArenaAllocator.init(testing.allocator);
-    defer pool.deinit();
-    const a = pool.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{
-        .sub_path = file_name,
-        .data =
-        \\[{"root":"/ghost/one","choices":{"permission_mode":"restricted","topmost":true}},
-        \\ {"root":"/other/ghost/one","choices":{"permission_mode":"ssp"}},
-        \\ {"root":"/ghost/two","choices":{"quiet":true}},
-        \\ {"root":"/ghost/three","choices":{"permission_mode":null}}]
-        ,
-        .flags = .{ .permissions = permissions },
-    });
-    try configure(io, a, base, "/ghost/one", .{}, null);
-    try recordBaseware(io, a, base, "/other/ghost/one", "1.0");
-    try remember(io, a, base, "/ghost/two", .{ .shell_scale = 125 }, .{});
-    const restricted = try load(io, a, base, "/ghost/one", .{});
-    try testing.expectEqual(null, restricted.topmost);
-    try testing.expectEqual(.restricted, restricted.permission_mode.?);
-    try testing.expectEqual(.ssp, (try load(io, a, base, "/other/ghost/one", .{})).permission_mode.?);
-    for ([_]Bytes{ "/ghost/two", "/ghost/three", "/ghost/one/sub", "one", "" }) |root|
-        try testing.expectEqual(null, (try load(io, a, base, root, .{})).permission_mode);
-    try moved(io, a, base, "/ghost/one", "/other/ghost/one", true);
-    try testing.expectEqual(.restricted, (try load(io, a, base, "/other/ghost/one", .{})).permission_mode.?);
-    try testing.expectEqual(null, (try load(io, a, base, "/ghost/one", .{})).permission_mode);
-}
-
-test "invalid Ghost permission modes never become explicit or inherited SSP" {
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool = std.heap.ArenaAllocator.init(testing.allocator);
-    defer pool.deinit();
-    const a = pool.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.writeFile(io, .{
-        .sub_path = file_name,
-        .data =
-        \\[{"root":"unknown","choices":{"permission_mode":"unknown"}},
-        \\ {"root":"number","choices":{"permission_mode":0}},
-        \\ {"root":"ordinal","choices":{"permission_mode":"0"}},
-        \\ {"root":"object","choices":{"permission_mode":{"name":"ssp"}}},
-        \\ {"root":"duplicate","choices":{"permission_mode":"ssp"}},
-        \\ {"root":"duplicate","choices":{"permission_mode":"restricted"}}]
-        ,
-        .flags = .{ .permissions = permissions },
-    });
-    try remember(io, a, base, "unknown", .{ .quiet = true }, .{});
-    for ([_]Bytes{ "unknown", "number", "ordinal", "object" }) |root|
-        try testing.expectEqual(.restricted, (try load(io, a, base, root, .{})).permission_mode.?);
-    try testing.expectError(error.InvalidGhostPreferences, load(io, a, base, "duplicate", .{}));
-    try testing.expectError(error.InvalidGhostPreferences, recordBaseware(io, a, base, "duplicate", "1.0"));
-}
-
-test "web origin grants persist only for the same root and owner without overwriting other choices" {
+test "editing a legacy Ghost drops modes and sites but keeps private profile grants and Wine choices" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -262,36 +191,47 @@ test "web origin grants persist only for the same root and owner without overwri
     const a = pool.allocator();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const owner = user.Owner.init(10, "name,One");
-    const replacement = user.Owner.init(11, "name,One");
-    const first = "https://example.test";
-    const second = "http://localhost:8181";
-    try testing.expectError(error.InvalidGhostPreferences, grantWebOrigin(io, a, base, "", owner, first));
-    try grantWebOrigin(io, a, base, "one", owner, first);
-    try grantWebOrigin(io, a, base, "two", owner, second);
-    _ = try applyOptions(io, a, base, "one", null, "/wine/one", .{ .owner = owner, .info = .{ .nickname = "Pat" } });
-    try grantWebOrigin(io, a, base, "one", owner, second);
-    try grantWebOrigin(io, a, base, "one", owner, first);
-    try remember(io, a, base, "one", .{ .quiet = true }, .{});
+    const legacy = try std.json.Stringify.valueAlloc(a, .{
+        .{ .root = "one", .choices = .{
+            .permission_mode = "restricted",
+            .web_origins = .{ .owner = owner, .origins = .{"https://example.test"} },
+            .wine_prefix = "/wine/one",
+            .user_info = user.Grant{ .owner = owner, .info = .{ .nickname = "Pat" } },
+        } },
+        .{ .root = "two", .choices = .{ .permission_mode = "ssp", .topmost = true } },
+    }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = file_name, .data = legacy, .flags = .{ .permissions = permissions } });
 
+    try remember(io, a, base, "one", .{ .quiet = true }, .{});
     const one = try load(io, a, base, "one", .{});
     try testing.expect(one.quiet);
     try testing.expectEqualStrings("/wine/one", one.wine_prefix);
     try testing.expectEqualStrings("Pat", one.user_info.?.authorized(owner).?.nickname);
-    try testing.expectEqual(2, one.web_origins.?.origins.len);
-    try testing.expect(one.allowsWebOrigin(owner, first));
-    try testing.expect(one.allowsWebOrigin(owner, second));
-    for ([_]Bytes{ "http://example.test", "https://example.test:8443", "https://sub.example.test", "http://localhost" }) |other|
-        try testing.expect(!one.allowsWebOrigin(owner, other));
-    try testing.expect(!one.allowsWebOrigin(replacement, first));
-    try testing.expect(!one.allowsWebOrigin(.init(10, "name,Two"), first));
-    const two = try load(io, a, base, "two", .{});
-    try testing.expect(!two.allowsWebOrigin(owner, first));
-    try testing.expect(two.allowsWebOrigin(owner, second));
+    try testing.expect(one.user_info.?.authorized(.init(11, "name,One")) == null);
+    try testing.expectEqual(true, (try load(io, a, base, "two", .{})).topmost);
+    const raw = try tmp.dir.readFileAlloc(io, file_name, a, .limited(limit));
+    for ([_]Bytes{ "permission_mode", "web_origins", "example.test" }) |value|
+        try testing.expect(std.mem.find(u8, raw, value) == null);
+}
 
-    try grantWebOrigin(io, a, base, "one", replacement, second);
-    const new = try load(io, a, base, "one", .{});
-    try testing.expect(new.allowsWebOrigin(replacement, second));
-    try testing.expect(!new.allowsWebOrigin(replacement, first));
+test "ambiguous Ghost roots cannot be loaded or overwritten" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = file_name,
+        .data =
+        \\[{"root":"duplicate","choices":{"quiet":false}},
+        \\ {"root":"duplicate","choices":{"quiet":true}}]
+        ,
+        .flags = .{ .permissions = permissions },
+    });
+    try testing.expectError(error.InvalidGhostPreferences, load(io, a, base, "duplicate", .{}));
+    try testing.expectError(error.InvalidGhostPreferences, recordBaseware(io, a, base, "duplicate", "1.0"));
 }
 
 test "user profile grants stay bound to the selected Ghost and revocation erases the saved fields" {
@@ -655,7 +595,6 @@ fn find(data: []const Record, root: Bytes) !?usize {
     var index: ?usize = null;
     for (data, 0..) |record, i| {
         if (!std.mem.eql(u8, record.root, root)) continue;
-        // Record order must never decide which permission mode wins.
         if (index != null) return error.InvalidGhostPreferences;
         index = i;
     }
@@ -789,22 +728,6 @@ pub fn recordBaseware(io: Io, a: Allocator, base: Bytes, root: Bytes, version: B
     const index = try find(data, root);
     var choices: Personal = if (index) |i| data[i].choices else .{};
     choices.baseware_version = version;
-    try store(io, a, base, data, index, .{ .root = root, .choices = choices });
-}
-
-/// A supervisor confirmation grants just this canonical origin. Re-read
-/// after the dialog so another choice made while it was open survives.
-pub fn grantWebOrigin(io: Io, a: Allocator, base: Bytes, root: Bytes, owner: user.Owner, origin: Bytes) !void {
-    if (root.len == 0 or origin.len == 0) return error.InvalidGhostPreferences;
-    const data = try records(io, a, base);
-    const index = try find(data, root);
-    var choices: Personal = if (index) |i| data[i].choices else .{};
-    if (choices.allowsWebOrigin(owner, origin)) return;
-    const old = choices.webOriginsFor(owner);
-    const origins = try a.alloc(Bytes, old.len + 1);
-    @memcpy(origins[0..old.len], old);
-    origins[old.len] = origin;
-    choices.web_origins = .{ .owner = owner, .origins = origins };
     try store(io, a, base, data, index, .{ .root = root, .choices = choices });
 }
 

@@ -25,7 +25,7 @@ fn safeSelector(value: Bytes) bool {
 
 const Selector = union(enum) { script: Bytes, menu: Bytes };
 const Module = struct { root: Bytes, dll: Bytes, sender: Bytes, name: Bytes, id: Bytes };
-pub const Script = struct { text: Bytes, sender: Bytes, notranslate: bool };
+pub const Script = struct { text: Bytes, sender: Bytes, notranslate: bool, external: bool };
 const Result = union(enum) {
     done,
     failure: struct {
@@ -361,6 +361,7 @@ pub const Plugins = struct {
         if (d.kind != .raise) return .done;
         var encoding: ?Bytes = null;
         var target: ?Bytes = null;
+        var external = d.external;
         for (msg.headers) |h| {
             if (eql(h.name, "Charset")) {
                 if (encoding != null) return .done;
@@ -368,6 +369,8 @@ pub const Plugins = struct {
             } else if (eql(h.name, "Target")) {
                 if (target != null) return .done;
                 target = h.value;
+            } else if (eql(h.name, "SecurityLevel") and !eql(h.value, "local")) {
+                external = true;
             }
         }
         const label = encoding orelse fallback;
@@ -381,19 +384,20 @@ pub const Plugins = struct {
             const answer = try self.dispatcher.?.send(a, .{
                 .sender = d.target.?,
                 .sender_type = "external,plugin",
-                .external = true,
+                .external = external,
                 .id = try charset.decode(a, event, label),
                 .refs = try eventRefs(a, reply.references, label),
                 .notify = notify,
             });
             if (answer.script) |played| if (!notify and played.len != 0) return .done;
+            external = external or answer.external;
         }
         const script = msg.get("Script") orelse return .done;
         if (script.len == 0) return .done;
         const notranslate = for (reply.script_options) |option| {
             if (eql(option, "notranslate")) break true;
         } else false;
-        return .{ .script = .{ .text = try charset.decode(a, script, label), .sender = d.target.?, .notranslate = notranslate } };
+        return .{ .script = .{ .text = try charset.decode(a, script, label), .sender = d.target.?, .notranslate = notranslate, .external = external } };
     }
 };
 
@@ -511,14 +515,15 @@ test "resident plugin: only a successful GET for the caller can return a UTF-8 S
     try testing.expectError(error.InvalidPluginResponse, plugins.response(a, caller, raised, "UTF-8", "SHIORI/3.0 200 OK\r\nScript: wrong\r\n\r\n", stamp));
 }
 
-test "resident plugin: dispatch external events to the origin before using the fallback script" {
+test "resident plugin: local events retain plugin attribution and can downgrade a fallback" {
     const Recipient = struct {
         got: ?t.Event = null,
 
         fn receive(ctx: *anyopaque, _: Allocator, event: t.Event) !t.Answer {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.got = event;
-            if (event.notify or std.mem.eql(u8, event.id, "OnSilent")) return .{};
+            if (event.notify) return .{};
+            if (std.mem.eql(u8, event.id, "OnSilent")) return .{ .external = true };
             return .{ .status = 200, .script = "\\0handled\\e", .external = event.external };
         }
     };
@@ -533,7 +538,7 @@ test "resident plugin: dispatch external events to the origin before using the f
     try testing.expect(recipient.got == null);
     try testing.expect(try plugins.response(a, caller, raised, "Shift_JIS", response ++ "Target: ghost-id\r\n\r\n", stamp) == .done);
     const event = recipient.got.?;
-    try testing.expect(event.external);
+    try testing.expect(!event.external);
     try testing.expectEqualStrings("external,plugin", event.sender_type);
     try testing.expectEqualStrings("OnStamp", event.id);
     try testing.expectEqualStrings("", event.refs[0].?);
@@ -543,7 +548,10 @@ test "resident plugin: dispatch external events to the origin before using the f
     try testing.expect(recipient.got.?.notify);
     const reply = try plugins.response(a, caller, raised, "UTF-8", "PLUGIN/2.0 200 OK\r\nEvent: OnSilent\r\nScript: after 204\r\n\r\n", stamp);
     try testing.expectEqualStrings("after 204", reply.script.text);
+    try testing.expect(reply.script.external);
     try testing.expectEqualStrings("OnSilent", recipient.got.?.id);
+    const limited = try plugins.response(a, caller, raised, "Shift_JIS", response ++ "SecurityLevel: external\r\nEventOption: notify\r\n\r\n", stamp);
+    try testing.expect(recipient.got.?.external and limited.script.external);
 }
 
 fn fixture(dir: Io.Dir, comptime folder: Bytes, descriptor: Bytes) !void {

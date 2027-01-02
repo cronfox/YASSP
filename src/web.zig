@@ -1,6 +1,6 @@
-//! Interpreter-owned permission tickets and bounded worker lifetimes. Workers
-//! never invoke SHIORI. Intermediate replies borrow their arena until the
-//! interpreter acknowledges them; terminal delivery owns the entire job.
+//! Session admits only local requests. Workers never invoke SHIORI.
+//! Intermediate replies borrow their arena until the interpreter
+//! acknowledges them; terminal delivery owns the entire job.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -18,7 +18,6 @@ const charset = @import("charset.zig");
 const feed = @import("explorer/headline/feed.zig");
 const http = @import("explorer/http.zig");
 const Ghost = @import("ghost.zig").Ghost;
-const access = @import("permissions.zig");
 
 fn save(io: Io, root: Bytes, master: Bytes, name: Bytes, body: Bytes, refresh: bool) !void {
     const options: Io.Dir.OpenOptions = .{ .follow_symlinks = false };
@@ -62,7 +61,9 @@ fn inlineText(a: Allocator, raw: Bytes, encoding: Bytes) !Bytes {
 }
 
 fn event(a: Allocator, id: Bytes, refs: []const ?Bytes) !t.Event {
-    return .{ .id = id, .refs = try a.dupe(?Bytes, refs), .external = true, .sender_type = "external,http", .confidential = true };
+    // The script chooses the callback. Downloaded content is private
+    // reference data, never the event ID or a fallback script.
+    return .{ .id = id, .refs = try a.dupe(?Bytes, refs), .confidential = true };
 }
 
 fn rssRefs(a: Allocator, url: Bytes, raw: Bytes) ![]const ?Bytes {
@@ -103,16 +104,6 @@ fn httpEvent(a: Allocator, req: request.Request, kind: Kind, code: Bytes, conten
     return event(a, try callback(a, req, kind), &.{ method, req.id, req.url, content, code, "", headers });
 }
 
-// The Ghost chose the HTTP callback, not the remote server. Keep the data
-// private and the reply confined even when SHIORI uses its local namespace.
-fn fromSource(ev: t.Event, source: access.Source, rss: bool) t.Event {
-    if (source != .ghost or rss) return ev;
-    var local = ev;
-    local.external = false;
-    local.sender_type = "internal";
-    return local;
-}
-
 fn representable(ev: t.Event, encoding: Bytes) bool {
     for (ev.refs) |ref| if (ref) |text| {
         if (mem.findAny(u8, text, "\r\n\x00") != null) return false;
@@ -121,11 +112,12 @@ fn representable(ev: t.Event, encoding: Bytes) bool {
     return true;
 }
 
-const Job = struct {
+const Transfer = *const fn (*Job, Bytes) anyerror!void;
+
+pub const Job = struct {
     trace: @import("runtime_log.zig").Trace = .{},
     memory: Arena,
     request: request.Request,
-    source: access.Source = .external,
     command: Bytes = "",
     scope: u32 = 0,
     total: std.atomic.Value(u32) = .init(0),
@@ -134,6 +126,7 @@ const Job = struct {
     path: Bytes = "",
     id: u32 = 0,
     depth: u8 = 0,
+    web_depth: u8 = 0,
     generation: u64 = 0,
     bridge: *relay.Bridge = undefined,
     // These strings belong to the resident launch, not the replaceable
@@ -219,7 +212,7 @@ const Job = struct {
         if (req.filename) |name| {
             if (success) {
                 charset.check(self.path, encoding) catch return self.failed(a, "fileio");
-                save(self.bridge.io, self.root, self.master, name, body, self.source == .ghost and req.explicit_file) catch |err| {
+                save(self.bridge.io, self.root, self.master, name, body, req.explicit_file) catch |err| {
                     self.trace.log(.verbose, .network, "file.failed", "job={d} error={t}", .{ self.id, err });
                     return self.failed(a, "fileio");
                 };
@@ -279,40 +272,51 @@ const Job = struct {
         }
     }
 
-    fn launch(self: *Job, exe: Bytes) void {
+    fn launch(self: *Job, exe: Bytes, transfer: Transfer) void {
         const io = self.bridge.io;
         self.started = relay.time(io);
         self.last.store(self.started, .release);
         self.trace.log(.info, .network, "request.start", "job={d} method={t} rss={} sync={} timeout_s={d} body_bytes={d} limit={d}", .{ self.id, self.request.method, self.request.rss, self.request.sync, self.request.timeout, self.request.body.len, self.request.limit() });
-        self.future = io.concurrent(Job.run, .{ self, exe }) catch |err| {
+        self.future = io.concurrent(Job.run, .{ self, exe, transfer }) catch |err| {
             self.trace.log(.verbose, .network, "worker.failed", "job={d} error={t}", .{ self.id, err });
             self.reason = "network";
             return;
         };
     }
 
-    fn run(self: *Job, exe: Bytes) anyerror!t.Event {
+    fn worker(self: *Job, exe: Bytes) anyerror!void {
+        try transport.run(self.bridge.io, self.memory.allocator(), exe, self.command, self);
+    }
+
+    fn run(self: *Job, exe: Bytes, transfer: Transfer) anyerror!t.Event {
         defer {
             self.done.set(self.bridge.io);
             self.bridge.wake.set(self.bridge.io);
         }
-        const a = self.memory.allocator();
-        transport.run(self.bridge.io, a, exe, self.command, self) catch |err| {
+        transfer(self, exe) catch |err| {
             self.trace.log(.verbose, .network, "worker.failed", "job={d} error={t}", .{ self.id, err });
             return err;
         };
         if (self.trace.verbose()) self.trace.log(.verbose, .network, "transfer.end", "job={d} bytes={d} elapsed_ms={d}", .{ self.id, self.bytes.items.len, relay.time(self.bridge.io) -| self.started });
-        return self.complete(a, self.bytes.items, self.encoding);
+        return self.complete(self.memory.allocator(), self.bytes.items, self.encoding);
     }
 
-    fn awaitingDecision(self: *const Job, generation: u64) bool {
-        return self.future == null and self.reason == null and
-            (!self.request.sync or generation == self.generation) and relay.time(self.bridge.io) < self.deadline();
+    // A callback can itself wait for a synchronous request. Other jobs
+    // must not interrupt its presentation, even if they finish first.
+    fn canDeliver(self: *const Job, playback: Playback) bool {
+        if (!self.request.sync) return playback.depth == 0 and !playback.defer_async;
+        return playback.depth == 0 or self.web_depth == playback.depth;
     }
 
     fn deadline(self: *const Job) u64 {
         return self.last.load(.acquire) +| @as(u64, self.request.timeout) * 1000;
     }
+};
+
+pub const Playback = struct {
+    generation: u64,
+    depth: u8 = 0,
+    defer_async: bool = false,
 };
 
 pub const Delivery = struct {
@@ -352,7 +356,7 @@ test "Balloon web counters follow only active jobs, respect nodescript and stop 
 
 pub const Manager = struct {
     trace: @import("runtime_log.zig").Trace = .{},
-    program_mode: ?access.ProgramMode = null,
+    transfer: Transfer = Job.worker,
     jobs: [@typeInfo(Traffic.Downloads).array.len]?*Job = @splat(null),
     serial: u32 = 0,
 
@@ -364,41 +368,25 @@ pub const Manager = struct {
         };
     }
 
-    pub fn setMode(self: *Manager, mode: access.ProgramMode) void {
-        for (self.jobs) |slot| if (slot) |job| {
-            const old = self.program_mode orelse job.bridge.config.settings.program_mode;
-            if (mode != old and job.reason == null and (mode == .restricted or job.future == null))
-                job.reason = "artificial";
-        };
-        self.program_mode = mode;
-    }
-
-    pub fn isCurrent(self: *const Manager, generation: u64, serial: u32) bool {
-        for (self.jobs) |slot| if (slot) |job| {
-            if (job.id == serial) return job.awaitingDecision(generation);
-        };
-        return false;
-    }
-
     pub fn turnPage(self: *Manager, previous: u64, current: u64) void {
         for (self.jobs) |slot| if (slot) |job| {
             if (job.request.sync and job.generation == previous) job.generation = current;
         };
     }
 
-    pub fn waiting(self: *const Manager, generation: u64) bool {
+    pub fn waiting(self: *const Manager, generation: u64, web_depth: u8) bool {
         for (self.jobs) |slot| if (slot) |job| {
-            if (job.request.sync and job.generation == generation) return true;
+            if (job.request.sync and job.generation == generation and job.web_depth == web_depth) return true;
         };
         return false;
     }
 
-    pub fn next(self: *const Manager, generation: u64, playing: bool) ?u64 {
+    pub fn next(self: *const Manager, playback: Playback) ?u64 {
         var due: ?u64 = null;
         for (self.jobs) |slot| if (slot) |job| {
-            if (job.reason == null and job.request.sync and generation != job.generation) return 0;
+            if (job.reason == null and job.request.sync and playback.generation != job.generation) return 0;
             if (job.reason != null or job.pending.isSet() or job.done.isSet()) {
-                if (!playing) return 0;
+                if (job.canDeliver(playback)) return 0;
                 continue;
             }
             due = @min(due orelse std.math.maxInt(u64), job.deadline());
@@ -416,100 +404,69 @@ pub const Manager = struct {
         return status;
     }
 
-    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, scope: u32, depth: u8, args: []const Bytes, exe: Bytes, source: @import("permissions.zig").Source) !?t.Event {
-        const slot = for (&self.jobs) |*slot| {
-            if (slot.* == null) break slot;
-        } else null;
+    pub fn start(self: *Manager, a: Allocator, bridge: *relay.Bridge, ghost: *const Ghost, generation: u64, scope: u32, depth: u8, args: []const Bytes, exe: Bytes, web_depth: u8) !?t.Event {
         var memory = Arena.init(bridge.gpa);
         var moved = false;
         defer if (!moved) memory.deinit();
         const owner = memory.allocator();
-        errdefer self.trace.log(.warning, .network, "admission.failed", "source={t}", .{source});
-        const policy = bridge.config.permissions();
-        const program = self.program_mode orelse bridge.config.settings.program_mode;
-        const decision = program.web(policy, source);
-        const remember = source == .ghost and program == .ghost_path and decision == .confirm;
-        self.trace.log(.verbose, .network, "request.policy", "source={t} policy={t} programs={t} decision={t} headless={}", .{ source, policy, program, decision, bridge.config.headless });
-        const mode: access.Mode = if (decision == .allow or remember) .ssp else .restricted;
-        const command = try relay.encode(owner, transport.Command{ .mode = mode, .args = args });
+        const command = try relay.encode(owner, args);
         const req = transport.decode(owner, command) catch |err| {
             var invalid = request.basic(args);
             self.trace.log(.warning, .network, "request.invalid", "method={t} rss={} error={t}", .{ invalid.method, invalid.rss, err });
-            if (request.commandTarget(a, invalid.url, mode)) |_| {} else |_| invalid.url = "";
-            return fromSource(try httpEvent(a, invalid, .failure, "paramerror", "", ""), source, invalid.rss);
+            if (request.commandTarget(owner, invalid.url)) |_| {} else |_| invalid.url = "";
+            return try httpEvent(a, invalid, .failure, "paramerror", "", "");
         };
-        if (decision == .deny or (decision == .confirm and bridge.config.headless and !remember) or slot == null) {
-            self.trace.log(.warning, .network, "request.rejected", "method={t} rss={} decision={t} headless={} busy={}", .{ req.method, req.rss, decision, bridge.config.headless, slot == null });
-            var denied = request.basic(args);
-            denied.url = try a.dupe(u8, req.url);
-            return fromSource(try httpEvent(a, denied, .failure, if (slot == null) "executing" else "artificial", "", ""), source, denied.rss);
-        }
+        const slot = for (&self.jobs) |*slot| {
+            if (slot.* == null) break slot;
+        } else {
+            self.trace.log(.warning, .network, "request.busy", "method={t} rss={}", .{ req.method, req.rss });
+            var busy = request.basic(args);
+            busy.url = try a.dupe(u8, req.url);
+            return try httpEvent(a, busy, .failure, "executing", "", "");
+        };
         const path = if (req.filename) |name| try std.fs.path.join(owner, &.{ ghost.master, "var", name }) else "";
         const job = try bridge.gpa.create(Job);
-        errdefer bridge.gpa.destroy(job);
         self.serial +%= 1;
         job.* = .{
             .memory = memory,
             .trace = self.trace,
             .request = req,
-            .source = source,
             .command = command,
             .scope = scope,
             .path = path,
             .id = self.serial,
             .generation = generation,
             .depth = depth,
+            .web_depth = web_depth,
             .bridge = bridge,
             .root = ghost.root,
             .master = ghost.master,
             .encoding = ghost.charset,
         };
-        if (decision == .confirm) {
-            // Do not start the network deadline while the native dialog is open.
-            job.last.store(relay.time(bridge.io) +| 300_000, .release);
-            try bridge.signal(a, .{
-                .kind = .web_permission,
-                .target = if (bridge.config.headless) "" else try req.describe(a, ghost.name),
-                .web_origin = if (remember) try req.origin(a) else null,
-                .scope = job.id,
-            });
-            job.trace.log(.verbose, .network, if (remember) "permission.lookup" else "permission.pending", "job={d} method={t} rss={}", .{ job.id, req.method, req.rss });
-        } else job.launch(exe);
         moved = true;
-        slot.?.* = job;
+        slot.* = job;
+        job.launch(exe, self.transfer);
         return null;
     }
 
-    pub fn decide(self: *Manager, exe: Bytes, generation: u64, serial: u32, allowed: bool) void {
-        for (self.jobs) |slot| if (slot) |job| {
-            if (job.id != serial or job.future != null or job.reason != null) continue;
-            if (!allowed or !job.awaitingDecision(generation)) {
-                job.reason = "artificial";
-                job.trace.log(.verbose, .network, "permission.rejected", "job={d}", .{job.id});
-                return;
-            }
-            job.trace.log(.verbose, .network, "permission.granted", "job={d}", .{job.id});
-            return job.launch(exe);
-        };
-    }
-
-    pub fn poll(self: *Manager, a: Allocator, now: u64, generation: u64, playing: bool) !?Delivery {
+    pub fn poll(self: *Manager, a: Allocator, now: u64, playback: Playback) !?Delivery {
         for (&self.jobs) |*slot| {
             const job = slot.* orelse continue;
+            const playing = !job.canDeliver(playback);
             const io = job.bridge.io;
-            const stale = job.request.sync and job.generation != generation;
+            const stale = job.request.sync and job.generation != playback.generation;
             if (stale) {
                 if (job.reason == null) job.trace.log(.verbose, .network, "request.stale", "job={d}", .{job.id});
                 job.reason = "artificial";
             }
             if (job.reason == null and job.pending.isSet()) {
                 if (playing) continue;
-                return .{ .job = job, .event = fromSource(job.interim, job.source, job.request.rss), .terminal = false, .depth = job.depth, .sync = job.request.sync };
+                return .{ .job = job, .event = job.interim, .terminal = false, .depth = job.depth, .sync = job.request.sync };
             }
             if (job.reason == null and !job.done.isSet()) {
                 if (now < job.deadline()) continue;
-                job.reason = if (job.future == null) "artificial" else "timeout";
-                job.trace.log(.verbose, .network, if (job.future == null) "permission.expired" else "request.deadline", "job={d} timeout_s={d}", .{ job.id, job.request.timeout });
+                job.reason = "timeout";
+                job.trace.log(.verbose, .network, "request.deadline", "job={d} timeout_s={d}", .{ job.id, job.request.timeout });
             }
             // A previous reply can still be displaying. Keep this event in
             // its owning job but enforce cancellation and deadlines even then.
@@ -541,58 +498,68 @@ pub const Manager = struct {
                 const heavy = try event(a, "OnNetworkHeavy", &.{ try a.print("{d}", .{job.request.timeout}), try a.print("{d}", .{(now -| job.started) / 1000}) });
                 job.reported_timeout = true;
                 job.trace.log(.verbose, .network, "request.timeout", "job={d} elapsed_ms={d} received={d}", .{ job.id, now -| job.started, job.received.load(.monotonic) });
-                return .{ .job = job, .event = fromSource(heavy, job.source, job.request.rss), .terminal = false, .depth = job.depth, .sync = job.request.sync };
+                return .{ .job = job, .event = heavy, .terminal = false, .depth = job.depth, .sync = job.request.sync };
             }
             slot.* = null;
             errdefer job.destroy();
             var ev = answer orelse try job.failed(a, job.reason.?);
             ev.notify = stale;
             job.traceDelivery(now);
-            return .{ .job = job, .event = fromSource(ev, job.source, job.request.rss), .terminal = true, .depth = job.depth, .sync = job.request.sync and !stale };
+            return .{ .job = job, .event = ev, .terminal = true, .depth = job.depth, .sync = job.request.sync and !stale };
         }
         return null;
     }
 };
 
+fn expectLocalPrivate(ev: t.Event) !void {
+    try testing.expect(!ev.external and ev.confidential);
+    try testing.expectEqualStrings("internal", ev.sender_type);
+}
+
 test "web HTTP and RSS deliver safe complete failure progress and SSL references" {
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    var job: Job = .{ .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnRead", "--nofile", "--progress-notify" }, .ssp) };
+    var job: Job = .{ .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnRead", "--nofile", "--progress-notify" }) };
     defer job.memory.deinit();
     job.response = .{ .status = 200, .headers = "X-Info: ok\x01Content-Type: text/plain", .version = "TLSv1.3", .cipher = "AES_256_GCM_SHA384" };
     const body = "line\r\nID: OnClose\rnext\nlast";
     const completed = try job.complete(a, body, "UTF-8");
     try testing.expectEqualStrings("OnRead", completed.id);
-    try testing.expect(completed.external and completed.confidential);
+    try expectLocalPrivate(completed);
     try testing.expectEqualStrings("line\x01ID: OnClose\x01next\x01last", completed.refs[3].?);
     try testing.expectEqualStrings("200", completed.refs[4].?);
     try testing.expectEqualStrings("", completed.refs[5].?);
     try testing.expectEqualStrings(job.response.headers, completed.refs[6].?);
-    try testing.expectEqualStrings("OnReadProgress", (try job.progress(a, body)).id);
+    const progress = try job.progress(a, body);
+    try expectLocalPrivate(progress);
+    try testing.expectEqualStrings("OnReadProgress", progress.id);
     job.response.status = 404;
     const ssl = try job.ssl(a);
+    try expectLocalPrivate(ssl);
     try testing.expectEqualStrings("OnExecuteHTTPSSLInfo", ssl.id);
     try testing.expectEqualStrings("404", ssl.refs[2].?);
     try testing.expectEqualStrings("TLSv1.3", ssl.refs[3].?);
     try testing.expectEqualStrings("OnReadFailure", (try job.complete(a, "not found", "UTF-8")).id);
-    job.request = try request.parse(a, &.{ "rss-get", "https://news.example/feed" }, .ssp);
+    job.request = try request.parse(a, &.{ "rss-get", "https://news.example/feed" });
     try testing.expectEqualStrings("OnExecuteRSS_SSLInfo", (try job.ssl(a)).id);
+    try expectLocalPrivate(try job.progress(a, "<feed>"));
     job.response.status = 200;
     const feed_event = try job.complete(a, "<feed><entry><title>A</title><link href='/1'/><updated>2025-04-05T06:07:08Z</updated><author><name>Me</name></author><summary>Hi</summary></entry></feed>", "UTF-8");
     try testing.expectEqualStrings("OnExecuteRSSComplete", feed_event.id);
+    try expectLocalPrivate(feed_event);
     try testing.expectEqualStrings("A\x01https://news.example/1\x012025,4,5,6,7,8\x01Me\x01Hi", feed_event.refs[0].?);
     const failure = try job.complete(a, "<!DOCTYPE rss><rss/>", "UTF-8");
     try testing.expectEqualStrings("OnExecuteRSSFailure", failure.id);
+    try expectLocalPrivate(failure);
     try testing.expectEqualStrings("parse", failure.refs[4].?);
 }
 
 test "web cancellation while an interpreter progress callback borrows a partial response frees it without a late completion" {
     const Download = struct {
-        fn run(job: *Job) anyerror!t.Event {
+        fn run(job: *Job, _: Bytes) anyerror!void {
             try job.head(.{ .status = 200 });
             try job.data("a\r\nb");
-            return job.complete(job.memory.allocator(), job.bytes.items, "UTF-8");
         }
     };
     const io = testing.io;
@@ -600,24 +567,23 @@ test "web cancellation while an interpreter progress callback borrows a partial 
     defer pool.deinit();
     const a = pool.allocator();
     var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = undefined, .config = undefined };
-    var manager: Manager = .{};
+    var manager: Manager = .{ .transfer = Download.run };
     defer manager.deinit();
-    const job = try testing.allocator.create(Job);
-    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--progress-notify", "--nofile" }, .ssp) };
-    manager.jobs[0] = job;
-    job.future = try io.concurrent(Download.run, .{job});
+    try testing.expect(try manager.start(a, &bridge, &test_ghost, 0, 0, 1, &.{ "http-get", "https://news.example/", "--progress-notify", "--nofile" }, "", 0) == null);
+    const job = manager.jobs[0].?;
     try job.pending.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-    const progress = (try manager.poll(a, relay.time(io), 0, false)).?;
+    const progress = (try manager.poll(a, relay.time(io), .{ .generation = 0 })).?;
     try testing.expectEqualStrings("OnExecuteHTTPProgress", progress.event.id);
     try testing.expectEqualStrings("a\x01b", progress.event.refs[3].?);
     // A replacement generation invalidates the sync wait before the next tick.
     progress.finish();
-    const result = (try manager.poll(a, relay.time(io), 1, false)).?;
+    const result = (try manager.poll(a, relay.time(io), .{ .generation = 1 })).?;
     defer result.finish();
     try testing.expectEqualStrings("OnExecuteHTTPFailure", result.event.id);
     try testing.expectEqualStrings("artificial", result.event.refs[4].?);
-    try testing.expect(result.event.notify);
-    try testing.expect(try manager.poll(a, relay.time(io), 1, false) == null);
+    try testing.expect(result.event.notify and !result.sync);
+    try expectLocalPrivate(result.event);
+    try testing.expect(try manager.poll(a, relay.time(io), .{ .generation = 1 }) == null);
 }
 
 test "web idle timeout cancels the stalled job and reports elapsed seconds before releasing its script" {
@@ -636,23 +602,25 @@ test "web idle timeout cancels the stalled job and reports elapsed seconds befor
     var manager: Manager = .{};
     defer manager.deinit();
     const job = try testing.allocator.create(Job);
-    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnSlow", "--timeout=2" }, .ssp), .started = 10 };
+    job.* = .{ .bridge = &bridge, .memory = Arena.init(testing.allocator), .request = try request.parse(a, &.{ "http-get", "https://news.example/", "--sync=OnSlow", "--timeout=2" }), .started = 10 };
     manager.jobs[0] = job;
     job.future = try io.concurrent(Stall.run, .{ io, &gate });
     job.last.store(1010, .release);
-    try testing.expect(try manager.poll(a, 2010, 0, false) == null);
-    try testing.expect(manager.waiting(0));
-    const heavy = (try manager.poll(a, 3010, 0, false)).?;
+    try testing.expect(try manager.poll(a, 2010, .{ .generation = 0 }) == null);
+    try testing.expect(manager.waiting(0, 0));
+    const heavy = (try manager.poll(a, 3010, .{ .generation = 0 })).?;
     try testing.expectEqualStrings("OnNetworkHeavy", heavy.event.id);
+    try expectLocalPrivate(heavy.event);
     try testing.expectEqualStrings("2", heavy.event.refs[0].?);
     try testing.expectEqualStrings("3", heavy.event.refs[1].?);
     heavy.finish();
-    try testing.expect(try manager.poll(a, 3010, 0, true) == null);
-    const result = (try manager.poll(a, 3010, 0, false)).?;
+    try testing.expect(try manager.poll(a, 3010, .{ .generation = 0, .depth = 1 }) == null);
+    const result = (try manager.poll(a, 3010, .{ .generation = 0 })).?;
     defer result.finish();
     try testing.expectEqualStrings("OnSlowFailure", result.event.id);
+    try expectLocalPrivate(result.event);
     try testing.expectEqualStrings("timeout", result.event.refs[4].?);
-    try testing.expect(!manager.waiting(0));
+    try testing.expect(!manager.waiting(0, 0));
 }
 
 const test_ghost: Ghost = .{
@@ -668,7 +636,7 @@ const test_ghost: Ghost = .{
     .alpha = null,
 };
 
-test "web SSP starts HTTP and RSS without publishing request details even when headless" {
+test "web starts HTTP and RSS without publishing request details even when headless" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -679,7 +647,7 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
     const exe = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "missing.exe" });
     var journal = @import("runtime_log.zig").Journal.init(io, testing.allocator, .{ .enabled = true, .verbose = true });
     defer journal.deinit();
-    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false, .settings = .{ .program_mode = .ssp } } };
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
     defer bridge.deinit();
     var manager: Manager = .{};
     defer manager.deinit();
@@ -687,17 +655,16 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
         bridge.config.headless = headless;
         const initiating = journal.begin();
         manager.trace = initiating;
-        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile", "--param=q=privateQuery", "--header=Accept: privateHeader" }, exe, .ghost) == null);
+        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, &.{ method, "http://localhost:18080/feed", "--sync=OnRead", "--nofile", "--param=q=privateQuery", "--header=Accept: privateHeader" }, exe, 0) == null);
         manager.trace = journal.begin();
         try testing.expectEqualStrings("", bridge.outbox.items);
-        try testing.expect(manager.waiting(1));
+        try testing.expect(manager.waiting(1, 0));
         try manager.jobs[0].?.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-        const result = (try manager.poll(a, relay.time(io), 1, false)).?;
+        const result = (try manager.poll(a, relay.time(io), .{ .generation = 1 })).?;
         defer result.finish();
         try testing.expectEqualStrings("OnReadFailure", result.event.id);
         try testing.expectEqualStrings("network", result.event.refs[4].?);
-        try testing.expectEqual(mem.eql(u8, method, "rss-get"), result.event.external);
-        try testing.expect(result.event.confidential);
+        try expectLocalPrivate(result.event);
         const report = journal.report(a, "");
         for ([_]Bytes{ "localhost", "/feed", "OnRead", "privateQuery", "privateHeader" }) |secret|
             try testing.expect(mem.find(u8, report, secret) == null);
@@ -712,54 +679,62 @@ test "web SSP starts HTTP and RSS without publishing request details even when h
     }
 }
 
-test "web restricted refuses headless requests without a ticket or worker" {
+test "web rejects unsafe URLs before launch without echoing secrets in the failure" {
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();
-    var bridge: relay.Bridge = .{ .io = testing.io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = true, .trace = false, .settings = .{ .permission_mode = .restricted } } };
-    defer bridge.deinit();
+    var bridge: relay.Bridge = .{ .io = testing.io, .gpa = testing.allocator, .jobs = undefined, .config = undefined };
     var manager: Manager = .{};
     defer manager.deinit();
-    const result = (try manager.start(pool.allocator(), &bridge, &test_ghost, 1, 0, 1, &.{ "rss-get", "https://news.example/feed", "--sync=OnFeed" }, "", .ghost)).?;
+    const result = (try manager.start(pool.allocator(), &bridge, &test_ghost, 1, 0, 1, &.{ "rss-get", "https://news.example/feed?token=private", "--sync=OnFeed" }, "", 0)).?;
+    try expectLocalPrivate(result);
     try testing.expectEqualStrings("OnFeedFailure", result.id);
-    try testing.expectEqualStrings("artificial", result.refs[4].?);
-    try testing.expect(!manager.waiting(1));
-    try testing.expectEqualStrings("", bridge.outbox.items);
+    try testing.expectEqualStrings("", result.refs[2].?);
+    try testing.expectEqualStrings("paramerror", result.refs[4].?);
+    try testing.expect(!manager.waiting(1, 0));
 }
 
-test "web GhostPath binds pending grants to the job and cancels them on restriction" {
+test "web only delivers matching synchronous work inside a callback" {
+    const Download = struct {
+        fn run(job: *Job, _: Bytes) anyerror!void {
+            try job.head(.{ .status = 200 });
+            try job.data("response");
+        }
+    };
+    const io = testing.io;
     var pool = Arena.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    var bridge: relay.Bridge = .{ .io = testing.io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
-    defer bridge.deinit();
-    var manager: Manager = .{};
+    var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = undefined, .config = undefined };
+    var manager: Manager = .{ .transfer = Download.run };
     defer manager.deinit();
-    const args = &[_]Bytes{ "http-get", "https://news.example/path", "--sync=OnRead" };
-    try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, args, "", .ghost) == null);
-    const ticket = try relay.decode(relay.Notice, a, try bridge.poll(a));
-    try testing.expectEqualStrings("https://news.example", ticket.web_origin.?);
-    try testing.expect(manager.isCurrent(1, ticket.scope));
-    try testing.expect(!manager.isCurrent(2, ticket.scope));
-    manager.setMode(.restricted);
-    try testing.expect(!manager.isCurrent(1, ticket.scope));
-    manager.decide("", 1, ticket.scope, true);
-    const denied = (try manager.poll(a, relay.time(testing.io), 1, false)).?;
-    defer denied.finish();
-    try testing.expectEqualStrings("artificial", denied.event.refs[4].?);
-    try testing.expect(!denied.event.external and denied.event.confidential);
-    try testing.expect((try manager.start(a, &bridge, &test_ghost, 1, 0, 1, args, "", .ghost)) != null);
-    try testing.expectEqualStrings("", try bridge.poll(a));
-    manager.setMode(.ghost_path);
-    try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, 1, args, "", .peer) == null);
-    const peer = try relay.decode(relay.Notice, a, try bridge.poll(a));
-    try testing.expect(peer.web_origin == null);
-    manager.decide("", 1, peer.scope, false);
-    const rejected = (try manager.poll(a, relay.time(testing.io), 1, false)).?;
-    defer rejected.finish();
-    try testing.expect(rejected.event.external);
+    for ([_]Bytes{ "--sync=OnParent", "--async=OnLater", "--sync=OnChild" }, 0..) |callback_arg, i| {
+        const depth: u8 = if (i == 0) 0 else 1;
+        try testing.expect(try manager.start(a, &bridge, &test_ghost, 1, 0, depth + 1, &.{ "http-get", "https://news.example/", callback_arg, "--nofile" }, "", depth) == null);
+        try manager.jobs[i].?.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    }
+    try testing.expect(manager.waiting(1, 1));
+    try testing.expect(manager.next(.{ .generation = 1, .depth = 2 }) == null);
+    try testing.expectEqual(0, manager.next(.{ .generation = 1, .depth = 1 }).?);
+    const child = (try manager.poll(a, relay.time(io), .{ .generation = 1, .depth = 1 })).?;
+    defer child.finish();
+    try testing.expectEqualStrings("OnChild", child.event.id);
+    try testing.expect(!manager.waiting(1, 1));
+    try testing.expect(manager.waiting(1, 0));
+    try testing.expect(try manager.poll(a, relay.time(io), .{ .generation = 1, .depth = 1 }) == null);
+    for ([_]Bytes{ "OnParent", "OnLater" }) |id| {
+        const result = (try manager.poll(a, relay.time(io), .{ .generation = 1 })).?;
+        defer result.finish();
+        try testing.expectEqualStrings(id, result.event.id);
+    }
 }
 
 test "web output stays in the requesting package after descriptor replacement" {
+    const Download = struct {
+        fn run(job: *Job, _: Bytes) anyerror!void {
+            try job.head(.{ .status = 200 });
+            try job.data("received");
+        }
+    };
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -773,19 +748,24 @@ test "web output stays in the requesting package after descriptor replacement" {
     ghost.master = try tmp.dir.realPathFileAlloc(io, "first/ghost/master", a);
     var bridge: relay.Bridge = .{ .io = io, .gpa = testing.allocator, .jobs = .empty, .config = .{ .base = "", .identity = undefined, .headless = false, .trace = false } };
     defer bridge.deinit();
-    var manager: Manager = .{};
+    var manager: Manager = .{ .transfer = Download.run };
     defer manager.deinit();
-    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 0, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews" }, "", .ghost) == null);
+    try testing.expect(try manager.start(a, &bridge, &ghost, 1, 0, 1, &.{ "http-get", "https://news.example/news.txt", "--async=OnNews", "--progress-notify" }, "", 0) == null);
     const job = manager.jobs[0].?;
-    const prompt = try relay.decode(relay.Notice, a, bridge.outbox.items);
-    try testing.expect(prompt.kind == .web_permission and prompt.scope == job.id and job.future == null);
-    try testing.expectEqualStrings("https://news.example", prompt.web_origin.?);
+    try job.pending.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
     // Reusing the descriptor's storage must not redirect an in-flight save.
     ghost.root = try tmp.dir.realPathFileAlloc(io, "other", a);
     ghost.master = try tmp.dir.realPathFileAlloc(io, "other/ghost/master", a);
-    job.response.status = 200;
-    const result = try job.complete(a, "received", job.encoding);
-    try testing.expectEqualStrings("OnNews", result.id);
+    const progress = (try manager.poll(a, relay.time(io), .{ .generation = 2 })).?;
+    try testing.expectEqualStrings("OnNewsProgress", progress.event.id);
+    try expectLocalPrivate(progress.event);
+    progress.finish();
+    try job.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const result = (try manager.poll(a, relay.time(io), .{ .generation = 2 })).?;
+    defer result.finish();
+    try testing.expect(!result.sync and !result.event.notify);
+    try expectLocalPrivate(result.event);
+    try testing.expectEqualStrings("OnNews", result.event.id);
     try testing.expectEqualStrings("received", try tmp.dir.readFileAlloc(io, "first/ghost/master/var/news.txt", a, .limited(16)));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "other/ghost/master/var", .{}));
 }

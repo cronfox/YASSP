@@ -88,7 +88,7 @@ pub const Cursor = struct {
         // Advancing that floor on later scans would hide updates during outages.
         const notify = self.after_utc == null;
         self.after_utc = if (notify) @max(sample.sampled_utc, latest.utc) else latest.utc;
-        return .{ .id = "OnOSUpdateInfo", .notify = notify, .refs = refs, .external = true, .confidential = true };
+        return .{ .id = "OnOSUpdateInfo", .notify = notify, .refs = refs, .confine_reply = true };
     }
 };
 
@@ -120,11 +120,11 @@ pub const Pending = struct {
         if (self.companions != 0) {
             const materia = self.companions & 1 != 0;
             self.companions &= self.companions - 1;
-            return .{ .id = if (materia) "OnEmbryoExist" else "OnNekodorifExist", .external = true, .confidential = true };
+            return .{ .id = if (materia) "OnEmbryoExist" else "OnNekodorifExist", .confine_reply = true };
         }
         const refs = self.refs orelse return null;
         self.refs = null;
-        return .{ .id = "OnOSUpdateInfo", .refs = refs, .external = true, .confidential = true };
+        return .{ .id = "OnOSUpdateInfo", .refs = refs, .confine_reply = true };
     }
 };
 
@@ -206,7 +206,7 @@ test "status feed distinguishes checks, missed samples, failed installs and hist
     sample.checked = .{ .utc = 50, .local = .{ 2025, 12, 25, 9, 3, 2 } };
     sample.history_available = 1;
     const initial = (try cursor.update(a, &sample, "UTF-8")).?;
-    try testing.expect(initial.notify and initial.external and initial.confidential);
+    try testing.expect(initial.notify and !initial.external and initial.confine_reply);
     try testing.expectEqualStrings("OnOSUpdateInfo", initial.id);
     try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "2025,12,25,9,3,2", "" }), initial.refs);
     sample.checked.utc += 1;
@@ -218,7 +218,7 @@ test "status feed distinguishes checks, missed samples, failed installs and hist
     try testing.expectEqual(null, try cursor.update(a, &sample, "UTF-8"));
     sample.history_available = 1;
     const failed = (try cursor.update(a, &sample, "UTF-8")).?;
-    try testing.expect(!failed.notify and failed.external and failed.confidential);
+    try testing.expect(!failed.notify and !failed.external and failed.confine_reply);
     try testing.expectEqualStrings("2025,12,25,9,5,1", failed.refs[1].?);
     try testing.expectEqualStrings("fail\x0180240022\x012025,12,25,9,5,1\x01KB  A BC", failed.refs[2].?);
     try testing.expectEqual(null, try cursor.update(a, &sample, "UTF-8"));
@@ -342,7 +342,7 @@ test "status feed companion edges survive busy playback once and never imply upd
     try testing.expectEqual(0, late.companions(&sample));
     try testing.expectEqual(null, queue.take(false));
     const first = queue.take(true).?;
-    try testing.expect(first.external and first.confidential and !first.notify and first.refs.len == 0);
+    try testing.expect(!first.external and first.confine_reply and !first.notify and first.refs.len == 0);
     try testing.expectEqualStrings("OnEmbryoExist", first.id);
     try testing.expectEqualStrings("OnNekodorifExist", queue.take(true).?.id);
     try testing.expectEqual(null, queue.take(true));
@@ -359,6 +359,6 @@ test "status feed coalesces busy executions and owns their fields until dispatch
     try testing.expectEqual(null, queue.take(false));
     const event = queue.take(true).?;
     try testing.expectEqualStrings("later", event.refs[0].?);
-    try testing.expect(event.external and event.confidential and !event.notify);
+    try testing.expect(!event.external and event.confine_reply and !event.notify);
     try testing.expectEqual(null, queue.take(true));
 }

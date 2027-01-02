@@ -155,7 +155,7 @@ test "script update full check compares real bytes, applies one-based numbering 
     const ev = try Fixture.capture(a, job, .update);
     try testing.expectEqual(10, ev.len);
     for (ev, 0..) |event, index| {
-        try testing.expect(event.external);
+        try testing.expect(!event.external);
         try testing.expectEqual(index == 0, event.update_started);
         if (index < 9) try testing.expectEqualStrings("script", event.refs[4].?);
     }
@@ -206,12 +206,6 @@ test "script update named batch checks mixed installed packages without fetching
             try testing.expectEqualStrings("other_homeurl_override", event.id);
             return "";
         }
-        pub fn confirm(_: @This(), _: std.mem.Allocator, key: @import("../../i18n.zig").Key, text: Bytes) !bool {
-            try testing.expectEqual(.ex_confirm_network, key);
-            try testing.expect(std.mem.find(u8, text, "[balloon] Cloud") != null);
-            try testing.expect(std.mem.find(u8, text, "[shell] Rain") != null);
-            return true;
-        }
     };
     var view: FixtureView = .{};
     const guard: @import("../../explorer.zig").Guard = .{ .context = &view, .owner_name = owner.name, .check = undefined, .check_dialogue = undefined, .creating = undefined, .moved = undefined, .reserve = undefined, .update_query = FixtureView.query };
@@ -222,7 +216,6 @@ test "script update named batch checks mixed installed packages without fetching
     @memset(&name, 'x');
     const plan = try script.prepare(io, testing.allocator, a, base, "", owner, &pending.request, guard);
     defer plan.job.destroy();
-    try plan.confirm(a, view);
     try plan.start(a, guard);
     const ev = try Fixture.collect(a, plan.job);
     try testing.expectEqual(4, ev.len);
@@ -274,18 +267,12 @@ test "script update publishes a named inactive shell only after reservation and 
         fn query(_: *anyopaque, _: std.mem.Allocator, _: model.Id, _: Event) !Bytes {
             return "";
         }
-
-        pub fn confirm(_: @This(), _: std.mem.Allocator, key: @import("../../i18n.zig").Key, _: Bytes) !bool {
-            try testing.expectEqual(.ex_confirm_script_update, key);
-            return true;
-        }
     };
     var view: FixtureView = .{ .root = try f.tmp.dir.realPathFileAlloc(io, path, a) };
     const guard: @import("../../explorer.zig").Guard = .{ .context = &view, .owner_name = owner.name, .check = undefined, .check_dialogue = undefined, .creating = undefined, .moved = undefined, .reserve = FixtureView.reserve, .update_query = FixtureView.query };
     const req = script.Request.parse(&.{ "updateother", "--shell=Rain" });
     const plan = try script.prepare(io, testing.allocator, a, base, "", owner, &req, guard);
     defer plan.job.destroy();
-    try plan.confirm(a, view);
     try testing.expectError(error.PackageInUse, plan.start(a, guard));
     try f.expect("shell/rain/art", "old");
     view.in_use = false;
@@ -300,7 +287,6 @@ test "script update publishes a named inactive shell only after reservation and 
 
     const stale = try script.prepare(io, testing.allocator, a, base, "", owner, &req, guard);
     defer stale.job.destroy();
-    try stale.confirm(a, view);
     try f.tmp.dir.rename(path, f.tmp.dir, path ++ "-old", io);
     try f.put("shell/rain/art", "other");
     try stale.start(a, guard);
@@ -353,7 +339,7 @@ test "Explorer lifecycle reports real downloads, both MD5 operands, applied file
         try testing.expectEqualStrings(id, event.id);
         try testing.expectEqual(idx == 0, event.update_started);
     }
-    try testing.expect(ev[0].external);
+    try testing.expect(!ev[0].external);
     try testing.expectEqualStrings("Demo", ev[0].refs[0].?);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, location, f.arena.allocator()), ev[0].refs[1].?);
     try testing.expectEqualStrings("1", ev[1].refs[0].?);
@@ -367,7 +353,7 @@ test "Explorer lifecycle reports real downloads, both MD5 operands, applied file
     try testing.expectEqualStrings("1", ev[5].refs[2].?);
     try testing.expectEqualStrings("ghost", ev[5].refs[3].?);
     try testing.expectEqualStrings("manual", ev[5].refs[4].?);
-    try testing.expect(ev[5].external);
+    try testing.expect(!ev[5].external);
     try testing.expectEqualStrings("changed", ev[8].refs[0].?);
     try testing.expectEqualStrings("read me.txt,sub/春", ev[8].refs[1].?);
     try testing.expectEqualStrings("ghost\x01OK\x012", ev[9].refs[0].?);
@@ -396,7 +382,7 @@ test "Explorer lifecycle preserves the failing filename, including MD5 failures 
     const other = try f.events(.update, pages[0..1], .balloon);
     try testing.expectEqual(7, other.len);
     try testing.expectEqualStrings("OnUpdateOtherBegin", other[0].id);
-    try testing.expect(other[0].external and other[0].update_started);
+    try testing.expect(!other[0].external and other[0].update_started);
     try testing.expectEqualStrings("Owner", other[0].refs[0].?);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(io, "balloon/demo", f.arena.allocator()), other[0].refs[1].?);
     try testing.expectEqualStrings("OnUpdateOtherReady", other[1].id);

@@ -1,9 +1,8 @@
 //! Script selectors never name a filesystem destination or a URL. Resolve
 //! them in the requester's installed catalog, then freeze the selection and
-//! effective resource URLs before entering the supervisor's modal loop.
+//! effective resource URLs before starting the job.
 const std = @import("std");
 const t = @import("../../live_types.zig");
-const lang = @import("../../i18n.zig");
 const library = @import("../../library.zig");
 const Kind = @import("../../nar/types.zig").Kind;
 const Guard = @import("../../explorer.zig").Guard;
@@ -125,7 +124,6 @@ pub const Request = struct {
             refs.* = .{ "paramerror", null, null, null, "script" };
             out[0] = .{
                 .id = if (self.check) "OnUpdateCheckFailure" else if (self.options.source == .other) "OnUpdateOtherFailure" else "OnUpdateFailure",
-                .external = true,
                 .refs = refs,
             };
         }
@@ -210,26 +208,6 @@ pub const Plan = struct {
     job: *jobs.Job,
     rows: []const *const model.Row,
     check: bool,
-
-    pub fn confirm(self: Plan, a: Allocator, view: anytype) !void {
-        const job = self.job;
-        if (!safeText(job.owner_name)) return error.InvalidDescriptor;
-        var details: std.ArrayList(u8) = .empty;
-        try details.print(a, "{s}\n", .{job.owner_name});
-        if (job.options.recovery) try details.print(a, "{s}\n", .{lang.text(.ex_update_recovery)});
-        try details.append(a, '\n');
-        var valid = false;
-        for (job.packages) |pkg| {
-            if (pkg.rejected != null) continue;
-            valid = true;
-            try details.print(a, "[{s}] {s}\n{s}\n{s}\n\n", .{ pkg.kind.name(), pkg.name, pkg.path, pkg.address });
-        }
-        if (!valid) return error.InvalidSelection;
-        // Do not let wx truncate the confirmation or hide a later target.
-        if (details.items.len > 8192) return error.InvalidSelection;
-        const key: lang.Key = if (self.check) .ex_confirm_network else if (job.options.test_only) .ex_confirm_update_test else .ex_confirm_script_update;
-        if (!try view.confirm(a, key, details.items)) return error.TermsDeclined;
-    }
 
     pub fn start(self: Plan, a: Allocator, guard: Guard) !void {
         const job = self.job;
@@ -328,15 +306,15 @@ test "script update rejection reports ordered named failures without a forged be
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const req = Request.parse(&.{ "updateother", "--shell=Rain", "--balloon=Cloud", "--option=checkonly" });
-    const replies = try req.failures(pool.allocator(), error.TermsDeclined);
+    const replies = try req.failures(pool.allocator(), error.PackageBusy);
     try testing.expectEqual(3, replies.len);
     try testing.expectEqualStrings("OnUpdateCheckFailure", replies[0].id);
-    try testing.expectEqualStrings("artificial", replies[0].refs[0].?);
+    try testing.expectEqualStrings("executing", replies[0].refs[0].?);
     try testing.expectEqualStrings("script", replies[1].refs[4].?);
     try testing.expectEqualStrings("OnUpdateCheckResultEx", replies[2].id);
-    try testing.expectEqualStrings("Rain\x01shell\x01NG\x01artificial", replies[2].refs[0].?);
-    try testing.expectEqualStrings("Cloud\x01balloon\x01NG\x01artificial", replies[2].refs[1].?);
-    for (replies) |reply| try testing.expect(!reply.update_started and reply.external);
+    try testing.expectEqualStrings("Rain\x01shell\x01NG\x01executing", replies[2].refs[0].?);
+    try testing.expectEqualStrings("Cloud\x01balloon\x01NG\x01executing", replies[2].refs[1].?);
+    for (replies) |reply| try testing.expect(!reply.update_started and !reply.external);
     const invalid = Request.parse(&.{ "updateother", "--option=checkonly", "--folder=/tmp/plugin" });
     const rejected = try invalid.failures(pool.allocator(), error.InvalidSelection);
     try testing.expectEqualStrings("paramerror", rejected[0].refs[0].?);
@@ -345,7 +323,7 @@ test "script update rejection reports ordered named failures without a forged be
     try testing.expectEqual(0, rejected[1].refs.len);
 }
 
-test "script update prefers the resident homeurl, pins effective URLs at consent and rejects ambiguous names" {
+test "script update prefers the resident homeurl, pins effective URLs and rejects ambiguous names" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
@@ -371,13 +349,6 @@ test "script update prefers the resident homeurl, pins effective URLs at consent
             for (event.refs, [_]Bytes{ "shell", "Rain", "Maker", "rain", "https://old.example/" }) |got, want| try testing.expectEqualStrings(want, got.?);
             return "https://shell.example/";
         }
-        fn confirm(_: @This(), _: Allocator, key: lang.Key, text: Bytes) !bool {
-            try testing.expectEqual(.ex_confirm_update_test, key);
-            try testing.expect(std.mem.find(u8, text, "https://owner.example/") != null);
-            try testing.expect(std.mem.find(u8, text, "https://shell.example/") != null);
-            try testing.expect(std.mem.find(u8, text, "old.example") == null);
-            return false;
-        }
     };
     var fixture = Fixture{};
     const guard: Guard = .{ .context = &fixture, .owner_name = owner.name, .update_query = Fixture.query, .reserve = undefined, .check = undefined, .check_dialogue = undefined, .creating = undefined, .moved = undefined };
@@ -385,7 +356,8 @@ test "script update prefers the resident homeurl, pins effective URLs at consent
     const plan = try prepare(io, testing.allocator, a, base, "", owner, &req, guard);
     defer plan.job.destroy();
     try testing.expect(plan.job.options.origin1);
-    try testing.expectError(error.TermsDeclined, plan.confirm(a, fixture));
+    try testing.expectEqualStrings("https://owner.example/", plan.job.packages[0].address);
+    try testing.expectEqualStrings("https://shell.example/", plan.job.packages[1].address);
     const other = Request.parse(&.{ "updateother", "--balloon=Cloud", "--plugin=Missing" });
     const missing = try prepare(io, testing.allocator, a, base, "", owner, &other, guard);
     defer missing.job.destroy();

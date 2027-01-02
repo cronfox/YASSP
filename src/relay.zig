@@ -44,10 +44,6 @@ pub const Config = struct {
     headless: bool,
     trace: bool,
     logging: runtime_log.Options = .{},
-
-    pub fn permissions(self: *const Config) @import("permissions.zig").Mode {
-        return .resolve(self.settings.permission_mode, self.personal.permission_mode, self.preferences_unavailable);
-    }
 };
 
 /// The transport level travels separately in ipc.Kind; origin and sender
@@ -68,7 +64,7 @@ pub const AddressBar = struct {
 
 /// This is a private supervisor channel. It is never parsed from SSTP data.
 pub const Notice = struct {
-    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, pad_interest, pad_button, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, web_permission, web_current, web_decision, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, runtime_log, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, sntp_query, sntp_correct, sntp_decision, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
+    kind: enum { activate, event, media, open_settings, open_ghost_options, ghost_options, open_explorer, open_calendar, explorer, explorer_changed, settings, personal, recover_shell, peers, pad_interest, pad_button, close, quit, reload, switch_ghost, call_ghost, surface, talk_before, talk_after, stopped, failed, draining, install, install_begin, install_success, install_all, install_error, install_reroute, refresh, system_dialog, update_results, calendar, calendar_status, sense_headline, geometry, peer_declined, switch_cancelled, peer_boot, other_call, force_quit, balloon_question, balloon_accept, balloon_decline, open_balloon_readme, vanish_query, vanish_accepted, vanish_declined, vanish_abort, vanish_ready, vanish_shell, other_ghost_vanished, cache_suspended, cache_restore, descriptors_changed, request_install, ukagaka_link, install_url, asset_request, asset_ready, asset_done, open_address_bar, address_result, purge_ghost_cache, reload_info, activity, used, statistics, query_ai_graph, ai_graph_result, open_help, open_readme, open_ghost_terms, open_inspector, inspect_engine, inspector_changed, runtime_log, open_voice_synthesis, open_voice_recognition, voice_enable, voice_begin, voice_result, voice_unavailable, recent_headline, recent_plugin, open_system_info, user_info, public_username, system_status, empty_recycle_bin, confirm_recycle_bin, open_messenger, messenger_send, messenger_reply, ghost_options_check, language, reset_display, package_update, request_upgrade, baseware_updating, desktop_action, desktop_current, wallpaper, tray, update_fmo, manager_proxy, temporary_idle, kept_temporary },
     logging: ?runtime_log.Options = null,
     log_entry: ?*const runtime_log.Entry = null,
     pad_mask: ?[4]u64 = null,
@@ -88,7 +84,6 @@ pub const Notice = struct {
     bin_generation: ?u64 = null,
     chat_request: ?messenger.Request = null,
     chat_reply: ?messenger.Reply = null,
-    sntp_allowed: ?bool = null,
     desktop: ?@import("desktop/action.zig").Request = null,
     desktop_generation: ?u64 = null,
     wallpaper: ?@import("desktop/wallpaper.zig").Request = null,
@@ -100,8 +95,6 @@ pub const Notice = struct {
     calendar_until: ?i64 = null,
     calendar_generation: ?u64 = null,
     calendar_cancelled: ?bool = null,
-    web_origin: ?Bytes = null,
-    web_allowed: ?bool = null,
     windows: ?[]const screen.Window = null,
     window_groups: []const screen.Group = &.{},
     relations: ?screen.Relations = null,
@@ -520,20 +513,20 @@ pub fn endedReport(report: Bytes) bool {
     return std.mem.startsWith(u8, trimmed[start..], "{\"kind\":\"stopped\",");
 }
 
-test "web consent expires with a peer departure carrying script and Shell references" {
+test "a terminal report with script and Shell references follows queued desktop notices" {
     var bridge = Bridge{ .io = std.testing.io, .gpa = std.testing.allocator, .config = undefined, .jobs = .empty };
     defer bridge.deinit();
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    try bridge.signal(a, .{ .kind = .web_permission, .scope = 7 });
+    try bridge.signal(a, .{ .kind = .open_explorer, .scope = 7 });
     try std.testing.expect(!endedReport(bridge.outbox.items));
     bridge.final_report = try encode(bridge.gpa, Notice{ .kind = .stopped, .script = "Bye\\e", .shell = "Light" });
     bridge.finish();
     const report = try bridge.poll(a);
     try std.testing.expect(endedReport(report));
     var frames = std.mem.tokenizeScalar(u8, report, '\n');
-    try std.testing.expectEqual(.web_permission, (try decode(Notice, a, frames.next().?)).kind);
+    try std.testing.expectEqual(.open_explorer, (try decode(Notice, a, frames.next().?)).kind);
     try std.testing.expectEqualStrings("Bye\\e", (try decode(Notice, a, frames.next().?)).script);
 }
 
@@ -777,8 +770,6 @@ pub const Bridge = struct {
             .refresh,
             .update_results,
             .calendar_status,
-            .web_decision,
-            .sntp_decision,
             .system_status,
             .activity,
             .voice_begin,

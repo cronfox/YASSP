@@ -37,8 +37,7 @@ pub const Request = struct {
                 .received => "OnURLDropped",
                 .failed => "OnURLDropFailure",
             },
-            .external = true,
-            .confidential = true,
+            .confine_reply = true,
             .refs = try a.dupe(?Bytes, refs),
         };
     }
@@ -221,7 +220,7 @@ test "script install cancellation reports the original URL and scope, never anno
     const url = "https://example.org/package.nar";
     const request = try parse(&.{ "url", url });
     const failed = (try request.event(arena.allocator(), 17, .{ .failed = error.Canceled })).?;
-    try testing.expect(failed.external and failed.confidential);
+    try testing.expect(!failed.external and failed.confine_reply);
     try testing.expectEqualStrings("OnURLDropFailure", failed.id);
     try testing.expectEqualDeep(@as([]const ?Bytes, &.{ "", "artificial", url, "17" }), failed.refs);
     var forbidden = request;

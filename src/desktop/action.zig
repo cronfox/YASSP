@@ -1,10 +1,9 @@
-//! The resident recognizes the request; only the supervisor resolves a target,
-//! applies the Ghost's policy and hands it to a registered desktop handler.
+//! The resident recognizes the request; only the supervisor resolves and
+//! validates the target before handing it to a registered desktop handler.
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const t = @import("../live_types.zig");
 const library = @import("../library.zig");
-const lang = @import("../i18n.zig");
 const assets = @import("../balloon/inline/assets.zig");
 const web_request = @import("../web/request.zig");
 const open_file = @import("open_file.zig");
@@ -21,7 +20,7 @@ fn is(a: Bytes, b: Bytes) bool {
     return std.mem.eql(u8, a, b);
 }
 
-// No newlines, invisible direction overrides or NUL-truncated consent text.
+// Reject newlines, invisible direction overrides and NUL-truncated names.
 fn visible(s: Bytes) bool {
     if (s.len == 0 or s.len > 4096 or std.mem.trim(u8, s, " ").len == 0) return false;
     const view = std.unicode.Utf8View.init(s) catch return false;
@@ -114,23 +113,6 @@ pub const Mode = enum(c_int) { folder = 0, browser = 1, mailer = 3, reveal, text
 pub const Target = struct {
     mode: Mode,
     value: Bytes,
-    inode: Io.File.INode = 0,
-    size: u64 = 0,
-    modified: i128 = 0,
-
-    fn local(mode: Mode, value: Bytes, st: Io.File.Stat) Target {
-        return .{ .mode = mode, .value = value, .inode = st.inode, .size = st.size, .modified = st.mtime.nanoseconds };
-    }
-
-    fn heading(self: Target) lang.Key {
-        return switch (self.mode) {
-            .browser => .desktop_web,
-            .mailer => .desktop_mail,
-            .folder, .reveal => .desktop_folder,
-            .shortcut => .ex_confirm_launch,
-            else => .desktop_document,
-        };
-    }
 };
 
 fn document(io: Io, dir: Io.Dir, name: Bytes, before: Io.File.Stat, editor: bool) !Mode {
@@ -162,7 +144,7 @@ fn directory(io: Io, path: Bytes, mode: Mode) !Target {
     if (!visible(path)) return error.UnsafePath;
     var opened = try assets.open(io, path);
     defer opened.close();
-    return .local(mode, path, try opened.root.stat(io));
+    return .{ .mode = mode, .value = path };
 }
 
 fn inside(root: Bytes, path: Bytes) bool {
@@ -176,8 +158,6 @@ pub const Context = struct {
     root: Bytes,
     master: Bytes,
     name: Bytes,
-    permission_mode: @import("../permissions.zig").Mode = .ssp,
-    program_mode: @import("../permissions.zig").ProgramMode = .ghost_path,
     map_windows_programs: bool = true,
     wine_prefix: ?Bytes = null,
     env: *const std.process.Environ.Map,
@@ -223,7 +203,7 @@ pub const Context = struct {
                 const st = try opened.root.statFile(self.io, actual, .{ .follow_symlinks = false });
                 if (st.kind == .directory and req.kind == .explorer) return directory(self.io, full, .folder);
                 const mode = try document(self.io, opened.root, actual, st, req.kind == .editor);
-                return .local(if (req.kind == .explorer) .reveal else mode, full, st);
+                return .{ .mode = if (req.kind == .explorer) .reveal else mode, .value = full };
             }
             const next = try openChild(self.io, opened.root, actual, true);
             opened.root.close(self.io);
@@ -255,7 +235,7 @@ pub const Context = struct {
         };
     }
 
-    pub fn run(self: Context, a: Allocator, req: Request, host: anytype) !bool {
+    pub fn run(self: Context, a: Allocator, req: Request, host: anytype) !void {
         if (!visible(self.name) or !visible(self.root)) return error.UnsafePath;
         if (req.kind == .file) {
             const tail = switch (req.parameters.len) {
@@ -265,33 +245,15 @@ pub const Context = struct {
             };
             if (req.package != null or !visible(req.value) or (tail.len != 0 and !visible(tail))) return error.UnsafePath;
             const plan = try open_file.resolve(self.io, a, .{
-                .mode = self.program_mode,
                 .map_windows_programs = self.map_windows_programs,
                 .prefix = self.wine_prefix,
                 .env = self.env,
                 .root = self.root,
                 .master = self.master,
             }, req.value, tail);
-            try host.openFile(a, plan);
-            return true;
+            return host.openFile(a, plan);
         }
-        const target = try self.resolve(a, req);
-        switch (self.permission_mode.decide(.desktop, .ghost)) {
-            .deny => return false,
-            .allow => {},
-            .confirm => {
-                const details = try a.print("{s}\n\nGhost: {s}\n{s}", .{ target.value, self.name, self.root });
-                if (!try host.confirm(target.heading(), details)) return false;
-                // No path, package lookup or user grant survives a modal dialog.
-                if (target.mode != .browser and target.mode != .mailer) {
-                    const fresh = self.resolve(a, req) catch return error.StaleSelection;
-                    if (fresh.mode != target.mode or !is(fresh.value, target.value) or fresh.inode != target.inode or
-                        fresh.size != target.size or fresh.modified != target.modified) return error.StaleSelection;
-                }
-            },
-        }
-        try host.launch(a, target);
-        return true;
+        return host.launch(a, try self.resolve(a, req));
     }
 };
 
@@ -395,8 +357,6 @@ test "desktop actions constrain documents to the active package and reveal only 
 }
 
 const TestHost = struct {
-    dir: Io.Dir,
-    choice: enum { refuse, replace, accept } = .refuse,
     launched: ?Target = null,
     opened: ?open_file.Plan = null,
 
@@ -404,23 +364,17 @@ const TestHost = struct {
         self.opened = plan;
     }
 
-    pub fn confirm(self: *@This(), _: lang.Key, details: Bytes) !bool {
-        try testing.expect(std.mem.find(u8, details, "Emily/Phase4") != null);
-        if (self.choice == .replace) try self.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/descript.txt", .data = "name,New\n" });
-        return self.choice != .refuse;
-    }
-
     pub fn launch(self: *@This(), _: Allocator, target: Target) !void {
         self.launched = target;
     }
 };
 
-test "desktop actions launch supported SSP targets without prompting and still reject disguised executables" {
+test "desktop actions launch supported targets without prompting and still reject disguised executables" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    var host: TestHost = .{ .dir = f.tmp.dir };
+    var host: TestHost = .{};
     for ([_]Request{
         Request.jump("https://example.org/").?,
         Request.jump("mailto:news@example.org").?,
@@ -431,7 +385,7 @@ test "desktop actions launch supported SSP targets without prompting and still r
         Request.parse(&.{ "create", "shortcut" }).?,
     }, [_]Mode{ .browser, .mailer, .text, .text, .png, .folder, .shortcut }) |request, mode| {
         host.launched = null;
-        try testing.expect(try f.context.run(a, request, &host));
+        try f.context.run(a, request, &host);
         try testing.expectEqual(mode, host.launched.?.mode);
     }
     host.launched = null;
@@ -440,20 +394,20 @@ test "desktop actions launch supported SSP targets without prompting and still r
     try testing.expect(host.launched == null);
 }
 
-test "open,file sends ordinary files to the default app without a program confirmation" {
+test "open,file sends ordinary files to the default app but rejects extra arguments" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    var host: TestHost = .{ .dir = f.tmp.dir };
-    f.context.permission_mode = .restricted;
-    f.context.program_mode = .restricted;
+    var host: TestHost = .{};
     const req = Request.parse(&.{ "open", "file", "docs\\a b.txt" }).?;
-    try testing.expect(try f.context.run(a, req, &host));
+    try f.context.run(a, req, &host);
     try testing.expectEqual(.association, host.opened.?.kind);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(testing.io, "ghost/A/ghost/master/docs/a b.txt", a), host.opened.?.path);
+    host.opened = null;
     const extra = Request.parse(&.{ "open", "file", "docs\\a b.txt", "--run" }).?;
     try testing.expectError(error.InvalidArguments, f.context.run(a, extra, &host));
+    try testing.expect(host.opened == null);
 }
 
 test "open,file preserves Explorer switch commas across SakuraScript field quoting and IPC" {
@@ -462,7 +416,7 @@ test "open,file preserves Explorer switch commas across SakuraScript field quoti
     try f.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    var host: TestHost = .{ .dir = f.tmp.dir };
+    var host: TestHost = .{};
     const relay = @import("../relay.zig");
     const name = "ghost/A/ghost/master/docs/a, b.dic";
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "dictionary" });
@@ -478,36 +432,36 @@ test "open,file preserves Explorer switch commas across SakuraScript field quoti
         const script = try @import("../sakura.zig").parse(a, source);
         const req = Request.parse(script[0].args) orelse return error.MissingRequest;
         const received = try relay.decode(Request, a, try relay.encode(a, req));
-        try testing.expect(try f.context.run(a, received, &host));
+        try f.context.run(a, received, &host);
         try testing.expectEqual(.reveal, host.opened.?.kind);
         try testing.expectEqualStrings(real, host.opened.?.path);
     }
+    f.context.map_windows_programs = false;
+    try f.context.run(a, Request.parse(&.{ "open", "file", "explorer.exe", "/select", "descript.txt" }).?, &host);
+    try testing.expectEqual(.wine, host.opened.?.kind);
+    try testing.expectEqualStrings("explorer.exe", host.opened.?.path);
+    try testing.expectEqualStrings("/select,descript.txt", host.opened.?.args[0]);
 }
 
-test "desktop actions in restricted mode discard refused, stale and replaced targets instead of caching approval" {
+test "desktop shortcuts target the active Ghost and Explorer resolves current package names" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    f.context.permission_mode = .restricted;
     const a = f.arena.allocator();
-    var host: TestHost = .{ .dir = f.tmp.dir };
-    try testing.expect(!try f.context.run(a, Request.jump("https://example.org/").?, &host));
+    var host: TestHost = .{};
     const shortcut = Request.parse(&.{ "create", "shortcut" }).?;
-    try testing.expect(!try f.context.run(a, shortcut, &host));
-    try testing.expect(host.launched == null);
-    host.choice = .accept;
-    try testing.expect(try f.context.run(a, shortcut, &host));
+    try f.context.run(a, shortcut, &host);
     try testing.expectEqual(Mode.shortcut, host.launched.?.mode);
     try testing.expectEqualStrings(f.context.root, host.launched.?.value);
     const shell = Request.parse(&.{ "open", "explorer", "shell", "Daylight" }).?;
-    try testing.expect(try f.context.run(a, shell, &host));
+    try f.context.run(a, shell, &host);
+    try testing.expectEqual(Mode.folder, host.launched.?.mode);
     try testing.expectEqualStrings(try f.tmp.dir.realPathFileAlloc(testing.io, "ghost/A/shell/day", a), host.launched.?.value);
     const named = Request.parse(&.{ "open", "explorer", "ghost", "Emily/Phase4" }).?;
-    try testing.expect(try f.context.run(a, named, &host));
+    try f.context.run(a, named, &host);
     try testing.expectEqualStrings(f.context.root, host.launched.?.value);
     host.launched = null;
-    host.choice = .replace;
-    try testing.expectError(error.StaleSelection, f.context.run(a, Request.jump("file:///descript.txt").?, &host));
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "ghost/A/ghost/master/descript.txt", .data = "name,New\n" });
+    try testing.expectError(error.PackageNotFound, f.context.run(a, named, &host));
     try testing.expect(host.launched == null);
-    try testing.expectError(error.PackageNotFound, f.context.resolve(a, named));
 }

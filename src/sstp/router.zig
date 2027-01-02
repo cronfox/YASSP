@@ -19,7 +19,6 @@ pub const Target = struct {
     charset: Bytes = "UTF-8",
     id: ?[32]u8 = null,
     root: ?Bytes = null,
-    permission_mode: @import("../permissions.zig").Mode = .ssp,
     context: *anyopaque,
     request: *const fn (*anyopaque, Allocator, Bytes) anyerror!Bytes,
     /// A live session handles its own SHIORI scripts, including ValueNotify.
@@ -222,7 +221,7 @@ fn dispatch(arena: Allocator, targets: []const Target, ingress: Ingress, msg: pr
         .target = &target,
         .sender = sender,
         .origin = common.security_origin orelse "null",
-        .local = target.permission_mode == .ssp and ingress != .unknown and common.security_level != null and requestedLocal(msg),
+        .local = ingress != .unknown and requestedLocal(msg),
     };
     // SSTP NOTIFY and SEND are equivalent. Only Option: notify requests
     // SHIORI NOTIFY and limits playback of the caller's own script.
@@ -392,14 +391,19 @@ fn moduleReply(arena: Allocator, raw: Bytes, delivery: Delivery, req: Request, f
         };
         return .{ .status = code, .module_headers = msg.headers };
     }
+    var fallback_delivery = delivery;
     for (msg.headers) |h| {
         if (is(h.name, "ValueNotify")) _ = try sakura.parse(arena, h.value);
+        if (is(h.name, "SecurityLevel") and !is(h.value, "local")) {
+            fallback_delivery.local = false;
+            fallback_delivery.nodescript = false;
+        }
     }
     const value: Bytes = if (req.scriptHeader(msg, status)) |name| msg.get(name) orelse "" else "";
     var reply = if (value.len != 0)
         try scriptReply(arena, value, null)
     else
-        try scriptReply(arena, fallback orelse "", delivery);
+        try scriptReply(arena, fallback orelse "", fallback_delivery);
     reply.module_headers = msg.headers;
     return reply;
 }
@@ -684,29 +688,27 @@ test "router nodescript needs local permission on both direct scripts and event 
         "SenderType: internal\r\nSecurityOrigin: http://localhost\r\nMarker: caption\r\nScript: play\\e\r\n";
     const option = "Option: notranslate, NoDescript\r\n";
     var ghost: Capture = .{};
-    var target = ghost.liveTarget();
+    const target = ghost.liveTarget();
     var client: @import("../shiori/events.zig").Client = .{ .context = &ghost, .call = Capture.request, .charset = "UTF-8" };
-    for ([_]struct { Ingress, @import("../permissions.zig").Mode, Bytes, bool }{
-        .{ .{ .direct = 0 }, .ssp, option, true },
-        .{ .loopback, .ssp, option, true },
-        .{ .{ .direct_stream = 0 }, .ssp, "", false },
-        .{ .{ .direct = 0 }, .restricted, option, false },
-        .{ .unknown, .ssp, option, false },
-        .{ .loopback, .ssp, option ++ "SecurityLevel: external\r\n", false },
-        .{ .{ .direct = 0 }, .ssp, "X-YASSP-NoDescript: 1\r\n", false },
+    for ([_]struct { Ingress, Bytes, bool }{
+        .{ .{ .direct = 0 }, option, true },
+        .{ .loopback, option, true },
+        .{ .{ .direct_stream = 0 }, "", false },
+        .{ .unknown, option, false },
+        .{ .loopback, option ++ "SecurityLevel: external\r\n", false },
+        .{ .{ .direct = 0 }, "X-YASSP-NoDescript: 1\r\n", false },
     }) |case| {
-        target.permission_mode = case[1];
         for ([_]Bytes{ "", "Event: OnTrack\r\n" }) |event| {
             ghost = .{};
-            const raw = try std.fmt.allocPrint(a, prefix ++ "{s}{s}\r\n", .{ case[2], event });
+            const raw = try std.fmt.allocPrint(a, prefix ++ "{s}{s}\r\n", .{ case[1], event });
             _ = try routeFrame(a, &.{target}, case[0], raw);
-            try std.testing.expectEqual(case[3], ghost.script_nodescript.?);
+            try std.testing.expectEqual(case[2], ghost.script_nodescript.?);
             try std.testing.expectEqualStrings("player", ghost.script_sender.?);
             try std.testing.expectEqualStrings("caption", ghost.script_marker.?);
             try std.testing.expectEqualStrings("play\\e", ghost.played.?);
             if (event.len == 0) continue;
             const ev = try client.incomingSstp(a, ghost.input.?, ghost.live_local.?);
-            try std.testing.expectEqual(case[3], ev.nodescript);
+            try std.testing.expectEqual(case[2], ev.nodescript);
             try std.testing.expectEqualStrings("external,sstp", ev.sender_type);
             try std.testing.expectEqualStrings("player", ev.sender);
             try std.testing.expectEqualStrings("caption", ev.marker.?);
@@ -763,24 +765,24 @@ test "router only honors an explicit local level on known local ingress" {
     try std.testing.expectEqual(true, ghost.script_local);
 }
 
-test "router applies the selected target's restricted mode to the event and fallback" {
+test "a SHIORI downgrade also limits the selected recipient's SSTP fallback" {
     var mem = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer mem.deinit();
     const a = mem.allocator();
     var first: Capture = .{};
     var second: Capture = .{};
-    var restricted = second.liveTarget();
-    restricted.sakura = "Bob";
-    restricted.permission_mode = .restricted;
-    const targets = [_]Target{ first.liveTarget(), restricted };
+    var bob = second.liveTarget();
+    bob.sakura = "Bob";
+    second.reply = "SHIORI/3.0 204 No Content\r\nSecurityLevel: external\r\n\r\n";
+    const targets = [_]Target{ first.liveTarget(), bob };
     const raw = "SEND SSTP/1.4\r\nSender: app\r\nReceiverGhostName: Bob\r\nSecurityLevel: local\r\nEvent: OnTrack\r\nScript: fallback\r\n\r\n";
     _ = try routeLoopback(a, &targets, raw);
     try std.testing.expect(first.input == null);
-    try std.testing.expectEqual(false, second.live_local);
+    try std.testing.expectEqual(true, second.live_local);
     try std.testing.expectEqual(false, second.script_local);
-    try std.testing.expectEqualStrings("external", (try protocol.parse(a, second.input.?)).get("SecurityLevel").?);
-    second = .{};
-    _ = try route(a, &targets, 1, raw);
+    try std.testing.expectEqualStrings("local", (try protocol.parse(a, second.input.?)).get("SecurityLevel").?);
+    second = .{ .reply = "SHIORI/3.0 204 No Content\r\nSecurityLevel: local\r\n\r\n" };
+    _ = try route(a, &targets, null, raw);
     try std.testing.expectEqual(false, second.live_local);
     try std.testing.expectEqual(false, second.script_local);
 }

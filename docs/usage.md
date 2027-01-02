@@ -108,7 +108,7 @@ Windows 和 X11 使用独立顶层窗口。原生 Wayland 在已安装 `gtk-laye
 ### 插件、订阅和日历
 
 - 插件列表支持启用、停用和「设置／执行」。后者向选中插件发送 `OnMenuExec`，由插件决定如何响应。停用会卸载该插件，并阻止 Ghost 脚本再次调用。开发者模式下可单独记录调用。**只运行可信的本机模块**，进程隔离不是权限沙箱。
-- 新闻列表选择站点后执行朗读。支持 HEADLINE/2.0 模块和 `type,rss` 的 RSS / Atom 源。RSS 描述文件用 `url` 指站点、`feed` 指订阅地址。订阅数据按外部内容处理；Ghost 没有提供台词时，以普通文字显示标题。
+- 新闻列表选择站点后执行朗读。支持 HEADLINE/2.0 模块和 `type,rss` 的 RSS / Atom 源。RSS 描述文件用 `url` 指站点、`feed` 指订阅地址。订阅条目交给本地 SHIORI 处理；Ghost 没有提供台词时，以普通文字显示标题。
 - 在角色窗口按 `Ctrl+D` 或用 `\![open,calendar]` 打开日历。选中日期按系统区域格式显示（Linux 的 `LC_TIME`、Windows 的短日期），不随 YASSP 界面语言改变。
 - 在管理器的「日程传感器」中选择来源并确认联网；`calendar/plugin/<目录>/descript.txt` 可用 `name` 和 `url` 指向 iCalendar。日历视图列出缓存中的事件，支持切换皮肤的配色和一周起始日。通过「用日历应用打开」把 `.ics` 交给系统关联的 PIM 客户端。这里不直接修改外部客户端的日程，不展开周期规则，也不执行来自订阅的脚本。
 - 语言列表支持 YASSP `.lang` 文件：同一代码按数据根 `i18n/`、已安装的 `data/language/<包>/`、可执行文件旁的 `i18n/`、内置翻译依次优先。仅含 SSP 语言资源的包不能直接切换。若本体设置中有未应用的草稿，先关闭设置窗口再用管理器切换语言。
@@ -267,9 +267,8 @@ playback=媒体通知
 - `\![sound,play,voice/ka4.mp3]` 和 `\_v[voice/ka4.mp3]` 都从当前 Ghost 的 `ghost/master` 查找 `voice/ka4.mp3`，不从辞书目录或程序启动目录查找。也可用包内绝对路径。`/` 和 `\` 都能分隔目录，`..` 可以返回上级目录，但不能越过当前 Ghost 的包根目录。
 - 普通 PCM WAV 由 YASSP 解码。其他格式按文件内容识别：Linux 优先使用 GStreamer，缺少相应插件时可用系统已有的 `/usr/bin/ffmpeg`（需支持 `fd:` 输入，`ffprobe` 可提供时长）；Windows 使用 Media Foundation。MP3、M4A、FLAC、Ogg、WMA 等能否播放取决于本机的容器和解码支持，不要求另装播放器。视频只取音轨。
 - 长音频边读边播，不再要求整个文件和解码后的音频都小于 8 MiB。最多同时播放或预载 8 路。进度定位需要解码器能提供时长并支持定位。
-- 默认 `ssp` 模式下，本地 Ghost 可以直接播放包外的本机绝对路径，包括自己保存的歌单中的曲目。Linux 上的 `/home/me/音乐/track 1.mp3`、Wine 的 `Z:\home\me\音乐\track 1.mp3` 和旧歌单中的 `\home\me\音乐\track 1.mp3` 指向同一文件。其他盘符按当前 Wine 前缀的映射查找。回调保留播放时传入的名称，不改写歌单。
-- 若不希望 Ghost 自行指定包外文件，请使用[受限模式](#ghost-脚本权限)。在 Ghost 的「打开文件」或「选择文件夹」中选择，或拖放到角色上。选文件只允许该文件；选目录包括其子目录。每个 Ghost 只在当前会话中保留最近 256 项授权，重载或重新启动后需要重新选择。
-- 两种模式都只打开单个本地普通文件，不跟随网络地址、文件链接或播放列表中的引用。歌单由 Ghost 读取。其他 Ghost 和 SSTP 不能借用当前 Ghost 的包外播放权限。
+- 本地脚本可以直接播放包外的本机绝对路径，包括保存的歌单中的曲目。Linux 上的 `/home/me/音乐/track 1.mp3`、Wine 的 `Z:\home\me\音乐\track 1.mp3` 和旧歌单中的 `\home\me\音乐\track 1.mp3` 指向同一文件。其他盘符按当前 Wine 前缀的映射查找。回调保留播放时传入的名称，不改写歌单。
+- 本体只打开单个本地普通文件，不跟随网络地址、文件链接或播放列表中的引用。歌单由 Ghost 读取。拖放文件只允许播放所选文件，外部 SSTP 不能借用拖放授权。
 
 “播放通知”中的本地音频 CD 选项是另一项独立授权，默认关闭。仅在本机确有可用光驱并信任将运行的 Ghost 时启用；Linux 需要 `/dev/sr0` 和相应的 GStreamer、ALSA 支持，Windows 使用系统 MCI。正在播放时忽略新的 CD 曲目，停止后才能换曲。
 
@@ -282,29 +281,19 @@ playback=媒体通知
 
 ### Ghost 脚本权限
 
-新配置的脚本权限默认 `ssp`。**只运行你信任的 Ghost。** 本地 Ghost 以当前用户身份运行，脚本可以检查和安装更新、安装包、打开受支持的文件或网页、设置壁纸、导出立绘和生成更新清单。HTTP/RSS 请求还受下方的程序与联网权限控制。无界面也能执行不需要窗口的操作。包内条款、保存位置选择、文件格式与路径校验、已禁用的插件和个人资料分享设置仍有效。
+**只运行你信任的 Ghost 和插件。** SHIORI、SAORI 和插件以当前用户身份运行，独立进程不是权限沙箱。本地脚本可以直接启动程序、联网、安装包和更新、设置壁纸、导出立绘和生成更新清单。无界面模式也能执行不需要窗口的操作。包内条款、保存位置选择、文件格式与路径校验、已禁用的插件和个人资料分享设置仍有效。
 
-退出 YASSP 后可在数据根的 `.yassp-settings.json` 里设置 `"permission_mode":"restricted"`，下次启动生效。受限模式保留逐次询问、开发者开关和嵌套调用限制；需要确认时，无界面模式拒绝执行。在 `.yassp-ghosts.json` 对应安装路径的 `choices` 中可单独设 `"permission_mode":"ssp"` 或 `"permission_mode":"restricted"`，不填或 `null` 则继承全局设置。不要覆盖同一记录的其他字段。无法读取权限配置时采取受限策略。
+脚本按 `SecurityLevel` 区分 `local` 和 `external`。`SenderType` 只说明事件来源。外部 SSTP 不能启动程序、请求 HTTP/RSS 或调用本地插件；翻译、嵌套事件、定时器、保留的选项和转给其他 Ghost 的事件沿用来源限制。SHIORI 可以用 `SecurityLevel: external` 降低回复的执行级别，不能把外部请求提升为本地。
 
-这只控制本体代办的操作，**不是原生引擎沙箱**。SHIORI、SAORI 和插件本身仍能使用当前用户的权限。任何模式都不自动提权。
+升级后不再读取旧的 `permission_mode`、`program_mode` 和逐站授权 `web_origins`。即使以前选择了受限模式，本地脚本也不再逐次询问。
 
 ### Ghost 启动程序
 
-「本体设置 → 常规 → Ghost 启动程序与联网」的 `program_mode` 同时控制 `\![open,file,文件名]` 启动程序和 Ghost 脚本的 HTTP/RSS 请求。相对路径从 `ghost/master` 起算，也可用本机绝对路径。普通文件和目录直接交给系统默认应用（Linux 使用 `xdg-open`），不需要允许启动任意程序。可执行文件、脚本和桌面启动器不能借文档关联绕过检查。
+本地脚本可用 `\![open,file,文件名]` 打开文件或启动程序。相对路径从 `ghost/master` 起算，也可指定本机绝对路径或按名称查找程序。普通文件和目录交给系统默认应用（Linux 使用 `xdg-open`）。
 
-| 权限 | 允许的程序 | 本地 Ghost 的 HTTP/RSS 请求 |
-| --- | --- | --- |
-| GhostPath（默认） | 当前 Ghost 目录内的程序及启用的 Linux 系统工具映射 | 每个 Ghost 首次访问一个站点时询问，记住允许的决定 |
-| SSP | 也允许目录外的程序和按名称搜索可执行文件 | 无需询问。只在信任所运行的 Ghost 时使用 |
-| 受限（Restricted） | 不直接启动程序，也不使用系统工具映射 | 禁止，不弹出确认框 |
+本地脚本发起的 HTTP/RSS 请求不需要逐站授权。下载内容作为数据交给 SHIORI，**不会自动当作脚本执行**。SHIORI 负责处理这些数据；它返回的脚本按本地级别执行，除非明确降级。同步请求会等到进度和结果回调播放完再继续。指定 `--file=文件名` 时，成功下载后可更新 `ghost/master/var` 中的同名普通文件，不跟随链接。未指定文件名时不会覆盖已有文件。
 
-如果该 Ghost 的有效脚本权限 `permission_mode` 是 `restricted`，以上各档都禁止 HTTP/RSS。这里不改变管理器下载、SSTP 接收或原生 DLL 自己的网络行为。
-
-GhostPath 按安装实例和站点授权。例如允许 `http://ms.shillest.net` 后，「梵鐘」可以查看累计次数，也可以在钟声播放完毕后向同一站点上报。授权覆盖该站点的所有路径和请求方法，不包含其他协议、子域名或不同端口。拒绝或关闭对话框不会记为允许；无界面模式只能使用已有授权。要撤销，在退出本体后从 `.yassp-ghosts.json` 中删除对应安装记录的 `choices.web_origins`，或只移除其中 `origins` 数组里的指定站点。
-
-本地 Ghost 指定 `--file=文件名` 时，成功下载后可更新 `ghost/master/var` 中的同名普通文件，不跟随链接。未指定文件名时不会覆盖已有文件。HTTP 回调进入本地 SHIORI 事件，返回的脚本仍受外部内容限制。
-
-Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Linux 程序」。关闭映射不会额外授予运行 Wine 程序的权限。
+Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Linux 程序」。可在「本体设置 → 常规」关闭映射；这不会禁用 Wine。
 
 - `explorer.exe` 使用 XDG 默认文件管理器。可直接指定目录，`/e,` 忽略资源管理器的布局要求，`/select,` 请求选中目标。桌面不支持选中时只打开父目录，不执行目标文件。
 - `notepad.exe` 使用 `text/plain` 的默认应用编辑已有文本，即使 `.ini` 或 `.dic` 关联了别的程序。不带文件名时启动空白编辑器，不创建临时文件。
@@ -321,7 +310,7 @@ Linux 默认启用「允许 Ghost 打开 Windows 系统程序时拉起等效 Lin
 \![open,file,mspaint.exe,images\drawing.png]
 ```
 
-Linux 映射不会把未知 Windows 选项转交给本机应用。GhostPath 拒绝这类请求，SSP 模式交给 Wine 运行原程序并保留参数，受限模式禁用程序启动和映射。选择 SSP 并不代表 Wine 一定支持该程序或选项。
+Linux 映射不会把未知 Windows 选项转交给本机应用，而会保留参数，尝试用 Wine 运行原程序。实际支持取决于 Wine 和所用前缀。
 
 ### 时间比较和系统操作
 
@@ -331,7 +320,7 @@ Linux 映射不会把未知 Windows 选项转交给本机应用。GhostPath 拒�
 {"ghost":"/home/me/.local/share/YASSP/ghost/demo","server":"192.0.2.123","port":123,"allow_correction":false}
 ```
 
-「功能 → 校对时间」、`\7` 和 `\![executesntp]` 只与指定服务器比时，不修改系统时间。SNTP 不验证服务器身份。只有在比时回复中执行 `\6` 才能请求校时，且须设置 `"allow_correction":true`，结果未满 30 秒，时差不超过一天。受限模式分别确认联网和校时。
+「功能 → 校对时间」、`\7` 和 `\![executesntp]` 只与指定服务器比时，不修改系统时间。SNTP 不验证服务器身份。只有在比时回复中执行 `\6` 才能请求校时，且须设置 `"allow_correction":true`，结果未满 30 秒，时差不超过一天。
 
 YASSP 先请求系统按**系统配置的时间源**对时，不更改自动对时开关：
 
@@ -340,7 +329,7 @@ YASSP 先请求系统按**系统配置的时间源**对时，不更改自动对�
 
 系统受理后，YASSP 不再叠加比时所得的时差。命令不可用或明确失败时，YASSP 重新检查授权、结果时效和本机时钟，仍有效才尝试按原时差直接校时。请求超时（最多 8 秒）、应答丢失等情况下无法确认系统是否已受理，为避免重复调整，YASSP 报告失败，不再尝试改钟。两种方式都不会申请提权；不要为了校时以管理员或 root 身份启动 YASSP。
 
-检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 清空回收站保留系统确认；受限模式还要求本次启动显式传入 `--allow-empty-recycle-bin-once`，并通过本体确认。Linux 只读取统计。
+检查本体更新只引导用户前往官方发行页，下载、安装由用户或包管理器负责。Windows 上，清空回收站仍需通过系统确认。Linux 只读取统计。
 
 ## 安装 NAR
 
@@ -704,7 +693,7 @@ packet | curl --noproxy '*' -H 'Content-Type: text/plain' --data-binary @- http:
 
 上例的 `curl` 只是发送请求的外部客户端。YASSP 自身的 HTTP 服务和网络下载无需安装 `curl`。
 
-按 [UKADOC 的来源规则](https://ukatech.shillest.net/ukadoc-spec/spec_sstp.html)，`ssp` 模式仅在 DirectSSTP 或已确认的回环连接上接受单一明确的 `SecurityLevel: local`。HTTP 还须具备本机 `Origin`，内层 `SecurityOrigin` 不能代替它。未声明、重复、来自其他网页或目标为 `restricted` 的请求按 `external` 处理。`SenderType` 仍是 `external,sstp`，不因 `local` 变成内部事件。回复可以降级，不能提升权限。
+按 [UKADOC 的来源规则](https://ukatech.shillest.net/ukadoc-spec/spec_sstp.html)，仅在 DirectSSTP 或已确认的回环连接上接受单一明确的 `SecurityLevel: local`。HTTP 还须具备本机 `Origin`，内层 `SecurityOrigin` 不能代替它。未声明、重复声明或来自非本机网页的请求按 `external` 处理。`SenderType` 仍是 `external,sstp`，不因 `local` 变成内部事件。回复可以降级，不能提升权限。
 
 ### Linux：Ninix DirectSSTP
 

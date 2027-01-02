@@ -175,4 +175,4 @@ shiori.transport,shiori-exe
         }
     }
 }
-'Windows GSMTC smoke passed: external OnMusicPlayEx, 204 fallback, handled Ex and clean unload.'
+'Windows GSMTC smoke passed: local OnMusicPlayEx, 204 fallback, handled Ex and clean unload.'

@@ -91,19 +91,20 @@ pub const Event = struct {
     status: Bytes = "",
     age: ?u32 = null,
     surface: ?Bytes = null,
-    wire: ?Bytes = null,
+    // Only the SSTP router can vouch for a raw frame. SenderType describes
+    // the event, and is not evidence of local transport.
+    wire: ?struct { raw: Bytes, local: bool = false } = null,
     notranslate: bool = false,
     // Local policy, never a SHIORI header. Do not relay private replies or
     // their context through OnOtherGhostTalk, including deferred completion.
     confidential: bool = false,
-    // A private local acknowledgement has no untrusted input, but its
-    // reply and nested callbacks still belong to this Ghost alone.
+    // Local callback data can be private without being script text.
+    // Keep its reply and nested callbacks inside this Ghost.
     confine_reply: bool = false,
     // Exclude prompt-derived replies from developer history without
     // changing how ordinary (non-password) answers play or communicate.
     suppress_log: bool = false,
-    // Private supervisor provenance, never a wire header. Update data and
-    // replies remain external even when our updater started the job.
+    // Private supervisor provenance, never a wire header.
     update_started: bool = false,
     // Local notifications may discard a malformed reply, never a failed
     // transport. This policy is not exposed as a protocol header.
@@ -133,7 +134,6 @@ pub const Dispatcher = struct {
     }
 };
 pub const Directive = struct {
-    authority: @import("permissions.zig").Source = .ghost,
     log_flow: u64 = 0,
     kind: enum { raise, notify, embed, embedrestart },
     id: Bytes,
@@ -244,8 +244,8 @@ pub const Span = struct {
     link_palette: ?*const @import("sakura/link_style.zig").Palette = null,
     layout: ?Inline = null,
 };
-/// The wire level is not permission to read arbitrary files. A drop or
-/// restricted selection cannot acquire SSP playback through its callback.
+/// A native drop may authorize playback of the selected file without
+/// granting the callback access to other local files.
 pub const AudioReceipt = struct { epoch: u64, local_origin: bool, local_files: bool = false };
 pub const Link = struct {
     label: Bytes,
@@ -263,8 +263,6 @@ pub const Link = struct {
     voice_generation: ?u64 = null,
     desktop_allowed: bool = false,
     wallpaper_script: bool = false,
-    // A retained choice belongs to its creating program, even across \C.
-    authority: @import("permissions.zig").Source = .ghost,
     profile_only: bool = false,
     selected_audio: ?AudioReceipt = null,
 };

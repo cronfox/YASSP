@@ -307,7 +307,7 @@ test "calendar sensor IPC returns while the resident input queue is occupied" {
     const item = bridge.calendar.take() orelse return error.MissingAppointment;
     defer item.destroy();
     try testing.expectEqualStrings("First", item.event.refs[1].?);
-    try testing.expect(item.event.external and item.event.confidential);
+    try testing.expect(!item.event.external and item.event.confine_reply);
     const job = bridge.next() orelse return error.LostGesture;
     var memory = job.input.memory;
     defer memory.deinit();

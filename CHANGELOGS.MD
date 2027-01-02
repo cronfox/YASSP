@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+### Changed
+
+- 移除全局和单个 Ghost 的脚本权限模式、程序启动限制和逐站联网授权。旧设置不再生效。本地脚本可以直接启动程序、联网和处理 HTTP/RSS 回调。**只运行可信的 Ghost 和插件。**
+- SSTP 依据连接来源、HTTP `Origin` 和 `SecurityLevel` 判断执行级别。外部请求经过翻译、计时器或跨 Ghost 调用仍受限；本地请求不因 `SenderType` 标为外部而降级
+- 本地插件、新闻、日历、播放器和系统通知交给本地 SHIORI 处理；私密回调仍不在 Ghost 间广播
+- Windows 清空回收站保留系统确认，不再使用 `--allow-empty-recycle-bin-once`。校时仍需为该 Ghost 配置时间服务并明确允许校时
+
 ### Fixed
 
 - 日历中选中日期的显示格式跟随系统区域设置，不再默认按月／日／年排列

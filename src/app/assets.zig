@@ -66,12 +66,10 @@ pub const PendingList = struct {
         return error.PackageBusy;
     }
 
-    pub fn execute(self: *PendingList, a: Allocator, stage: *@import("../stage.zig").Stage, args: []const Bytes, depth: u8, developer: bool) !void {
+    pub fn execute(self: *PendingList, a: Allocator, stage: *@import("../stage.zig").Stage, args: []const Bytes, depth: u8) !void {
         if (args.len < 2 or stage.player.external) return;
         const subject = args[1];
         const bridge = stage.bridge;
-        const decision = bridge.config.permissions().decide(.export_assets, stage.player.authority);
-        if (decision == .deny or (decision == .confirm and (!developer or bridge.config.headless))) return error.AccessDenied;
         if (bridge.config.headless and eql(u8, subject, "createnar")) return error.DialogUnavailable;
         if (args.len == 2 and eql(u8, subject, "createnar"))
             return self.submit(a, bridge, .nar, stage.generation, "", depth);

@@ -11,7 +11,7 @@ const help = @import("help.zig");
 const Allocator = std.mem.Allocator;
 const checks = [_]lang.Key{ .choose_ghost, .ghost_menu, .music, .video, .audio_cd, .topmost, .show_taskbar, .trace_shiori } ++
     if (@import("builtin").os.tag == .linux) [_]lang.Key{.map_windows_programs} else [_]lang.Key{};
-const choices = [_]lang.Key{ .balloon_encoding, .readme_encoding, .program_mode };
+const choices = [_]lang.Key{ .balloon_encoding, .readme_encoding };
 const project = @import("../app/update.zig").project;
 
 pub const Window = struct {

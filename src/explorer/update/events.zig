@@ -71,8 +71,8 @@ pub const Progress = struct {
 
     fn emit(self: *Progress, io: Io, id: Bytes, refs: []const ?Bytes, started: bool) void {
         const channel = self.channel orelse return;
-        // References include untrusted manifest names and downloaded data.
-        channel.send(io, .{ .id = id, .refs = refs, .external = true, .update_started = started });
+        // Manifest names are data for the local handler, not script text.
+        channel.send(io, .{ .id = id, .refs = refs, .suppress_log = true, .update_started = started });
     }
 
     fn update(self: *Progress, io: Io, comptime suffix: Bytes, first: ?Bytes, second: Bytes, third: ?Bytes) void {
@@ -125,7 +125,7 @@ pub const Progress = struct {
             .{ why, if (ghost) self.file else "", null, self.kind.name(), self.source() };
         return .{
             .id = if (self.check) "OnUpdateCheckFailure" else if (ghost) "OnUpdateFailure" else "OnUpdateOtherFailure",
-            .external = true,
+            .suppress_log = true,
             .refs = refs,
         };
     }

@@ -199,7 +199,7 @@ fn afterSwitch(tail: Bytes, flag: Bytes) ?Bytes {
 
 // These tools take one filename, often unquoted even when it contains spaces.
 // Preserve it verbatim after the Explorer switches. Never pass Windows flags
-// to a Linux application; only the SSP policy may retry them under Wine.
+// to a Linux application; let Wine handle the original options instead.
 fn request(io: Io, a: Allocator, env: *const Environ, name: Bytes, params: Bytes) !?Request {
     const role = roleFor(name) orelse return null;
     var target = std.mem.trim(u8, params, " \t");

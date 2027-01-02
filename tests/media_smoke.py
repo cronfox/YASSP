@@ -43,7 +43,7 @@ class Player(dbus.service.Object):
 
 def session(exe, root, option, duration_ms, *, saved=None):
     # A local timer closes the Ghost normally even if there is no player.
-    # External scripts must not be able to close it. No SSTP socket is needed.
+    # No SSTP socket is needed for a native player notification.
     master = install(root, {
         "OnBoot": rf"\![timerraise,{duration_ms},1,OnMediaFinish]\e",
         "OnMediaFinish": r"\-",
@@ -89,14 +89,14 @@ def check_playback(events):
         "OnMusicPlayEx", "OnVideoPlayEx", "OnVideoPlayEx", "OnMusicPlayEx", "OnMusicPlay",
     ])
     for event in media:
-        expect(event["ID"] + " request", (event["Method"], event["SecurityLevel"]), ("GET", "external"))
+        expect(event["ID"] + " request", (event["Method"], event["SecurityLevel"]), ("GET", "local"))
         expect("no injected header", "X-Forged" in event, False)
         if event["ID"] == "OnMusicPlayEx":
             expect("music fallback ID", event.get("BaseID"), "OnMusicPlay")
     first, video, replay, changed, fallback = media
     extended(first, "試験 A", "Uno, Deux", album="Album A", albumartist="Trio", duration="125",
              genre="Test, Example", source=MUSIC)
-    check(events, "OnMediaHandled", "NOTIFY", Reference0="A", SecurityLevel="external")
+    check(events, "OnMediaHandled", "NOTIFY", Reference0="A", SecurityLevel="local")
     for event in (video, replay):
         extended(event, "Browser sample", "", source=BROWSER)
 
@@ -107,7 +107,7 @@ def check_playback(events):
            "Track B X-Forged: yes bad")
     extended(changed, title, "", source=MUSIC)
     expect("legacy fallback references", references(fallback), [title, ""])
-    check(events, "OnMediaFallback", "NOTIFY", Reference0="B", SecurityLevel="external")
+    check(events, "OnMediaFallback", "NOTIFY", Reference0="B", SecurityLevel="local")
 
 
 def offline(event, args):

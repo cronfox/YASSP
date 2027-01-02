@@ -30,7 +30,7 @@ static class MediaPeer
 
         // A: Ex declined -> fallback. B: Ex handled -> no fallback or duplicates.
         Check(step < 3 && id == (step == 1 ? "OnMusicPlay" : "OnMusicPlayEx"), "Unexpected media event order or duplicate");
-        Check(lines[0] == "GET SHIORI/3.0" && fields["SecurityLevel"] == "external", "Expected external GET");
+        Check(lines[0] == "GET SHIORI/3.0" && fields["SecurityLevel"] == "local", "Expected local GET");
         string title = Environment.GetEnvironmentVariable("YASSP_MEDIA_TOKEN") + (step == 2 ? " B" : " A");
         Check(fields["Reference0"] == title && fields["Reference1"] == "Fixture \u96ea", "Wrong title or artist");
         var extra = new HashSet<string>();

@@ -20,7 +20,6 @@ const mail = @import("nar/inbox.zig");
 const requests = @import("nar/requests.zig");
 const Download = @import("nar/download.zig").Job;
 const Settings = @import("settings.zig");
-const PermissionMode = @import("permissions.zig").Mode;
 const personal = @import("settings/personal.zig");
 const user = @import("settings/user_info.zig");
 const GhostOptions = @import("settings/ghost.zig");
@@ -704,7 +703,11 @@ test "resident cache never resumes a replaced interpreter without a rescan" {
     try exerciseCache(.backend);
 }
 
-fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, missing, backend }) !void {
+test "resident cache cannot republish a username after profile preferences become unreadable" {
+    try exerciseCache(.unreadable);
+}
+
+fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, missing, backend, unreadable }) !void {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -738,6 +741,9 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
     const exe = try tmp.dir.realPathFileAlloc(io, "resident", a);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
+    // Keep the native fixture's plugin prefix independent of the profile
+    // being corrupted. Wine's own prefix lookup rejects unreadable JSON.
+    if (scenario == .unreadable) try env.put("WINEPREFIX", try std.fs.path.join(a, &.{ base, "wineprefix" }));
     var app: App = .{
         .io = io,
         .gpa = gpa,
@@ -770,6 +776,10 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
 
     switch (scenario) {
         .disconnected => {},
+        .unreadable => {
+            try std.testing.expect(cached.username != null);
+            try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-ghosts.json", .data = "[" });
+        },
         .unchanged => {
             try app.refresh(a, .{ .items = &.{} });
             const other = try std.fs.path.join(a, &.{ base, "absent" });
@@ -804,6 +814,7 @@ fn exerciseCache(scenario: enum { disconnected, unchanged, changed, replaced, mi
     try std.testing.expectEqualStrings(root, app.instances[0].g.root);
     try std.testing.expectEqualStrings(if (scenario == .changed) "C" else "A", app.instances[0].g.name);
     try std.testing.expectEqual(scenario == .unchanged, is(&original, &app.instances[0].id));
+    if (scenario == .unreadable) try std.testing.expect(app.instances[0].username == null);
     try std.testing.expectEqual(@as(u64, if (scenario == .unchanged) 1 else 2), app.activity.view().ghost[0].boots);
 }
 
@@ -889,17 +900,6 @@ test "offline voice supervisor drops a pending authorization when its resident d
     try std.testing.expect(app.voice.pending == null and app.voice.job == null);
 }
 
-test "recycle bin empty permission is an explicit desktop-only launch option" {
-    var pool = Arena.init(std.testing.allocator);
-    defer pool.deinit();
-    const a = pool.allocator();
-    const flag = "--allow-empty-recycle-bin-once";
-    try std.testing.expect(!(try Options.parse(a, &.{})).bin_gate.enabled);
-    try std.testing.expect((try Options.parse(a, &.{flag})).bin_gate.enabled);
-    try std.testing.expectError(error.ConflictingTransports, Options.parse(a, &.{ flag, "--headless" }));
-    try std.testing.expectError(error.DuplicateOption, Options.parse(a, &.{ flag, flag }));
-}
-
 const Options = struct {
     roots: []const Bytes = &.{},
     profile: ?Bytes = null,
@@ -914,7 +914,6 @@ const Options = struct {
     direct: Network.Direct = .off,
     limit: ?usize = null,
     share_media: ?bool = null,
-    bin_gate: recycle.Gate = .{},
 
     fn parse(a: Allocator, args: []const Bytes) !Options {
         var opt: Options = .{};
@@ -937,9 +936,6 @@ const Options = struct {
             } else if (is(key, "--media") or is(key, "--no-media")) {
                 if (opt.share_media != null) return error.DuplicateOption;
                 opt.share_media = is(key, "--media");
-            } else if (is(key, "--allow-empty-recycle-bin-once")) {
-                if (opt.bin_gate.enabled) return error.DuplicateOption;
-                opt.bin_gate.enabled = true;
             } else if (is(key, "--trace")) {
                 opt.trace = true;
             } else if (is(key, "--verbose")) {
@@ -978,7 +974,7 @@ const Options = struct {
                 }
             } else return error.UnknownOption;
         }
-        if (opt.headless and (opt.explorer or opt.bin_gate.enabled or opt.log_window)) return error.ConflictingTransports;
+        if (opt.headless and (opt.explorer or opt.log_window)) return error.ConflictingTransports;
         if (opt.headless and opt.direct != .off) {
             if (listen) return error.ConflictingTransports;
             opt.port = null;
@@ -1183,17 +1179,15 @@ const RecentRequest = struct {
 };
 
 fn launchPreferences(io: Io, a: Allocator, base: Bytes, root: Bytes, revision: Settings.DisplayRevision) struct { choices: personal.Personal, unavailable: bool } {
-    var choices = personal.load(io, a, base, root, revision) catch |err| {
+    const choices = personal.load(io, a, base, root, revision) catch |err| {
         std.log.warn("cannot read Ghost preferences: {t}", .{err});
         // Display defaults are safe, but the Ghost may remember private fields.
         return .{ .choices = .{}, .unavailable = true };
     };
-    // Only the supervisor consults grants. Never send the list to a resident.
-    choices.web_origins = null;
     return .{ .choices = choices, .unavailable = false };
 }
 
-test "user profile launch distinguishes missing preferences from unreadable authorization history" {
+test "user profile launch distinguishes missing preferences from unreadable sharing history" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1203,11 +1197,9 @@ test "user profile launch distinguishes missing preferences from unreadable auth
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const fresh = launchPreferences(io, a, base, "ghost", .{});
     try std.testing.expect(!fresh.unavailable and fresh.choices.user_info == null);
-    try std.testing.expectEqual(.ssp, PermissionMode.resolve(.ssp, fresh.choices.permission_mode, fresh.unavailable));
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-ghosts.json", .data = "[{\"root\":\"ghost\",\"choices\":" });
     const failed = launchPreferences(io, a, base, "ghost", .{});
     try std.testing.expect(failed.unavailable and failed.choices.user_info == null);
-    try std.testing.expectEqual(.restricted, PermissionMode.resolve(.ssp, failed.choices.permission_mode, failed.unavailable));
 }
 
 // A descriptor can select the same filename after a binary replacement.
@@ -1245,7 +1237,6 @@ const Instance = struct {
     // predating a profile edit). Empty means a public engine had no name.
     username: ?Bytes = null,
     profile_owner: ?user.Owner = null,
-    permission_mode: PermissionMode = .ssp,
     metadata: ?*const property_metadata.Metadata = null,
     replacement: ?t.Pack = null,
     caller: ?model.Id = null,
@@ -1269,7 +1260,6 @@ const Instance = struct {
     address_bar: ?relay.AddressBar = null,
     prompt: union(enum) { none, active: usize, dismissed: u64 } = .none,
     asset_queue: asset_request.Queue,
-    desktop_after: u64,
     tray: ?Tray,
     wine_prefix: ?Bytes,
     pins: personal.Pins,
@@ -1302,13 +1292,6 @@ const Instance = struct {
         return true;
     }
 
-    fn matchesWebOwner(self: *const Instance, a: Allocator, owner: user.Owner) !bool {
-        // Owner.current stats the directory but hashes the supplied descriptor.
-        // Refresh that too: a replacement in place can keep the same inode.
-        const current = try ghost.appearance(self.io, a, &self.g, null, "");
-        return std.meta.eql(owner, try user.Owner.current(self.io, &current));
-    }
-
     fn matchesRecent(self: *const Instance, key: t.RecentKey) bool {
         const bound = self.installed orelse return false;
         return bound.inode == key.inode and is(self.g.name, key.name) and library.samePath(self.g.descriptorDir(), key.ghost_dir) and
@@ -1326,12 +1309,10 @@ const Instance = struct {
     fn settingsFor(self: *const Instance, next: Settings, include_final: bool) ?Settings {
         if (self.disconnected) return null;
         if (self.canResume()) return next;
-        // A final farewell or same-path reload must not gain new permissions
-        // when a revocation or tracing change reaches the departing Ghost.
+        // A tracing change must not enable CD playback during a final farewell.
         if (!include_final) return null;
         var final = next;
         final.audio_cd = false;
-        final.program_mode = .restricted;
         return final;
     }
 
@@ -1355,10 +1336,6 @@ const Instance = struct {
     fn retireUsername(self: *Instance, gpa: Allocator) void {
         if (self.username) |name| gpa.free(name);
         self.username = null;
-    }
-
-    fn desktopReady(self: *const Instance, now: u64) bool {
-        return !self.closing and !self.disconnected and now >= self.desktop_after;
     }
 
     fn closeTray(self: *Instance) void {
@@ -1478,7 +1455,6 @@ const Instance = struct {
             .charset = self.g.charset,
             .id = self.id,
             .root = self.g.root,
-            .permission_mode = self.permission_mode,
             .request = request,
             .live_request = incoming,
             .script = play,
@@ -1870,7 +1846,6 @@ const App = struct {
         const parked = if (self.cached) |old| (if (library.samePath(pack.path, old.g.root)) old else null) else null;
         const prefs = launchPreferences(self.io, a, self.base, pack.path, self.settings.display_revision);
         var choices = prefs.choices;
-        const policy = PermissionMode.resolve(self.settings.permission_mode, choices.permission_mode, prefs.unavailable);
         var memory = Arena.init(self.gpa);
         defer memory.deinit();
         const g = ghost.loadConfigured(self.io, memory.allocator(), pack.path, choices.encoding) catch |err| {
@@ -1882,7 +1857,8 @@ const App = struct {
         const cache_enabled = ghost.cacheEnabled(&g);
         const backend = if (cache_enabled) BackendGeneration.capture(self.io, g.dll) else null;
         if (parked) |cached| {
-            if (options.vanished == null and cached.permission_mode == policy and cached.matchesLaunch(&g, owner, backend)) {
+            // A parked resident can still publish its previous profile name.
+            if (options.vanished == null and !prefs.unavailable and cached.matchesLaunch(&g, owner, backend)) {
                 if (try self.restore(a, cached, options)) return;
             } else self.purgeCache();
         }
@@ -1893,7 +1869,6 @@ const App = struct {
         errdefer inst.arena.deinit();
         inst.io = self.io;
         inst.g = g;
-        inst.permission_mode = policy;
         inst.metadata = try library.ghostMetadata(self.io, inst.arena.allocator(), a, self.inventory.ghosts, pack, &g);
         inst.id = @import("sstp/direct.zig").instanceId(self.io);
         inst.ids = .{ std.math.cast(i32, g.default_surface) orelse return error.InvalidSurfaceId, if (g.partner_surface) |id| std.math.cast(i32, id) orelse -1 else -1 };
@@ -1906,7 +1881,6 @@ const App = struct {
         inst.address_bar = null;
         inst.prompt = .none;
         inst.asset_queue = .{};
-        inst.desktop_after = 0;
         inst.replacement = null;
         inst.caller = options.caller;
         inst.temporary = options.temporary;
@@ -2572,22 +2546,22 @@ const App = struct {
             return transferFailure(a, inst, msg.depth, msg.scope, req, error.PackageBusy);
         // Browser drops and the address bar are not a local script. Keep
         // their approval through the download, including final inspection.
-        const decision = if (msg.trigger == .script) inst.permission_mode.decide(.install, .ghost) else .confirm;
-        const approved = blk: {
-            if (decision == .allow) break :blk true;
-            if (decision == .deny or ui == void or self.opts.headless or !requests.displayable(inst.g.name)) break :blk false;
-            const details = try a.print("{s}\n\n{s}: {s}", .{ inst.g.name, @tagName(req.kind), req.value });
-            const guard = self.beginResidentPrompt(inst);
-            defer guard.end();
-            break :blk ui.dialogs.installQuestion(if (req.kind == .path) .install_inspect else .install_download, details) catch false;
-        };
-        if (!approved) return transferFailure(a, inst, msg.depth, msg.scope, req, error.Canceled);
-        if (req.kind == .path) return self.publishRequested(a, inst, msg.depth, req.value, req.kind, decision == .confirm);
+        const review = msg.trigger != .script;
+        if (review) {
+            const approved = if (ui == void or self.opts.headless or !requests.displayable(inst.g.name)) false else blk: {
+                const details = try a.print("{s}\n\n{s}: {s}", .{ inst.g.name, @tagName(req.kind), req.value });
+                const guard = self.beginResidentPrompt(inst);
+                defer guard.end();
+                break :blk ui.dialogs.installQuestion(if (req.kind == .path) .install_inspect else .install_download, details) catch false;
+            };
+            if (!approved) return transferFailure(a, inst, msg.depth, msg.scope, req, error.Canceled);
+        }
+        if (req.kind == .path) return self.publishRequested(a, inst, msg.depth, req.value, req.kind, review);
         if (try req.event(a, msg.scope, .starting)) |event|
             try inst.send(a, .{ .kind = .install_url, .depth = msg.depth, .event = event });
         self.download = Download.start(self.io, self.gpa, self.base, inst.id, msg.scope, msg.depth, req) catch |err|
             return transferFailure(a, inst, msg.depth, msg.scope, req, err);
-        self.download.?.review = decision == .confirm;
+        self.download.?.review = review;
     }
 
     fn reportDownload(a: Allocator, inst: *Instance, job: *Download) !bool {
@@ -3047,9 +3021,8 @@ const App = struct {
             if (self.chat) |*window| window.dirty = true;
         }
         if (switching and self.manager.calendar_open) self.manager.showCalendar(self.manager.schedules.owner, true) catch |err| std.log.warn("calendar: {t}", .{err});
-        const program_changed = before.program_mode != next.program_mode;
-        const notify_ghosts = switching or tracing_changed or program_changed or before.audio_cd != next.audio_cd or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
-        const include_final = tracing_changed or program_changed or (before.audio_cd and !next.audio_cd);
+        const notify_ghosts = switching or tracing_changed or before.audio_cd != next.audio_cd or before.ghost_menu != next.ghost_menu or before.presentationChanged(next);
+        const include_final = tracing_changed or (before.audio_cd and !next.audio_cd);
         for (self.instances[0..self.count]) |inst| {
             if (!next.developer) inst.closeInspector();
             const snapshot = inst.settingsFor(next, include_final) orelse continue;
@@ -3220,23 +3193,17 @@ const App = struct {
         if (inst.closing or inst.disconnected or self.quitting or self.opts.headless) return;
         const start = relay.time(self.io);
         var result = self.bin.begin(self.io, start);
-        // Windows always owns the final confirmation. The optional
-        // restricted policy also needs a one-shot YASSP grant.
-        if (windows and ui != void and !builtin.is_test and result.before != null and result.before.?.count != 0 and
-            (inst.permission_mode == .ssp or self.opts.bin_gate.take(self.opts.headless, result.before)))
-        {
+        if (windows and ui != void and !builtin.is_test and result.before != null and result.before.?.count != 0) {
             const offered = result.before.?;
             const guard = self.beginResidentPrompt(inst);
             defer guard.end();
-            const allowed = inst.permission_mode == .ssp or (ui.dialogs.confirmRecycleBin(a, inst.g.sakura, offered) catch false);
-            // Re-check the originating talk after the modal, not a name or
-            // a replacement resident. A disconnected owner grants nothing.
-            const current = if (allowed) inst.call(a, .signal, try relay.encode(a, relay.Notice{
+            // Verify the originating talk and totals before Windows asks the user.
+            const current = inst.call(a, .signal, try relay.encode(a, relay.Notice{
                 .kind = .confirm_recycle_bin,
                 .bin_generation = generation,
-            })) catch "" else "";
+            })) catch "";
             result.after = self.bin.refresh(self.io, relay.time(self.io));
-            if (is(current, "current") and recycle.Gate.valid(offered, result.after, start, relay.time(self.io))) {
+            if (is(current, "current") and offered.stillCurrent(result.after, start, relay.time(self.io))) {
                 result.completed = @import("platform/recycle_windows.zig").askShell();
                 result.after = self.bin.refresh(self.io, relay.time(self.io));
             }
@@ -3251,14 +3218,14 @@ const App = struct {
     }
 
     fn desktopAction(self: *App, a: Allocator, inst: *Instance, msg: relay.Notice) !void {
-        if (ui == void or self.opts.headless or self.quitting or self.pickers.active != null or
-            !inst.desktopReady(relay.time(self.io))) return;
+        if (ui == void or self.opts.headless or self.quitting or self.pickers.active != null or inst.closing or inst.disconnected) return;
         const request = msg.desktop orelse return;
         const generation = msg.desktop_generation orelse return;
+        const check = try relay.encode(a, relay.Notice{ .kind = .desktop_current, .desktop_generation = generation });
+        const state = inst.call(a, .signal, check) catch return;
+        if (!is(state, "current")) return;
         const context: desktop_action.Context = .{
             .io = self.io,
-            .permission_mode = inst.permission_mode,
-            .program_mode = self.settings.program_mode,
             .map_windows_programs = self.settings.map_windows_programs,
             .wine_prefix = inst.wine_prefix,
             .env = self.env,
@@ -3270,22 +3237,6 @@ const App = struct {
         const Host = struct {
             app: *App,
             owner: *Instance,
-            check: Bytes,
-            arena: Allocator,
-            exe: Bytes,
-            profile: Bytes,
-
-            fn current(host: @This()) bool {
-                const state = host.owner.call(host.arena, .signal, host.check) catch return false;
-                return is(state, "current");
-            }
-
-            pub fn confirm(host: @This(), heading: lang.Key, details: Bytes) !bool {
-                const guard = host.app.beginResidentPrompt(host.owner);
-                defer guard.end();
-                if (!try ui.dialogs.confirmOnce("YASSP (×1)", heading, details)) return false;
-                return host.current();
-            }
 
             pub fn openFile(host: @This(), arena: Allocator, plan: @import("desktop/open_file.zig").Plan) !void {
                 const app = host.app;
@@ -3297,48 +3248,10 @@ const App = struct {
             }
 
             pub fn launch(host: @This(), arena: Allocator, target: desktop_action.Target) !void {
-                return @import("ui/desktop_action.zig").launch(arena, target, host.exe, host.profile, host.owner.g.name);
+                return @import("ui/desktop_action.zig").launch(arena, target, host.app.exe, host.app.base, host.owner.g.name);
             }
         };
-        const host = Host{
-            .app = self,
-            .owner = inst,
-            .arena = a,
-            .exe = self.exe,
-            .profile = self.base,
-            .check = try relay.encode(a, relay.Notice{ .kind = .desktop_current, .desktop_generation = generation }),
-        };
-        if (!host.current()) return;
-        // A refusal also suppresses a burst of repeated prompts from this Ghost.
-        if (!try context.run(a, request, host)) inst.desktop_after = relay.time(self.io) +| 10_000;
-    }
-
-    fn allowWeb(self: *App, a: Allocator, inst: *Instance, msg: *const relay.Notice) !bool {
-        if (inst.permission_mode != .ssp or self.settings.program_mode == .restricted) return false;
-        const origin = msg.web_origin orelse {
-            // Peer and other one-shot prompts cannot consume or create grants.
-            if (ui == void or self.opts.headless) return false;
-            const guard = self.beginResidentPrompt(inst);
-            defer guard.end();
-            return try ui.dialogs.confirmWeb(msg.target) and self.settings.program_mode != .restricted;
-        };
-        if (self.settings.program_mode != .ghost_path or origin.len == 0) return false;
-        const owner = inst.profile_owner orelse return false;
-        const saved = try personal.load(self.io, a, self.base, inst.g.root, self.settings.display_revision);
-        if (saved.allowsWebOrigin(owner, origin)) return inst.matchesWebOwner(a, owner);
-        if (ui == void or self.opts.headless or !try inst.matchesWebOwner(a, owner)) return false;
-
-        const guard = self.beginResidentPrompt(inst);
-        defer guard.end();
-        if (!try ui.dialogs.confirmWebOrigin(a, origin, msg.target)) return false;
-        // The prompt can outlive the resident, the talk or the installation.
-        if (self.quitting or self.settings.program_mode != .ghost_path) return false;
-        const live = self.instances[self.residentIndex(guard.owner) orelse return false];
-        if (live != inst or live.permission_mode != .ssp or !try live.matchesWebOwner(a, owner)) return false;
-        const check = try relay.encode(a, relay.Notice{ .kind = .web_current, .scope = msg.scope });
-        if (!is(try live.call(a, .signal, check), "current")) return false;
-        try personal.grantWebOrigin(self.io, a, self.base, live.g.root, owner, origin);
-        return true;
+        try context.run(a, request, Host{ .app = self, .owner = inst });
     }
 
     fn syncManagerProxy(self: *const App, a: Allocator, inst: *Instance) void {
@@ -3411,18 +3324,16 @@ const App = struct {
             .wallpaper => if (ui != void and !self.opts.headless and !inst.closing and !inst.disconnected and !self.quitting) {
                 const request = msg.wallpaper orelse return false;
                 const now = relay.time(self.io);
-                const interactive = request.drop or inst.permission_mode.decide(.wallpaper, .ghost) == .confirm;
-                if ((interactive and request.at < self.wallpaper_after) or request.at > now or now - request.at > 10_000) return false;
+                if ((request.drop and request.at < self.wallpaper_after) or request.at > now or now - request.at > 10_000) return false;
                 var pool = Arena.init(self.gpa);
                 defer pool.deinit();
                 const guard = self.beginResidentPrompt(inst);
                 defer guard.end();
                 // Discard requests accumulated during the modal loop as well.
-                defer if (interactive) {
+                defer if (request.drop) {
                     self.wallpaper_after = relay.time(self.io) +| 5_000;
                 };
                 const changed = request.apply(self.io, pool.allocator(), .{
-                    .permission_mode = inst.permission_mode,
                     .base = self.base,
                     .exe = self.exe,
                     .root = inst.g.root,
@@ -3436,36 +3347,9 @@ const App = struct {
                         std.log.warn("wallpaper event: {t}", .{err});
                 }
             },
-            .web_permission, .sntp_query, .sntp_correct => if (!inst.closing and !inst.disconnected and !self.quitting) {
-                const allowed = if (msg.kind == .web_permission) web: {
-                    const id = inst.id;
-                    const accepted = self.allowWeb(a, inst, &msg) catch |err| blk: {
-                        std.log.warn("web consent: {t}", .{err});
-                        break :blk false;
-                    };
-                    if (self.quitting or self.instances[self.residentIndex(id) orelse return false] != inst) return false;
-                    break :web accepted;
-                } else if (ui == void or self.opts.headless) false else consent: {
-                    const guard = self.beginResidentPrompt(inst);
-                    defer guard.end();
-                    break :consent ui.dialogs.confirmSntp(msg.target, msg.kind == .sntp_correct) catch false;
-                };
-                // The resident can exit while the modal is open. Never retry
-                // a one-shot grant, or take other residents down with it.
-                const decision: relay.Notice = if (msg.kind == .web_permission)
-                    .{ .kind = .web_decision, .scope = msg.scope, .web_allowed = allowed }
-                else
-                    .{ .kind = .sntp_decision, .scope = msg.scope, .sntp_allowed = allowed };
-                inst.send(a, decision) catch |err| switch (err) {
-                    error.ChildDisconnected, error.ChildRequestFailed => {},
-                    else => std.log.warn("consent delivery: {t}", .{err}),
-                };
-            },
             .asset_request => if (!inst.closing and !self.quitting) {
                 // Queue only: message() may be running inside a wx modal pulse.
-                if (inst.permission_mode.decide(.export_assets, .ghost) != .allow and (self.opts.headless or !self.settings.developer)) {
-                    try inst.send(a, .{ .kind = .asset_done, .scope = msg.scope });
-                } else try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
+                try inst.asset_queue.push(self.gpa, msg.scope, msg.depth, msg.target);
             },
             .used => if (msg.used) |report| {
                 var used = report;
@@ -3573,15 +3457,13 @@ const App = struct {
                 }
             },
             .calendar => self.manager.schedules.acknowledge(inst.id, msg.calendar_cancelled orelse false),
-            .package_update => if (!inst.closing and !self.quitting and msg.depth > 0 and msg.depth <= 64 and
-                (inst.permission_mode.decide(.update, .ghost) == .allow or (!self.opts.headless and msg.depth == 1)))
-            {
+            .package_update => if (!inst.closing and !self.quitting and msg.depth > 0 and msg.depth <= 64) {
                 const request = package_update.Request.parse(msg.others);
                 if (request.invalid or self.pending_update != null or self.pending_headline != null or self.manager.job != null) {
                     try rejectUpdate(a, inst, &request, if (request.invalid) error.InvalidSelection else error.PackageBusy);
                 } else self.pending_update = try package_update.Pending.init(self.gpa, inst.id, request);
             },
-            .sense_headline => if (!inst.closing and !self.quitting and (!self.opts.headless or inst.permission_mode.decide(.headline, .ghost) == .allow)) {
+            .sense_headline => if (!inst.closing and !self.quitting) {
                 if (self.pending_headline == null and self.pending_update == null and self.manager.job == null) {
                     self.pending_headline = sensing.Pending.init(inst.id, msg.depth, msg.target);
                 } else {
@@ -4005,7 +3887,7 @@ const App = struct {
                 active = true;
                 self.logs.host.trace().log(.verbose, .ipc, @tagName(msg.kind), "from={s} bytes={d}", .{ &inst.id, item.len });
                 switch (msg.kind) {
-                    .balloon_question, .web_permission, .package_update, .request_upgrade, .sntp_query, .sntp_correct, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary, .pad_interest, .pad_button => if (relay.endedReport(report)) continue,
+                    .balloon_question, .package_update, .request_upgrade, .desktop_action, .wallpaper, .tray, .empty_recycle_bin, .request_install, .ukagaka_link, .messenger_reply, .open_messenger, .update_fmo, .manager_proxy, .temporary_idle, .kept_temporary, .pad_interest, .pad_button => if (relay.endedReport(report)) continue,
                     else => {},
                 }
                 if (try self.message(net, a, i, msg)) break;
@@ -4293,7 +4175,7 @@ const App = struct {
         };
     }
 
-    fn startUpdate(self: *App, net: *Network, a: Allocator, pending: *const package_update.Pending) !void {
+    fn startUpdate(self: *App, a: Allocator, pending: *const package_update.Pending) !void {
         const index = self.residentIndex(pending.owner) orelse return;
         if (self.manager.job != null) return error.PackageBusy;
         const inst = self.instances[index];
@@ -4306,21 +4188,9 @@ const App = struct {
         const guard = self.explorerGuard(owner.id);
         const plan = try package_update.prepare(self.io, self.gpa, a, self.base, self.exe, owner, &pending.request, guard);
         errdefer plan.job.destroy();
-        if (inst.permission_mode.decide(.update, .ghost) == .confirm) {
-            const borrowed = self.manager.view != null;
-            var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
-            defer if (!borrowed) view.deinit();
-            var modal = Modal{ .app = self, .net = net, .owner = owner.id };
-            view.pulse = .{ .context = &modal, .stop = Modal.stop };
-            const dialog = self.beginResidentPrompt(inst);
-            defer dialog.end();
-            try plan.confirm(a, view);
-            if (modal.failure) |err| return err;
-        }
         if (self.quitting or self.residentIndex(owner.id) == null) return error.GhostStopped;
         if (self.manager.job != null) return error.PackageBusy;
-        // Consent pins the selection, not an assumption that the paths are
-        // still idle. A live package can be compared but never swapped.
+        // A live package can be compared but never swapped.
         if (!plan.check and !plan.job.options.test_only) {
             const active = try self.currentResidents(a);
             for (plan.job.packages) |*pkg| {
@@ -4337,7 +4207,7 @@ const App = struct {
         self.manager.dirty = true;
     }
 
-    fn startHeadline(self: *App, net: *Network, a: Allocator, pending: *sensing.Pending) !void {
+    fn startHeadline(self: *App, a: Allocator, pending: *sensing.Pending) !void {
         const index = self.residentIndex(pending.owner) orelse return;
         // Another Explorer confirmation may have started work while its
         // modal pump was queuing this request. Never overwrite a live job.
@@ -4348,20 +4218,7 @@ const App = struct {
         const sensor = try sensing.snapshot(job, self.instances[index].wine_prefix);
         pending.rss = sensor.rss;
 
-        if (self.instances[index].permission_mode.decide(.headline, .ghost) == .confirm) {
-            const borrowed = self.manager.view != null;
-            var view = self.manager.view orelse try @import("explorer/window.zig").Window.init(a, "");
-            defer if (!borrowed) view.deinit();
-            var modal = Modal{ .app = self, .net = net, .owner = pending.owner };
-            view.pulse = .{ .context = &modal, .stop = Modal.stop };
-            const dialog = self.beginResidentPrompt(self.instances[index]);
-            defer dialog.end();
-            const accepted = try sensing.authorize(sensor, a, view);
-            if (modal.failure) |err| return err;
-            if (!accepted or self.quitting) return error.TermsDeclined;
-        }
-        // The modal pump may have stopped or replaced the requesting resident.
-        const inst = self.instances[self.residentIndex(pending.owner) orelse return error.GhostStopped];
+        const inst = self.instances[index];
         _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.begin(a, sensor) });
         job.action = .{ .headline = sensor };
         job.trace = self.logs.host.begin();
@@ -4397,20 +4254,20 @@ const App = struct {
             const id = inst.id;
             var started = false;
             defer if (!started) self.assetDone(a, id, item.slot, "");
-            const confirm = item.depth == 0 or inst.permission_mode.decide(.export_assets, .ghost) != .allow;
-            if (confirm and (!self.settings.developer or self.opts.headless)) return;
+            const from_drop = item.depth == 0;
+            if (from_drop and (!self.settings.developer or self.opts.headless)) return;
             var modal = Modal{ .app = self, .net = net, .owner = id };
             const candidate = blk: {
                 const dialog = if (self.opts.headless) null else self.beginResidentPrompt(inst);
                 defer if (dialog) |guard| guard.end();
-                break :blk try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop }, confirm);
+                break :blk try asset_request.confirm(&self.manager, a, id, .{ .name = inst.g.name, .path = inst.g.root }, self.inventory.ghosts, item, .{ .context = &modal, .stop = Modal.stop });
             };
             defer if (!started) {
                 if (candidate) |job| job.destroy();
             };
             if (modal.failure) |err| return err;
             const job = candidate orelse return;
-            if (self.quitting or (confirm and !self.settings.developer)) return;
+            if (self.quitting or (from_drop and !self.settings.developer)) return;
             const current = self.instances[self.residentIndex(id) orelse return];
             try current.send(a, .{ .kind = .asset_ready, .scope = item.slot });
             try creating(self, a, job);
@@ -4509,8 +4366,7 @@ const App = struct {
                 };
             }
         }
-        // Present any already-requested Explorer before entering consent:
-        // only a subsequent raise should cancel the modal on its next pulse.
+        // Present any already-requested Explorer before processing queued work.
         if (manager.view != null and manager.dirty) {
             const active = try self.currentResidents(manager.beginPage());
             manager.draw(a, active, self.settings.developer, self.inventory.ghosts) catch |err| {
@@ -4523,7 +4379,7 @@ const App = struct {
                 pending.memory.deinit();
                 self.pending_update = null;
             }
-            self.startUpdate(net, a, pending) catch |err| {
+            self.startUpdate(a, pending) catch |err| {
                 const inst = self.instances[self.residentIndex(pending.owner) orelse return];
                 try rejectUpdate(a, inst, &pending.request, err);
             };
@@ -4531,7 +4387,7 @@ const App = struct {
         }
         if (self.pending_headline) |*pending| {
             defer self.pending_headline = null;
-            self.startHeadline(net, a, pending) catch |err| {
+            self.startHeadline(a, pending) catch |err| {
                 const inst = self.instances[self.residentIndex(pending.owner) orelse return];
                 _ = try inst.manage(a, .{ .kind = .headline, .headline_depth = pending.depth, .events = try headline.failure(a, pending.rss, err) });
             };
@@ -5638,7 +5494,6 @@ test "package menu releases only a parked resident and tolerates an empty cache"
         .display_epoch = .{},
         .dialog_dir = null,
         .asset_queue = .{},
-        .desktop_after = 0,
         .tray = null,
         .closing = true,
         .client = .{ .child = undefined, .allocator = gpa, .ready = "", .ghost = true, .closing = true },
@@ -6137,34 +5992,36 @@ test "local messenger busy and closing residents leave unread headlines out of t
     try std.testing.expectEqualSlices(u8, &next, try tmp.dir.readFile(io, ".yassp-rss", &buf));
 }
 
-test "script update restricted mode queues only a direct request and never authorizes a successor in the same slot" {
+test "headless script updates queue nested requests within depth limits and never run for a replacement resident" {
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
     var app: App = undefined;
     app.gpa = std.testing.allocator;
-    app.opts = .{};
+    app.opts = .{ .headless = true };
     app.quitting = false;
     app.pending_headline = null;
     app.pending_update = null;
     app.manager.job = null;
     var net: Network = undefined;
     var inst: Instance = undefined;
-    inst.permission_mode = .restricted;
     inst.id = @splat('a');
     inst.closing = false;
     inst.disconnected = false;
     app.instances[0] = &inst;
     app.count = 1;
-    var msg: relay.Notice = .{ .kind = .package_update, .others = &.{ "updatebymyself", "testonly" }, .depth = 2 };
-    _ = try app.message(&net, a, 0, msg);
-    try std.testing.expect(app.pending_update == null);
-    msg.depth = 1;
+    var msg: relay.Notice = .{ .kind = .package_update, .others = &.{ "updatebymyself", "testonly" } };
+    for ([_]u8{ 0, 65 }) |depth| {
+        msg.depth = depth;
+        _ = try app.message(&net, a, 0, msg);
+        try std.testing.expect(app.pending_update == null);
+    }
+    msg.depth = 2;
     _ = try app.message(&net, a, 0, msg);
     const pending = if (app.pending_update) |*item| item else return error.MissingUpdate;
     defer pending.memory.deinit();
     inst.id = @splat('b');
-    try app.startUpdate(&net, a, pending);
+    try app.startUpdate(a, pending);
     try std.testing.expect(app.manager.job == null);
 }
 
@@ -6202,54 +6059,6 @@ test "baseware upgrade consent expires with the requesting resident and cannot b
     app.quitting = true;
     _ = try app.message(&net, a, 0, request);
     try std.testing.expect(app.pending_upgrade == null);
-}
-
-test "desktop actions start eligible when App opens a fresh Ghost, even on a reused slot" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena = Arena.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try tmp.dir.createDirPath(io, "ghost/master");
-    try tmp.dir.createDirPath(io, "shell/master");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/descript.txt", .data = "name,Test\nshiori.transport,shiolink\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.exe", .data = "" });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const Boundary = struct {
-        fn start(inst: *Instance, _: Allocator, _: Allocator, _: Bytes, _: *const relay.Config) !void {
-            // Exercise the real launch path up to the resident process boundary.
-            try std.testing.expect(inst.desktopReady(1));
-            inst.desktop_after = 10_001;
-            try std.testing.expect(!inst.desktopReady(2));
-            try std.testing.expect(inst.desktopReady(10_001));
-            return error.ChildInitializationFailed;
-        }
-    };
-    var app: App = .{
-        .io = io,
-        .gpa = gpa,
-        .lifetime = a,
-        .exe = "",
-        .base = root,
-        .env = &env,
-        .opts = .{},
-        .guard = undefined,
-        .inbox = undefined,
-        .catalog = .init(gpa),
-        .inventory = .{},
-        .saved = .{},
-        .settings = .{},
-        .selected = null,
-        .manager = try .init(io, gpa, root, ""),
-        .start_resident = Boundary.start,
-    };
-    defer app.manager.deinit();
-    defer app.catalog.deinit();
-    for (0..2) |_| try std.testing.expectError(error.ChildInitializationFailed, app.open(.{ .name = "Test", .path = root }, .{}));
 }
 
 test "tray menu pulses deliver completed modal clicks across replacement and stop on exit before selection" {
@@ -6487,122 +6296,6 @@ test "audio CD revocation reaches a switching resident before cancellation and f
     try std.testing.expect(!child.settingsFor(tracing, true).?.audio_cd);
 }
 
-test "headless web consent reuses only a live installation's exact origin and respects program mode changes" {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pool = Arena.init(std.testing.allocator);
-    defer pool.deinit();
-    const a = pool.allocator();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.createDirPath(io, "ghost/master");
-    try tmp.dir.createDirPath(io, "shell/master");
-    const descriptor = "ghost/master/descript.txt";
-    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Test\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ghost/master/shiori.dll", .data = "" });
-    var inst: Instance = undefined;
-    inst.io = io;
-    inst.id = @splat('a');
-    inst.closing = false;
-    inst.disconnected = false;
-    inst.inspector = null;
-    inst.permission_mode = .ssp;
-    inst.g = try ghost.load(io, a, base);
-    inst.profile_owner = try user.Owner.current(io, &inst.g);
-    const origin = "http://localhost:8181";
-    try personal.grantWebOrigin(io, a, base, inst.g.root, inst.profile_owner.?, origin);
-    try std.testing.expect(launchPreferences(io, a, base, inst.g.root, .{}).choices.web_origins == null);
-
-    const cases = [_]struct { origin: ?Bytes, allowed: bool }{
-        .{ .origin = origin, .allowed = true },
-        .{ .origin = "http://localhost:8182", .allowed = false },
-        .{ .origin = null, .allowed = false },
-    };
-    {
-        const replies = try tmp.dir.createFile(io, "replies", .{});
-        defer replies.close(io);
-        for (0..cases.len + 4) |_| try ipc.send(io, replies, .response, "");
-    }
-    const replies = try tmp.dir.openFile(io, "replies", .{});
-    defer replies.close(io);
-    const signals = try tmp.dir.createFile(io, "signals", .{});
-    defer signals.close(io);
-    inst.client = .{ .child = undefined, .allocator = a, .ready = "", .ghost = true };
-    inst.client.child.id = null;
-    inst.client.child.stdin = signals;
-    inst.client.child.stdout = replies;
-    var app: App = undefined;
-    app.io = io;
-    app.base = base;
-    app.opts = .{ .headless = true };
-    app.settings = .{ .language = lang.currentCode() };
-    app.saved = app.settings;
-    app.cached = null;
-    app.unsaved = false;
-    app.ghost_window = null;
-    app.instances[0] = &inst;
-    app.count = 1;
-    app.quitting = false;
-    var net: Network = undefined;
-    var request = relay.Notice{ .kind = .web_permission, .scope = 12, .target = origin };
-    for (cases) |case| {
-        request.web_origin = case.origin;
-        _ = try app.message(&net, a, 0, request);
-    }
-    request.web_origin = origin;
-    inst.permission_mode = .restricted;
-    _ = try app.message(&net, a, 0, request);
-    inst.permission_mode = .ssp;
-    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Replacement\n" });
-    _ = try app.message(&net, a, 0, request);
-    try tmp.dir.writeFile(io, .{ .sub_path = descriptor, .data = "name,Test\n" });
-    var draft = app.settings;
-    draft.program_mode = .restricted;
-    app.applySettings(a, .{ .apply = draft });
-    _ = try app.message(&net, a, 0, request);
-
-    const file = try tmp.dir.openFile(io, "signals", .{});
-    defer file.close(io);
-    for (0..cases.len + 4) |i| {
-        const frame = try ipc.receive(io, a, file) orelse return error.MissingConsent;
-        const notice = try relay.decode(relay.Notice, a, frame.payload);
-        if (i == cases.len + 2) {
-            try std.testing.expectEqual(.settings, notice.kind);
-            try std.testing.expectEqual(.restricted, notice.settings.?.program_mode);
-        } else {
-            try std.testing.expectEqual(.web_decision, notice.kind);
-            try std.testing.expectEqual(request.scope, notice.scope);
-            try std.testing.expectEqual(i < cases.len and cases[i].allowed, notice.web_allowed.?);
-        }
-    }
-}
-
-test "web consent reply to a stopped resident does not interrupt a second resident's notices" {
-    var pool = Arena.init(std.testing.allocator);
-    defer pool.deinit();
-    const a = pool.allocator();
-    var stopped: Instance = undefined;
-    stopped.io = std.testing.io;
-    stopped.id = @splat('a');
-    stopped.closing = false;
-    stopped.disconnected = false;
-    stopped.permission_mode = .ssp;
-    stopped.client = .{ .child = undefined, .allocator = std.testing.allocator, .ready = "", .ghost = true, .aborted = true };
-    var second: Instance = undefined;
-    var app: App = undefined;
-    app.instances[0] = &stopped;
-    app.instances[1] = &second;
-    app.count = 2;
-    app.quitting = false;
-    app.opts = .{ .headless = true };
-    app.settings = .{};
-    app.manager.dirty = false;
-    var net: Network = undefined;
-    try std.testing.expect(!try app.message(&net, a, 0, .{ .kind = .web_permission, .scope = 12 }));
-    _ = try app.message(&net, a, 1, .{ .kind = .explorer_changed });
-    try std.testing.expect(app.manager.dirty and app.count == 2 and !app.quitting);
-}
-
 test "vanish supervisor revokes a cancelled ticket and ignores delayed or forged completion" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6742,7 +6435,7 @@ test "script install cancels an orphaned download without publishing or retainin
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, path, .{}));
 }
 
-test "script install headless request refuses to inspect a selected file even when the recipient disconnects" {
+test "headless manual install refuses to inspect a selected file even when the recipient disconnects" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -6764,7 +6457,7 @@ test "script install headless request refuses to inspect a selected file even wh
     app.manager.job = null;
     app.reserved_packages = &.{};
     app.download = null;
-    try std.testing.expectError(error.ChildDisconnected, app.requestInstall(a, &inst, .{ .kind = .request_install, .others = &.{ "path", path } }));
+    try std.testing.expectError(error.ChildDisconnected, app.requestInstall(a, &inst, .{ .kind = .request_install, .trigger = .manual, .others = &.{ "path", path } }));
     try std.testing.expectError(error.GhostNotFound, app.openEventLink(a, "x-ukagaka-link:type=event&ghost=Nobody&info=hello"));
 }
 

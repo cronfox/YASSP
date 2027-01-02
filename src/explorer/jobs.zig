@@ -264,7 +264,7 @@ pub const Job = struct {
             if (self.options.source != .other) self.progress.send(self.io, batch.event(check, false));
             if (self.options.source != .script) self.progress.send(self.io, batch.event(check, true));
             if (!check and self.options.source == .explorer)
-                self.progress.send(self.io, .{ .id = "OnUpdateResultExplorer", .refs = batch.short.items, .external = true });
+                self.progress.send(self.io, .{ .id = "OnUpdateResultExplorer", .refs = batch.short.items, .suppress_log = true });
         }
         if (self.trace.enabled()) {
             const elapsed = if (started != 0) clock(self.io) -| started else 0;
@@ -301,9 +301,9 @@ pub const Batch = struct {
 
     pub fn event(self: Batch, check: bool, extended: bool) t.Event {
         return if (extended)
-            .{ .id = if (check) "OnUpdateCheckResultEx" else "OnUpdateResultEx", .refs = self.full.items, .external = true }
+            .{ .id = if (check) "OnUpdateCheckResultEx" else "OnUpdateResultEx", .refs = self.full.items, .suppress_log = true }
         else
-            .{ .id = if (check) "OnUpdateCheckResult" else "OnUpdateResult", .refs = self.short.items, .external = true };
+            .{ .id = if (check) "OnUpdateCheckResult" else "OnUpdateResult", .refs = self.short.items, .suppress_log = true };
     }
 };
 
@@ -360,7 +360,7 @@ test "calendar sensor job reports the confirmed name, accepted count and downloa
         try testing.expectEqual(1, begin.refs.len);
         try testing.expectEqualStrings("Dates", begin.refs[0].?);
         const result = try job.calendarResult(a);
-        try testing.expect(begin.external and result.external and result.confidential);
+        try testing.expect(!begin.external and !result.external and result.confine_reply);
         if (i == 1 or i == 2) {
             try testing.expectEqualStrings("OnSchedulesenseFailure", result.id);
             try testing.expectEqual(1, result.refs.len);

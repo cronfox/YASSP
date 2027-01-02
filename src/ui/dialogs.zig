@@ -32,29 +32,9 @@ fn decision(result: c_int) !bool {
     };
 }
 
-/// The read-only details view verifies the entire request is visible and
-/// makes Decline the default. Permission is for this one request only.
-pub fn confirmWeb(text: []const u8) !bool {
-    return confirmOnce("YASSP - HTTP (×1)", .ex_confirm_network, text);
-}
-
-pub fn confirmWebOrigin(a: std.mem.Allocator, origin: []const u8, text: []const u8) !bool {
-    const details = try a.print("{s}\n\n{s}", .{ origin, text });
-    return confirmAction("YASSP - HTTP / RSS", .web_trust_origin, .web_allow_origin, details);
-}
-
-pub fn confirmSntp(text: []const u8, correction: bool) !bool {
-    const prompt: lang.Key = if (!correction) .sntp_query else if (builtin.os.tag == .windows) .sntp_correct_windows else .sntp_correct_linux;
-    return confirmOnce("YASSP - SNTP (×1)", prompt, text);
-}
-
 pub fn confirmOnce(title: [:0]const u8, heading: lang.Key, text: []const u8) !bool {
-    return confirmAction(title, heading, .accept, text);
-}
-
-fn confirmAction(title: [:0]const u8, heading: lang.Key, positive: lang.Key, text: []const u8) !bool {
     if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.DialogUnavailable;
-    var labels = try termsLabels(lang.text(.decline), lang.text(positive));
+    var labels = try termsLabels(lang.text(.decline), lang.text(.accept));
     labels.title = title.ptr;
     labels.heading = lang.text(heading).ptr;
     const api = try wx.get();
@@ -69,21 +49,10 @@ pub fn installQuestion(heading: lang.Key, text: []const u8) !bool {
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }
 
-pub fn confirmRecycleBin(a: std.mem.Allocator, name: []const u8, snapshot: @import("../desktop/recycle_bin.zig").Snapshot) !bool {
-    if (builtin.is_test or builtin.os.tag != .windows or name.len == 0 or name.len > 4096 or
-        !std.unicode.utf8ValidateSlice(name)) return error.DialogUnavailable;
-    var labels = try termsLabels(lang.bundledText(.decline), lang.bundledText(.bin_continue));
-    labels.title = "YASSP - Windows (×1)";
-    labels.heading = lang.bundledText(.bin_confirm).ptr;
-    const body = try a.print("{s}\n\nGhost: {f}\n× {d}  /  {d} B", .{ lang.bundledText(.bin_warning), std.zig.fmtString(name), snapshot.count, snapshot.bytes });
-    const api = try wx.get();
-    return decision(api.confirm.?(&labels, body.ptr, body.len));
-}
-
-pub fn confirmWallpaper(text: []const u8, drop: bool, reset: bool) !bool {
+pub fn confirmWallpaper(text: []const u8) !bool {
     var labels = try termsLabels(lang.text(.decline), lang.text(.wallpaper_apply));
     labels.title = lang.text(.wallpaper_title).ptr;
-    labels.heading = lang.text(if (drop) .wallpaper_drop else if (reset) .wallpaper_reset else .wallpaper_set).ptr;
+    labels.heading = lang.text(.wallpaper_drop).ptr;
     const api = try wx.get();
     return decision(api.confirm.?(&labels, text.ptr, text.len));
 }

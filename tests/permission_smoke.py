@@ -1,4 +1,4 @@
-"""Exercise script and program permissions through the headless host and loopback HTTP."""
+"""Exercise script SecurityLevel through the headless host, HTTP callbacks and SSTP."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -60,16 +60,16 @@ def send(port, event, origin=None, level="local"):
         data = stream.read()
         if origin is not None:
             data = data.split(b"\r\n\r\n", 1)[1]
-        expect(event, response(data)[0], b"SSTP/1.4 200 OK" if fallback else b"SSTP/1.4 204 No Content")
+        expect(event, response(data)[0], b"SSTP/1.4 200 OK")
 
 
-def exercise(exe, server, base, profile, personal, program, local, http):
+def exercise(exe, server, base, legacy):
     root = base / "profile"
     server.paths.clear()
     server.before_refresh = None
     origin = f"http://127.0.0.1:{server.server_port}"
-    # A local SHIORI callback must not give its reply the caller's HTTP authority.
-    followup = rf"\![execute,http-get,{origin}/blocked,--nofile,--sync=OnBlocked]"
+    followup = rf"\![execute,http-get,{origin}/followup,--nofile,--sync=OnFollow]"
+    blocked = rf"\![execute,http-get,{origin}/blocked,--nofile,--sync=OnBlocked]"
     master = install(root, {
         "OnFirstBoot": r"\![raise,OnNested]",
         "OnNested": (rf"\![execute,http-get,{origin}/fixture,--nofile,--sync=OnProbe]"
@@ -82,19 +82,20 @@ def exercise(exe, server, base, profile, personal, program, local, http):
                      r"\![execute,dumpsurface,pics,0,0]\![notify,OnReady]\e"),
         "OnProbe": followup + r"\![notify,OnPlayed,private-reply-marker]\e",
         "OnFileErrorFailure": followup + r"\![notify,OnFailurePlayed]\e",
+        "OnMissingFailure": {"SecurityLevel": "external", "Value": blocked + r"\![notify,OnDowngraded]\e"},
+        "OnLocal": rf"\![execute,http-get,{origin}/local,--nofile,--sync=OnLocalDone]\![notify,OnLocalPlayed]\e",
+        "OnRemote": {"SecurityLevel": "local", "Value": r"\![embed,OnRemoteChild]\e"},
+        "OnRemoteChild": blocked + r"\![notify,OnRemotePlayed]\e",
+        "OnLower": blocked + r"\e",
         "OnCloseAll": r"\-",
     })
     server.master = master
-    settings = {}
-    if profile:
-        settings["permission_mode"] = profile
-    if program:
-        settings["program_mode"] = program
-    if settings:
-        (root / ".yassp-settings.json").write_text(json.dumps(settings))
-    if personal:
+    if legacy:
+        (root / ".yassp-settings.json").write_text(json.dumps({
+            "permission_mode": "restricted", "program_mode": "restricted",
+        }))
         (root / ".yassp-ghosts.json").write_text(json.dumps([
-            {"root": str(master.parent.parent), "choices": {"permission_mode": personal}},
+            {"root": str(master.parent.parent), "choices": {"permission_mode": "restricted"}},
         ]))
     env = dict(os.environ, HOME=str(base), XDG_DATA_HOME=str(base / "xdg"), YASSP_HOME=str(root))
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
@@ -106,8 +107,10 @@ def exercise(exe, server, base, profile, personal, program, local, http):
             port = listener_port(proc)
             wait_for(proc, master, "OnReady")
             send(port, "OnLocal")
+            wait_for(proc, master, "OnLocalPlayed")
             send(port, "OnWeb", "http://localhost:12345")
             send(port, "OnRemote", "https://192.0.2.1")
+            wait_for(proc, master, "OnRemotePlayed")
             send(port, "OnLower", level="external")
             expect("exit", proc.wait(timeout=TIMEOUT), 0)
         except BaseException:
@@ -118,42 +121,39 @@ def exercise(exe, server, base, profile, personal, program, local, http):
     rows = [json.loads(line) for line in output.splitlines() if line.startswith(b"{")]
     if not rows:
         raise AssertionError("no verbose trace to check for prompts or private data")
-    expect("headless permission prompts", [r for r in rows if r["event"] == "permission.pending"], [])
     if b"private-download-marker" in output or b"private-reply-marker" in output:
         raise AssertionError("HTTP data or callback reply leaked to the console")
     events = read_events(master)
-    expect("surface export", (master / "pics/surface0.png").is_file(), local)
+    expect("surface export", (master / "pics/surface0.png").is_file(), True)
     latest = master / "var/latest.txt"
     derived = master / "var/cache.txt"
-    if http:
-        expect("HTTP deliveries", server.paths, ["/fixture", "/missing", "/initial", "/refresh", "/missing",
-                                                 "/first/cache.txt", "/second/cache.txt"])
-        callback = {"SecurityLevel": "local", "SenderType": "internal"}
-        check(events, "OnProbe", Reference3="private-download-marker", Reference4="200", **callback)
-        check(events, "OnTranslate", source="OnProbe", **callback)
-        check(events, "OnMissingFailure", Reference4="404", **callback)
-        check(events, "OnPlayed", "NOTIFY", Reference0="private-reply-marker", SecurityLevel="external")
-        check(events, "OnSave", Reference3=str(latest), Reference4="200", **callback)
-        check(events, "OnRefresh", Reference3=str(latest), Reference4="200", **callback)
-        check(events, "OnFileErrorFailure", Reference4="404", **callback)
-        check(events, "OnFailurePlayed", "NOTIFY", SecurityLevel="external")
-        expect("initial explicit download", server.before_refresh, b"answer")
-        expect("refresh survives failed request", latest.read_bytes(), b"refreshed")
-        check(events, "OnDerived", Reference3=str(derived), Reference4="200")
-        check(events, "OnCollisionFailure", Reference4="fileio")
-        expect("derived filename never overwritten", derived.read_bytes(), b"answer")
-    else:
-        expect("HTTP deliveries", server.paths, [])
-        check(events, "OnProbeFailure", SecurityLevel="local", SenderType="internal")
-        check(events, "OnSaveFailure")
-        expect("no downloaded files", (latest.exists(), derived.exists()), (False, False))
+    expect("HTTP deliveries", server.paths, ["/fixture", "/followup", "/missing", "/initial", "/refresh",
+                                             "/missing", "/followup", "/first/cache.txt", "/second/cache.txt", "/local"])
+    callback = {"SecurityLevel": "local", "SenderType": "internal"}
+    check(events, "OnProbe", Reference3="private-download-marker", Reference4="200", **callback)
+    check(events, "OnTranslate", source="OnProbe", **callback)
+    check(events, "OnMissingFailure", Reference4="404", **callback)
+    check(events, "OnDowngraded", "NOTIFY", SecurityLevel="external")
+    check(events, "OnPlayed", "NOTIFY", Reference0="private-reply-marker", SecurityLevel="local")
+    check(events, "OnSave", Reference3=str(latest), Reference4="200", **callback)
+    check(events, "OnRefresh", Reference3=str(latest), Reference4="200", **callback)
+    check(events, "OnFileErrorFailure", Reference4="404", **callback)
+    check(events, "OnFailurePlayed", "NOTIFY", SecurityLevel="local")
+    expect("initial explicit download", server.before_refresh, b"answer")
+    expect("refresh survives failed request", latest.read_bytes(), b"refreshed")
+    check(events, "OnDerived", Reference3=str(derived), Reference4="200")
+    check(events, "OnCollisionFailure", Reference4="fileio")
+    expect("derived filename never overwritten", derived.read_bytes(), b"answer")
+    check(events, "OnLocalDone", Reference3="answer", **callback)
+    check(events, "OnRemoteChild", SecurityLevel="external")
+    check(events, "OnRemotePlayed", "NOTIFY", SecurityLevel="external")
     for event in ("OnLocal", "OnWeb", "OnRemote", "OnLower"):
-        trusted = local and event in ("OnLocal", "OnWeb")
+        trusted = event in ("OnLocal", "OnWeb")
         check(events, event, SenderType="external,sstp", SecurityLevel="local" if trusted else "external")
     translated = [e for e in events if e["ID"] == "OnTranslate" and e.get("Reference0") == "from-web"]
     expect("fallback origin", [(e.get("Sender"), e.get("SecurityOrigin"), e.get("SecurityLevel")) for e in translated],
-           [("Sample", "http://localhost:12345", "local" if local else "external")])
-    print(f"policy profile={profile}, Ghost={personal}, program={program}: passed")
+           [("Sample", "http://localhost:12345", "local")])
+    print(f"SecurityLevel (legacy settings={legacy}): passed")
 
 
 if __name__ == "__main__":
@@ -162,15 +162,9 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         try:
-            # Profile, Ghost override, program mode, local script privileges, direct HTTP.
-            for case in [(None, None, "ssp", True, True),
-                         ("restricted", None, "ssp", False, False),
-                         ("ssp", "restricted", "ssp", False, False),
-                         ("restricted", "ssp", "ssp", True, True),
-                         ("ssp", None, "restricted", True, False),
-                         (None, None, None, True, False)]:
+            for legacy in (False, True):
                 with tempfile.TemporaryDirectory(prefix="yassp-permission-") as directory:
-                    exercise(Path(sys.argv[1]).resolve(strict=True), server, Path(directory), *case)
+                    exercise(Path(sys.argv[1]).resolve(strict=True), server, Path(directory), legacy)
         finally:
             server.shutdown()
             thread.join()

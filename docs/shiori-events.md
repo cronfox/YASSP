@@ -131,7 +131,7 @@
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
 | E61 | [`OnSurfaceChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSurfaceChange) | 角色的 Surface 改变时通知 | 是 | CROW、Ninix | 否 | 支持 | 带主副角色当前编号；Reference2 含变更角色、Surface 编号和未缩放宽高 |
-| E62 | [`OnSurfaceRestore`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSurfaceRestore) | 对话超时后再过 15 秒请求恢复表情 | 是 | Materia、CROW、Ninix | **是** | 支持 | 在对话超时后 15 秒发一次；全局超时为 0 时保留气球到恢复，等待校时授权期间推迟恢复，单纯表面回复不重复安排 |
+| E62 | [`OnSurfaceRestore`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnSurfaceRestore) | 对话超时后再过 15 秒请求恢复表情 | 是 | Materia、CROW、Ninix | **是** | 支持 | 在对话超时后 15 秒发一次；全局超时为 0 时保留气球到恢复，比时或校时期间推迟恢复，单纯表面回复不重复安排 |
 | E63 | [`OnOtherSurfaceChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnOtherSurfaceChange) | 订阅其他 Ghost 的 Surface 变化 | 是 | Ninix | 否 | 支持 | 启用 `othersurfacechange` 后转发窗口 ID、新旧表面与 `0,0,宽,高` 边界 |
 | — | [`OnMoveComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMoveComplete) | 带事件 ID 的同步或异步移动结束或被中断 | 2.9.45 | — | 否 | 部分 | 本地 `move` 用 NOTIFY，`moveasync` 用 GET；通知 ID、角色、结果、位置、剩余距离和用时。`On` 开头的 ID 用作事件名；不支持外部 `EXECUTE MoveAsync` |
 
@@ -295,7 +295,7 @@
 | E151 | [`OnHeadlinesenseComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseComplete) | 新闻标题获取成功但没有更新 | 是 | Materia | 否 | 支持 | `no update` |
 | E152 | [`OnHeadlinesenseFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnHeadlinesenseFailure) | 新闻标题获取失败，报告原因 | 是 | Materia | 否 | 支持 | 区分下载与解析失败 |
 | E153 | [`OnRSSBegin`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSBegin) | 开始获取 RSS，未响应则改用新闻标题开始事件 | 是 | — | 否 | 支持 | 手动执行 RSS 订阅的开始信号；无应答回退到新闻标题流程 |
-| E154 | [`OnRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSComplete) | 返回 RSS 条目或 `no update`，未响应则转新闻标题流程 | 作者与内容 2.4.10 | — | 否 | 支持 | RSS 和 Atom 数据按外部来源处理，204 回退新闻标题流程 |
+| E154 | [`OnRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSComplete) | 返回 RSS 条目或 `no update`，未响应则转新闻标题流程 | 作者与内容 2.4.10 | — | 否 | 支持 | RSS 和 Atom 条目作为数据交给本地 SHIORI，204 回退新闻标题流程 |
 | E155 | [`OnRSSFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRSSFailure) | 获取 RSS 失败，未响应则改用新闻标题失败事件 | 是 | — | 否 | 支持 | 204 回退到 `OnHeadlinesenseFailure` |
 
 ## 日历
@@ -322,9 +322,9 @@
 
 | 2025 | 事件 ID | 触发条件或用途 | SSP | 其他本体 | 核心 | YASSP | 实现边界 |
 | --- | --- | --- | --- | --- | :---: | --- | --- |
-| E165 | [`OnExecuteHTTPComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPComplete) | HTTP 请求成功，返回正文或文件路径及响应头 | 是 | Ninix | 否 | 部分 | 按[程序与联网权限](usage.md#ghost-启动程序)请求。本地 Ghost 的 HTTP 回调使用 `internal` / `local`，返回脚本仍受限；不转交 Cookie 和敏感响应头 |
+| E165 | [`OnExecuteHTTPComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPComplete) | HTTP 请求成功，返回正文或文件路径及响应头 | 是 | Ninix | 否 | 部分 | 本地脚本的 [HTTP 回调](usage.md#ghost-启动程序)使用 `internal` / `local`，SHIORI 可主动降级；不转交 Cookie 和敏感响应头 |
 | E166 | [`OnExecuteHTTPFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPFailure) | HTTP 请求失败，返回原因或状态码 | 是 | Ninix | 否 | 部分 | 报告被拒绝、超时、传输或写入失败，受支持的参数范围小于 SSP |
-| E167 | [`OnExecuteHTTPProgress`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPProgress) | 指定 `--progress-notify` 时报告 HTTP 进度 | 2.6.44 | — | 否 | 支持 | 授权传输的进度按顺序交付，文件在完成后原子发布 |
+| E167 | [`OnExecuteHTTPProgress`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPProgress) | 指定 `--progress-notify` 时报告 HTTP 进度 | 2.6.44 | — | 否 | 支持 | 传输进度按顺序交付，文件在完成后原子发布 |
 | — | [`OnExecuteHTTPStreaming`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPStreaming) | 指定 `--streaming` 时分段返回 HTTP 数据 | 2.8.14 | — | 否 | 未实现 | — |
 | E168 | [`OnExecuteHTTPSSLInfo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPSSLInfo) | 报告最终 HTTPS 连接的 TLS 和证书信息 | 是 | — | 否 | 部分 | 可报告协商协议和密码套件，缺少证书主题、颁发者等字段 |
 | — | [`OnExecuteHTTPInfo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteHTTPInfo) | 指定 `--info` 时在 HTTP 结果前报告传输信息 | 2.9.47 | — | 否 | 未实现 | — |
@@ -333,7 +333,7 @@
 | — | [`OnExecuteICalProgress`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteICalProgress) | 指定 `--progress-notify` 时报告日历下载进度 | 2.8.90 | — | 否 | 未实现 | — |
 | — | [`OnExecuteICal_SSLInfo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteICal_SSLInfo) | 报告获取 iCalendar 时的 TLS 连接信息 | 2.8.90 | — | 否 | 未实现 | — |
 | — | [`OnExecuteICal_Info`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteICal_Info) | 指定 `--info` 时在日历解析前报告传输信息 | 2.9.47 | — | 否 | 未实现 | — |
-| E169 | [`OnExecuteRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteRSSComplete) | RSS 获取成功，逐条返回筛选出的订阅内容 | 作者与内容 2.4.10 | — | 否 | 支持 | 授权读取 RSS，回调保留请求标识并对返回内容使用外部权限 |
+| E169 | [`OnExecuteRSSComplete`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteRSSComplete) | RSS 获取成功，逐条返回筛选出的订阅内容 | 作者与内容 2.4.10 | — | 否 | 支持 | 回调保留请求标识，条目交给本地 SHIORI 处理 |
 | E170 | [`OnExecuteRSSFailure`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteRSSFailure) | RSS 获取或解析失败 | 是 | — | 否 | 支持 | 失败时报告请求标识和原因；自定义 On 前缀使用相应失败事件 |
 | E171 | [`OnExecuteRSS_SSLInfo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteRSS_SSLInfo) | 报告获取 RSS 时的 TLS 连接信息 | 是 | — | 否 | 部分 | 可报告协商协议和密码套件，缺少证书主题、颁发者等字段 |
 | — | [`OnExecuteRSS_Info`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnExecuteRSS_Info) | 指定 `--info` 时在 RSS 解析前报告传输信息 | 2.9.47 | — | 否 | 未实现 | — |
@@ -418,8 +418,8 @@
 | — | [`OnDesktopWallpaperChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnDesktopWallpaperChange) | 启动及桌面壁纸或容器背景变化时报告背景和变化原因 | 2.8.86 | — | 否 | 未实现 | 拖入图片可触发文件拖放事件，但不订阅系统壁纸变更 |
 | — | [`OnWindowModeChange`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnWindowModeChange) | 启动及切换时报告桌面、共享容器或独立容器模式 | 2.8.93 | — | 否 | 未实现 | 窗口最小化和还原不属于容器模式切换 |
 | E209 | [`OnOSUpdateInfo`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnOSUpdateInfo) | 启动及系统更新后报告检查时间、执行时间与更新历史 | 2.5.02 | — | 否 | 部分 | Windows 本地历史，仅最近 8 条，SHIORI/2.x 最多 6 条；首次 NOTIFY，此后按实际执行更新时 GET，不联网查找更新 |
-| E210 | [`OnRecycleBinEmpty`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecycleBinEmpty) | 脚本请求清空回收站后向发起方报告结果和数量变化 | 2.6.04；Ref4 2.6.35 | — | 否 | 部分 | Windows 仅允许经单次启动参数授权并两次确认的用户操作；同一控制器区分发起方和其他 Ghost。不可用或拒绝时反馈失败 |
-| E211 | [`OnRecycleBinEmptyFromOther`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecycleBinEmptyFromOther) | 向其他运行中的 Ghost 通知脚本清空回收站的结果 | 2.6.35 | — | 否 | 部分 | Windows 仅允许经单次启动参数授权并两次确认的用户操作；同一控制器区分发起方和其他 Ghost。不可用或拒绝时反馈失败 |
+| E210 | [`OnRecycleBinEmpty`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecycleBinEmpty) | 脚本请求清空回收站后向发起方报告结果和数量变化 | 2.6.04；Ref4 2.6.35 | — | 否 | 部分 | Windows 清空前须通过系统确认；同一控制器区分发起方和其他 Ghost。不可用或拒绝时反馈失败 |
+| E211 | [`OnRecycleBinEmptyFromOther`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecycleBinEmptyFromOther) | 向其他运行中的 Ghost 通知脚本清空回收站的结果 | 2.6.35 | — | 否 | 部分 | Windows 清空前须通过系统确认；同一控制器区分发起方和其他 Ghost。不可用或拒绝时反馈失败 |
 | E212 | [`OnRecycleBinStatusUpdate`](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnRecycleBinStatusUpdate) | 启动及回收站内容变化时报告文件数、总大小及增减量 | 2.6.04；Ref4 2.6.35 | — | 否 | 部分 | 按实例在启动 NOTIFY，随后每三秒采样变化；Linux 只统计用户主目录回收站，相邻操作可能合并 |
 
 ## 区域选择

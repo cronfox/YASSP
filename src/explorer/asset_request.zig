@@ -65,7 +65,7 @@ fn source(io: Io, a: Allocator, owner: t.Pack, installed: []const t.Pack, req: a
     return row;
 }
 
-pub fn confirm(manager: *@import("../explorer.zig").Manager, a: Allocator, id: model.Id, owner: t.Pack, installed: []const t.Pack, item: Queued, pulse: @import("../ui/wx.zig").Pulse, review: bool) !?*Job {
+pub fn confirm(manager: *@import("../explorer.zig").Manager, a: Allocator, id: model.Id, owner: t.Pack, installed: []const t.Pack, item: Queued, pulse: @import("../ui/wx.zig").Pulse) !?*Job {
     const req = try @import("../relay.zig").decode(assets.Request, a, item.payload);
     const row = try source(manager.io, a, owner, installed, req);
     const job = try Job.prepare(manager.io, manager.gpa, manager.base, manager.exe, id, owner.name, .ghost, &.{&row});
@@ -75,18 +75,11 @@ pub fn confirm(manager: *@import("../explorer.zig").Manager, a: Allocator, id: m
     job.asset_depth = item.depth;
     const root = job.packages[0].path;
     const memory = job.memory.allocator();
-    const ask = review or req == .dropped;
     const temporary = manager.view == null;
-    var view: ?Window = if (ask or req == .nar) manager.view orelse try Window.init(a, "") else null;
+    var view: ?Window = if (req == .dropped or req == .nar) manager.view orelse try Window.init(a, "") else null;
     defer if (temporary and view != null) view.?.deinit();
     if (view) |*v| v.pulse = pulse;
     if (req == .dump) {
-        if (ask) {
-            const dump = req.dump;
-            const directory = try path.join(a, &.{ root, dump.directory });
-            const details = try a.print("{s}\n{s}\n\n{s}{c}{s}<ID>.png\n\nScope: {d}\nSurface: {s}", .{ root, dump.shell, directory, path.sep, dump.prefix, dump.scope, dump.selector });
-            if (!try view.?.confirm(a, .ex_confirm_publish, details)) return null;
-        }
         const owned = try std.json.parseFromSliceLeaky(assets.Request, memory, item.payload, .{ .allocate = .alloc_always });
         job.action = .{ .dump = owned.dump };
     } else {
@@ -96,14 +89,9 @@ pub fn confirm(manager: *@import("../explorer.zig").Manager, a: Allocator, id: m
             .dropped => try droppedMode(manager.io, root),
             .dump => unreachable,
         };
-        if (ask) {
-            const label = lang.text(switch (mode) {
-                .nar => .ex_nar,
-                .manifests => .ex_manifests,
-                .both => .ex_both,
-                .zip => unreachable,
-            });
-            const details = try a.print("{s}\n{s}\n{s}{s}", .{ label, job.packages[0].name, root, if (mode == .nar) "" else "\n\nupdates2.dau, updates.txt\nghost/master/updates2.dau, ghost/master/updates.txt" });
+        if (req == .dropped) {
+            const label = lang.text(if (mode == .both) .ex_both else .ex_manifests);
+            const details = try a.print("{s}\n{s}\n{s}\n\nupdates2.dau, updates.txt\nghost/master/updates2.dau, ghost/master/updates.txt", .{ label, job.packages[0].name, root });
             if (!try view.?.confirm(a, .ex_confirm_publish, details)) return null;
         }
         const output = if (mode == .manifests) "" else try view.?.prompt(memory, .ex_nar, "", try a.print("{s}.nar", .{path.basename(root)}), "NAR (*.nar)|*.nar") orelse return null;
@@ -135,7 +123,7 @@ test "asset folder drops require a managed Ghost and a regular install descripto
     try queue.push(std.testing.allocator, 1, 0, payload);
     const item = queue.take().?;
     defer std.testing.allocator.free(item.payload);
-    try std.testing.expectError(error.StaleSelection, confirm(&manager, a, @splat(0), owner, &.{}, item, .{ .context = null, .stop = null }, true));
+    try std.testing.expectError(error.StaleSelection, confirm(&manager, a, @splat(0), owner, &.{}, item, .{ .context = null, .stop = null }));
     const row = try source(io, a, owner, &.{pack}, .{ .dropped = pack.path });
     try std.testing.expectEqualStrings(pack.path, row.entry.pack.path);
     try std.testing.expectEqual(.manifests, try droppedMode(io, pack.path));

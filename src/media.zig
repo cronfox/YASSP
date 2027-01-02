@@ -48,7 +48,7 @@ test "metadata stays in numbered references and browser video never falls back t
     const ev = try event(a, .{ .source = "Player", .title = "A\r\nID: OnClose", .album = "a\x01b", .duration = 123 });
     try testing.expectEqualStrings("OnMusicPlayEx", ev.id);
     try testing.expectEqualStrings("OnMusicPlay", ev.base.?);
-    try testing.expect(ev.external and !ev.notify);
+    try testing.expect(!ev.external and ev.confine_reply and !ev.notify);
     try testing.expectEqualStrings("A  ID: OnClose", ev.refs[0].?);
     try testing.expectEqualStrings("", ev.refs[1].?);
     try testing.expectEqualStrings("album\x01a b", ev.refs[2].?);
@@ -65,7 +65,7 @@ test "an unrepresentable optional field does not block a legacy player's title o
     const a = pool.allocator();
     const song = try event(a, .{ .source = "Player", .title = "Test", .album = "𠀀", .genre = "A" });
     const local = try forRecipient(a, song, "Shift_JIS");
-    try testing.expect(local.confidential);
+    try testing.expect(local.confine_reply and !local.external);
     try testing.expectEqual(4, local.refs.len);
     try testing.expectEqualStrings("source\x01Player", local.refs[2].?);
     try testing.expectEqualStrings("genre\x01A", local.refs[3].?);
@@ -179,7 +179,7 @@ pub fn event(a: Allocator, track: Track) !t.Event {
         }
     }
     const clip = video(track);
-    return .{ .id = if (clip) "OnVideoPlayEx" else "OnMusicPlayEx", .base = if (clip) null else "OnMusicPlay", .refs = refs[0..n], .external = true, .confidential = true };
+    return .{ .id = if (clip) "OnVideoPlayEx" else "OnMusicPlayEx", .base = if (clip) null else "OnMusicPlay", .refs = refs[0..n], .confine_reply = true };
 }
 
 /// The title and artist are mandatory. Drop only optional key/value pairs

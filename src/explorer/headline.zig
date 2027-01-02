@@ -327,7 +327,7 @@ fn escaped(a: Allocator, value: Bytes) !Bytes {
 }
 
 fn buildEvent(a: Allocator, id: Bytes, refs: []const ?Bytes) !Event {
-    return .{ .id = id, .refs = try a.dupe(?Bytes, refs), .external = true, .sender_type = "external,headline" };
+    return .{ .id = id, .refs = try a.dupe(?Bytes, refs), .sender_type = "external,headline", .confine_reply = true };
 }
 
 fn statusEvents(a: Allocator, rss: bool, comptime suffix: Bytes, refs: []const ?Bytes) ![]const Event {
@@ -373,7 +373,7 @@ pub fn events(a: Allocator, result: Result) ![]const Event {
             }
             ref.* = out.items;
         }
-        list[0] = .{ .id = "OnRSSComplete", .refs = refs, .external = true, .sender_type = "external,headline" };
+        list[0] = .{ .id = "OnRSSComplete", .refs = refs, .sender_type = "external,headline", .confine_reply = true };
     }
     for (list[start..], 0..) |*page, i| {
         const phase: Bytes = if (pages == 1) "First and Last" else if (i == 0) "First" else if (i + 1 == pages) "Last" else "Next";
@@ -483,7 +483,9 @@ test "Explorer headline consent uses feed rather than website, pins descriptor a
     try task.await(io);
     const sequence = try events(a, result);
     try testing.expectEqualStrings("OnRSSComplete", sequence[0].id);
-    try testing.expect(sequence[0].external and sequence[1].external);
+    try testing.expect(!sequence[0].external and !sequence[1].external);
+    try testing.expect(sequence[0].confine_reply and sequence[1].confine_reply);
+    try testing.expectEqualStrings("external,headline", sequence[0].sender_type);
     try testing.expectEqualStrings("新聞", sequence[0].refs[0].?);
     try testing.expectEqualStrings("https://news.example/", sequence[0].refs[1].?);
     try testing.expectEqual(3, sequence[0].refs.len);

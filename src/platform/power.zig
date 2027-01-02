@@ -116,11 +116,11 @@ pub const Device = struct {
             refs[n] = try device.reference(a, encoding);
             n += 1;
             if (n == refs.len) {
-                _ = try d.send(a, .{ .id = id, .refs = &refs, .external = true, .confidential = true });
+                _ = try d.send(a, .{ .id = id, .refs = &refs, .confine_reply = true });
                 n = 0;
             }
         }
-        if (n > 0) _ = try d.send(a, .{ .id = id, .refs = refs[0..n], .external = true, .confidential = true });
+        if (n > 0) _ = try d.send(a, .{ .id = id, .refs = refs[0..n], .confine_reply = true });
     }
 };
 
@@ -477,7 +477,7 @@ test "startup notifies both theme settings and tablet mode but display power onl
     try r.expect(5, "OnDisplayPowerStatus", false, &.{"1"});
 }
 
-test "device snapshots coalesce duplicates, retain removed metadata and never expose control bytes or local authority" {
+test "device snapshots coalesce duplicates and send private local metadata without control bytes" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -495,5 +495,5 @@ test "device snapshots coalesce duplicates, retain removed metadata and never ex
     const packed_mouse = "USB\x01M ouse  X\x01\x01/dev/a";
     try r.expect(0, "OnDeviceArrival", false, &.{packed_mouse});
     try r.expect(1, "OnDeviceRemove", false, &.{ packed_mouse, "Disk\x01Drive\x01Co\x01/dev/b" });
-    for (r.events.items) |ev| try testing.expect(ev.external and ev.confidential);
+    for (r.events.items) |ev| try testing.expect(!ev.external and ev.confine_reply);
 }

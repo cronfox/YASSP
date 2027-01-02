@@ -158,12 +158,6 @@ pub const Key = enum {
     interface_group,
     menu_group,
     program_group,
-    program_mode,
-    program_ghost_path,
-    program_ssp,
-    program_restricted,
-    program_help,
-    program_ssp_warning,
     map_windows_programs,
     program_mapping_help,
     media_group,
@@ -331,9 +325,7 @@ pub const Key = enum {
     guide_international,
     guide_developer,
     wallpaper_title,
-    wallpaper_set,
     wallpaper_drop,
-    wallpaper_reset,
     wallpaper_apply,
     wallpaper_failed,
     terms_title,
@@ -449,20 +441,8 @@ pub const Key = enum {
     ex_choose_group,
     ex_confirm_trash,
     ex_confirm_network,
-    web_trust_origin,
-    web_allow_origin,
-    sntp_query,
-    sntp_correct_linux,
-    sntp_correct_windows,
     ex_confirm_update,
-    ex_confirm_update_test,
-    ex_confirm_script_update,
-    ex_update_recovery,
     ex_confirm_launch,
-    desktop_web,
-    desktop_mail,
-    desktop_folder,
-    desktop_document,
     ex_confirm_startup,
     ex_confirm_publish,
     ex_confirm_many,
@@ -487,9 +467,6 @@ pub const Key = enum {
     ex_cancel,
     ex_group_hint,
     ex_refresh_required,
-    bin_confirm,
-    bin_warning,
-    bin_continue,
 };
 
 pub const Code = struct {
@@ -1166,16 +1143,6 @@ pub fn japanese() bool {
 pub fn currentDirectory() Bytes {
     const catalog = current.load(.acquire);
     return catalog.translations[catalog.selected.load(.acquire)].directory();
-}
-
-/// A language pack must not be able to exchange the meaning of buttons
-/// on an irreversible system confirmation.
-pub fn bundledText(key: Key) [:0]const u8 {
-    const language = currentCode();
-    for (bundled_list, 0..) |choice, i| {
-        if (std.ascii.eqlIgnoreCase(choice.code.slice(), language.slice())) return bundled[i].labels.get(key);
-    }
-    return bundled[0].labels.get(key);
 }
 
 pub fn text(key: Key) [:0]const u8 {

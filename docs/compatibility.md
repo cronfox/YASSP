@@ -48,8 +48,8 @@
 | [SHIORI Resource](ssp-2025.md#shiori-resource) | 引擎资料、称呼、推荐与门户站点（含无链接标题和分隔线）、提示、菜单标题与显隐、AI 状态 | 数据不等于指令。保留固定的 Language 入口、解除对话限制和敏感操作确认 |
 | [Property System](ssp-2025.md#property-system) | 通过 `%property[...]` 和脚本回调查询系统、角色、包、布局、使用历史，支持指定的可写属性 | Wayland layer-shell 只知道工作区大小时，角色 `.rect` 使用该工作区内的坐标，绝对 `.x`、`.y` 无值。缺失值与已知空值不同；扩展属性只请求当前 Ghost |
 | [本地消息、资料](usage.md#ghost-私有设置和本地消息)和[邮件](usage.md#邮箱和日历提供方) | 向当前实例发送单行消息；按授权提供资料或离线邮件统计 | 不读取系统登录名、不登录邮箱，不自动联系网络消息服务 |
-| [离线语音](usage.md#离线朗读和识别)与[本地音乐](usage.md#ghost-音效和本地音乐) | 用户选择朗读或识别单个 WAV；按本机解码能力播放包内音效和本地音频，支持长曲目、暂停续播、循环、等待和静音。关闭气球不停止音频。`ssp` 模式支持本地 Ghost 歌单中的绝对路径，包括 Wine 的 `Z:\` | 不录麦克风，不跟随播放列表或网络音源；受限模式下包外播放需本次会话选取或拖放 |
-| [时间和系统服务](usage.md#时间比较和系统操作) | 通过指定的 SNTP 服务比时；校时优先请求系统对时，明确失败时按有效时差回退。根据系统可用信息通知电源、会话、回收站等变化 | 校时需另行配置和系统权限，受限模式分别确认比时和校时 |
+| [离线语音](usage.md#离线朗读和识别)与[本地音乐](usage.md#ghost-音效和本地音乐) | 用户选择朗读或识别单个 WAV；按本机解码能力播放包内音效和本地音频，支持长曲目、暂停续播、循环、等待和静音。关闭气球不停止音频。支持本地脚本指定的绝对路径，包括 Wine 的 `Z:\` | 不录麦克风，不跟随播放列表或网络音源；外部 SSTP 不能请求播放本机文件 |
+| [时间和系统服务](usage.md#时间比较和系统操作) | 通过指定的 SNTP 服务比时；校时优先请求系统对时，明确失败时按有效时差回退。根据系统可用信息通知电源、会话、回收站等变化 | 校时需另行配置和系统权限 |
 | [本体设置](https://ukatech.shillest.net/ukadoc-ssp/config/index.md) | [主进程独立窗口](usage.md#本体设置)、帮助与页面定位、界面语言、播放通知、窗口层次、缩放、文字速度与超时 | 设置、菜单及对话框统一使用 [wxWidgets](usage.md#wxwidgets-桌面依赖)。保留应用、确定和取消，不直接解析 SSP 语言包 |
 | [任务栏与切换器](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 可在「显示」开启每个 Ghost 的主角色任务栏入口。每个实例有独立的托盘图标、快捷菜单和通知；最小化时依次选用 `icon.minimize`、正常图标、本体默认图标 | 描述文件图标支持 ICO。实际展示和定位由系统面板、通知服务及合成器决定；没有可用的还原途径时不提供最小化 |
 | [Ghost 设置](https://ukatech.shillest.net/ukadoc-ssp/config/eachghost/) | 按 Ghost 固定倍率、置顶、换装、默认编码、资料授权和 Linux [Wine 前缀](usage.md#linuxwine-前缀)；按 Shell 保存移动与渲染选项 | 个人资料默认不共享。定义文件的 `charset` 无法解码时，先自动检测，再用默认编码；未设置时以 CP932 兜底。Wine 前缀为 YASSP 扩展 |
@@ -60,17 +60,17 @@
 | [缩略图预览](https://ukatech.shillest.net/ukadoc-ssp/config/disp/) | 切换菜单选中项及管理器悬停行时显示对应包的 PNG 或 PNR 缩略图 | 暂不读取 JPEG；无 layer-shell 时相对于所属窗口定位 |
 | [动态库](https://ukatech.shillest.net/ukadoc-spec/spec/dll.md)与扩展 | `module` 调用 SHIORI、SAORI、PLUGIN、HEADLINE；管理器可启停插件、发送 `OnMenuExec`、获取 Headline、RSS 和 Atom | 不广播全部插件事件，不提供自动订阅轮询或通过 DirectSSTP 任意调用 SAORI |
 | [日历](https://ukatech.shillest.net/ukadoc-ssp/functions/calendar/) | 日历缓存、手动订阅、五分钟前提醒、日期悬停和[向外部 PIM 投递单条日程](usage.md#邮箱和日历提供方) | 不自建 PIM，不展开周期规则，不运行旧式日历插件。写入本地收件目录不等于日历应用已导入 |
-| [Ghost HTTP/RSS](usage.md#ghost-启动程序) | GhostPath 按 Ghost 和站点记住允许的决定；SSP 直接访问；受限时禁止。HTTP 完成回调可使用本地 Ghost 指定的事件名 | 无界面不新增授权；不跟随重定向。只允许本地 Ghost 用 `--file` 刷新指定的普通文件，网络回复不取得本地脚本权限 |
-| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。[本地级别](usage.md#ghost-脚本权限)同时取决于传输来源、显式 `SecurityLevel`、HTTP Origin 与目标策略；不实现 Owned SSTP |
+| [Ghost HTTP/RSS](usage.md#ghost-启动程序) | 桌面和无界面模式均允许本地脚本直接请求。下载内容交给 SHIORI 处理，回调脚本沿用本地级别，支持明确降级 | 不跟随重定向；只有显式指定 `--file` 才能刷新同名普通文件 |
+| [SSTP](https://ukatech.shillest.net/ukadoc-spec/spec/sstp/index.md) | 桌面和无界面模式均接收回环 TCP 与 HTTP `POST /api/sstp/v1`，支持 `SEND`、`NOTIFY`、`COMMUNICATE`、`GIVE`，按目标和回复选择脚本 | `EXECUTE` 仅支持版本、名称等只读查询。[本地级别](usage.md#ghost-脚本权限)取决于传输来源、显式 `SecurityLevel` 和 HTTP `Origin`；不实现 Owned SSTP |
 | Windows DirectSSTP 与 [FMO](https://ukatech.shillest.net/ukadoc-spec/spec/fmo-mutex/index.md) | Windows 桌面自动发布消息窗口；`--headless --direct` 单独测 Direct，`direct` 按名称或 HWND 发送 | `parse-fmo` 在各平台只离线解析 Windows 映射 |
 | [Linux DirectSSTP](usage.md#linuxninix-directsstp) | `--direct` 或 `--direct=ninixw` 发布 Ninix 端点；按名称或 UUID 收发，复用现有 SSTP 路由 | 是传输层适配，不是 SSP 的 Unix 规范。`/ninix` 只能有一个发布者，需要匹配的本机 ABI；不实现未评审的项目草案 |
-| [本地安装](usage.md#安装-nar)、链接与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | 本地安装、追加内容、组合包、地址栏、经确认的脚本安装和更新、开发者制包及立绘导出 | 不自动下载安装可执行文件；安装器不支持加密包、LZH、自解压程序或完整 gitignore 语法。脚本在受限数据目录中的解压另见 S258 |
+| [本地安装](usage.md#安装-nar)、链接与[更新](https://ukatech.shillest.net/ukadoc-spec/spec/update-file/index.md) | 本地安装、追加内容、组合包、地址栏、本地脚本安装和更新、开发者制包及立绘导出 | 不自动下载安装可执行文件；安装器不支持加密包、LZH、自解压程序或完整 gitignore 语法。脚本在受限数据目录中的解压另见 S258 |
 
 ### 播放器通知
 
 [设置菜单](usage.md#播放通知)分别控制音乐和视频事件，默认不监听。Linux 读取 MPRIS，Windows 读取 GSMTC；不通过窗口标题猜歌名。每轮读取后等待约 800 毫秒，最多处理 16 个会话，同一曲目暂停后恢复不重复通知。短于采样间隔的变化可能遗漏，播放器不公开曲目 ID 时无法可靠区分连续同名同艺人的两次播放。
 
-桌面事件按 `external` 限制执行，`Reference0`、`Reference1` 是标题和艺人；扩展项按[规范](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMusicPlayEx)以字节 `0x01` 连接键和值。未采集封面。识别出的浏览器按视频处理；Linux MPRIS 没有统一的音视频类型。仅收到 SSTP `GIVE` 不能证明原生监测工作正常。
+本机播放器的通知交给本地 SHIORI，媒体数据不转发给其他 Ghost。`Reference0`、`Reference1` 是标题和艺人；扩展项按[规范](https://ukatech.shillest.net/ukadoc-spec/list_shiori_event.html#OnMusicPlayEx)以字节 `0x01` 连接键和值。未采集封面。识别出的浏览器按视频处理；Linux MPRIS 没有统一的音视频类型。仅收到 SSTP `GIVE` 不能证明原生监测工作正常。
 
 - [Linux 验收](../tests/media_smoke.py)：`/usr/bin/python3 tests/media_smoke.py zig-out/bin/yassp` 在独立会话总线发布测试元数据，不访问原桌面或播放音频。需要 Python D-Bus、PyGObject、`dbus-run-session` 和已缓存的 Kitsune、Watersurface。
 - [Windows 验收](../tests/windows_media.ps1)：仅限没有其他媒体会话的私有 Windows 10 1809+ 本地控制台。在 Windows PowerShell 设置 `$env:YASSP_TEST_DISPLAY='1'`，执行 `powershell.exe -NoProfile -Mta -File tests\windows_media.ps1 zig-out\bin\yassp.exe`。先检查系统确实发布了测试元数据，再检查 Ghost 收到的事件。Wine 不代替此验证。
@@ -79,9 +79,9 @@
 
 参考 [SSP 的两种菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/use.md)和[右键菜单](https://ukatech.shillest.net/ukadoc-ssp/howto/rclick.md)。宿主菜单提供当前可用的缩放、对话、换装和切换操作，不是 SSP 设置中心的完整复制。`OnMouseUp` 有脚本时不再补发 `OnMouseClick`；右键事件已处理或命中禁用菜单的区域时不打开宿主菜单。选项、锚点和菜单按显示位置命中，不执行链接中的任意系统操作。
 
-本地 `raise` 在脚本到达标签时调用，普通回复在本轮脚本让出执行时替换对话，`\C` 回复按顺序追加。`embed` 保留当前位置和后续脚本，`notify` 不执行普通 `Value`。`ValueNotify` 按受限指令集处理。对方 Ghost 自动转交的 `OnCommunicate` 回复不能关闭收件方；后续嵌套事件也继承这一限制。一次自动事件链有深度上限，避免错误辞书在两个事件间无限递归。单次快照的像素对齐率不能衡量实时播放兼容性。
+本地 `raise` 在脚本到达标签时调用，普通回复在本轮脚本让出执行时替换对话，`\C` 回复按顺序追加。`embed` 保留当前位置和后续脚本，`notify` 不执行普通 `Value`。`ValueNotify` 按受限指令集处理。`OnCommunicate` 及后续嵌套事件继承原脚本的安全级别，外部请求不能借其他 Ghost 的回复关闭收件方。一次自动事件链有深度上限，避免错误辞书在两个事件间无限递归。单次快照的像素对齐率不能衡量实时播放兼容性。
 
-本地 `open,file` 区分普通文件与程序。文件交给系统默认应用，程序默认只允许当前 Ghost 目录内的目标和已启用的 Linux 等效工具。Linux 支持资源管理器的目录、`/e` 和 `/select`，也能用默认文本编辑器打开记事本指定的文本，或用画图工具打开图片。未知 Windows 选项只在程序权限为 SSP 时交给 Wine。[程序权限和参数示例](usage.md#ghost-启动程序)。
+本地 `open,file` 区分普通文件与程序。文件交给系统默认应用，程序可按路径或名称启动。Linux 支持资源管理器的目录、`/e` 和 `/select`，也能用默认文本编辑器打开记事本指定的文本，或用画图工具打开图片。未知 Windows 选项交给 Wine。[程序启动和参数示例](usage.md#ghost-启动程序)。
 
 ### 静态快照如何选帧
 

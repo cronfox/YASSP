@@ -70,20 +70,13 @@ pub const Request = struct {
         if (!clean(host.root) or api.available() != 1) return false;
         const reset = self.path.len == 0;
         if (reset and self.drop) return false;
-        const prompt = self.drop or switch (host.permission_mode.decide(.wallpaper, .ghost)) {
-            .deny => return false,
-            .allow => false,
-            .confirm => true,
-        };
         const path = if (reset) "" else try host.resolve(a, self);
         if (!clean(path)) return error.UnsafePath;
         const image = if (reset) null else try Image.read(io, a, path, api);
-        if (prompt) {
-            const details = if (image) |img|
-                try a.print("{s}\n{d} × {d}  ({s})\n\n{s}", .{ path, img.width, img.height, @tagName(self.mode), host.root })
-            else
-                host.root;
-            if (!try confirm(details, self.drop, reset)) return false;
+        if (self.drop) {
+            const img = image.?;
+            const details = try a.print("{s}\n{d} × {d}  ({s})\n\n{s}", .{ path, img.width, img.height, @tagName(self.mode), host.root });
+            if (!try confirm(details)) return false;
         }
 
         var changed = false;
@@ -115,7 +108,6 @@ pub const Host = struct {
     exe: Bytes,
     root: Bytes,
     installed: []const t.Pack,
-    permission_mode: @import("../permissions.zig").Mode = .ssp,
 
     fn trusted(self: Host, path: Bytes) bool {
         if (inside(path, self.root)) return true;
@@ -351,12 +343,12 @@ const TestDesktop = struct {
         return @intFromBool(width == 0 and height == 0 and std.mem.eql(u8, placement, "center"));
     }
 
-    fn decline(_: Bytes, _: bool, _: bool) !bool {
+    fn decline(_: Bytes) !bool {
         return false;
     }
 
-    fn approveImage(_: Bytes, _: bool, reset: bool) !bool {
-        return !reset;
+    fn approveImage(details: Bytes) !bool {
+        return std.mem.find(u8, details, "art.png") != null and std.mem.find(u8, details, "1 × 1") != null;
     }
 
     fn setup(io: Io, a: Allocator, dir: Io.Dir) !Host {
@@ -368,7 +360,7 @@ const TestDesktop = struct {
     }
 };
 
-test "wallpaper SSP scripts set and reset without consent but desktop drops still prompt" {
+test "wallpaper scripts set and reset directly but desktop drops still prompt" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -390,21 +382,23 @@ test "wallpaper SSP scripts set and reset without consent but desktop drops stil
     try testing.expect(try drop.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
 }
 
-test "wallpaper restricted scripts cannot set or reset after cancellation" {
+test "invalid wallpaper drops cannot reset or replace an existing snapshot" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    var host = try TestDesktop.setup(io, a, tmp.dir);
-    host.permission_mode = .restricted;
-    const script = Request.script(&.{ "art.png", "tile" }, 0).?;
-    const reset = Request.script(&.{}, 0).?;
-    try testing.expect(!try script.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
-    try testing.expect(try script.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
+    const host = try TestDesktop.setup(io, a, tmp.dir);
+    const drop = Request.dropped(try tmp.dir.realPathFileAlloc(io, "art.png", a), 0).?;
+    try testing.expect(try drop.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
     const snapshot = try tmp.dir.realPathFileAlloc(io, Snapshot.names[0], a);
-    try testing.expect(!try reset.applyWith(io, a, host, &TestDesktop.api, TestDesktop.decline));
+    const empty: Request = .{ .drop = true, .path = "" };
+    try testing.expect(!try empty.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
+    const relative: Request = .{ .drop = true, .path = "art.png" };
+    try testing.expectError(error.UnsafePath, relative.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
+    try tmp.dir.writeFile(io, .{ .sub_path = "art.png", .data = "broken" });
+    try testing.expectError(error.InvalidImage, drop.applyWith(io, a, host, &TestDesktop.api, TestDesktop.approveImage));
     try testing.expectEqual(17, (try Image.read(io, a, snapshot, null)).pixels[0].r);
 }
 

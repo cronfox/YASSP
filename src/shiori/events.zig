@@ -238,7 +238,7 @@ const Incoming = struct {
         const source = sender_type orelse "";
         const sstp = sstpSender(source);
         const known = sstp or std.mem.eql(u8, source, "external");
-        const local = local_sstp and sstp and std.mem.eql(u8, level orelse "", "local");
+        const local = local_sstp and std.mem.eql(u8, level orelse "", "local");
         return .{
             .msg = msg,
             .req = .{ .method = method, .id = name },
@@ -323,7 +323,7 @@ pub const Client = struct {
     startup_default: ?Bytes = null,
 
     pub fn request(self: *Client, a: Allocator, ev: t.Event) !t.Answer {
-        if (ev.wire) |raw| return self.forward(a, raw, ev.status, !ev.external and sstpSender(ev.sender_type));
+        if (ev.wire) |frame| return self.forward(a, frame.raw, ev.status, frame.local and !ev.external);
         try checkId(ev.id);
         if (self.legacy) |version| if (!wire.legacy(version)) return error.UnsupportedVersion;
         const kind = methodFor(ev, self.legacy != null);
@@ -354,7 +354,7 @@ pub const Client = struct {
         return self.incomingSstp(a, raw, false);
     }
 
-    /// `local` is the router's independent transport and policy decision,
+    /// `local` is the router's independent transport decision,
     /// never inferred from the SHIORI frame itself.
     pub fn incomingSstp(self: *Client, a: Allocator, raw: Bytes, local: bool) !t.Event {
         const input = try Incoming.parse(a, raw, self.charset, local);
@@ -376,7 +376,7 @@ pub const Client = struct {
             .status = msg.get("Status") orelse "",
             .age = try age(msg),
             .surface = msg.get("Surface"),
-            .wire = if (std.mem.eql(u8, msg.version, self.legacy orelse "3.0")) raw else null,
+            .wire = if (std.mem.eql(u8, msg.version, self.legacy orelse "3.0")) .{ .raw = raw, .local = local } else null,
         };
     }
 
@@ -742,7 +742,7 @@ test "authenticated SSTP preserves local wire provenance, live status and reply 
     try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
 }
 
-test "SSTP local claims need both authenticated transport and exact router headers" {
+test "SSTP local claims need trusted transport and an exact level, not a sender label" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
@@ -756,16 +756,20 @@ test "SSTP local claims need both authenticated transport and exact router heade
     for ([_]t.Event{
         try client.incoming(a, raw),
         try client.incomingSstp(a, raw, false),
-        .{ .id = "OnTalk", .wire = raw },
+        .{ .id = "OnTalk", .wire = .{ .raw = raw } },
         try client.incomingSstp(a, start ++ sender ++ end, true),
         try client.incomingSstp(a, start ++ sender ++ "SecurityLevel: external\r\n" ++ end, true),
         try client.incomingSstp(a, start ++ sender ++ "SecurityLevel: local,external\r\n" ++ end, true),
-        try client.incomingSstp(a, start ++ level ++ end, true),
-        try client.incomingSstp(a, start ++ "SenderType: external\r\n" ++ level ++ end, true),
-        try client.incomingSstp(a, start ++ "SenderType: external,sstp,raise\r\n" ++ level ++ end, true),
     }) |ev| {
         try testing.expect((try client.request(a, ev)).external);
         try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));
+    }
+    inline for ([_]Bytes{ "", "SenderType: external\r\n", "SenderType: internal\r\n" }) |label| {
+        const ev = try client.incomingSstp(a, start ++ label ++ level ++ end, true);
+        try testing.expect(!(try client.request(a, ev)).external);
+        const sent = try protocol.parse(a, peer.sent.?);
+        try expectText("local", sent.get("SecurityLevel"));
+        try expectText("external", sent.get("SenderType"));
     }
     try testing.expect((try client.sendRaw(a, raw)).external);
     try expectText("external", (try protocol.parse(a, peer.sent.?)).get("SecurityLevel"));

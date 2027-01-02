@@ -29,7 +29,7 @@ pub fn buildEvent(a: Allocator, id: Bytes, fields: []const Bytes) !ShioriEvent {
             ref.* = escaped.items;
         } else ref.* = part;
     }
-    return .{ .id = id, .refs = refs, .external = true, .confidential = true, .sender_type = "external,calendar" };
+    return .{ .id = id, .refs = refs, .confine_reply = true, .sender_type = "external,calendar" };
 }
 
 const Category = enum { default, event, meeting, appointment, reservation, duedate, party, date, work, go, tv, recording, cd, game, video, book, release };

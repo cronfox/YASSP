@@ -14,6 +14,10 @@ pub const Snapshot = struct {
     pub fn initial(self: Snapshot, a: Allocator) !t.Event {
         return (Change{ .before = null, .after = self }).status(a);
     }
+
+    pub fn stillCurrent(self: Snapshot, current: ?Snapshot, start: u64, now: u64) bool {
+        return now >= start and now - start < 60_000 and std.meta.eql(self, current orelse return false);
+    }
 };
 
 const Change = struct {
@@ -60,7 +64,7 @@ fn report(a: Allocator, id: Bytes, before: ?Snapshot, after: ?Snapshot, success:
             refs[3] = try a.print("{d}", .{@as(i128, now.bytes) - old.bytes});
         }
     }
-    return .{ .id = id, .refs = refs, .notify = notify, .external = true, .confidential = true };
+    return .{ .id = id, .refs = refs, .notify = notify, .confine_reply = true };
 }
 
 pub const History = struct {
@@ -72,22 +76,6 @@ pub const History = struct {
         if (before) |old| if (std.meta.eql(old, now)) return null;
         self.previous = now;
         return .{ .before = before, .after = now };
-    }
-};
-
-/// The launch option allows one *question*, not an operation. A decline or
-/// an unavailable dialog consumes it just as an affirmative answer does.
-pub const Gate = struct {
-    enabled: bool = false,
-
-    pub fn take(self: *Gate, headless: bool, before: ?Snapshot) bool {
-        if (!self.enabled or headless or (before orelse return false).count == 0) return false;
-        self.enabled = false;
-        return true;
-    }
-
-    pub fn valid(offered: Snapshot, current: ?Snapshot, start: u64, now: u64) bool {
-        return now >= start and now - start < 60_000 and std.meta.eql(offered, current orelse return false);
     }
 };
 
@@ -168,7 +156,7 @@ test "recycle bin baseline, silent duplicates, unavailable probes and opposite s
     var history: History = .{};
     const large: Snapshot = .{ .count = 1, .bytes = 18446744073709551615 };
     const first = try history.observe(large).?.status(a);
-    try testing.expect(first.notify and first.external and first.confidential);
+    try testing.expect(first.notify and !first.external and first.confine_reply);
     try testing.expectEqualStrings("OnRecycleBinStatusUpdate", first.id);
     try expectFields(first, .{ "1", "18446744073709551615", "0", "0", "1", "" });
     try testing.expect(history.observe(null) == null);
@@ -221,7 +209,7 @@ test "recycle bin reports only completed native success, never empty, partial, u
     const result = Completion{ .before = full, .after = zero, .completed = true };
     const own = try result.event(a, true, "桜", "UTF-8");
     try testing.expectEqualStrings("OnRecycleBinEmpty", own.id);
-    try testing.expect(!own.notify and own.external and own.confidential);
+    try testing.expect(!own.notify and !own.external and own.confine_reply);
     try expectFields(own, .{ "0", "0", "-3", "-6000000000", "1", "桜" });
     const peer = try result.event(a, false, "𠀀", "CP932");
     try testing.expectEqualStrings("OnRecycleBinEmptyFromOther", peer.id);
@@ -247,18 +235,12 @@ fn expectFields(ev: t.Event, fields: [6]t.Bytes) !void {
     for (fields, ev.refs) |want, value| try testing.expectEqualStrings(want, value.?);
 }
 
-test "recycle bin approval is one use, expires and requires an unchanged nonempty snapshot" {
-    var gate: Gate = .{};
+test "recycle bin shell confirmation requires a fresh unchanged snapshot" {
     const bin: Snapshot = .{ .count = 1, .bytes = 19 };
-    try testing.expect(!gate.take(false, bin));
-    gate.enabled = true;
-    try testing.expect(!gate.take(true, bin));
-    try testing.expect(!gate.take(false, null));
-    try testing.expect(!gate.take(false, .{ .count = 0, .bytes = 0 }));
-    try testing.expect(gate.take(false, bin));
-    try testing.expect(!gate.take(false, bin));
-    try testing.expect(!Gate.valid(bin, .{ .count = 1, .bytes = 22 }, 100, 101));
-    try testing.expect(!Gate.valid(bin, bin, 100, 100000));
-    try testing.expect(!Gate.valid(bin, null, 100, 101));
-    try testing.expect(Gate.valid(bin, bin, 100, 101));
+    try testing.expect(!bin.stillCurrent(.{ .count = 1, .bytes = 22 }, 100, 101));
+    try testing.expect(!bin.stillCurrent(.{ .count = 2, .bytes = 19 }, 100, 101));
+    try testing.expect(!bin.stillCurrent(null, 100, 101));
+    try testing.expect(!bin.stillCurrent(bin, 100, 99));
+    try testing.expect(!bin.stillCurrent(bin, 100, 60_100));
+    try testing.expect(bin.stillCurrent(bin, 100, 60_099));
 }

@@ -424,7 +424,7 @@ test "translate sends one expanded GET with sparse event provenance and returns 
     const source: t.Event = .{
         .id = "talk",
         .base = "OnBoot",
-        .wire = "source frame",
+        .wire = .{ .raw = "source frame" },
         .refs = &.{ null, "a", "", "c", null },
         .sender = "sender",
         .sender_type = "external,sstp,communicate",

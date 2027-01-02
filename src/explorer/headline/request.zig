@@ -52,8 +52,8 @@ pub fn prepare(io: Io, gpa: Allocator, a: Allocator, base: Bytes, exe: Bytes, ow
     return jobs.Job.prepare(io, gpa, base, exe, owner, "", .headline, &.{&row});
 }
 
-// The existing Explorer button and script requests authorize exactly the same
-// frozen descriptor, optional reader module and actual download address.
+// Explorer and script requests both pin the descriptor, optional reader
+// module and download address. Only Explorer prompts before starting.
 pub fn snapshot(job: *jobs.Job, prefix: ?Bytes) !headline.Sensor {
     const memory = job.memory.allocator();
     const pack = job.packages[0];
@@ -87,7 +87,7 @@ test "script headline selects only installed names and the most recent installat
     try testing.expectError(error.NoHeadline, select(testing.io, &.{}, "random"));
 }
 
-test "script headline pins the installed RSS feed across consent and refuses denied or stale selections" {
+test "Explorer confirmation and script headline delivery share a pinned RSS feed and reject stale selections" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = std.heap.ArenaAllocator.init(testing.allocator);

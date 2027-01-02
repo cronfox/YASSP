@@ -11,15 +11,10 @@ const request = @import("request.zig");
 const http = @import("../explorer/http.zig");
 const Ip = Io.net.IpAddress;
 
-pub const Command = struct {
-    mode: @import("../permissions.zig").Mode,
-    args: []const Bytes,
-};
-
 pub fn decode(a: Allocator, payload: Bytes) !request.Request {
-    const cmd = try std.json.parseFromSliceLeaky(Command, a, payload, .{});
-    if (cmd.args.len < 2 or !request.handles(cmd.args[0])) return error.InvalidFrame;
-    return request.parse(a, cmd.args, cmd.mode);
+    const args = try std.json.parseFromSliceLeaky([]const Bytes, a, payload, .{});
+    if (args.len < 2 or !request.handles(args[0])) return error.InvalidFrame;
+    return request.parse(a, args);
 }
 
 pub const Response = struct {
@@ -231,9 +226,10 @@ test "web worker confines a development request to its explicit loopback port" {
     var pool = std.heap.ArenaAllocator.init(testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    const args = &[_]Bytes{ "http-get", "http://localhost:18080/test" };
-    const local = try decode(a, try std.json.Stringify.valueAlloc(a, Command{ .args = args, .mode = .ssp }, .{}));
-    try testing.expectError(error.InvalidUrl, decode(a, try std.json.Stringify.valueAlloc(a, Command{ .args = args, .mode = .restricted }, .{})));
+    const local = try decode(a, "[\"http-get\",\"http://localhost:18080/test\"]");
+    try testing.expectError(error.InvalidUrl, decode(a, "[\"http-get\",\"http://localhost/test\"]"));
+    try testing.expectError(error.InvalidFrame, decode(a, "[\"http-get\"]"));
+    try testing.expectError(error.InvalidFrame, decode(a, "[\"bad\",\"https://news.example/\"]"));
     for ([_]Bytes{ "127.0.0.1", "::1" }) |host| {
         try testing.expect(permitted(try Ip.parse(host, 18080), local.loopback_port));
         try testing.expect(!permitted(try Ip.parse(host, 18081), local.loopback_port));
@@ -241,7 +237,7 @@ test "web worker confines a development request to its explicit loopback port" {
     for ([_]Bytes{ "127.0.0.2", "10.0.0.1", "93.184.216.34", "::ffff:127.0.0.1" }) |host| {
         try testing.expect(!permitted(try Ip.parse(host, 18080), local.loopback_port));
     }
-    const remote = try request.parse(a, &.{ "http-get", "http://news.example/" }, .ssp);
+    const remote = try request.parse(a, &.{ "http-get", "http://news.example/" });
     try testing.expect(!permitted(try Ip.parse("127.0.0.1", 80), remote.loopback_port));
 }
 
@@ -283,7 +279,7 @@ test "web HTTP loopback preserves status, strips sensitive headers, never follow
     var task = try io.concurrent(Fixture.serve, .{ io, &server });
     errdefer _ = task.cancel(io) catch {};
     const url = try a.print("http://127.0.0.1:{d}/test", .{server.socket.address.getPort()});
-    const req = try request.parse(a, &.{ "http-post", url, "a=b", "--nofile" }, .ssp);
+    const req = try request.parse(a, &.{ "http-post", url, "a=b", "--nofile" });
     var sink: Fixture.Capture = .{ .a = a };
     try exchange(io, a, req, &sink);
     try testing.expectEqualStrings("hi", sink.body.items);

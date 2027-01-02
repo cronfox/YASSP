@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const t = @import("../live_types.zig");
 const relay = @import("../relay.zig");
-const permissions = @import("../permissions.zig");
 const Io = std.Io;
 const Address = Io.net.IpAddress;
 const Allocator = std.mem.Allocator;
@@ -241,7 +240,7 @@ const Ticket = struct {
     provider: Provider,
     generation: u64,
     expires: u64,
-    phase: enum { connecting, querying, compared, correcting, syncing },
+    phase: enum { querying, compared, syncing },
     sample: Sample = undefined,
 
     fn correctionTime(self: *const Ticket, now: u64, wall: i64) ?i64 {
@@ -251,13 +250,12 @@ const Ticket = struct {
     }
 };
 
-/// One operation per resident. Only the interpreter can spend consent,
-/// dispatch SHIORI events or apply a measured offset.
+/// One operation per resident. Only the interpreter can dispatch SHIORI
+/// events or apply a measured offset.
 pub const Manager = struct {
     active: ?Ticket = null,
     // A late \6 still needs E144 Reference0, never a sample or permission.
     expired: ?struct { generation: u64, name: [45]u8, len: u8 } = null,
-    serial: u32 = 0,
     future: ?Io.Future(anyerror!Work.Result) = null,
     done: Io.Event = .unset,
 
@@ -283,18 +281,6 @@ pub const Manager = struct {
         if (ticket.phase == .compared) self.active = null;
     }
 
-    fn ask(self: *Manager, a: Allocator, host: Host, ticket: Ticket) !void {
-        const correction = ticket.phase == .correcting;
-        const detail = if (correction) try a.print("\nΔ {d} ms", .{ticket.sample.delta}) else "";
-        const target = try a.print("SNTP / UDP {f}{s}\nGhost: {f}", .{ ticket.provider.address, detail, std.zig.fmtString(host.ghost) });
-        self.serial +%= 1;
-        host.bridge.signal(a, .{ .kind = if (correction) .sntp_correct else .sntp_query, .scope = self.serial, .target = target }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return failure(a, host.dispatcher, ticket.provider.server()),
-        };
-        self.active = ticket;
-    }
-
     pub fn begin(self: *Manager, a: Allocator, host: Host) !void {
         if (self.active != null) return;
         const provider = Provider.load(a, host) catch {
@@ -302,12 +288,15 @@ pub const Manager = struct {
             return failure(a, host.dispatcher, "");
         };
         _ = try send(a, host.dispatcher, "OnSNTPBegin", &.{provider.server()}, true);
-        try self.authorize(a, host, .{
+        // The Ghost may have changed or removed the provider during OnSNTPBegin.
+        if (host.bridge.stop.isSet()) return;
+        if (!provider.current(a, host)) return failure(a, host.dispatcher, provider.server());
+        try self.start(a, host, .{
             .provider = provider,
             .generation = host.generation.*,
-            .expires = relay.time(host.bridge.io) +| 120_000,
-            .phase = .connecting,
-        }, host.bridge.config.permissions().decide(.sntp_query, .ghost));
+            .expires = relay.time(host.bridge.io) +| query_ms,
+            .phase = .querying,
+        }, .{ .query_server = provider.address });
     }
 
     pub fn correct(self: *Manager, a: Allocator, host: Host) !void {
@@ -318,46 +307,22 @@ pub const Manager = struct {
         };
         if (ticket.phase != .compared or ticket.generation != host.generation.*) return failure(a, host.dispatcher, "");
         self.active = null;
-        ticket.phase = .correcting;
-        try self.authorize(a, host, ticket, host.bridge.config.permissions().decide(.sntp_correct, .ghost));
-    }
-
-    pub fn decide(self: *Manager, a: Allocator, host: Host, serial: u32, allowed: bool) !void {
-        const ticket = self.active orelse return;
-        if (serial != self.serial or (ticket.phase != .connecting and ticket.phase != .correcting)) return;
-        self.active = null;
-        try self.authorize(a, host, ticket, if (allowed and !host.bridge.config.headless) .allow else .deny);
-    }
-
-    fn authorize(self: *Manager, a: Allocator, host: Host, pending: Ticket, decision: permissions.Decision) !void {
-        if (pending.generation != host.generation.* or host.bridge.stop.isSet()) return;
+        if (host.bridge.stop.isSet()) return;
+        const server = ticket.provider.server();
+        if (!ticket.provider.current(a, host)) return failure(a, host.dispatcher, server);
         const io = host.bridge.io;
-        const server = pending.provider.server();
-        if (decision == .deny or (decision == .confirm and host.bridge.config.headless))
-            return failure(a, host.dispatcher, server);
-        if (decision == .confirm and pending.phase == .connecting) return self.ask(a, host, pending);
-
-        // Both automatic and interactive grants must still match the provider
-        // after OnSNTPBegin or a dialog, and before changing the clock.
-        if (!pending.provider.current(a, host)) return failure(a, host.dispatcher, server);
         const now = relay.time(io);
-        if (now >= pending.expires) return failure(a, host.dispatcher, server);
-        var ticket = pending;
-        const work: Work = if (ticket.phase == .correcting) blk: {
-            _ = ticket.correctionTime(now, Io.Clock.real.now(io).toMilliseconds()) orelse return failure(a, host.dispatcher, server);
-            if (decision == .confirm) return self.ask(a, host, ticket);
-            ticket.phase = .syncing;
-            ticket.expires = @min(ticket.expires, now +| sync_ms);
-            break :blk .{ .resync = host.request_sync };
-        } else blk: {
-            ticket.phase = .querying;
-            ticket.expires = now +| query_ms;
-            break :blk .{ .query_server = ticket.provider.address };
-        };
+        _ = ticket.correctionTime(now, Io.Clock.real.now(io).toMilliseconds()) orelse return failure(a, host.dispatcher, server);
+        ticket.phase = .syncing;
+        ticket.expires = @min(ticket.expires, now +| sync_ms);
+        try self.start(a, host, ticket, .{ .resync = host.request_sync });
+    }
+
+    fn start(self: *Manager, a: Allocator, host: Host, ticket: Ticket, work: Work) !void {
         self.done.reset();
-        self.future = io.concurrent(Work.run, .{ host.bridge, &self.done, work, ticket.expires }) catch {
+        self.future = host.bridge.io.concurrent(Work.run, .{ host.bridge, &self.done, work, ticket.expires }) catch {
             if (work == .resync) return finishCorrection(a, host, ticket, false);
-            return failure(a, host.dispatcher, server);
+            return failure(a, host.dispatcher, ticket.provider.server());
         };
         self.active = ticket;
     }
@@ -412,17 +377,12 @@ pub const Manager = struct {
     }
 };
 
-test "SSP SNTP compares and handles opted-in correction without dialogs even when headless" {
-    try exerciseQuery(.ssp, false);
-    try exerciseQuery(.ssp, true);
+test "SNTP queries a configured provider without dialogs even when headless" {
+    try exerciseQuery(false);
+    try exerciseQuery(true);
 }
 
-test "restricted SNTP requires separate query and correction consent and fails closed when headless" {
-    try exerciseQuery(.restricted, false);
-    try exerciseQuery(.restricted, true);
-}
-
-fn exerciseQuery(mode: permissions.Mode, headless: bool) !void {
+fn exerciseQuery(headless: bool) !void {
     const Probe = struct {
         calls: usize = 0,
 
@@ -450,7 +410,7 @@ fn exerciseQuery(mode: permissions.Mode, headless: bool) !void {
     vtable.netBindIp = Probe.offline;
     io.vtable = &vtable;
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = path, .server = "::1", .allow_correction = true }, .{});
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = path, .server = "::1" }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
     var bridge: relay.Bridge = .{
         .io = io,
@@ -458,7 +418,6 @@ fn exerciseQuery(mode: permissions.Mode, headless: bool) !void {
         .jobs = .empty,
         .config = .{
             .base = path,
-            .settings = .{ .permission_mode = mode },
             .identity = .{ .name = "Test", .sakura = "A", .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
             .headless = headless,
             .trace = false,
@@ -471,47 +430,15 @@ fn exerciseQuery(mode: permissions.Mode, headless: bool) !void {
     var manager: Manager = .{};
     defer manager.cancel(io);
     try manager.begin(a, host);
-    if (mode == .ssp) {
-        try testing.expectEqual(1, probe.calls);
-        try testing.expect(manager.future != null);
-        try manager.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-        try manager.poll(a, host, relay.time(io));
-    } else if (!headless) {
-        try testing.expectEqual(1, probe.calls);
-        try testing.expect(manager.future == null);
-        const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
-        try testing.expectEqual(.sntp_query, prompt.kind);
-        try manager.decide(a, host, prompt.scope, false);
-    }
+    try testing.expectEqual(1, probe.calls);
+    try testing.expect(manager.future != null);
+    try manager.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try manager.poll(a, host, relay.time(io));
     try testing.expectEqual(2, probe.calls);
-    try testing.expectEqualStrings("", try bridge.poll(a));
-
-    // Neither the native service nor the clock is accessible to unit tests.
-    const provider = try Provider.load(a, host);
-    const now = relay.time(io);
-    manager.active = .{
-        .provider = provider,
-        .generation = generation,
-        .phase = .compared,
-        .expires = now + freshness_ms,
-        .sample = .{ .at = now, .local = Io.Clock.real.now(io).toMilliseconds(), .delta = 125 },
-    };
-    try manager.correct(a, host);
-    if (mode == .restricted and !headless) {
-        try testing.expectEqual(2, probe.calls);
-        const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
-        try testing.expectEqual(.sntp_correct, prompt.kind);
-        try tmp.dir.deleteFile(io, ".yassp-sntp.json");
-        try manager.decide(a, host, prompt.scope, true);
-    } else if (mode == .ssp) {
-        try manager.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-        try manager.poll(a, host, relay.time(io));
-    }
-    try testing.expectEqual(3, probe.calls);
     try testing.expectEqualStrings("", try bridge.poll(a));
 }
 
-test "SNTP hands off once, falls back only on failure, and rechecks consent and clock stability" {
+test "SNTP hands off once, falls back only on failure, and rechecks the provider and clock stability" {
     const Probe = struct {
         const wall = 1_700_000_000_000;
         const Result = enum { none, system, direct, failure };
@@ -587,15 +514,15 @@ test "SNTP hands off once, falls back only on failure, and rechecks consent and 
         .jobs = .empty,
         .config = .{
             .base = path,
-            .settings = .{ .permission_mode = .restricted },
             .identity = .{ .name = "Test", .sakura = "A", .id = "test", .shell = .{ .name = "Day", .path = path }, .balloon = .{ .name = "", .path = "" } },
             .headless = false,
             .trace = false,
         },
     };
     defer bridge.deinit();
-    const Case = enum { accepted, fallback, delayed_success, delayed_failure, denied, revoked, jumped, uncertain, timeout, interrupted };
+    const Case = enum { accepted, fallback, delayed_success, delayed_failure, revoked_before_sync, revoked_before_fallback, jumped, uncertain, timeout, interrupted };
     for (std.enums.values(Case)) |case| {
+        bridge.config.headless = case == .accepted or case == .fallback;
         vtable.now = Probe.now;
         try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
         var probe: Probe = .{};
@@ -621,20 +548,16 @@ test "SNTP hands off once, falls back only on failure, and rechecks consent and 
             .sample = .{ .at = 9000, .local = Probe.wall - 1000, .delta = -125 },
         } };
         defer manager.cancel(io);
+        if (case == .revoked_before_sync) try tmp.dir.deleteFile(io, ".yassp-sntp.json");
         try manager.correct(a, host);
-        const consent = try relay.decode(relay.Notice, a, try bridge.poll(a));
-        try testing.expectEqual(.sntp_correct, consent.kind);
-        try manager.decide(a, host, consent.scope, case != .denied);
-        if (case != .denied) {
-            // A delayed duplicate answer cannot launch another clock operation.
-            try manager.decide(a, host, consent.scope, false);
+        if (case != .revoked_before_sync) {
             try testing.expectEqual(.none, probe.result);
             switch (case) {
                 .interrupted => generation += 1,
                 .timeout => {},
                 else => {
                     try manager.done.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
-                    if (case == .revoked or case == .delayed_success) try tmp.dir.deleteFile(io, ".yassp-sntp.json");
+                    if (case == .revoked_before_fallback or case == .delayed_success) try tmp.dir.deleteFile(io, ".yassp-sntp.json");
                     if (case == .delayed_success or case == .delayed_failure) vtable.now = Probe.later;
                     if (case == .jumped) vtable.now = Probe.jumped;
                 },
@@ -649,6 +572,7 @@ test "SNTP hands off once, falls back only on failure, and rechecks consent and 
         };
         try testing.expectEqual(expected, probe.result);
         try testing.expect(manager.active == null);
+        try testing.expectEqualStrings("", try bridge.poll(a));
     }
 }
 
@@ -657,7 +581,7 @@ test "SNTP correction requires opt-in, a fresh stable clock and a bounded offset
         .provider = .{ .address = .{ .ip4 = .loopback(123) }, .correction = false, .len = 0 },
         .generation = 1,
         .expires = 30_010,
-        .phase = .correcting,
+        .phase = .compared,
         .sample = .{ .at = 10, .local = 1000, .delta = -125 },
     };
     try testing.expect(ticket.correctionTime(110, 1100) == null);

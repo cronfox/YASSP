@@ -100,7 +100,7 @@ printf '%s\n' 一 二 三 四 五 六 七 八 九 十 十一 十二 十三 十�
 - `use_self_alpha` 为 `1` 时启用内嵌透明度，无透明通道或遮罩时仍使用色键；`full` 可使无透明通道的图片全不透明。`paint_transparent_region_black` 控制仍可见的透明键色是否转为黑色。输入框半透明还须启用 `use_input_alpha`，编辑区域背景保持不透明。`overlay_outside_balloon,1` 允许配件越过轮廓，必要时扩展画布；定位仍以底图为准。
 - 逐图 `arrow.filename`、`marker.filename`、`sstpmarker.filename`、`onlinemarker.filename`、`clickwaitmarker.filename` 填不带扩展名的文件主名。未指定时先找当前角色的配件（例如 `arrowp2def0.png`、`markerk.png`），再查全局主名。`sstp` 先试 `_new`，正文标记缺图可借用旧 `sstp.png`。
 - 常驻时 `\![*]` 和 `%*` 在当前笔位插入标记。`\x` 显示等待图标。滚轮和箭头都按行滚动，竖排按列。`\![enter,onlinemode]` 强制主角显示在线状态，`\![leave,onlinemode]` 解除。HTTP/RSS 请求按发起角色显示在线动画和流量，`--nodescript` 抑制该提示。帧按编号循环，`onlinemarker.interval` 默认 500 毫秒、最小 50 毫秒。
-- `Marker` 是发送者栏的纯文字；`MarkerSend` 传给通信对象。受信任的本地 SSTP 可用 `Option: nodescript` 关闭发送者提示，外部来源或受限模式不能隐藏来源。`sstpmessage.xr` 限制横排终点，竖排改用 `sstpmessage.yb`。计数器用 `number.x` / `number.xr` 与 `number.y` / `number.yb` 设置末端，显示网络更新进度或脚本自定义文字。
+- `Marker` 是发送者栏的纯文字；`MarkerSend` 传给通信对象。受信任的本地 SSTP 可用 `Option: nodescript` 关闭发送者提示，外部 SSTP 不能隐藏来源。`sstpmessage.xr` 限制横排终点，竖排改用 `sstpmessage.yb`。计数器用 `number.x` / `number.xr` 与 `number.y` / `number.yb` 设置末端，显示网络更新进度或脚本自定义文字。
 - `dpi` 是底图设计值，默认为 96。常驻窗口将屏幕逻辑 DPI 与用户倍率合并；静态导出保留原始像素。`windowposition.x` 可为像素、`center`、`top` 或 `bottom`。不支持的关键字（例如 `left`）按偏移 0 处理并记录警告。`windowposition.limit,0` 允许越过工作区边缘，不解除窗口管理器或合成器自身的限制。
 - `cursor` 与 `mousecursor` 都指定可操作区域（如选项、按钮与滚动箭头）的指针。`mousecursor.text`、`.wait`、`.arrow` 分别用于编辑、等待和不可操作区域。先找气球本地资源，失败后回退到 Ghost 与系统默认值。
 

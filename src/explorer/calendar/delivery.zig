@@ -49,15 +49,15 @@ pub const Inbox = struct {
     }
 
     pub fn offer(self: *Inbox, gpa: Allocator, event: t.Event, expires: ?i64, generation: u64) !void {
-        // One pipe writer. Never borrow from its frame or accept a local
-        // security context, raw SHIORI request, or provider-chosen ID.
+        // Copy only the expected appointment fields, never a raw SHIORI
+        // request or a provider-chosen ID.
         if (self.pending.load(.acquire) != null) return error.CalendarBusy;
         const id: Bytes = if (std.mem.eql(u8, event.id, "OnScheduleRead")) "OnScheduleRead" else if (std.mem.eql(u8, event.id, "OnSchedule5MinutesToGo")) "OnSchedule5MinutesToGo" else return error.InvalidWorkerCommand;
         const item = try gpa.create(Item);
         item.* = .{
             .memory = .init(gpa),
             .expires = expires,
-            .event = .{ .id = id, .external = true, .confidential = true, .sender_type = "external,calendar" },
+            .event = .{ .id = id, .external = event.external, .confine_reply = true, .sender_type = "external,calendar" },
         };
         errdefer item.destroy();
         const a = item.memory.allocator();

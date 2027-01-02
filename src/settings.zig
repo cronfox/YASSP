@@ -6,16 +6,12 @@ const Allocator = std.mem.Allocator;
 const Settings = @This();
 const lang = @import("i18n.zig");
 const Fallback = @import("charset.zig").Fallback;
-const Mode = @import("permissions.zig").Mode;
-const ProgramMode = @import("permissions.zig").ProgramMode;
 const filename = ".yassp-settings.json";
 const permissions: Io.File.Permissions = if (Io.File.Permissions.has_executable_bit) .fromMode(0o600) else .default_file;
 
 music: bool = false,
 video: bool = false,
 audio_cd: bool = false,
-permission_mode: Mode = .ssp,
-program_mode: ProgramMode = .ghost_path,
 map_windows_programs: bool = true,
 ghost_menu: bool = true,
 choose_ghost: bool = false,
@@ -65,13 +61,11 @@ pub fn presentationChanged(before: Settings, after: Settings) bool {
 pub const Key = enum { music, video };
 
 const defaults = Settings{};
-pub const invalid: Settings = .{ .permission_mode = .restricted, .program_mode = .restricted, .map_windows_programs = false };
+pub const invalid: Settings = .{ .map_windows_programs = false };
 const Stored = struct {
     music: bool = defaults.music,
     video: bool = defaults.video,
     audio_cd: bool = defaults.audio_cd,
-    permission_mode: []const u8 = @tagName(defaults.permission_mode),
-    program_mode: ProgramMode = defaults.program_mode,
     map_windows_programs: bool = defaults.map_windows_programs,
     ghost_menu: bool = defaults.ghost_menu,
     choose_ghost: bool = defaults.choose_ghost,
@@ -93,8 +87,7 @@ const Stored = struct {
     choice_timeout: std.json.Value = .null,
 };
 
-/// An immediate mode change must not consent to anything still in the
-/// dialog's draft, including playback permissions or a language import.
+/// Toggling developer mode must not apply the dialog's other draft values.
 pub const Change = union(enum) {
     apply: Settings,
     developer: bool,
@@ -103,8 +96,6 @@ pub const Change = union(enum) {
         return switch (self) {
             .apply => |draft| blk: {
                 var next = draft;
-                // The program control does not change general permissions.
-                next.permission_mode = current.permission_mode;
                 next.display_revision = current.display_revision;
                 inline for (comptime std.meta.fieldNames(DisplayRevision)) |field| {
                     if (@field(current, field) != @field(next, field)) @field(next.display_revision, field) +%= 1;
@@ -209,64 +200,57 @@ test "bad encoding values do not discard valid settings or select a noncanonical
     try std.testing.expectEqual(.automatic, other.readme_encoding);
 }
 
-test "permission mode defaults to SSP only for new or legacy profiles and survives unrelated Apply" {
+test "saving legacy settings keeps independent choices and drops obsolete modes" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(base);
-    try std.testing.expectEqual(.ssp, (try load(io, a, base)).permission_mode);
-
     for ([_][]const u8{
-        "{\"language\":\"ja\"}",
-        "{\"permission_mode\":\"ssp\"}",
-        "{\"permission_mode\":\"restricted\"}",
-    }, [_]Mode{ .ssp, .ssp, .restricted }) |json, expected| {
+        \\{"permission_mode":"restricted","program_mode":"ghost_path",
+        \\ "map_windows_programs":false,"language":"ja","music":true}
+        ,
+        \\{"permission_mode":null,"program_mode":{"unknown":true},
+        \\ "map_windows_programs":false,"language":"ja","music":true}
+        ,
+    }) |json| {
         try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = json, .flags = .{ .permissions = permissions } });
         var saved = try load(io, a, base);
-        try std.testing.expectEqual(expected, saved.permission_mode);
-        const live = saved.forLaunch(true);
-        const change: Change = .{ .apply = .{ .topmost = true } };
-        saved.update(live, change.resolve(live));
+        saved.topmost = true;
         try saved.save(io, a, base);
         const reopened = try load(io, a, base);
-        try std.testing.expect(reopened.topmost);
-        try std.testing.expectEqual(expected, reopened.permission_mode);
+        try std.testing.expect(reopened.topmost and !reopened.map_windows_programs);
+        try std.testing.expect(reopened.music and !reopened.video);
+        try std.testing.expectEqualStrings("ja", reopened.language.slice());
+        const bytes = try tmp.dir.readFileAlloc(io, filename, a, .limited(4096));
+        defer a.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.contains("permission_mode"));
+        try std.testing.expect(!parsed.value.object.contains("program_mode"));
     }
 }
 
-test "program permissions default to GhostPath and only Apply saves a draft independently of permission mode" {
+test "only Apply saves a change to Windows program mapping" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(base);
-    const fresh = try load(io, a, base);
-    try std.testing.expectEqual(.ghost_path, fresh.program_mode);
-    try std.testing.expect(fresh.map_windows_programs);
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = filename,
-        .data = "{\"permission_mode\":\"restricted\"}",
-        .flags = .{ .permissions = permissions },
-    });
     var saved = try load(io, a, base);
     const live = saved.forLaunch(true);
-    try std.testing.expectEqual(.ghost_path, live.program_mode);
     try std.testing.expect(live.map_windows_programs);
     var draft = live;
-    draft.program_mode = .ssp;
     draft.map_windows_programs = false;
 
-    // Cancel after an immediate developer change must not grant a pending launch permission.
+    // The immediate developer change must not commit the pending draft.
     const enable: Change = .{ .developer = true };
     const current = enable.resolve(live);
     saved.update(live, current);
     try saved.save(io, a, base);
     const cancelled = try load(io, a, base);
-    try std.testing.expectEqual(.ghost_path, cancelled.program_mode);
     try std.testing.expect(cancelled.map_windows_programs);
 
     draft.developer = current.developer;
@@ -276,35 +260,11 @@ test "program permissions default to GhostPath and only Apply saves a draft inde
     saved.update(current, next);
     try saved.save(io, a, base);
     const reopened = try load(io, a, base);
-    try std.testing.expectEqual(.ssp, reopened.program_mode);
     try std.testing.expect(!reopened.map_windows_programs);
-    try std.testing.expectEqual(.restricted, reopened.permission_mode);
     try std.testing.expect(!reopened.music and !reopened.video);
 }
 
-test "invalid program modes cannot grant launches or replace independent profile choices" {
-    const io = std.testing.io;
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
-    defer a.free(base);
-    inline for (.{ "\"unknown\"", "\"1\"", "1", "null", "true", "{}", "[]" }) |token| {
-        try tmp.dir.writeFile(io, .{
-            .sub_path = filename,
-            .data = "{\"program_mode\":" ++ token ++ ",\"permission_mode\":\"ssp\",\"map_windows_programs\":false}",
-            .flags = .{ .permissions = permissions },
-        });
-        const saved = try load(io, a, base);
-        try std.testing.expectEqual(.restricted, saved.program_mode);
-        try std.testing.expectEqual(.ssp, saved.permission_mode);
-        try std.testing.expect(!saved.map_windows_programs);
-        try saved.save(io, a, base);
-        try std.testing.expectEqual(.restricted, (try load(io, a, base)).program_mode);
-    }
-}
-
-test "invalid permission modes and ambiguous profile settings fail closed" {
+test "ambiguous or invalid profile settings cannot enable sharing" {
     const io = std.testing.io;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -312,22 +272,12 @@ test "invalid permission modes and ambiguous profile settings fail closed" {
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(base);
     for ([_][]const u8{
-        "{\"permission_mode\":\"unknown\"}",
-        "{\"permission_mode\":0}",
-        "{\"permission_mode\":\"0\"}",
-        "{\"permission_mode\":null}",
-        "{\"permission_mode\":\"ssp\",\"permission_mode\":\"restricted\"}",
-        "{\"permission_mode\":\"restricted\"",
-        "{\"program_mode\":\"restricted\",\"program_mode\":\"ssp\"}",
-        "{\"program_mode\":\"ssp\"",
-        "{\"program_mode\":\"ssp\",\"map_windows_programs\":\"false\"}",
+        "{\"music\":false,\"music\":true}",
+        "{\"music\":true,\"map_windows_programs\":\"false\"}",
     }) |json| {
         try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = json, .flags = .{ .permissions = permissions } });
         const saved = try load(io, a, base);
-        try std.testing.expectEqual(.restricted, saved.permission_mode);
-        try std.testing.expectEqual(.restricted, saved.program_mode);
-        try saved.save(io, a, base);
-        try std.testing.expectEqual(.restricted, (try load(io, a, base)).permission_mode);
+        try std.testing.expect(!saved.music and !saved.map_windows_programs);
     }
 }
 
@@ -504,15 +454,12 @@ test "one profile's video opt-in survives a restart without saving temporary mus
         try tmp.dir.setFilePermissions(io, filename, .fromMode(0o660), .{});
         const untrusted = try load(io, a, base);
         try std.testing.expect(!untrusted.video);
-        try std.testing.expectEqual(.restricted, untrusted.permission_mode);
-        try std.testing.expectEqual(.restricted, untrusted.program_mode);
         try std.testing.expect(!untrusted.map_windows_programs);
         try tmp.dir.setFilePermissions(io, filename, .fromMode(0o600), .{});
     }
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "{\"music\": true," });
     const truncated = try load(io, a, base);
     try std.testing.expect(!truncated.music and !truncated.video);
-    try std.testing.expectEqual(.restricted, truncated.program_mode);
     try std.testing.expect(!truncated.map_windows_programs);
 }
 
@@ -579,7 +526,6 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
         error.FileNotFound => return .{},
         else => return err,
     };
-    // Only a missing file or a valid legacy profile can imply default permissions.
     if (stat.kind != .file or stat.size > 4096) return invalid;
     const file = try dir.openFile(io, filename, .{ .follow_symlinks = false });
     defer file.close(io);
@@ -592,15 +538,14 @@ pub fn load(io: Io, a: Allocator, base: []const u8) !Settings {
     }
     var buffer: [4096]u8 = undefined;
     const len = try file.readPositionalAll(io, &buffer, 0);
-    const parsed = std.json.parseFromSlice(Stored, a, buffer[0..len], .{}) catch |err| switch (err) {
+    // Retired fields in older profiles must not discard unrelated choices.
+    const parsed = std.json.parseFromSlice(Stored, a, buffer[0..len], .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return invalid,
     };
     defer parsed.deinit();
     const record = parsed.value;
     var result: Settings = .{
-        .permission_mode = std.meta.stringToEnum(Mode, record.permission_mode) orelse return invalid,
-        .program_mode = record.program_mode,
         .language = lang.Code.parse(record.language) orelse .{},
         .display_revision = record.display_revision,
     };
@@ -627,8 +572,7 @@ pub fn save(self: Settings, io: Io, a: Allocator, base: []const u8) !void {
     inline for (comptime std.meta.fieldNames(Stored)) |field| {
         @field(data, field) = switch (@FieldType(Settings, field)) {
             lang.Code => self.language.slice(),
-            Mode => @tagName(self.permission_mode),
-            bool, ProgramMode, DisplayRevision => @field(self, field),
+            bool, DisplayRevision => @field(self, field),
             Fallback => .{ .string = @field(self, field).label() },
             u16 => .{ .integer = @field(self, field) },
             else => unreachable,

@@ -144,12 +144,7 @@ pub const Adapter = struct {
         const choices = std.enums.values(ChoiceType(key));
         var names: [choices.len]String = undefined;
         inline for (choices, 0..) |item, i| {
-            const name: [:0]const u8 = if (key == .program_mode)
-                labels.text(@field(lang.Key, "program_" ++ @tagName(item)))
-            else if (item == .automatic)
-                labels.text(.automatic)
-            else
-                comptime item.label() ++ "";
+            const name: [:0]const u8 = if (item == .automatic) labels.text(.automatic) else comptime item.label() ++ "";
             names[i] = name.ptr;
         }
         if (self.choice.?(self.view, @tagName(key).ptr, @ptrCast(&names), names.len, @backingInt(value)) == 0)

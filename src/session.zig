@@ -54,7 +54,6 @@ const Allocator = std.mem.Allocator;
 const Arena = std.heap.ArenaAllocator;
 const Bytes = t.Bytes;
 const Mode = enum { replace, embed, restart, web_reply, menu_resource, sntp_reply, restricted_link };
-const Authority = @import("permissions.zig").Source;
 const DialogueMode = @import("session/dialogue_mode.zig").Mode;
 
 // A retained link belongs to its original talk, not to a later \C continuation.
@@ -941,7 +940,7 @@ test "first boot reads the displayed Shell before continuing, then waits for a c
 
     // Turning the page of a nested reply does not replace the suspended
     // caller or consume its position request.
-    try s.stage.player.webReply("\\_q\\x");
+    try s.stage.player.webReply("\\_q\\x", false);
     try s.advance(now);
     try std.testing.expect(s.stage.player.waiting);
     s.turnPage(now);
@@ -1247,7 +1246,7 @@ const ExplorerTest = struct {
     fn exchange(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         if (std.mem.find(u8, frame, "ID: OnSchedule") != null and std.mem.find(u8, frame, "Reference0: work\r\n") != null) {
-            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null);
             try std.testing.expect(std.mem.find(u8, frame, "Reference2: \r\nReference3: tail\r\n") != null);
             self.appointments += 1;
             if (std.mem.find(u8, frame, "Reference1: First\r\n") != null)
@@ -1256,7 +1255,7 @@ const ExplorerTest = struct {
             return "SHIORI/3.0 200 OK\r\nValue: \\_w[500]second\r\n\r\n";
         }
         if (std.mem.find(u8, frame, "ID: OnScheduleRead\r\n") != null) {
-            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null);
             try std.testing.expect(std.mem.find(u8, frame, "Reference1: \\\\![open,pluginexplorer]\r\n") != null);
             try std.testing.expect(std.mem.find(u8, frame, "Reference2: Hall\r\n") != null);
             return "SHIORI/3.0 200 OK\r\nValue: \\![open,pluginexplorer]read\r\n\r\n";
@@ -1269,7 +1268,7 @@ const ExplorerTest = struct {
         const rss = std.mem.find(u8, frame, "ID: OnRSSComplete\r\n") != null;
         const page = std.mem.find(u8, frame, "ID: OnHeadlinesense.OnFind\r\n") != null;
         if (rss or page) {
-            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "SenderType: external,headline\r\nSecurityLevel: local\r\n") != null);
             if (page) self.pages += 1;
             if (page and self.answer_last and std.mem.find(u8, frame, "Reference0: last\r\n") != null)
                 return "SHIORI/3.0 200 OK\r\nValue: final\r\n\r\n";
@@ -1340,7 +1339,7 @@ test "status feed notifies during boot talk and waits for an idle turn to speak"
             };
             try std.testing.expect(capture.count < expected.len);
             try std.testing.expect(std.mem.find(u8, raw, expected[capture.count]) != null);
-            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: local\r\n") != null);
             try std.testing.expect(std.mem.startsWith(u8, raw, if (capture.count == 0) "NOTIFY " else "GET "));
             capture.count += 1;
             return if (capture.count == 1) "SHIORI/3.0 200 OK\r\nValue: should not speak\r\n\r\n" else empty;
@@ -1395,8 +1394,8 @@ test "recycle bin command is confined to one direct local talk and cannot outliv
         .{ .id = "OnMarked" },
         .{ .id = "OnBadArgs" },
         .{ .id = "OnTest", .external = true },
-        .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
-        .{ .id = "OnTest", .sender_type = "external,raise" },
+        .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = true },
+        .{ .id = "OnTest", .sender_type = "external,raise", .external = true },
     }) |ev| {
         _ = try s.send(a, ev);
         try s.advance(relay.time(s.io));
@@ -1406,7 +1405,7 @@ test "recycle bin command is confined to one direct local talk and cannot outliv
     try s.advance(relay.time(s.io));
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 
-    _ = try s.send(a, .{ .id = "OnMouseDoubleClick" });
+    _ = try s.send(a, .{ .id = "OnMouseDoubleClick", .sender_type = "external,sstp" });
     try s.advance(relay.time(s.io));
     const notice = try relay.decode(relay.Notice, a, std.mem.trim(u8, try fixture.bridge.poll(a), "\n"));
     try std.testing.expectEqual(.empty_recycle_bin, notice.kind);
@@ -1632,7 +1631,7 @@ test "baseware upgrade menu uses a user gesture without a Ghost grant or caption
     try std.testing.expect(request.target.len == 0 and request.others.len == 0 and !s.done and s.close_by == null);
 }
 
-test "baseware upgrade requests require one direct local desktop talk and never inherit a relay, timer or notification" {
+test "baseware upgrade requests require one direct local desktop talk and never inherit an external relay, timer or notification" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -1660,7 +1659,7 @@ test "baseware upgrade requests require one direct local desktop talk and never 
     try session.advance(session.stage.player.due);
     _ = try session.send(a, .{ .id = "OnRestricted" });
     try session.advance(session.stage.player.due);
-    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnRelay", .sender_type = "external,raise" } });
+    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnRelay", .sender_type = "external,raise", .external = true } });
     try session.advance(session.stage.player.due);
     try session.restricted(a, request ++ "\\![raise,OnRelay]", false, 0, false);
     try session.advance(session.stage.player.due);
@@ -2031,11 +2030,12 @@ test "modern dictionary misses remain visible, words are data and external scrip
     try std.testing.expectEqualStrings("Alice[1]\\![raise,OnBad]\\-/%mp/%me!!!!!/%ms", (try s.stage.player.actors(a))[0].text);
     try std.testing.expectEqual(8, peer.count);
     try s.play(a, .{ .id = "OnTalk", .external = true }, "%ms", .replace, 0);
-    try s.play(a, .{ .id = "", .sender_type = "external,sstp", .notranslate = true }, "%ms", .replace, 0);
     try std.testing.expectEqual(8, peer.count);
+    try s.play(a, .{ .id = "", .sender_type = "external,sstp", .notranslate = true }, "%ms", .replace, 0);
+    try std.testing.expectEqual(9, peer.count);
     s.exchanges_left = 1;
     try std.testing.expectError(error.EventChainLimit, s.play(a, local, "%ms%ms", .replace, 0));
-    try std.testing.expectEqual(9, peer.count);
+    try std.testing.expectEqual(10, peer.count);
 }
 
 test "resident dictionary resolves each legacy word once in speaking text and never plays word headers" {
@@ -2119,7 +2119,7 @@ test "resident dictionary rejects external input, stops on downgrade and shares 
     const local: t.Event = .{ .id = "" };
     _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = try relay.encode(a, relay.ExternalScript{ .text = "%ms", .sender = "Test" }) } });
     _ = try s.handle(a, .{ .frame = .{ .kind = .request, .payload = "GET SHIORI/3.0\r\nID: OnTalk\r\nSecurityLevel: local\r\n\r\n" } });
-    try s.play(a, .{ .id = "OnTalk", .sender_type = "external,raise" }, "%ms", .replace, 0);
+    try s.play(a, .{ .id = "OnTalk", .sender_type = "internal,raise", .external = true }, "%ms", .replace, 0);
     try std.testing.expectEqual(0, peer.count);
 
     s.exchanges_left = 1;
@@ -2223,7 +2223,7 @@ test "policy: local Script carries origin through translation; embedrestart reti
     }
 }
 
-test "policy: a peer cannot silently start a web request through its timer" {
+test "timer raises keep their originating level across an unrelated talk, not their sender label" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2236,16 +2236,24 @@ test "policy: a peer cannot silently start a web request through its timer" {
     s.client.call = struct {
         fn answer(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
             if (std.mem.find(u8, frame, "ID: OnCheckPeer\r\n") != null)
-                return "SHIORI/3.0 200 OK\r\nValue: \\![execute,http-get,https://news.example/,--nofile]\r\n\r\n";
+                return "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: \\![open,file,app.exe]\r\n\r\n";
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     }.answer;
-    try s.play(a, .{ .id = "OnFromPeer", .sender_type = "external,raise" }, "\\![timerraise,20,1,OnCheckPeer]", .replace, 1);
-    try s.advance(s.stage.player.due);
-    try s.scheduled(a, s.timers.next() orelse return error.MissingTimer);
-    try s.advance(s.stage.player.due);
-    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try std.testing.expectEqual(.web_permission, msg.kind);
+    for ([_]bool{ true, false }) |external| {
+        try s.play(a, .{ .id = "OnFromPeer", .sender_type = "external,raise", .external = external }, "\\![timerraise,20,1,OnCheckPeer]", .replace, 1);
+        try s.advance(s.stage.player.due);
+        try s.play(a, .{ .id = "OnOther", .external = !external }, "unrelated", .replace, 0);
+        try s.advance(s.stage.player.due);
+        try s.scheduled(a, s.timers.next() orelse return error.MissingTimer);
+        try s.advance(s.stage.player.due);
+        const packet = try fixture.bridge.poll(a);
+        if (external) {
+            try std.testing.expectEqualStrings("", packet);
+        } else {
+            try std.testing.expectEqualStrings("app.exe", (try relay.decode(relay.Notice, a, packet)).desktop.?.value);
+        }
+    }
 }
 
 test "policy: headless workers can read the active selection and query homeurl, never expose Explorer UI" {
@@ -2269,8 +2277,6 @@ test "policy: headless workers can read the active selection and query homeurl, 
     const resource: explorer.Command = .{ .kind = .update_query, .events = &.{.{ .id = "homeurl" }} };
     try std.testing.expectEqualStrings("https://example.org/", try fixture.run(a, resource));
     try std.testing.expectError(error.Headless, fixture.run(a, .{ .kind = .dress }));
-    fixture.bridge.config.personal.permission_mode = .restricted;
-    try std.testing.expectError(error.Headless, fixture.run(a, resource));
 }
 
 test "policy: an interleaved HTTP script cannot consume a comparison's clock correction" {
@@ -2285,12 +2291,12 @@ test "policy: an interleaved HTTP script cannot consume a comparison's clock cor
     const s = &fixture.session;
     try s.stage.start("after", true, 0);
     s.stage.player.clock_access = .compare;
-    try s.stage.player.webReply("\\6");
+    try s.stage.player.webReply("\\6", false);
     try std.testing.expect(!try s.control(a, .{ .kind = .correct_sntp }));
     try std.testing.expectEqual(.compare, s.stage.player.clock_access);
 }
 
-test "policy: private SSTP delivery keeps local separate from raw requests and restricted profiles" {
+test "private SSTP delivery distinguishes transport grants from raw local claims" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2308,8 +2314,7 @@ test "policy: private SSTP delivery keeps local separate from raw requests and r
             return "SHIORI/3.0 200 OK\r\nSecurityLevel: local\r\nValue: external\r\n\r\n";
         }
     }.answer;
-    for ([_]ipc.Kind{ .request_untranslated, .local_request_untranslated, .local_request_untranslated }, 0..) |kind, i| {
-        if (i == 2) fixture.bridge.config.personal.permission_mode = .restricted;
+    for ([_]ipc.Kind{ .request_untranslated, .local_request_untranslated }, 0..) |kind, i| {
         _ = try s.handle(a, .{ .frame = .{ .kind = kind, .payload = wire } });
         try s.advance(s.stage.player.due);
         try std.testing.expectEqualStrings(if (i == 1) "local" else "external", (try s.stage.player.actors(a))[0].text);
@@ -2317,7 +2322,7 @@ test "policy: private SSTP delivery keeps local separate from raw requests and r
     }
 }
 
-test "desktop actions in restricted mode require a direct local talk and expire on script replacement" {
+test "desktop actions follow SecurityLevel and expire on script replacement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2325,7 +2330,6 @@ test "desktop actions in restricted mode require a direct local talk and expire 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const script =
@@ -2333,16 +2337,16 @@ test "desktop actions in restricted mode require a direct local talk and expire 
         \\\![open,mailer,]\![open,file,]\![create,shortcut,startup]\j[script:ignored]\![open,editor,notes.txt,8]
     ;
     for ([_]t.Event{
-        .{ .id = "OnTest", .external = true },     .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
-        .{ .id = "OnTest", .confidential = true }, .{ .id = "OnTest" },
-    }, 0..) |ev, i| {
-        try s.play(a, ev, script, .replace, @intFromBool(i == 3));
+        .{ .id = "OnTest", .external = true },
+        .{ .id = "OnTest", .confidential = true },
+    }) |ev| {
+        try s.play(a, ev, script, .replace, 0);
         try s.advance(relay.time(s.io));
         try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     }
     try s.restricted(a, script, false, 0, false);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.play(a, .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, script, .replace, 1);
     try s.advance(relay.time(s.io));
     var notices = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
     const check: relay.Notice = .{ .kind = .desktop_current, .desktop_generation = s.stage.generation };
@@ -2358,7 +2362,7 @@ test "desktop actions in restricted mode require a direct local talk and expire 
     try std.testing.expectEqualStrings("", try s.handle(a, .{ .signal = &check }));
 }
 
-test "desktop actions survive page turns but a retained peer choice cannot inherit local permission" {
+test "desktop actions survive page turns but a retained external choice cannot inherit local permission" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2369,7 +2373,7 @@ test "desktop actions survive page turns but a retained peer choice cannot inher
     defer fixture.deinit();
     const s = &fixture.session;
     const now = relay.time(s.io);
-    try s.play(a, .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, "\\q[go,\"script:\\![create,shortcut]\\![update,platform]\\![updatebymyself]\"]", .replace, 1);
+    try s.play(a, .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = true }, "\\q[go,\"script:\\![create,shortcut]\\![update,platform]\\![updatebymyself]\"]", .replace, 1);
     try s.advance(relay.time(s.io));
     try s.play(a, .{ .id = "OnTest" }, "\\C\\x\\j[https://example.org/]", .replace, 0);
     try s.advance(relay.time(s.io));
@@ -2425,8 +2429,7 @@ test "desktop actions keep prompt origin across submit, cancel and timeout fallb
             try s.play(a, origin, "\\![open,inputbox,task,60000]", .replace, @intFromBool(index == 0));
             try s.advance(relay.time(s.io));
             try std.testing.expect(s.stage.prompt.active());
-            // The editor survives replacement; the new talk must neither give
-            // a peer permission nor revoke a local prompt's original authority.
+            // A new talk cannot change the privacy of the existing editor.
             try s.play(a, .{ .id = "OnNext", .confidential = index == 2 }, "next", .replace, 0);
             try s.advance(relay.time(s.io));
             if (key == 0) {
@@ -2438,7 +2441,7 @@ test "desktop actions keep prompt origin across submit, cancel and timeout fallb
             try std.testing.expectEqualStrings(if (key == 13) "OnUserInput" else "OnUserInputCancel", peer.ids[0]);
             if (key == 0) try std.testing.expectEqualStrings("OnUserInput", peer.ids[1]);
             const report = try fixture.bridge.poll(a);
-            if (index == 2) {
+            if (index != 1) {
                 const msg = try relay.decode(relay.Notice, a, report);
                 try std.testing.expectEqual(.shortcut, msg.desktop.?.kind);
             } else try std.testing.expectEqualStrings("", report);
@@ -2446,7 +2449,7 @@ test "desktop actions keep prompt origin across submit, cancel and timeout fallb
     }
 }
 
-test "wallpaper in restricted mode routes a local root request or image drop, never peer, nested or external replies" {
+test "wallpaper accepts nested local requests and image drops but not external or private scripts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2454,19 +2457,16 @@ test "wallpaper in restricted mode routes a local root request or image drop, ne
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const script = "\\![set,wallpaper,ghost/Test/picture.png,stretch-y]";
-    for ([_]t.Event{ .{ .id = "OnBoot", .external = true }, .{ .id = "OnOtherGhostTalk", .sender_type = "external" }, .{ .id = "OnPrivate", .confidential = true } }) |ev| {
+    for ([_]t.Event{ .{ .id = "OnBoot", .external = true }, .{ .id = "OnPrivate", .confidential = true } }) |ev| {
         try s.play(a, ev, script, .replace, 0);
         try s.advance(s.stage.player.due);
     }
-    try s.play(a, .{ .id = "OnRaised" }, script, .replace, 1);
-    try s.advance(s.stage.player.due);
     try s.restricted(a, script, false, 0, false);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.play(a, .{ .id = "OnRaised", .sender_type = "external,raise" }, script, .replace, 1);
     try s.advance(s.stage.player.due);
     const request = (try relay.decode(relay.Notice, a, try fixture.bridge.poll(a))).wallpaper.?;
     try std.testing.expect(!request.drop);
@@ -2492,7 +2492,7 @@ test "wallpaper script choices keep their own authority across opposite continua
     try fixture.init(a, tmp.dir);
     defer fixture.deinit();
     const s = &fixture.session;
-    const peer: t.Event = .{ .id = "OnOtherGhostTalk", .sender_type = "external" };
+    const peer: t.Event = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = true };
     const normal: t.Event = .{ .id = "OnBoot" };
     const choice =
         \\\q[Continue,"script:\![set,wallpaper]chosen"]
@@ -2517,7 +2517,7 @@ test "wallpaper script choices keep their own authority across opposite continua
     }
 }
 
-test "wallpaper choice starts a fresh restore after one authorized request but never elevates a peer" {
+test "wallpaper choice starts a fresh restore after one request but never elevates an external script" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2535,7 +2535,7 @@ test "wallpaper choice starts a fresh restore after one authorized request but n
         }
     }.exchange;
     const script = "\\![set,wallpaper,ghost/Test/picture.png]\\![set,wallpaper]\\q[Restore,OnRestore]";
-    for ([_]t.Event{ .{ .id = "OnBoot" }, .{ .id = "OnOtherGhostTalk", .sender_type = "external" } }, 0..) |event, depth| {
+    for ([_]t.Event{ .{ .id = "OnBoot" }, .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = true } }, 0..) |event, depth| {
         try s.play(a, event, script, .replace, @intCast(depth));
         try s.advance(s.stage.player.due);
         const initial = try fixture.bridge.poll(a);
@@ -2606,7 +2606,7 @@ test "wallpaper fallback bypasses unencodable file events but honors the ordered
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
-test "resident tray confines peer replies, nested raises and ValueNotify and preserves SHIORI callback headers" {
+test "resident tray confines external replies, nested raises and ValueNotify and preserves SHIORI callback headers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -2638,7 +2638,7 @@ test "resident tray confines peer replies, nested raises and ValueNotify and pre
     try session.stage.start(script, true, 0);
     try session.advance(0);
     _ = try session.handle(a, .{ .frame = .{ .kind = .value_notify, .payload = script } });
-    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnOtherGhostTalk", .sender_type = "external" } });
+    try session.notice(a, .{ .kind = .event, .event = .{ .id = "OnOtherGhostTalk", .sender_type = "external", .external = true } });
     try session.advance(relay.time(session.io) + 100);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 
@@ -2780,7 +2780,6 @@ test "Wine maps picker directories both ways including a custom save event witho
     try f.init(a, tmp.dir);
     defer f.deinit();
     f.bridge.config.wine_shiori = true;
-    f.bridge.config.settings.permission_mode = .restricted;
     const s = &f.session;
     var queue: dialogs.Queue = .{};
     defer queue.deinit();
@@ -3032,7 +3031,6 @@ test "selected audio keeps Wine choices and local raises private without enablin
     }
     // A real saved-playlist click must still reach Play after an unrelated
     // restore raise. The real stop callback can then advance the playlist.
-    fixture.bridge.config.settings.permission_mode = .ssp;
     try s.play(a, .{ .id = "OnMenu" }, "\\q[Preview,OnPreview,\"\\0\\s[0]\\e\"]", .replace, 0);
     try s.advance(p.due);
     try Wire.click(s, a, 0);
@@ -3274,10 +3272,10 @@ test "profile-only privacy keeps timed local restarts private without downgradin
     for (0..3) |_| {
         try s.advance(p.due + 1);
         try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: local\r\n") != null);
-        try std.testing.expect(p.confidential and !p.external and p.authority == .ghost);
+        try std.testing.expect(p.confidential and !p.external);
         try std.testing.expect(s.talk == null and !p.desktop_allowed);
     }
-    try s.play(a, .{ .id = "OnSecret", .confidential = true }, loop, .replace, 0);
+    _ = try s.send(a, .{ .id = "OnSecret", .confidential = true, .notranslate = true });
     try s.advance(p.due + 1);
     try std.testing.expect(p.confidential and p.external);
     try std.testing.expect(std.mem.find(u8, probe.last, "SecurityLevel: external\r\n") != null);
@@ -6415,8 +6413,7 @@ test "Balloon sender survives silent SSTP during a wait and only trusted nodescr
     _ = try s.handle(a, .{ .frame = .{ .kind = .local_script_untranslated, .payload = payload } });
     try s.advance(p.due);
     try std.testing.expect((try p.actors(a))[0].balloon_sender == null);
-    fixture.bridge.config.personal.permission_mode = .restricted;
-    _ = try s.handle(a, .{ .frame = .{ .kind = .local_script_untranslated, .payload = payload } });
+    _ = try s.handle(a, .{ .frame = .{ .kind = .script_untranslated, .payload = payload } });
     try s.advance(p.due);
     try std.testing.expectEqualStrings("from First", (try p.actors(a))[0].balloon_sender orelse return error.MissingAttribution);
 }
@@ -7127,7 +7124,7 @@ fn clockMenuChoice(a: Allocator, s: *Session, caption: ?Bytes) !t.Control {
     return error.MissingClockCommand;
 }
 
-test "resident SNTP menu rejects stale choices and sends confined failures for absent grants and denial" {
+test "resident SNTP menu rejects stale and wrong-scope choices and confines missing or mismatched provider failures" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -7135,7 +7132,6 @@ test "resident SNTP menu rejects stale choices and sends confined failures for a
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const bridge = &fixture.bridge;
@@ -7154,7 +7150,7 @@ test "resident SNTP menu rejects stale choices and sends confined failures for a
             if (std.mem.startsWith(u8, id, "On")) {
                 const failure = self.count % 2 != 0;
                 try std.testing.expectEqualStrings(if (failure) "OnSNTPFailure" else "OnSNTPBegin", id);
-                try std.testing.expectEqualStrings(if (self.count < 2) "" else "::1", frame.get("Reference0").?);
+                try std.testing.expectEqualStrings("", frame.get("Reference0").?);
                 self.count += 1;
                 if (failure) return "SHIORI/3.0 200 OK\r\nValue: \\7\\6Denied\\e\r\n\r\n";
             }
@@ -7177,6 +7173,10 @@ test "resident SNTP menu rejects stale choices and sends confined failures for a
     s.setDialogueMode(.normal, 0);
     try drainGestures(a, s);
     click.control = try clockMenuChoice(a, s, Replies.label);
+    click.control.?.scope +%= 1;
+    try bridge.post(click);
+    try drainGestures(a, s);
+    click.control = try clockMenuChoice(a, s, Replies.label);
     try s.play(a, .{ .id = "OnBoot", .notranslate = true }, "\\_w[500]local", .replace, 0);
     try bridge.post(click);
     try drainGestures(a, s);
@@ -7193,30 +7193,27 @@ test "resident SNTP menu rejects stale choices and sends confined failures for a
     try std.testing.expectEqualStrings("Denied", (try s.stage.player.actors(a))[0].text);
     try std.testing.expectEqualStrings("", try bridge.poll(a));
 
-    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
+    const other = try std.fs.path.join(a, &.{ s.stage.g.root, "other" });
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = other, .server = "::1" }, .{});
     try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
     s.stage.ghost_menu = false;
     click.control = try clockMenuChoice(a, s, null);
     try bridge.post(click);
     try drainGestures(a, s);
-    const prompt = try relay.decode(relay.Notice, a, try bridge.poll(a));
-    try std.testing.expectEqual(.sntp_query, prompt.kind);
-    try std.testing.expectEqual(3, replies.count);
-    try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = false });
     try bridge.post(click);
     try drainGestures(a, s);
     try std.testing.expectEqual(4, replies.count);
     try std.testing.expectEqualStrings("", try bridge.poll(a));
 }
 
-test "resident SNTP loopback delivers Ex then silent fallback, confines compare and requires separate correction consent" {
+test "resident SNTP loopback confines compare and legacy fallback, rejects revoked providers and requires correction opt-in" {
     const io = std.testing.io;
     const local: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     const server = try local.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer server.close(io);
     const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
-    const Scenario = enum { page_turn, legacy_fallback, expired, menu_fallback };
-    for ([_]Scenario{ .page_turn, .legacy_fallback, .expired, .menu_fallback }) |scenario| {
+    const Scenario = enum { page_turn, legacy_fallback, expired, menu_fallback, revoked, detached };
+    for (std.enums.values(Scenario)) |scenario| {
         const legacy = scenario == .legacy_fallback;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -7227,26 +7224,26 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
         try fixture.init(a, tmp.dir);
         defer fixture.deinit();
         const s = &fixture.session;
-        fixture.bridge.config.settings.permission_mode = .restricted;
-        const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "127.0.0.1", .port = server.address.getPort(), .allow_correction = true }, .{});
+        const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "127.0.0.1", .port = server.address.getPort() }, .{});
         try tmp.dir.writeFile(io, .{ .sub_path = ".yassp-sntp.json", .data = config });
         const Replies = struct {
             legacy: bool,
             fallback: bool,
-            expired: bool,
+            scenario: Scenario,
             n: usize = 0,
             fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 const frame = try @import("protocol.zig").parse(arena, raw);
                 const id = frame.get(if (self.legacy) "Event" else "ID").?;
                 const sequence = [_]Bytes{ "OnSNTPBegin", "OnSNTPCompareEx", "OnSNTPCompare", "OnSNTPFailure" };
-                const index = if (self.n == 2 and !self.fallback) 3 else self.n;
+                const index = if ((self.n == 1 and self.scenario == .revoked) or (self.n == 2 and !self.fallback)) 3 else self.n;
                 try std.testing.expectEqualStrings(sequence[index], id);
-                try std.testing.expectEqualStrings("127.0.0.1", frame.get("Reference0").?);
+                const lost_sample = self.scenario == .detached and index == 3;
+                try std.testing.expectEqualStrings(if (lost_sample) "" else "127.0.0.1", frame.get("Reference0").?);
                 self.n += 1;
                 if (index == 1 or index == 2) {
                     try std.testing.expect((try std.fmt.parseInt(i64, frame.get("Reference4").?, 10)) > 0);
-                    if (self.expired) return "SHIORI/3.0 200 OK\r\nValue: \\_w[31000]\\6\\e\r\n\r\n";
+                    if (self.scenario == .expired) return "SHIORI/3.0 200 OK\r\nValue: \\_w[31000]\\6\\e\r\n\r\n";
                     if (!self.fallback) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![raise,OnEscape]\\x\\6\\e\r\nValueNotify: \\![raise,OnEscape]\r\nReference0: Other\r\n\r\n";
                     if (index == 2) return if (self.legacy) "SHIORI/2.5 200 OK\r\nSentence: \\6\\e\r\n\r\n" else "SHIORI/3.0 200 OK\r\nValue: \\6\\e\r\n\r\n";
                 }
@@ -7254,7 +7251,7 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
             }
         };
         const choice = if (scenario == .menu_fallback) try clockMenuChoice(a, s, null) else null;
-        var replies: Replies = .{ .legacy = legacy, .fallback = legacy or scenario == .menu_fallback, .expired = scenario == .expired };
+        var replies: Replies = .{ .legacy = legacy, .fallback = legacy or scenario == .menu_fallback, .scenario = scenario };
         s.client.context = &replies;
         s.client.call = Replies.exchange;
         if (legacy) s.client.legacy = "2.5";
@@ -7264,10 +7261,8 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
             try std.testing.expect(!s.stage.player.busy);
         } else try s.play(a, .{ .id = "OnBoot", .notranslate = true }, if (legacy) "\\7" else "\\![executesntp]", .replace, 0);
         try s.advance(relay.time(io));
-        const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-        try std.testing.expectEqual(.sntp_query, prompt.kind);
         try std.testing.expectEqual(1, replies.n);
-        try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
+        try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
         const Datagram = struct {
             fn receive(sock: Io.net.Socket, buf: []u8, ready: *Io.Event) !Io.net.IncomingMessage {
                 defer ready.set(std.testing.io);
@@ -7291,39 +7286,34 @@ test "resident SNTP loopback delivers Ex then silent fallback, confines compare 
         std.mem.writeInt(u32, reply[40..44], seconds, .big);
         try server.send(io, &request.from, &reply);
         try s.sntp.done.waitTimeout(io, timeout);
+        if (scenario == .revoked) try tmp.dir.deleteFile(io, ".yassp-sntp.json");
         try s.sntp.poll(a, s.clockHost(), relay.time(io));
         try s.advance(relay.time(io));
         if (scenario == .expired) {
             const due = s.stage.player.due;
             try s.sntp.poll(a, s.clockHost(), due);
+            try std.testing.expect(s.sntp.active == null);
             try std.testing.expectEqual(2, replies.n);
             try s.advance(due);
-            try std.testing.expectEqual(3, replies.n);
-            try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-            continue;
-        }
-        if (scenario == .page_turn) {
+        } else if (scenario == .detached) {
             try std.testing.expect(s.stage.player.waiting);
+            try s.play(a, .{ .id = "OnTimer", .notranslate = true }, "\\6", .replace, 0);
+            try s.advance(relay.time(io));
+        } else if (scenario == .page_turn) {
+            try std.testing.expect(s.stage.player.waiting);
+            try std.testing.expectEqual(2, replies.n);
             try s.gesture(a, .{ .input = .{ .kind = .key, .vk = 13 }, .generation = s.stage.generation });
             try s.sntp.poll(a, s.clockHost(), relay.time(io));
             try s.advance(relay.time(io));
         }
-        const correction = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-        try std.testing.expectEqual(.sntp_correct, correction.kind);
-        try std.testing.expect(correction.scope != prompt.scope);
-        // An ordinary balloon expiry is not a refusal in the modal dialog.
-        const instant = relay.time(io);
-        s.timeout_at = instant;
-        try std.testing.expect(s.balloonDeadline() == null);
-        try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
-        try std.testing.expectEqual(if (replies.fallback) @as(usize, 3) else 2, replies.n);
-        try s.notice(a, .{ .kind = .sntp_decision, .scope = correction.scope, .sntp_allowed = false });
-        try std.testing.expectEqual(if (replies.fallback) @as(usize, 4) else 3, replies.n);
+        const expected: usize = if (scenario == .revoked) 2 else if (replies.fallback) 4 else 3;
+        try std.testing.expectEqual(expected, replies.n);
+        try std.testing.expect(s.sntp.active == null);
         try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     }
 }
 
-test "resident SNTP resumes the local root after embed without authorizing nested or restarted scripts" {
+test "resident SNTP accepts local nested, restarted and resumed scripts but honors an explicit downgrade" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -7331,20 +7321,23 @@ test "resident SNTP resumes the local root after embed without authorizing neste
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
-    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
-    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
     const Replies = struct {
         begins: usize = 0,
+        failures: usize = 0,
         fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const frame = try @import("protocol.zig").parse(arena, raw);
             const id = frame.get("ID").?;
             if (is(id, "OnIntro")) return "SHIORI/3.0 200 OK\r\nValue: intro\r\n\r\n";
-            if (is(id, "OnNested")) return "SHIORI/3.0 200 OK\r\nValue: \\7\\![executesntp]\\6\r\n\r\n";
-            if (is(id, "OnSNTPBegin")) self.begins += 1 else try std.testing.expectEqualStrings("OnTranslate", id);
+            if (is(id, "OnNested")) return "SHIORI/3.0 200 OK\r\nValue: \\![executesntp]\r\n\r\n";
+            if (is(id, "OnDowngrade")) return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: \\7\r\n\r\n";
+            if (is(id, "OnSNTPBegin")) {
+                self.begins += 1;
+            } else if (is(id, "OnSNTPFailure")) {
+                self.failures += 1;
+            } else try std.testing.expectEqualStrings("OnTranslate", id);
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
@@ -7352,25 +7345,21 @@ test "resident SNTP resumes the local root after embed without authorizing neste
     s.client.context = &replies;
     s.client.call = Replies.exchange;
     const root: t.Event = .{ .id = "OnBoot", .notranslate = true };
-    for ([_]Bytes{ "\\![embed,OnNested]", "\\![embedrestart,OnNested]\\7" }) |script| {
+    for ([_]Bytes{ "\\![embed,OnDowngrade]", "\\![embedrestart,OnDowngrade]" }) |script| {
         try s.play(a, root, script, .replace, 0);
         try s.advance(relay.time(s.io) + 1000);
         try std.testing.expectEqual(0, replies.begins);
+    }
+    for ([_]Bytes{ "\\![embed,OnNested]", "\\![embedrestart,OnNested]\\7", "\\![embed,OnIntro]\\7" }, 1..) |script, count| {
+        try s.play(a, root, script, .replace, 0);
+        try s.advance(relay.time(s.io) + 1000);
+        try std.testing.expectEqual(count, replies.begins);
+        try std.testing.expectEqual(count, replies.failures);
         try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
     }
-    try s.play(a, root, "\\![embed,OnIntro]\\7", .replace, 0);
-    try s.advance(relay.time(s.io) + 1000);
-    try std.testing.expectEqual(1, replies.begins);
-    const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try std.testing.expectEqual(.sntp_query, prompt.kind);
-    try s.play(a, root, "\\7\\![embedrestart,OnNested]", .replace, 0);
-    try s.advance(relay.time(s.io) + 1000);
-    const abandoned = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try s.notice(a, .{ .kind = .sntp_decision, .scope = abandoned.scope, .sntp_allowed = false });
-    try std.testing.expectEqual(2, replies.begins);
 }
 
-test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions and detached corrections" {
+test "resident SNTP checks SecurityLevel rather than sender labels and rejects detached corrections, revocation and timeouts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -7378,74 +7367,81 @@ test "resident SNTP rejects untrusted scripts, absent grants, revoked decisions 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
         owner: Allocator,
+        revoke: ?Io.Dir = null,
         ids: std.ArrayList(Bytes) = .empty,
         fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const frame = try @import("protocol.zig").parse(arena, raw);
-            try self.ids.append(self.owner, try self.owner.dupe(u8, frame.get("ID").?));
+            const id = frame.get("ID").?;
+            if (!std.mem.startsWith(u8, id, "OnSNTP")) return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try self.ids.append(self.owner, try self.owner.dupe(u8, id));
+            if (is(id, "OnSNTPBegin")) {
+                if (self.revoke) |dir| try dir.deleteFile(std.testing.io, ".yassp-sntp.json");
+            }
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
     };
     var replies: Replies = .{ .owner = a };
     s.client.context = &replies;
     s.client.call = Replies.exchange;
+    try s.play(a, .{ .id = "OnSNTPCompareEx", .external = true, .notranslate = true }, "\\7\\![executesntp]\\6", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqual(0, replies.ids.items.len);
     for ([_]t.Event{
-        .{ .id = "OnSNTPCompareEx", .external = true },
-        .{ .id = "OnOtherGhostTalk", .sender_type = "external" },
-        .{ .id = "OnTimer", .sender_type = "internal,raise" },
-    }) |source| {
-        var event = source;
-        event.notranslate = true;
-        try s.play(a, event, "\\7\\![executesntp]\\6", .replace, 0);
+        .{ .id = "OnOtherGhostTalk", .sender_type = "external", .notranslate = true },
+        .{ .id = "OnTimer", .sender_type = "internal,raise", .notranslate = true },
+        .{ .id = "OnFromSstp", .sender_type = "external,sstp", .notranslate = true },
+    }) |event| {
+        try s.play(a, event, "\\7", .replace, 1);
         try s.advance(relay.time(s.io));
+        try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "OnSNTPBegin", "OnSNTPFailure" }), @as([]const Bytes, replies.ids.items));
+        replies.ids.clearRetainingCapacity();
     }
     const local: t.Event = .{ .id = "OnBoot", .notranslate = true };
-    try s.play(a, local, "\\7", .replace, 1);
+    try s.play(a, local, "\\![executesntp,other]\\6", .replace, 0);
     try s.advance(relay.time(s.io));
-    try s.play(a, local, "\\![executesntp,other]\\6\\7", .replace, 0);
-    try s.advance(relay.time(s.io));
-    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "OnSNTPFailure", "OnSNTPBegin", "OnSNTPFailure" }), @as([]const Bytes, replies.ids.items));
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "::1" }, .{});
-    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
-    try s.play(a, local, "\\7", .replace, 0);
-    try s.advance(relay.time(s.io));
-    const prompt = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try tmp.dir.deleteFile(s.io, ".yassp-sntp.json");
-    try s.notice(a, .{ .kind = .sntp_decision, .scope = prompt.scope, .sntp_allowed = true });
-    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[4]);
-    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
-    try s.play(a, local, "\\7", .replace, 0);
-    try s.advance(relay.time(s.io));
-    const interrupted = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try s.interrupt(a);
-    try s.notice(a, .{ .kind = .sntp_decision, .scope = interrupted.scope, .sntp_allowed = false });
-    try std.testing.expectEqual(6, replies.ids.items.len);
-    try s.play(a, local, "\\7", .replace, 0);
-    try s.advance(relay.time(s.io));
-    try s.sntp.poll(a, s.clockHost(), relay.time(s.io) + 120_001);
-    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[7]);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{"OnSNTPFailure"}), @as([]const Bytes, replies.ids.items));
 
-    // A visible page may reach both the Balloon and surface deadlines while
-    // the user is still deciding whether to allow the comparison.
-    _ = try fixture.bridge.poll(a);
-    const now = relay.time(s.io);
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const server = try address.bind(s.io, .{ .mode = .dgram, .protocol = .udp });
+    defer server.close(s.io);
+    const config = try std.json.Stringify.valueAlloc(a, .{ .ghost = s.stage.g.root, .server = "127.0.0.1", .port = server.address.getPort() }, .{});
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    replies.ids.clearRetainingCapacity();
+    replies.revoke = tmp.dir;
+    try s.play(a, local, "\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "OnSNTPBegin", "OnSNTPFailure" }), @as([]const Bytes, replies.ids.items));
+    try std.testing.expect(s.sntp.active == null);
+
+    replies.ids.clearRetainingCapacity();
+    replies.revoke = null;
+    try tmp.dir.writeFile(s.io, .{ .sub_path = ".yassp-sntp.json", .data = config });
+    try s.play(a, local, "\\7", .replace, 0);
+    try s.advance(relay.time(s.io));
+    try s.interrupt(a);
+    try std.testing.expect(s.sntp.active == null);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{"OnSNTPBegin"}), @as([]const Bytes, replies.ids.items));
+
+    replies.ids.clearRetainingCapacity();
     try s.play(a, local, "\\_qWaiting\\7\\e", .replace, 0);
     s.stage.player.balloon_timeout = 1000;
+    const now = relay.time(s.io);
     try s.advance(now);
-    const waiting = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try s.scheduled(a, now + 16001);
+    s.restore_at = now + 1000;
+    try s.scheduled(a, now + 1001);
     try std.testing.expectEqualStrings("Waiting", (try s.stage.player.actors(a))[0].text);
-    try s.notice(a, .{ .kind = .sntp_decision, .scope = waiting.scope, .sntp_allowed = false });
-    try std.testing.expectEqualStrings("OnSNTPFailure", replies.ids.items[replies.ids.items.len - 1]);
+    try std.testing.expect(s.sntp.active != null);
+    try s.sntp.poll(a, s.clockHost(), s.sntp.active.?.expires);
+    try std.testing.expectEqualDeep(@as([]const Bytes, &.{ "OnSNTPBegin", "OnSNTPFailure" }), @as([]const Bytes, replies.ids.items));
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
 }
 
-test "resident web consent pauses only sync playback, rejects stale answers and preserves callback origin" {
+test "local web replies execute with the initiating level unless SHIORI downgrades them" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -7453,55 +7449,143 @@ test "resident web consent pauses only sync playback, rejects stale answers and 
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.program_mode = .ghost_path;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
-        calls: usize = 0,
+        fn transfer(_: *@import("web.zig").Job, _: Bytes) anyerror!void {
+            return error.NetworkFailure;
+        }
+
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            const http = std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null;
+            if (!http and std.mem.find(u8, raw, "ID: OnFeedFailure\r\n") == null)
+                return "SHIORI/3.0 204 No Content\r\n\r\n";
+            try std.testing.expect(std.mem.find(u8, raw, "SecurityLevel: local\r\n") != null);
+            if (http) return "SHIORI/3.0 200 OK\r\nValue: \\![open,file,reader.exe]failed\\e\r\n\r\n";
+            return "SHIORI/3.0 200 OK\r\nSecurityLevel: external\r\nValue: \\![open,file,blocked.exe]feed\\e\r\n\r\n";
+        }
+    };
+    s.client.call = Replies.exchange;
+    s.web.transfer = Replies.transfer;
+    const script = "\\_q\\![execute,http-get,https://news.example/feed,--sync=OnRead,--nofile]next\\e";
+    try s.play(a, .{ .id = "", .external = true }, script, .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.web.jobs[0] == null);
+    try std.testing.expectEqualStrings("next", (try s.stage.player.actors(a))[0].text);
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
+    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(s.stage.player.busy);
+    try s.web.jobs[0].?.done.waitTimeout(s.io, timeout);
+    try s.scheduled(a, relay.time(s.io));
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("failednext", (try s.stage.player.actors(a))[0].text);
+    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
+    try std.testing.expectEqualStrings("reader.exe", msg.desktop.?.value);
+
+    try s.play(a, .{ .id = "OnBoot" }, "\\![execute,rss-get,https://news.example/feed,--async=OnFeed]done\\e", .replace, 0);
+    try s.advance(s.stage.player.due);
+    try std.testing.expect(!s.stage.player.busy);
+    try s.web.jobs[0].?.done.waitTimeout(s.io, timeout);
+    try s.scheduled(a, relay.time(s.io));
+    try s.advance(s.stage.player.due);
+    try std.testing.expectEqualStrings("feed", (try s.stage.player.actors(a))[0].text);
+    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+}
+
+test "detached replies wait for external playback and pending readbacks; their choices stay local and private" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const p = &s.stage.player;
+    s.web.transfer = struct {
+        fn run(job: *@import("web.zig").Job, _: Bytes) anyerror!void {
+            try job.head(.{ .status = 200 });
+            try job.data("payload");
+        }
+    }.run;
+    s.client.call = struct {
+        fn exchange(_: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
+            if (std.mem.find(u8, raw, "ID: OnRead\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\q[More,OnMore]\\e\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnMore\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![open,file,reader.exe]\\e\r\n\r\n";
+            return "SHIORI/3.0 204 No Content\r\n\r\n";
+        }
+    }.exchange;
+    try s.play(a, .{ .id = "OnBoot" }, "\\![execute,http-get,https://news.example/,--async=OnRead,--nofile]\\e", .replace, 0);
+    try s.advance(p.due);
+    try s.web.jobs[0].?.done.waitTimeout(s.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try s.play(a, .{ .id = "", .sender = "Remote", .sender_type = "external,sstp", .external = true }, "external\\x", .replace, 0);
+    try s.advance(p.due);
+    try s.scheduled(a, p.due);
+    try std.testing.expect(p.external and p.waiting and p.link(0, 0) == null);
+    try s.play(a, .{ .id = "OnMove" }, "\\![get,property,OnPos,currentghost.scope(0).x]", .replace, 0);
+    try s.advance(p.due);
+    try std.testing.expect(s.geometry_wait != null);
+    try s.scheduled(a, p.due);
+    try std.testing.expect(s.web.jobs[0] != null);
+    s.placed_scopes = p.count;
+    try s.publish(a, null, 0, &.{});
+    try s.advance(s.geometryDeadline().?);
+    try s.scheduled(a, relay.time(s.io));
+    try s.advance(p.due);
+    const link = p.link(0, 0) orelse return error.MissingChoice;
+    try std.testing.expect(!link.external and link.confidential);
+    try std.testing.expect(try s.choose(a, try interaction.select(a, link), link, .{ .input = .{ .kind = .up }, .generation = s.stage.generation }));
+    try s.advance(p.due);
+    const open = try relay.decode(relay.Notice, a, try f.bridge.poll(a));
+    try std.testing.expectEqualStrings("reader.exe", open.desktop.?.value);
+    try std.testing.expectEqualStrings("", s.publicScript());
+}
+
+test "a web progress restart retires the suspended sync request and resumes the replacement immediately" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = Arena.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    var f: ExplorerTest = undefined;
+    try f.init(a, tmp.dir);
+    defer f.deinit();
+    const s = &f.session;
+    const p = &s.stage.player;
+    s.web.transfer = struct {
+        fn run(job: *@import("web.zig").Job, _: Bytes) anyerror!void {
+            try job.head(.{ .status = 200 });
+            try job.data("data");
+        }
+    }.run;
+    var cancelled = false;
+    s.client.context = &cancelled;
+    s.client.call = struct {
         fn exchange(ctx: *anyopaque, _: Allocator, raw: Bytes) !Bytes {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.find(u8, raw, "ID: OnReadProgress\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: \\![embedrestart,OnNext]\r\n\r\n";
+            if (std.mem.find(u8, raw, "ID: OnNext\r\n") != null)
+                return "SHIORI/3.0 200 OK\r\nValue: replacement\\e\r\n\r\n";
             if (std.mem.find(u8, raw, "ID: OnReadFailure\r\n") != null) {
-                const level = if (self.calls == 1) "SecurityLevel: external\r\n" else "SecurityLevel: local\r\n";
-                try std.testing.expect(std.mem.find(u8, raw, level) != null);
-                try std.testing.expect(std.mem.find(u8, raw, "Reference4: artificial\r\n") != null);
-                self.calls += 1;
-                return "SHIORI/3.0 200 OK\r\nValue: failed\\e\r\n\r\n";
+                try std.testing.expect(std.mem.startsWith(u8, raw, "NOTIFY "));
+                const flag: *bool = @ptrCast(ctx);
+                flag.* = true;
             }
             return "SHIORI/3.0 204 No Content\r\n\r\n";
         }
-    };
-    var replies: Replies = .{};
-    s.client.context = &replies;
-    s.client.call = Replies.exchange;
-    const script = "\\_q\\![execute,http-get,https://news.example/feed,--sync=OnRead,--nofile]next\\e";
-    try s.play(a, .{ .id = "", .external = true }, script, .replace, 0);
-    try s.advance(relay.time(s.io));
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
-    try s.advance(relay.time(s.io));
-    const msg = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try std.testing.expectEqual(.web_permission, msg.kind);
-    try s.notice(a, .{ .kind = .web_decision, .scope = msg.scope + 1, .web_allowed = true });
-    try s.advance(relay.time(s.io));
-    try std.testing.expect(s.stage.player.busy);
-    try s.notice(a, .{ .kind = .web_decision, .scope = msg.scope });
+    }.exchange;
+    try s.play(a, .{ .id = "OnBoot" }, "\\![execute,http-get,https://news.example/,--sync=OnRead,--progress-notify,--nofile]old", .replace, 0);
+    try s.advance(p.due);
+    try s.web.jobs[0].?.pending.waitTimeout(s.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try s.scheduled(a, p.due);
+    try s.advance(p.due);
+    try std.testing.expectEqualStrings("replacement", (try p.actors(a))[0].text);
     try s.scheduled(a, relay.time(s.io));
-    try s.advance(relay.time(s.io));
-    try std.testing.expectEqual(1, replies.calls);
-    try std.testing.expect(!s.stage.player.busy);
-    try std.testing.expectEqualStrings("failednext", (try s.stage.player.actors(a))[0].text);
-    try s.play(a, .{ .id = "OnBoot" }, "\\_q\\![execute,rss-get,https://news.example/feed,--async=OnRead]done\\e", .replace, 0);
-    try s.advance(relay.time(s.io));
-    try std.testing.expect(!s.stage.player.busy);
-    const second = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try s.notice(a, .{ .kind = .web_decision, .scope = second.scope });
-    try s.scheduled(a, relay.time(s.io));
-    try std.testing.expectEqual(2, replies.calls);
-    fixture.bridge.config.settings.permission_mode = .restricted;
-    try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
-    try s.advance(relay.time(s.io));
-    try std.testing.expectEqual(3, replies.calls);
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
+    try std.testing.expect(cancelled);
 }
 
 test "resident web sync plays each progress reply before the next one and before resuming the caller" {
@@ -7512,11 +7596,19 @@ test "resident web sync plays each progress reply before the next one and before
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.program_mode = .ghost_path;
     defer fixture.deinit();
     const s = &fixture.session;
     const Replies = struct {
         progress: usize = 0,
+
+        fn transfer(job: *@import("web.zig").Job, _: Bytes) anyerror!void {
+            try job.head(.{ .status = 200 });
+            for (0..17) |_| {
+                job.next_progress = 1;
+                try job.data("x");
+            }
+            return error.NetworkFailure;
+        }
         fn exchange(ctx: *anyopaque, arena: Allocator, raw: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (std.mem.find(u8, raw, "ID: OnReadProgress\r\n") != null) {
@@ -7534,17 +7626,18 @@ test "resident web sync plays each progress reply before the next one and before
     var replies: Replies = .{};
     s.client.context = &replies;
     s.client.call = Replies.exchange;
+    s.web.transfer = Replies.transfer;
     try s.play(a, .{ .id = "OnBoot" }, "\\_q\\![execute,http-get,https://news.example/,--sync=OnRead,--progress-notify,--nofile]next\\e", .replace, 0);
     var now = relay.time(s.io);
     try s.advance(now);
     const job = s.web.jobs[0].?;
-    job.interim = .{ .id = "OnReadProgress", .external = true, .confidential = true };
-    job.pending.set(s.io);
+    const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
     const expected = "A.B.C.D.E.F.G.H.I.J.K.L.M.N.O.P.Q.";
     for (0..17) |i| {
+        try job.pending.waitTimeout(s.io, timeout);
         try s.scheduled(a, now);
         try s.advance(now);
-        if (i < 16) job.pending.set(s.io) else s.web.decide("", s.stage.generation, job.id, false);
+        if (i < 16) try job.pending.waitTimeout(s.io, timeout) else try job.done.waitTimeout(s.io, timeout);
         try s.scheduled(a, now);
         try std.testing.expectEqual(i + 1, replies.progress);
         now += 100;
@@ -7590,11 +7683,15 @@ test "resident web progress pages finish before completion and never adopt an in
         var pool = Arena.init(std.testing.allocator);
         defer pool.deinit();
         const a = pool.allocator();
-        var gate: Io.Event = .unset;
         var replies: Replies = .{};
         var fixture: ExplorerTest = undefined;
         try fixture.init(a, tmp.dir);
-        fixture.bridge.config.settings.program_mode = .ghost_path;
+        fixture.session.web.transfer = struct {
+            fn run(job: *@import("web.zig").Job, _: Bytes) anyerror!void {
+                try job.head(.{ .status = 200 });
+                try job.data("partial");
+            }
+        }.run;
         defer fixture.deinit();
         const s = &fixture.session;
         const player = &s.stage.player;
@@ -7607,18 +7704,6 @@ test "resident web progress pages finish before completion and never adopt an in
         try s.play(a, .{ .id = "OnBoot" }, script, .replace, 0);
         try s.advance(player.due);
         const job = s.web.jobs[0].?;
-        // Supply the download in-process; no permission or network operation.
-        const Download = struct {
-            fn run(active: @TypeOf(job), stall: ?*Io.Event) anyerror!t.Event {
-                const io = active.bridge.io;
-                defer active.done.set(io);
-                try active.head(.{ .status = 200 });
-                try active.data("partial");
-                if (stall) |blocked| try blocked.wait(io);
-                return .{ .id = active.request.id, .external = true, .confidential = true, .sender_type = "external,http" };
-            }
-        };
-        job.future = try s.io.concurrent(Download.run, .{ job, if (case == .interrupted) &gate else null });
         const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } };
         try job.pending.waitTimeout(s.io, timeout);
         try s.scheduled(a, relay.time(s.io));
@@ -12104,7 +12189,7 @@ test "script install legacy recipient keeps URL and scope when a temporary path 
         fn call(ctx: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             try std.testing.expect(std.mem.find(u8, frame, "GET Sentence SHIORI/2.5\r\nCharset: Shift_JIS\r\n") != null);
-            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+            try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null);
             const fields: Bytes = if (self.seen == 0)
                 "Event: OnURLDropped\r\nReference0: \r\nReference1: https://example.org/a.nar\r\nReference2: 4\r\n"
             else
@@ -14338,7 +14423,7 @@ test "asset export accepts only committed managed directory paths and never revi
     try std.testing.expect(!s.parking);
 }
 
-test "asset commands in restricted mode need local developer mode and synchronous export waits only for its own confirmation" {
+test "local asset commands work without developer mode and synchronous export waits for its own result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -14346,15 +14431,10 @@ test "asset commands in restricted mode need local developer mode and synchronou
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     const stage = &s.stage;
     const script = "\\![execute,createnar]\\![execute,createupdatedata]\\![execute,dumpsurface,pics,0,1]";
-    try stage.start(script, false, 0);
-    try s.advance(0);
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    s.plugins.developer = true;
     try stage.start(script, true, 0);
     try s.advance(0);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
@@ -14420,7 +14500,6 @@ test "asset rejected dumps complete once with zero without releasing another req
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const s = &fixture.session;
     var failures: usize = 0;
@@ -14438,10 +14517,9 @@ test "asset rejected dumps complete once with zero without releasing another req
     try s.stage.start(save, true, 0);
     try s.advance(0);
     try std.testing.expectEqual(0, failures);
-    try s.stage.start(save, false, 0);
+    try s.stage.start("\\![execute,dumpsurface,pics,bad,1,,OnSaved]", false, 0);
     try s.advance(0);
     try std.testing.expectEqual(1, failures);
-    s.plugins.developer = true;
     try s.stage.start("\\![execute,dumpsurface,../outside,0,1,,OnSaved]\\![execute,dumpsurface,pics,0,1,../file,OnSaved]", false, 0);
     try s.advance(0);
     try std.testing.expectEqual(3, failures);
@@ -14830,7 +14908,7 @@ test "Explorer lifecycle legacy owner retains the descriptor URL for unrepresent
     try std.testing.expect(!fixture.session.stage.player.busy);
 }
 
-test "script update accepts only direct local commands and treats useorigin1 as inert legacy data" {
+test "local update commands ignore sender labels and treat useorigin1 as inert legacy data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -14845,18 +14923,17 @@ test "script update accepts only direct local commands and treats useorigin1 as 
     try session.advance(0);
     try session.restricted(a, script, false, 0, false);
     try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try session.play(a, .{ .id = "OnPeer", .sender_type = "external,raise", .notranslate = true }, script, .replace, 1);
-    try session.advance(session.stage.player.due);
-    try std.testing.expectEqualStrings("", try fixture.bridge.poll(a));
-    try session.play(a, .{ .id = "OnMenu", .notranslate = true }, script, .replace, 0);
-    try session.advance(session.stage.player.due);
-    var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
-    for ([_]Bytes{ "checkonly", "ghost+shell", "--plugin=Clock" }) |expected| {
-        const msg = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingUpdate);
-        try std.testing.expectEqual(.package_update, msg.kind);
-        try std.testing.expectEqualStrings(expected, msg.others[1]);
+    for ([_]Bytes{ "external,raise", "internal" }) |sender| {
+        try session.play(a, .{ .id = "OnUpdate", .sender_type = sender, .notranslate = true }, script, .replace, 1);
+        try session.advance(session.stage.player.due);
+        var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+        for ([_]Bytes{ "checkonly", "ghost+shell", "--plugin=Clock" }) |expected| {
+            const msg = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingUpdate);
+            try std.testing.expectEqual(.package_update, msg.kind);
+            try std.testing.expectEqualStrings(expected, msg.others[1]);
+        }
+        try std.testing.expect(packets.next() == null);
     }
-    try std.testing.expect(packets.next() == null);
     session.client.legacy = "2.3";
     session.client.call = struct {
         fn exchange(_: *anyopaque, _: Allocator, frame: Bytes) !Bytes {
@@ -14869,7 +14946,7 @@ test "script update accepts only direct local commands and treats useorigin1 as 
     try std.testing.expect(!session.stage.player.busy);
 }
 
-test "script update in restricted mode resumes the local root but rejects embedded and restarted commands" {
+test "nested updates keep their depth and external restart or raise cannot acquire local privileges" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -14877,7 +14954,6 @@ test "script update in restricted mode resumes the local root but rejects embedd
     const a = pool.allocator();
     var fixture: ExplorerTest = undefined;
     try fixture.init(a, tmp.dir);
-    fixture.bridge.config.settings.permission_mode = .restricted;
     defer fixture.deinit();
     const session = &fixture.session;
     session.client.call = struct {
@@ -14894,15 +14970,17 @@ test "script update in restricted mode resumes the local root but rejects embedd
     _ = try session.send(a, .{ .id = "OnMenu" });
     try session.advance(session.stage.player.due);
     try std.testing.expectEqualStrings("IntroInner", (try session.stage.player.actors(a))[0].text);
-    const request = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try std.testing.expectEqual(.package_update, request.kind);
-    try std.testing.expectEqual(1, request.depth);
-    try std.testing.expectEqualStrings("updatebymyself", request.others[0]);
-    try std.testing.expectEqualStrings("checkonly", request.others[1]);
+    var packets = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    for ([_]Bytes{ "updateother", "update", "updatebymyself" }, [_]u8{ 3, 2, 1 }) |cmd, depth| {
+        const request = try relay.decode(relay.Notice, a, packets.next() orelse return error.MissingUpdate);
+        try std.testing.expectEqual(.package_update, request.kind);
+        try std.testing.expectEqual(depth, request.depth);
+        try std.testing.expectEqualStrings(cmd, request.others[0]);
+    }
+    try std.testing.expect(packets.next() == null);
 
-    // Replacing the root via a nested event does not make its reply local.
     for ([_]Bytes{ "embedrestart", "raise" }) |command| {
-        try session.play(a, .{ .id = "OnStart" }, try a.print("\\![{s},OnIntro]", .{command}), .replace, 0);
+        try session.play(a, .{ .id = "OnStart", .external = true }, try a.print("\\![{s},OnIntro]", .{command}), .replace, 0);
         try session.advance(session.stage.player.due);
         try session.advance(session.stage.player.due);
         try std.testing.expectEqualStrings("IntroInner", (try session.stage.player.actors(a))[0].text);
@@ -14955,7 +15033,7 @@ test "calendar post sends only the inbox provider to resident SHIORI before and 
             if (std.mem.find(u8, frame, "ID: OnSchedulepost") != null) {
                 const id = if (self.count == 0) "ID: OnSchedulepostBegin\r\n" else "ID: OnSchedulepostComplete\r\n";
                 try std.testing.expect(std.mem.find(u8, frame, id) != null);
-                try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: external\r\n") != null);
+                try std.testing.expect(std.mem.find(u8, frame, "SecurityLevel: local\r\n") != null);
                 try std.testing.expect(std.mem.find(u8, frame, "Reference0: Home PIM\r\n") != null);
                 try std.testing.expect(std.mem.find(u8, frame, "Reference1:") == null);
                 try std.testing.expect(std.mem.find(u8, frame, "Private title") == null);
@@ -15005,7 +15083,7 @@ test "calendar post sends only the inbox provider to resident SHIORI before and 
     try std.testing.expectEqual(2, receiver.count);
 }
 
-test "calendar sensor read reaches resident SHIORI as private external data, not a local script" {
+test "calendar text stays escaped and private while the local handler may open Explorer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -15020,11 +15098,15 @@ test "calendar sensor read reaches resident SHIORI as private external data, not
     const msg = try relay.decode(relay.Notice, a, try relay.encode(a, .{ .kind = .calendar, .event = event, .calendar_generation = 1 }));
     try fixture.bridge.queueCalendar(msg.event.?, msg.calendar_until, msg.calendar_generation.?);
     try fixture.session.scheduled(a, 0);
-    try std.testing.expect(fixture.session.stage.player.external and fixture.session.stage.player.confidential);
+    try std.testing.expect(!fixture.session.stage.player.external and fixture.session.stage.player.confidential);
     try fixture.session.advance(fixture.session.stage.player.due);
     try std.testing.expectEqualStrings("read", (try fixture.session.stage.player.actors(a))[0].text);
-    const ack = try relay.decode(relay.Notice, a, try fixture.bridge.poll(a));
-    try std.testing.expectEqual(.calendar, ack.kind);
+    var notices = std.mem.tokenizeScalar(u8, try fixture.bridge.poll(a), '\n');
+    try std.testing.expectEqual(.calendar, (try relay.decode(relay.Notice, a, notices.next().?)).kind);
+    const open = try relay.decode(relay.Notice, a, notices.next().?);
+    try std.testing.expectEqual(.open_explorer, open.kind);
+    try std.testing.expectEqualStrings("plugin", open.target);
+    try std.testing.expect(notices.next() == null);
 }
 
 test "calendar sensor serializes concurrent appointment reads and reminders without blocking IPC or losing legacy fields" {
@@ -15089,7 +15171,7 @@ test "calendar sensor serializes concurrent appointment reads and reminders with
         try session.advance(player.due);
         try session.advance(player.due);
         try std.testing.expectEqualStrings("second", (try player.actors(a))[0].text);
-        try std.testing.expect(player.external and player.confidential);
+        try std.testing.expect(!player.external and player.confidential);
         try fixture.bridge.queueCalendar(try items[0].notification(a, .remind), 1, 1);
         try session.scheduled(a, start + 4000);
         try std.testing.expectEqual(2, fixture.appointments);
@@ -15122,7 +15204,7 @@ test "profile activity records a delivered headline sensor, never the request, f
     try std.testing.expectEqualStrings(root, recent.entry.pack.path);
 }
 
-test "resident Explorer RSS alternatives, paged replies and escaped fallback never gain local authority" {
+test "resident Explorer trusts local RSS replies but displays raw headline fallback only as escaped text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
@@ -15141,7 +15223,7 @@ test "resident Explorer RSS alternatives, paged replies and escaped fallback nev
     _ = try fixture.run(a, command);
     try std.testing.expectEqual(0, fixture.pages);
     try std.testing.expectEqualStrings("handled", session.stage.player.source);
-    try std.testing.expect(session.stage.player.external);
+    try std.testing.expect(!session.stage.player.external and session.stage.player.confidential);
     fixture.rss = false;
     fixture.answer_page = true;
     _ = try fixture.run(a, command);
@@ -15208,7 +15290,7 @@ test "resident Explorer queues the last speaking page beyond the IPC arena and c
     try session.scheduled(a, now + 200);
     try session.advance(now + 200);
     try std.testing.expectEqualStrings("final", (try session.stage.player.actors(a))[0].text);
-    try std.testing.expect(session.stage.player.external);
+    try std.testing.expect(!session.stage.player.external and session.stage.player.confidential);
     try std.testing.expectEqual(3, fixture.pages);
 
     fixture.pages = 0;
@@ -15362,7 +15444,7 @@ test "quiet menu releases paused sound waits in place and persists only for the 
     try std.testing.expect(std.mem.find(u8, requests.frames.items[0], "Reference0: effect.wav\r\nReference1: end\r\n") != null);
 }
 
-test "SSP plays saved local tracks without lending file access to SSTP, peers or restricted Ghosts" {
+test "only local scripts can play saved tracks outside the Ghost" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     var pkg = std.testing.tmpDir(.{});
@@ -15385,27 +15467,15 @@ test "SSP plays saved local tracks without lending file access to SSTP, peers or
     const path = try library_dir.dir.realPathFileAlloc(io, rel, a);
     const alias = try wine_paths.forWine(a, path, .file);
     const program = try a.print("\\![sound,play,\"{s}\",--volume=0]\\_V", .{alias});
-    const config = &fixture.bridge.config;
-    config.settings.permission_mode = .ssp;
-    const Denied = struct { source: Authority = .ghost, restricted: bool = false, unavailable: bool = false };
-    const denied = [_]Denied{ .{ .source = .local_sstp }, .{ .source = .peer }, .{ .restricted = true }, .{ .unavailable = true } };
-    for (denied, 0..) |case, i| {
-        config.personal.permission_mode = if (case.restricted) .restricted else null;
-        config.preferences_unavailable = case.unavailable;
-        try s.stage.start(program, false, 0);
-        s.stage.player.authority = case.source;
-        try s.advance(0);
-        try requests.until(s, i + 1);
-        const error_msg = try @import("protocol.zig").parse(a, requests.frames.items[i]);
-        try std.testing.expectEqualStrings("OnSoundError", error_msg.get("ID").?);
-        try std.testing.expectEqualStrings("UnsafePath", error_msg.get("Reference3").?);
-    }
+    try s.stage.start(program, true, 0);
+    try s.advance(0);
+    try std.testing.expectEqual(0, requests.frames.items.len);
+    try std.testing.expect(!s.stage.player.busy);
     var alsa = std.DynLib.open("libasound.so.2") catch return error.SkipZigTest;
     defer alsa.close();
-    config.preferences_unavailable = false;
-    for ([_]Bytes{ program, try a.print("\\_v[{s}]\\_V", .{path}) }, [_]Bytes{ alias, path }, denied.len..) |script, original, i| {
-        try s.stage.start(script, false, 0);
-        try s.advance(0);
+    for ([_]Bytes{ program, try a.print("\\_v[{s}]\\_V", .{path}) }, [_]Bytes{ alias, path }, 0..) |script, original, i| {
+        try s.play(a, .{ .id = "", .sender_type = "external,sstp", .notranslate = true }, script, .replace, 0);
+        try s.advance(s.stage.player.due);
         try requests.until(s, i + 1);
         const msg = try @import("protocol.zig").parse(a, requests.frames.items[i]);
         try std.testing.expectEqualStrings("OnSoundStop", msg.get("ID").?);
@@ -15415,13 +15485,13 @@ test "SSP plays saved local tracks without lending file access to SSTP, peers or
     }
 }
 
-test "hovering a peer or local SSTP choice never borrows the Ghost's music library" {
+test "choice enter and hover callbacks retain the link's SecurityLevel" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var pool = Arena.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    for ([_]Authority{ .peer, .local_sstp }) |source| {
+    for ([_]bool{ true, false }) |external| {
         for ([_]Bytes{ "OnChoiceEnter", "OnChoiceHover" }) |trigger| {
             var fixture: ExplorerTest = undefined;
             try fixture.init(a, tmp.dir);
@@ -15430,7 +15500,7 @@ test "hovering a peer or local SSTP choice never borrows the Ghost's music libra
             const p = &s.stage.player;
             var probe: CallProbe = .{};
             probe.attach(s);
-            try s.play(a, .{ .id = "OnChoice", .sender_type = if (source == .peer) "external,raise" else "external,sstp" }, "\\q[Pick,OnPick]", .replace, 0);
+            try s.play(a, .{ .id = "OnChoice", .sender_type = "external,sstp", .external = external }, "\\q[Pick,OnPick]", .replace, 0);
             try s.advance(p.due);
             const reply = "SHIORI/3.0 200 OK\r\nValue: \\![sound,load,/not-selected.wav]\r\n\r\n";
             if (is(trigger, "OnChoiceEnter")) probe.answer = reply;
@@ -15445,7 +15515,8 @@ test "hovering a peer or local SSTP choice never borrows the Ghost's music libra
                 try s.fireHover(a, 500);
             }
             try std.testing.expectEqualStrings(trigger, (try @import("protocol.zig").parse(a, probe.last)).get("ID").?);
-            try std.testing.expectEqual(source, p.authority);
+            try std.testing.expectEqualStrings(if (external) "external" else "local", (try @import("protocol.zig").parse(a, probe.last)).get("SecurityLevel").?);
+            try std.testing.expectEqual(external, p.external);
         }
     }
 }
@@ -16702,7 +16773,7 @@ pub fn serve(bridge: *relay.Bridge, exe: Bytes, g: *const Ghost, lifetime: Alloc
     };
 }
 
-const Hover = struct { generation: u64, scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, authority: Authority = .ghost, voice_generation: ?u64 = null, mode: Mode = .restricted_link };
+const Hover = struct { generation: u64, scope: u32, label: u32, revision: u64, choice_revision: u64, anchor: bool, external: bool, at: ?u64, biff: bool = false, confidential: bool = false, suppress_log: bool = false, desktop_allowed: bool = false, voice_generation: ?u64 = null, mode: Mode = .restricted_link };
 const Session = struct {
     io: Io,
     gpa: Allocator,
@@ -16734,7 +16805,6 @@ const Session = struct {
     bin_allowed: ?u64 = null,
     bin_pending: ?struct { generation: u64, at: u64 } = null,
     upgrade_generation: ?u64 = null,
-    web_caller_confidential: bool = false,
     asset_requests: assets.PendingList = .{},
     peers: Arena,
     movement_peers: []const window_move.Peer = &.{},
@@ -16813,9 +16883,7 @@ const Session = struct {
     timeout_at: ?u64 = null,
     sstp_talk: bool = false,
     desktop_blocked: bool = false,
-    desktop_remaining: u8 = 0,
-    desktop_restarts: u64 = 0,
-    authority: Authority = .ghost,
+    script_restarts: u64 = 0,
     pending_biff: ?struct {
         memory: Arena,
         checks: biff.Pending,
@@ -16975,7 +17043,7 @@ const Session = struct {
             .receipt = if (granted or source == .save) .{
                 .epoch = self.sound_access.epoch,
                 .local_origin = index == 2, // Picker result, never a native drop.
-                .local_files = index == 2 and self.bridge.config.permissions() == .ssp,
+                .local_files = index == 2,
             } else null,
         });
     }
@@ -16986,8 +17054,7 @@ const Session = struct {
     }
 
     fn localAudio(self: *const Session) bool {
-        const local = if (self.selected_audio) |receipt| receipt.local_files else self.authority == .ghost;
-        return local and self.bridge.config.permissions() == .ssp;
+        return if (self.selected_audio) |receipt| receipt.local_files else true;
     }
 
     fn audioRoute(self: *const Session, a: Allocator, args: []const Bytes) !SoundAccess.Route {
@@ -17527,7 +17594,7 @@ const Session = struct {
     }
 
     fn callShiori(self: *Session, a: Allocator, ev: t.Event, word: ?events.Word, trace: Trace) !t.Answer {
-        const private = self.private_username or self.confidential_context or self.suppress_log or self.authority != .ghost or self.selected_audio != null;
+        const private = self.private_username or self.confidential_context or self.suppress_log or self.selected_audio != null;
         return @import("runtime_log/shiori.zig").request(self.io, a, &self.client, trace, ev, word, private, &self.sound_access);
     }
 
@@ -17593,9 +17660,6 @@ const Session = struct {
         defer self.cause = old_cause;
         var ev = event;
         ev.confidential = ev.confidential or selected != null;
-        const parent = self.authority;
-        self.authority = parent.event(event.sender_type, event.external or selected != null);
-        defer self.authority = parent;
         const old_suppression = self.suppress_log;
         // Legacy requests may originate outside the balloon editor. Keep
         // the original exclusions as well as the direct callback marker.
@@ -17637,7 +17701,6 @@ const Session = struct {
                 self.confidential_context = true;
                 ev.suppress_log = true;
                 self.suppress_log = true;
-                self.authority = .external;
             }
         }
         const prior_audio = self.selected_audio;
@@ -17648,9 +17711,11 @@ const Session = struct {
         // become a nested request, a timer or a peer communication.
         if (ev.confidential and (is(ev.id, "OnNotifyUserInfo") or is(ev.id, "username"))) return answer;
         if (is(ev.id, "OnTeach")) try self.stage.prompt.answered(self.gpa, ev, answer, relay.time(self.io));
-        // A profile-only continuation still cannot publish to peers. Actual
-        // private input and the SHIORI's own downgrade always win.
-        const local_continuation = mode == .restart and !private_args and self.profileContinuation();
+        // A download is private data, not the author of the callback script.
+        // Keep its replies out of logs and peer broadcasts without changing
+        // the caller's level. A SHIORI downgrade always wins.
+        const local_continuation = mode == .web_reply or ev.confine_reply or
+            (mode == .restart and !private_args and self.profileContinuation());
         ev.external = ev.external or answer.external or selected != null or (private_input and !local_continuation);
         // Provider grants name one Ghost, never a communication target
         // or a second script submitted through ValueNotify.
@@ -17668,9 +17733,6 @@ const Session = struct {
                 const marker = if (answer.marker_send) |label| (if (label.len <= 4096 and !privateScript(label)) label else null) else null;
                 try self.bridge.signal(a, .{ .kind = .event, .target = target, .depth = depth + 1, .event = .{ .id = "OnCommunicate", .refs = args, .age = (answer.age orelse ev.age orelse 0) +| 1, .sender = self.stage.info.sakura, .marker = marker, .sender_type = "external,communicate", .external = ev.external, .suppress_log = ev.suppress_log } });
             };
-            // OnTranslate inherits the callback's wire origin. HTTP reply
-            // playback stays confined independently of that header.
-            if (mode == .web_reply) ev.external = request.external or answer.external;
             try self.play(a, ev, script, mode, depth);
         }
         return answer;
@@ -17679,7 +17741,6 @@ const Session = struct {
     const Translation = struct {
         owner: *Session,
         external: bool,
-        local_web: bool = false,
         confidential: bool,
         depth: u8,
         status: Bytes,
@@ -17718,12 +17779,11 @@ const Session = struct {
             return response.value orelse "";
         }
 
-        fn expand(self: *Translation, a: Allocator, ev: t.Event, script: Bytes) !Bytes {
+        fn expand(self: *Translation, a: Allocator, script: Bytes) !Bytes {
             if (std.mem.findScalar(u8, script, '%') == null) return script;
             const s = self.owner;
             const vars = try s.variables(a, self.external, &self.confidential);
-            const internal = s.online() and !self.external and is(std.mem.sliceTo(ev.sender_type, ','), "internal");
-            return translate.expandWithWords(a, script, vars, if (internal)
+            return translate.expandWithWords(a, script, vars, if (s.online() and !self.external)
                 .{ .context = self, .call = word, .nested = !s.stage.info.legacy }
             else
                 null);
@@ -17732,7 +17792,7 @@ const Session = struct {
         fn raw(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
             const self: *Translation = @ptrCast(@alignCast(ctx));
             var request = event;
-            request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external and !self.local_web;
+            request.external = if (self.owner.selected_audio) |receipt| !receipt.local_origin else self.external;
             request.confidential = self.confidential or self.owner.private_username;
             const parent_trace = self.owner.log_context;
             self.owner.log_context = self.owner.flowTrace().child();
@@ -17747,7 +17807,7 @@ const Session = struct {
 
     fn profileContinuation(self: *const Session) bool {
         const p = &self.stage.player;
-        return self.private_username and self.authority == .ghost and p.depth == 1 and
+        return self.private_username and p.depth == 1 and
             p.programs[0].profile_only and !p.external;
     }
 
@@ -17763,8 +17823,7 @@ const Session = struct {
     }
 
     fn preparePlayback(self: *Session, a: Allocator, ev: t.Event, text: Bytes, mode: Mode, depth: u8) !void {
-        const confined = ev.external or mode == .web_reply;
-        if (text.len > @import("player.zig").scriptLimit(confined)) return error.ScriptLimit;
+        if (text.len > @import("player.zig").scriptLimit(ev.external)) return error.ScriptLimit;
         const old_suppression = self.suppress_log;
         self.suppress_log = old_suppression or ev.suppress_log;
         defer self.suppress_log = old_suppression;
@@ -17777,8 +17836,7 @@ const Session = struct {
         const inherited = mode == .restart and !ev.external and self.profileContinuation();
         var state: Translation = .{
             .owner = self,
-            .external = confined,
-            .local_web = mode == .web_reply and !ev.external,
+            .external = ev.external,
             .depth = depth,
             .status = ev.status,
             .confidential = if (inherited) sensitive else self.confidential_context,
@@ -17786,10 +17844,10 @@ const Session = struct {
         var script = text;
         const modern = !self.stage.info.legacy and self.online();
         if (!modern or translate.isScript(ev)) {
-            script = try state.expand(a, ev, text);
+            script = try state.expand(a, text);
             if (modern and !ev.notranslate) {
                 if (try translate.replacement(a, .{ .context = &state, .call = Translation.raw }, ev, script)) |translated|
-                    script = try state.expand(a, ev, translated);
+                    script = try state.expand(a, translated);
             }
         }
         const private_audio = named_audio or (!ev.confidential and script.ptr != text.ptr and self.sound_access.privateValue(script));
@@ -17805,14 +17863,14 @@ const Session = struct {
         self.log_context.log(.info, .script, "script.prepare", "mode={s} depth={d} bytes={d} final={d} translate={} external={}", .{ @tagName(mode), depth, text.len, script.len, modern and !ev.notranslate, state.external });
         if (self.inspector.unlocked and self.close_by == null and !private and !private_audio and !self.suppress_log and !state.external and ev.id.len != 0) {
             try self.inspector.record(self.gpa, text);
-            if (self.authority == .ghost and text.len <= runtime_log.max_detail and !@import("runtime_log/shiori.zig").sensitive(text))
+            if (ev.wire == null and text.len <= runtime_log.max_detail and !@import("runtime_log/shiori.zig").sensitive(text))
                 self.log_context.write(self.log_context.token(), .{ .category = .script, .event = "script.original", .detail = text });
         }
         if (mode == .replace or mode == .restricted_link or mode == .sntp_reply or (mode == .web_reply and !self.stage.player.busy)) {
             // Translating a local property can make an otherwise public
             // reply private, including one queued behind a voice menu.
             var event = ev;
-            if (mode == .web_reply) event.external = true;
+            event.external = state.external;
             event.confidential = private;
             event.update_talk = self.update_context or ev.update_talk;
             event.suppress_log = self.suppress_log;
@@ -17838,11 +17896,11 @@ const Session = struct {
             });
         } else if (mode == .web_reply) {
             if (script.len == 0) return;
-            try self.stage.player.webReply(script);
+            try self.stage.player.webReply(script, state.external);
             self.stage.player.attachTrace(self.log_context);
             if (ev.marker) |marker| try self.stage.player.attribute(null, marker);
-            self.web_caller_confidential = self.stage.player.confidential;
             self.stage.player.confidential = true;
+            self.stage.player.suppress_log = true;
             self.stage.player.programs[self.stage.player.depth - 1].event_depth = depth;
             self.depth = depth;
             return;
@@ -17850,7 +17908,6 @@ const Session = struct {
         if (mode == .restart) if (self.synthesis) |provider| provider.cancel();
         const player = &self.stage.player;
         if (!player.busy or script.len == 0) return;
-        const local_root = player.programs[0].direct_local;
         try player.embed(script, state.external, mode == .restart);
         player.attachTrace(self.log_context);
         player.programs[player.depth - 1].selected_audio = self.selected_audio;
@@ -17858,9 +17915,10 @@ const Session = struct {
         if (mode == .restart) player.programs[0].profile_only = profile_only;
         if (ev.marker) |marker| try player.attribute(null, marker);
         if (mode == .restart) {
-            // Replacing the root without changing the generation must
-            // invalidate both unused eligibility and pending consent.
-            self.desktop_restarts +%= 1;
+            // The stage may keep its page; the old program's synchronous
+            // downloads and pending desktop requests must not survive it.
+            self.script_restarts +%= 1;
+            self.web_root = null;
             self.geometry_wait = null;
             self.bin_allowed = null;
             self.bin_pending = null;
@@ -17869,16 +17927,7 @@ const Session = struct {
         }
         player.confidential = player.confidential or private;
         player.suppress_log = player.suppress_log or self.suppress_log;
-        // An internal embed can retain its caller's authority but cannot
-        // manufacture a local origin (including on embedrestart).
-        player.authority = player.authority.event(ev.sender_type, player.external);
-        const inherit = self.bridge.config.permissions().decide(.desktop, player.authority) == .allow and !player.confidential;
-        player.desktop_allowed = player.desktop_allowed and inherit;
-        player.wallpaper_script = player.wallpaper_script and inherit;
-        if (mode == .restart and inherit and local_root) {
-            player.programs[0].direct_local = true;
-            if (player.authority == .ghost) player.clock_access = .query;
-        }
+        if (mode == .restart and !player.external) player.clock_access = .query;
         player.programs[player.depth - 1].event_depth = depth;
         self.depth = depth;
     }
@@ -17901,7 +17950,6 @@ const Session = struct {
         talk: Playback,
         log_flow: u64,
         log_exchange: u64,
-        authority: ?Authority = null,
         desktop_blocked: bool = false,
     };
 
@@ -17927,7 +17975,6 @@ const Session = struct {
                 .talk = talk,
                 .log_flow = trace.flow,
                 .log_exchange = trace.exchange,
-                .authority = s.authority,
                 .desktop_blocked = s.desktop_blocked,
             });
             if (!append) self.clear(s.gpa);
@@ -17955,14 +18002,9 @@ const Session = struct {
     }
 
     fn resumeTalk(self: *Session, a: Allocator, queued: QueuedPlayback) !void {
-        const parent = self.authority;
         const blocked = self.desktop_blocked;
-        if (queued.authority) |source| self.authority = source;
         self.desktop_blocked = blocked or queued.desktop_blocked;
-        defer {
-            self.authority = parent;
-            self.desktop_blocked = blocked;
-        }
+        defer self.desktop_blocked = blocked;
         const previous_trace = self.log_context;
         self.log_context = .{ .journal = &self.bridge.journal, .flow = queued.log_flow, .exchange = queued.log_exchange };
         defer self.log_context = previous_trace;
@@ -18001,24 +18043,19 @@ const Session = struct {
         self.abortVanish(a);
         self.stage.player.confidential = confidential;
         self.stage.player.voice_generation = talk.voice_generation;
-        // A locally trusted peer response is not this Ghost's own request.
-        const source = if (talk.event) |ev| self.authority.event(ev.sender_type, talk.external) else Authority.external;
-        self.stage.player.authority = source;
-        const eligible = (talk.kind == .dialogue or talk.kind == .restricted_link) and !confidential and
-            !self.desktop_blocked and talk.event != null and !biff.privateEvent(talk.event.?);
-        const direct_local = eligible and source == .ghost and talk.depth == 0 and is(talk.event.?.sender_type, "internal");
-        const trusted = eligible and self.bridge.config.permissions().decide(.desktop, source) == .allow;
-        self.stage.player.programs[0].direct_local = direct_local or trusted;
-        self.stage.player.desktop_allowed = (direct_local or trusted) and !self.bridge.config.headless;
-        self.stage.player.wallpaper_script = (trusted or (direct_local and self.nesting <= 1)) and talk.kind == .dialogue;
-        self.desktop_remaining = 4;
+        const eligible = !talk.external and talk.kind != .sntp and !self.desktop_blocked and
+            talk.event != null and !biff.privateEvent(talk.event.?) and
+            (!confidential or talk.kind == .web or talk.event.?.confine_reply);
+        const direct_local = eligible and talk.depth == 0;
+        self.stage.player.desktop_allowed = eligible and !self.bridge.config.headless;
+        self.stage.player.wallpaper_script = eligible and talk.kind != .restricted_link;
         self.bin_allowed = if (direct_local and self.nesting == 1) self.stage.generation else null;
         self.upgrade_generation = if (direct_local) self.stage.generation else null;
         self.bin_pending = null;
         if (talk.kind == .sntp) {
             // A trusted comparison can request correction, never other local actions.
             self.stage.player.clock_access = if (talk.external) .restricted else .compare;
-        } else if (direct_local or (trusted and source == .ghost)) self.stage.player.clock_access = .query;
+        } else if (!talk.external) self.stage.player.clock_access = .query;
         self.web_root = if (talk.kind == .web) self.stage.generation else null;
         self.sstp_talk = false;
         self.hover = null;
@@ -18091,13 +18128,10 @@ const Session = struct {
             self.log_context.log(.notice, .sound, "command.skipped", "reason=Closing", .{});
             return null;
         }
-        // Only the Ghost's own SSP program or a continuation of that
-        // playback may open unpicked files. A local SSTP level isn't enough.
-        const access = self.selected_audio != null or self.authority == .ghost;
         return self.bridge.sound.command(.{
             .trace = self.log_context,
-            .suppress_log = self.suppress_log or self.private_username or self.authority != .ghost,
-            .access = if (access) &self.sound_access else null,
+            .suppress_log = self.suppress_log or self.private_username,
+            .access = &self.sound_access,
             .wine_prefix = self.bridge.config.wine_prefix,
             .continuation = self.selected_audio,
             .local_files = self.localAudio(),
@@ -18106,11 +18140,11 @@ const Session = struct {
             .paths = .{ .root = self.stage.g.root, .master = self.stage.g.master },
             .wake = &self.bridge.wake,
             .depth = depth + 1,
-            .confidential = confidential or !access,
+            .confidential = confidential,
         }, token) catch |err| {
             if (err == error.OutOfMemory) return err;
             const name = token.args[if (is(token.name, "!")) @as(usize, 2) else 0];
-            const private = confidential or !access or SoundAccess.absolute(name) or self.sound_access.allows(name);
+            const private = confidential or SoundAccess.absolute(name) or self.sound_access.allows(name);
             const event = try @import("sound/engine.zig").failureEvent(a, name, err, private);
             _ = try self.fire(a, event, .replace, depth + 1);
             return null;
@@ -18155,10 +18189,8 @@ const Session = struct {
         var d = command;
         d.log_flow = self.log_context.flow;
         self.log_context.log(.verbose, if (d.delay != null) .timer else if (d.plugin) .plugin else .script, @tagName(d.kind), "depth={d} refs={d} delay_ms={d} repeat={}", .{ depth, d.refs.len, d.delay orelse 0, d.repeat });
-        d.authority = self.authority;
         d.confidential = confidential or self.confidential_context;
         d.suppress_log = d.suppress_log or self.suppress_log;
-        if (d.confidential and !(d.kind == .embedrestart and self.profileContinuation())) d.external = true;
         if ((d.external and d.plugin) or (d.confidential and d.target != null)) return;
         if (d.target != null or d.plugin) {
             for (d.refs) |arg| if (self.sound_access.privateValue(arg)) return;
@@ -18183,16 +18215,13 @@ const Session = struct {
             .id = "",
             .sender = script.sender,
             .sender_type = "external,plugin",
-            .external = true,
+            .external = script.external,
             .notranslate = script.notranslate and !self.stage.g.always_translate,
         }, script.text, .replace, depth);
     }
 
     fn directive(self: *Session, a: Allocator, d: t.Directive, depth: u8, selected: ?t.AudioReceipt) anyerror!void {
         if (depth >= max_depth) return error.EventChainLimit;
-        const parent = self.authority;
-        self.authority = d.authority;
-        defer self.authority = parent;
         if (d.plugin) {
             const prior = self.cause;
             self.cause = depth + 1;
@@ -18221,6 +18250,7 @@ const Session = struct {
             .suppress_log = self.suppress_log or d.suppress_log,
             .external = d.external,
             .confidential = d.confidential,
+            .confine_reply = d.confidential and !d.external,
             .sender = if (d.target != null) self.stage.info.sakura else "YASSP",
             .sender_type = if (d.target != null) "external,raise" else if (inline_event) "internal,embed" else "internal,raise",
         };
@@ -18993,7 +19023,7 @@ const Session = struct {
     }
 
     fn configurePad(self: *Session, args: []const Bytes) void {
-        if (self.authority != .ghost or self.close_by != null) return;
+        if (self.close_by != null) return;
         self.pad.configure(args);
         self.bridge.updateAssignments(&self.pad, false);
         if (self.pad.count != 0) self.bridge.wake.set(self.io);
@@ -19052,12 +19082,9 @@ const Session = struct {
             .package_update => {
                 const player = &stage.player;
                 if (player.external or player.confidential or self.close_by != null or self.cause > max_depth) return false;
-                const automatic = self.bridge.config.permissions().decide(.update, player.authority) == .allow;
-                if (player.depth == 0 or !player.programs[0].direct_local or (!automatic and player.depth != 1)) return false;
                 const req = @import("explorer/update/request.zig").Request.parse(c.args);
-                if (req.invalid or (!automatic and self.bridge.config.headless)) {
-                    const err = if (req.invalid) error.InvalidSelection else error.Headless;
-                    for (try req.failures(a, err)) |event| _ = try self.send(a, event);
+                if (req.invalid) {
+                    for (try req.failures(a, error.InvalidSelection)) |event| _ = try self.send(a, event);
                 } else try self.bridge.signal(a, .{ .kind = .package_update, .others = c.args, .depth = self.cause });
                 return true;
             },
@@ -19071,8 +19098,8 @@ const Session = struct {
                         const owned = try checks.own(memory.allocator());
                         self.pending_biff = .{ .memory = memory, .checks = owned, .depth = self.cause };
                     }
-                } else if (stage.player.authority == .peer or (self.bridge.config.headless and self.bridge.config.permissions().decide(.headline, stage.player.authority) != .allow) or c.value.len > 1024) {
-                    _ = try self.send(a, .{ .id = "OnHeadlinesenseFailure", .refs = &.{"can't download"}, .external = true, .sender_type = "external,headline" });
+                } else if (c.value.len > 1024) {
+                    _ = try self.send(a, .{ .id = "OnHeadlinesenseFailure", .refs = &.{"can't download"}, .sender_type = "external,headline", .confine_reply = true });
                 } else {
                     try self.bridge.signal(a, .{ .kind = .sense_headline, .target = c.value, .depth = self.cause });
                 }
@@ -19098,13 +19125,13 @@ const Session = struct {
                 return true;
             },
             .query_sntp, .correct_sntp => {
-                if (self.close_by != null or self.bridge.stop.isSet() or (stage.player.depth != 1 and self.bridge.config.permissions() != .ssp)) return false;
+                if (self.close_by != null or self.bridge.stop.isSet()) return false;
                 const access = stage.player.clock_access;
-                // Only an internal talk can start a query. A comparison
+                // Only a local talk can start a query. A comparison
                 // reply can correct its own sample, never initiate a query.
                 if (access == .query and !stage.player.external) {
                     if (c.kind == .query_sntp) try self.sntp.begin(a, self.clockHost()) else try self.sntp.correct(a, self.clockHost());
-                } else if (access == .compare and stage.player.depth == 1 and stage.player.web_parent == null and c.kind == .correct_sntp) {
+                } else if (access == .compare and stage.player.depth == 1 and c.kind == .correct_sntp) {
                     stage.player.clock_access = .restricted;
                     try self.sntp.correct(a, self.clockHost());
                 } else return false;
@@ -19113,7 +19140,7 @@ const Session = struct {
             .web_request => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
                 self.web.trace = self.flowTrace();
-                if (try self.web.start(a, self.bridge, stage.g, stage.generation, c.scope, self.depth + 1, c.args[1..], self.exe, stage.player.authority)) |failure| {
+                if (try self.web.start(a, self.bridge, stage.g, self.scriptToken(), c.scope, self.depth + 1, c.args[1..], self.exe, self.webDepth())) |failure| {
                     _ = try self.fire(a, try detached(a, failure), .web_reply, self.depth + 1);
                 }
                 return true;
@@ -19133,11 +19160,11 @@ const Session = struct {
                     } }
                 else
                     c.args[2..];
-                try self.bridge.signal(a, .{ .kind = .request_install, .trigger = if (stage.player.authority == .peer) .automatic else .script, .others = args, .scope = c.scope, .depth = self.cause });
+                try self.bridge.signal(a, .{ .kind = .request_install, .trigger = .script, .others = args, .scope = c.scope, .depth = self.cause });
             },
             .asset_export => {
                 if (stage.player.external or self.close_by != null or self.depth >= max_depth) return false;
-                self.asset_requests.execute(a, stage, c.args, self.depth + 1, self.plugins.developer) catch |err| {
+                self.asset_requests.execute(a, stage, c.args, self.depth + 1) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     if (assets.dumpCallback(c.args)) |id| {
                         // A replying event may replace the program owning c.args.
@@ -19189,7 +19216,7 @@ const Session = struct {
                 return true;
             },
             .wallpaper => {
-                if ((self.depth != 0 and self.bridge.config.permissions() != .ssp) or self.bridge.config.headless or self.close_by != null) return false;
+                if (self.bridge.config.headless or self.close_by != null) return false;
                 var request = Wallpaper.script(c.args[2..], now) orelse return false;
                 if (!stage.player.claimWallpaper()) return false;
                 request.path = wine_paths.host(self.io, a, self.bridge.config.wine_prefix, request.path) catch |err| switch (err) {
@@ -19210,7 +19237,7 @@ const Session = struct {
                 if (cmd.kind != .close) {
                     if (self.depth >= max_depth) return false;
                     cmd.callback_depth = self.depth + 1;
-                    if (self.authority == .ghost and cmd.kind != .color) cmd.selection_epoch = self.sound_access.epoch;
+                    if (cmd.kind != .color) cmd.selection_epoch = self.sound_access.epoch;
                     cmd.dir = wine_paths.host(self.io, a, self.bridge.config.wine_prefix, cmd.dir) catch |err| switch (err) {
                         error.UnsafePath => "",
                         else => return err,
@@ -19255,7 +19282,7 @@ const Session = struct {
             },
             .animation => try stage.animation(c, now),
             .gamepad => {
-                if (stage.player.external or stage.player.authority != .ghost) return false;
+                if (stage.player.external) return false;
                 self.configurePad(c.args);
             },
             .move => {
@@ -19377,7 +19404,7 @@ const Session = struct {
         // must not acquire authority by waiting for a gesture.
         prompt.desktop_allowed = self.cause == 0 or self.desktopCurrent();
         // No borrowed program arguments survive a possibly replacing SHIORI call.
-        if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed, .replace, self.authority);
+        if (kind == .teachbox) try self.linkedEvent(a, .{ .id = "OnTeachStart" }, prompt.desktop_allowed, .replace);
         const name = @tagName(kind);
         prompt.position = try self.editorPosition(a, name);
         if (kind.completes()) {
@@ -19473,17 +19500,13 @@ const Session = struct {
             .suppress_log = player.suppress_log,
         }, player.biff);
         const restored = !player.busy and player.keep_balloon and !player.choices() and self.restore_at == null;
-        const authority = player.authority;
         try self.interrupt(a);
         if (restored) self.restore_at = null;
-        try self.linkedEvent(a, event, true, .replace, authority);
+        try self.linkedEvent(a, event, true, .replace);
     }
 
     fn choose(self: *Session, a: Allocator, target: interaction.Selection, link: t.Link, g: relay.Gesture) !bool {
         const confidential = link.confidential;
-        const parent = self.authority;
-        if (parent == .ghost) self.authority = link.authority;
-        defer self.authority = parent;
         // A public \C continuation can leave a private choice on the page.
         const blocked = self.desktop_blocked;
         self.desktop_blocked = blocked or !link.desktop_allowed;
@@ -19494,13 +19517,13 @@ const Session = struct {
             const prior_audio = self.selected_audio;
             self.selected_audio = self.currentAudio(link.selected_audio);
             defer self.selected_audio = prior_audio;
-            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), mode, 0);
+            try self.play(a, biff.protect(.{ .id = "", .external = script.external, .confidential = script.confidential, .confine_reply = script.confidential, .suppress_log = script.suppress_log }, private), try a.dupe(u8, script.text), mode, 0);
             return true;
         }
         // Only an actual click on a local row can resume a playlist. The
         // event ID and the SHIORI's wire level alone carry no authority.
         var audio: AudioDispatch = .{ .receipt = self.currentAudio(link.selected_audio) };
-        if (link.selected_audio == null and self.authority == .ghost and !link.external and
+        if (link.selected_audio == null and !link.external and
             (!confidential or link.profile_only) and !private and link.voice_generation == null and !self.confidential_context)
         {
             switch (try self.audioRoute(a, link.refs)) {
@@ -19512,6 +19535,7 @@ const Session = struct {
         for ([_]?t.Event{ target.primary, target.fallback }) |candidate| {
             var event = try detached(a, candidate orelse continue);
             event.confidential = confidential;
+            event.confine_reply = confidential;
             if (speaks(try self.fireScoped(a, biff.protect(event, private), mode, self.cause, audio)) or !self.currentBalloon(g)) return true;
         }
         return false;
@@ -19547,13 +19571,13 @@ const Session = struct {
         // A page turn invalidates old gestures but continues the same talk.
         const previous = self.stage.generation;
         if (self.geometry_wait) |*pending| {
-            if (pending.owner == self.desktopToken()) pending.owner +%= 1;
+            if (pending.owner == self.scriptToken()) pending.owner +%= 1;
         }
         self.stage.generation +%= 1;
         if (self.bin_allowed == previous) self.bin_allowed = self.stage.generation;
         if (self.upgrade_generation == previous) self.upgrade_generation = self.stage.generation;
         if (self.web_root == previous) self.web_root = self.stage.generation;
-        self.web.turnPage(previous, self.stage.generation);
+        self.web.turnPage(previous +% self.script_restarts, self.scriptToken());
         self.sntp.turnPage(previous, self.stage.generation);
         if (self.pending_shell) |*pending| {
             if (pending.generation == previous) pending.generation = self.stage.generation;
@@ -20048,14 +20072,13 @@ const Session = struct {
         }
     }
 
-    fn linkedEvent(self: *Session, a: Allocator, ev: t.Event, allowed: bool, mode: Mode, authority: Authority) !void {
-        const parent = self.authority;
-        if (parent == .ghost) self.authority = authority;
-        defer self.authority = parent;
+    fn linkedEvent(self: *Session, a: Allocator, ev: t.Event, allowed: bool, mode: Mode) !void {
         const blocked = self.desktop_blocked;
         self.desktop_blocked = blocked or !allowed;
         defer self.desktop_blocked = blocked;
-        _ = try self.fire(a, ev, mode, self.cause);
+        var event = ev;
+        event.confine_reply = ev.confine_reply or ev.confidential;
+        _ = try self.fire(a, event, mode, self.cause);
     }
 
     fn stationaryLink(self: *Session, a: Allocator, g: relay.Gesture, now: u64) !void {
@@ -20077,17 +20100,17 @@ const Session = struct {
             leave.suppress_log = h.suppress_log;
             self.voice_origin = h.voice_generation;
             defer self.voice_origin = null;
-            try self.linkedEvent(a, biff.protect(leave, h.biff), h.desktop_allowed, h.mode, h.authority);
+            try self.linkedEvent(a, biff.protect(leave, h.biff), h.desktop_allowed, h.mode);
         };
         if (hit.label) |index| if (self.currentBalloon(g)) {
             if (self.stage.player.link(hit.scope, index)) |link| {
                 if (self.hover == null) {
-                    self.hover = .{ .generation = g.generation, .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed, .authority = link.authority, .mode = linkMode(link) };
+                    self.hover = .{ .generation = g.generation, .scope = hit.scope, .label = index, .revision = hit.link_revision, .choice_revision = hit.choice_revision, .anchor = link.anchor, .external = link.external, .at = now +| 500, .biff = link.biff, .confidential = link.confidential, .suppress_log = link.suppress_log, .voice_generation = link.voice_generation, .desktop_allowed = link.desktop_allowed, .mode = linkMode(link) };
                     self.voice_origin = link.voice_generation;
                     defer self.voice_origin = null;
                     var enter = try interaction.hover(a, try self.callbackLink(link), link.anchor, false);
                     enter.confidential = link.confidential;
-                    try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed, linkMode(link), link.authority);
+                    try self.linkedEvent(a, try detached(a, biff.protect(enter, link.biff)), link.desktop_allowed, linkMode(link));
                 } else if (g.input.kind == .move) self.hover.?.at = now +| 500;
             }
         };
@@ -20146,9 +20169,7 @@ const Session = struct {
     fn installEvent(ctx: *anyopaque, a: Allocator, event: t.Event) anyerror!t.Answer {
         const self: *Session = @ptrCast(@alignCast(ctx));
         var ev = try @import("nar/requests.zig").forRecipient(a, event, self.client.charset);
-        ev.confidential = true;
-        // Names in a manifest can be arbitrary script text echoed by SHIORI.
-        ev.external = event.refs.len != 0;
+        ev.confine_reply = true;
         return self.send(a, ev);
     }
 
@@ -20209,7 +20230,6 @@ const Session = struct {
 
     fn applySettings(self: *Session, a: Allocator, update: relay.SettingsUpdate) !void {
         const settings = update.settings;
-        self.web.setMode(settings.program_mode);
         self.client.trace = self.bridge.config.trace or settings.trace_shiori;
         self.plugins.developer = settings.developer;
         self.inspector.unlocked = settings.developer and !self.bridge.config.headless;
@@ -20240,7 +20260,6 @@ const Session = struct {
     fn notice(self: *Session, a: Allocator, msg: relay.Notice) !void {
         switch (msg.kind) {
             .activate => self.bridge.activate.set(self.io),
-            .web_decision => if (self.close_by == null) self.web.decide(self.exe, self.stage.generation, msg.scope, msg.web_allowed orelse false),
             .vanish_accepted, .vanish_declined => try self.decideVanish(a, msg),
             .balloon_accept, .balloon_decline => try self.decideBalloon(a, msg),
             .other_ghost_vanished => if (self.close_by == null) {
@@ -20251,7 +20270,7 @@ const Session = struct {
                 const slot = &self.asset_requests.slots[msg.scope];
                 const pending = slot.* orelse return error.StaleSelection;
                 if (msg.kind == .asset_ready) {
-                    const needs_ui = pending.depth == 0 or self.bridge.config.permissions().decide(.export_assets, .ghost) != .allow;
+                    const needs_ui = pending.depth == 0;
                     if (self.close_by != null or (needs_ui and (!self.plugins.developer or self.bridge.config.headless)) or
                         (pending.generation != null and (pending.generation != self.stage.generation or !self.stage.player.busy)))
                         return error.StaleSelection;
@@ -20263,7 +20282,6 @@ const Session = struct {
                 if (pending.generation == self.stage.generation) self.stage.player.due = @max(self.stage.player.due, relay.time(self.io));
                 if (pending.callback.len != 0) try self.dumpComplete(a, pending.callback, msg.target, pending.depth);
             },
-            .sntp_decision => if (self.close_by == null) try self.sntp.decide(a, self.clockHost(), msg.scope, msg.sntp_allowed orelse false),
             .recover_shell => {
                 const stage = &self.stage;
                 if (stage.shell_revision != 0 or !library.samePath(stage.info.shell.path, self.bridge.config.personal.shell) or
@@ -20301,7 +20319,7 @@ const Session = struct {
                 self.status_events.companions |= (msg.companions orelse 0) & 3;
                 if (msg.event) |event| {
                     if (event.notify) {
-                        _ = try self.send(a, .{ .id = "OnOSUpdateInfo", .notify = true, .external = true, .confidential = true, .refs = event.refs });
+                        _ = try self.send(a, .{ .id = "OnOSUpdateInfo", .notify = true, .external = event.external, .confine_reply = true, .refs = event.refs });
                     } else try self.status_events.replace(self.gpa, event.refs);
                 }
             },
@@ -20312,7 +20330,7 @@ const Session = struct {
                 // This fallback belongs to the native player, not an arbitrary
                 // externally raised ID or SSTP GIVE Song.
                 if (answer.status == 204 and is(event.id, "OnMusicPlayEx")) {
-                    _ = try self.send(a, .{ .id = "OnMusicPlay", .external = true, .confidential = true, .refs = event.refs[0..2] });
+                    _ = try self.send(a, .{ .id = "OnMusicPlay", .external = event.external or answer.external, .confine_reply = true, .refs = event.refs[0..2] });
                 }
             },
             .user_info => {
@@ -20399,11 +20417,9 @@ const Session = struct {
                         _ = try self.selectedPaths(a, event, picked.kind, 2, msg.depth, source);
                         return;
                     }
-                    // A peer's local script is not local authority here. Mark
-                    // it before dispatch so nested raises and ValueNotify
-                    // inherit the same boundary as the visible reply.
-                    var incoming = if (msg.kind == .event) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
-                    if (msg.kind != .event or is(std.mem.sliceTo(event.sender_type, ','), "external")) incoming.external = true;
+                    // The sending session attached the originating level.
+                    // Relay labels describe attribution, not execution rights.
+                    const incoming = if (msg.kind == .event) try ghost_peers.forRecipient(a, event, self.client.charset) else event;
                     _ = try self.fire(a, incoming, .replace, msg.depth);
                 }
             },
@@ -20607,7 +20623,7 @@ const Session = struct {
     fn headlinePages(self: *Session, a: Allocator, pages: []const t.Event, depth: u8) ![]const t.Event {
         const generation = self.stage.generation;
         for (pages, 0..) |event, i| {
-            const ev: t.Event = .{ .id = event.id, .refs = event.refs, .notify = event.notify, .sender_type = "external,headline", .external = true };
+            const ev: t.Event = .{ .id = event.id, .refs = event.refs, .notify = event.notify, .sender_type = "external,headline", .external = event.external, .confine_reply = true };
             const rss = i == 0 and std.mem.startsWith(u8, ev.id, "OnRSS");
             const answer = self.fire(a, ev, .replace, depth) catch |err| switch (err) {
                 // An older SHIORI may not represent a title. The native
@@ -20634,7 +20650,7 @@ const Session = struct {
             const owner = memory.allocator();
             const pages = try owner.alloc(t.Event, remaining.len);
             for (pages, remaining) |*out, ev| {
-                out.* = try detached(owner, .{ .id = ev.id, .refs = ev.refs, .notify = ev.notify });
+                out.* = try detached(owner, .{ .id = ev.id, .refs = ev.refs, .notify = ev.notify, .external = ev.external });
             }
             self.headlines = .{ .memory = memory, .pages = pages, .depth = command.headline_depth };
         } else if (command.fallback.len != 0 and self.stage.generation == generation) {
@@ -20671,8 +20687,7 @@ const Session = struct {
         const stage = &self.stage;
         if (cmd.kind == .query_dialogue_mode) return stage.player.dialogue_mode.status();
         if (self.bridge.config.headless) switch (cmd.kind) {
-            .query => {}, // also used to protect active packages from replacement
-            .update_query, .headline => if (self.bridge.config.permissions() != .ssp) return error.Headless,
+            .query, .update_query, .headline => {},
             else => return error.Headless,
         };
         if (cmd.kind != .query and stage.player.dialogue_mode != .normal) return error.DialogueRestricted;
@@ -20811,12 +20826,8 @@ const Session = struct {
                     const cmd = msg.inspector orelse return error.InvalidWorkerCommand;
                     return self.inspector.execute(a, self.inspectorAllocator(), self.inspectorDispatcher(), cmd, self.stage.info.shell, &self.stage.outfit.definitions, self.stage.player.surface(cmd.scope));
                 }
-                if (msg.kind == .web_current) {
-                    if (self.done or self.close_by != null or self.bridge.stop.isSet()) return "";
-                    return if (self.web.isCurrent(self.stage.generation, msg.scope)) "current" else "";
-                }
                 if (msg.kind == .desktop_current) {
-                    return if (self.desktopCurrent() and msg.desktop_generation == self.desktopToken()) "current" else "";
+                    return if (self.desktopCurrent() and msg.desktop_generation == self.scriptToken()) "current" else "";
                 }
                 if (msg.kind == .explorer) return self.explorerCommand(a, msg.explorer orelse return error.InvalidWorkerCommand);
                 if (msg.kind == .temporary_idle) return if (try self.finishTemporary(a, msg, relay.time(self.io))) "closing" else "";
@@ -20845,12 +20856,9 @@ const Session = struct {
         };
         if (self.close_by != null) return error.GhostStopped;
         const local = switch (frame.kind) {
-            .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => self.bridge.config.permissions() == .ssp,
+            .local_request, .local_request_untranslated, .local_script, .local_script_untranslated, .local_value_notify => true,
             else => false,
         };
-        const parent = self.authority;
-        self.authority = if (local) .local_sstp else .external;
-        defer self.authority = parent;
         switch (frame.kind) {
             .request, .request_untranslated, .local_request, .local_request_untranslated => {
                 if (!self.online()) return error.ShioriUnloaded;
@@ -20989,7 +20997,6 @@ const Session = struct {
         const suppress_log = player.suppress_log;
         const due = self.timeout_at.?;
         const desktop_allowed = player.desktop_allowed;
-        const authority = player.authority;
         try self.dismissBalloon(a);
         self.restore_at = if (player.dialogue_mode == .normal) due +| 15000 else null;
         try self.linkedEvent(a, biff.protect(.{
@@ -20998,7 +21005,7 @@ const Session = struct {
             .external = external,
             .confidential = confidential,
             .suppress_log = suppress_log,
-        }, private), desktop_allowed, .replace, authority);
+        }, private), desktop_allowed, .replace);
     }
 
     fn invalidateStaleHover(self: *Session) void {
@@ -21025,7 +21032,7 @@ const Session = struct {
         defer self.voice_origin = null;
         var event = try interaction.hover(a, try self.callbackLink(link), link.anchor, true);
         event.confidential = link.confidential;
-        try self.linkedEvent(a, try detached(a, biff.protect(event, link.biff)), link.desktop_allowed, linkMode(link), link.authority);
+        try self.linkedEvent(a, try detached(a, biff.protect(event, link.biff)), link.desktop_allowed, linkMode(link));
     }
 
     fn resumeCalendar(self: *Session, a: Allocator, now: u64) !void {
@@ -21044,12 +21051,26 @@ const Session = struct {
         self.calendar_speaking = self.stage.generation != generation;
     }
 
-    fn webPlaying(self: *const Session) bool {
-        return self.stage.player.web_parent != null or (self.stage.player.busy and self.web_root == self.stage.generation);
+    // A synchronous request inside a callback suspends that callback, not
+    // the entire stack of earlier downloads waiting for it to return.
+    fn webDepth(self: *const Session) u8 {
+        const p = &self.stage.player;
+        return p.web_depth + @as(u8, @intFromBool(p.busy and self.web_root == self.stage.generation));
+    }
+
+    fn webPlayback(self: *const Session) @import("web.zig").Playback {
+        const p = &self.stage.player;
+        return .{
+            .generation = self.scriptToken(),
+            .depth = self.webDepth(),
+            // Detached results have no claim on a different sender's
+            // balloon or the one outstanding geometry readback.
+            .defer_async = p.busy and (p.external or p.confidential or self.sstp_talk or self.geometry_wait != null),
+        };
     }
 
     fn webBlocked(self: *const Session) bool {
-        return self.stage.player.web_parent == null and self.web.waiting(self.stage.generation);
+        return self.web.waiting(self.scriptToken(), self.webDepth());
     }
 
     fn restoreDeadline(self: *const Session) ?u64 {
@@ -21068,7 +21089,7 @@ const Session = struct {
         }
         if (self.pad.count != 0) try self.dispatchPad(a);
         try self.sntp.poll(a, self.clockHost(), now);
-        if (try self.web.poll(a, now, self.stage.generation, self.webPlaying())) |delivery| {
+        if (try self.web.poll(a, now, self.webPlayback())) |delivery| {
             defer delivery.finish();
             const previous_trace = self.log_context;
             self.log_context = delivery.job.trace;
@@ -21153,13 +21174,13 @@ const Session = struct {
         } else stage.player.due = @max(stage.player.due, now);
     }
 
-    fn desktopToken(self: *const Session) u64 {
+    fn scriptToken(self: *const Session) u64 {
         // embedrestart replaces the root without advancing the page.
-        return self.stage.generation +% self.desktop_restarts;
+        return self.stage.generation +% self.script_restarts;
     }
 
     fn desktopCurrent(self: *Session) bool {
-        return self.stage.player.desktop_allowed and (self.depth == 0 or self.bridge.config.permissions() == .ssp) and !self.stage.player.confidential and
+        return self.stage.player.desktop_allowed and
             !self.stage.player.external and !self.done and self.close_by == null and !self.bridge.stop.isSet();
     }
 
@@ -21167,8 +21188,7 @@ const Session = struct {
         var audio: AudioDispatch = .{};
         if (is(event.id, "OnSoundStop")) {
             if (self.currentAudio(receipt)) |caller| {
-                const local = caller.local_files and self.bridge.config.permissions() == .ssp;
-                if (local or try self.sound_access.routeFor(self.io, a, self.bridge.config.wine_prefix, event.refs[0].?, null) == .selected) audio.receipt = caller;
+                if (caller.local_files or try self.sound_access.routeFor(self.io, a, self.bridge.config.wine_prefix, event.refs[0].?, null) == .selected) audio.receipt = caller;
             }
         }
         _ = try self.fireScoped(a, event, .replace, depth, audio);
@@ -21190,7 +21210,7 @@ const Session = struct {
         // tick; never block incoming events while the script waits.
         self.geometry_wait = .{
             .control = c,
-            .owner = self.desktopToken(),
+            .owner = self.scriptToken(),
             .depth = stage.player.depth,
             .frame = stage.balloon_frame +% 1,
         };
@@ -21202,7 +21222,7 @@ const Session = struct {
 
     fn geometryDeadline(self: *const Session) ?u64 {
         const pending = if (self.geometry_wait) |*w| w else return null;
-        if (pending.owner != self.desktopToken() or pending.depth != self.stage.player.depth or
+        if (pending.owner != self.scriptToken() or pending.depth != self.stage.player.depth or
             pending.ready or self.close_by != null or self.bridge.stop.isSet()) return null;
         return pending.expires;
     }
@@ -21238,10 +21258,10 @@ const Session = struct {
             if (remaining == 0) return;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
             const a = scratch.allocator();
-            const callback = stage.player.web_parent != null;
+            const web_depth = stage.player.web_depth;
             var readback: ?t.Control = null;
             if (self.geometry_wait) |pending| {
-                if (pending.owner != self.desktopToken()) {
+                if (pending.owner != self.scriptToken()) {
                     self.geometry_wait = null;
                 } else if (pending.depth == stage.player.depth) {
                     if (self.geometryDeadline()) |deadline| if (now < deadline) break;
@@ -21269,11 +21289,7 @@ const Session = struct {
             // step can pop multiple embeds and immediately return an effect
             // from their caller. Attribute it to the actual executing frame.
             if (stage.player.busy) self.depth = stage.player.programs[stage.player.depth - 1].event_depth;
-            const resumed = callback and stage.player.web_parent == null and stage.player.busy;
-            if (resumed) stage.player.confidential = self.web_caller_confidential;
-            const prior_authority = self.authority;
-            self.authority = stage.player.authority;
-            defer self.authority = prior_authority;
+            const resumed = stage.player.web_depth < web_depth and stage.player.busy;
             const prior_audio = self.selected_audio;
             self.selected_audio = if (stage.player.busy) self.currentAudio(stage.player.programs[stage.player.depth - 1].selected_audio) else null;
             defer self.selected_audio = prior_audio;
@@ -21338,11 +21354,9 @@ const Session = struct {
                     self.voice_origin = stage.player.voice_generation;
                     defer self.voice_origin = null;
                     // A clocked tail restart replaces the root rather than
-                    // nesting another script. Retain non-root authority and
-                    // the ordinary chain limit for immediate recursion.
+                    // nesting another script. Immediate recursion still counts.
                     const p = &stage.player;
-                    const timed = d.kind == .embedrestart and p.depth == 1 and p.programs[0].timed and
-                        p.authority == .ghost and !p.external;
+                    const timed = d.kind == .embedrestart and p.depth == 1 and p.programs[0].timed and !p.external;
                     self.capturing_raise = d.kind == .raise and d.delay == null and d.target == null;
                     defer self.capturing_raise = false;
                     try self.issue(a, d, p.confidential, if (timed) 0 else self.depth);
@@ -21353,12 +21367,7 @@ const Session = struct {
                 },
                 .desktop_action => |request| {
                     if (!self.desktopCurrent()) continue;
-                    if (request.kind == .file and self.authority != .ghost) continue;
-                    if (self.bridge.config.permissions() == .restricted) {
-                        if (self.desktop_remaining == 0) continue;
-                        self.desktop_remaining -= 1;
-                    }
-                    try self.bridge.signal(a, .{ .kind = .desktop_action, .desktop = request, .desktop_generation = self.desktopToken() });
+                    try self.bridge.signal(a, .{ .kind = .desktop_action, .desktop = request, .desktop_generation = self.scriptToken() });
                 },
                 .script_archive => |request| {
                     if (stage.player.external or self.close_by != null) continue;
@@ -21410,7 +21419,7 @@ const Session = struct {
         const wall = Io.Clock.real.now(self.io).toMilliseconds();
         var next = now +| @as(u64, @intCast(1000 - @mod(wall, 1000)));
         const player = &self.stage.player;
-        if (self.web.next(self.stage.generation, self.webPlaying())) |due| next = @min(next, due);
+        if (self.web.next(self.webPlayback())) |due| next = @min(next, due);
         if (player.traffic.downloading()) next = @min(next, now +| 125);
         if (self.sntp.active) |ticket| next = @min(next, ticket.expires);
         if (player.busy and self.pending_balloon == null and !self.awaiting_peer and !player.waiting and self.stage.waiting == null and !self.webBlocked() and !self.archives.blocked(self.stage.generation) and !self.asset_requests.waiting(self.stage.generation) and !self.stage.moves.stopping() and !player.sync_wait.active())

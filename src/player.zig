@@ -134,10 +134,10 @@ const Program = struct {
     parent_confidential: bool = false,
     parent_suppress_log: bool = false,
     header: ?Header = null,
-    // Causal SHIORI depth and local authority belong to the program, not
-    // to the last event that happened to run.
     event_depth: u8 = 0,
-    direct_local: bool = false,
+    // A download's reply ends at its own terminator, unlike an ordinary
+    // embed. On return the caller keeps its original SecurityLevel.
+    web_parent_external: ?bool = null,
     // Only Session can attach a live selection epoch. It checks the name
     // again at command time; all unrelated external restrictions still apply.
     selected_audio: ?t.AudioReceipt = null,
@@ -742,7 +742,7 @@ pub const Player = struct {
     background_trace: Trace = .{},
     final_trace: ?Trace = null,
     sync_pending: bool = false,
-    web_parent: ?struct { depth: usize, external: bool } = null,
+    web_depth: u8 = 0,
     reading: @import("voice.zig").Reading = .{},
     suppress_log: bool = false,
     voice_generation: ?u64 = null,
@@ -780,7 +780,6 @@ pub const Player = struct {
     online_mode: bool = false,
     traffic: @import("balloon/traffic.zig") = .{},
     header_id: u64 = 0,
-    authority: @import("permissions.zig").Source = .ghost,
     choice_timeout: ?u64 = timeout(initial_timing.choice_seconds),
     balloon_timeout: ?u64 = timeout(initial_timing.balloon_seconds),
     keep_balloon: bool = false,
@@ -802,7 +801,7 @@ pub const Player = struct {
         // Turning it on mid-talk can still explain the next blocking tag.
         if (program.trace.journal == null) program.trace.journal = p.background_trace.journal;
         if (!program.trace.verbose()) return;
-        const web = if (p.web_parent) |parent| parent.depth + 1 == p.depth else false;
+        const web = program.web_parent_external != null;
         program.trace.log(.verbose, .player, "program.parsed", "depth={d} parent_exchange={d} web={} external={} bytes={d} tokens={d}", .{
             p.depth, if (p.depth > 1) p.programs[p.depth - 2].trace.exchange else 0, web, p.external, program.source.len, program.tokens.len,
         });
@@ -1076,11 +1075,11 @@ pub const Player = struct {
         top.arena.deinit();
         // Retain the original source for the timeout event, not the token arena.
         if (p.depth > 0) p.gpa.free(top.source);
-        if (p.web_parent) |parent| if (p.depth == parent.depth) {
+        if (top.web_parent_external) |external| {
             for (p.scopes[0..p.count]) |*s| s.endLink();
-            p.external = parent.external;
-            p.web_parent = null;
-        };
+            p.external = external;
+            p.web_depth -= 1;
+        }
     }
 
     fn releaseScriptLocks(p: *Player) void {
@@ -1186,7 +1185,6 @@ pub const Player = struct {
         p.source = program.source;
         p.busy = true;
         p.external = external;
-        p.authority = if (external) .external else .ghost;
         p.biff = false;
         p.suppress_log = false;
         p.confidential = false;
@@ -1214,14 +1212,14 @@ pub const Player = struct {
 
     /// A web callback is its own reply: its terminator must not discard the
     /// script that waited for the request, or play anything after the end.
-    pub fn webReply(p: *Player, script: Bytes) !void {
+    pub fn webReply(p: *Player, script: Bytes, external: bool) !void {
         if (!p.busy or script.len == 0) return;
-        std.debug.assert(p.web_parent == null);
-        const external = p.external;
-        try p.embed(script, true, false);
+        const parent_external = p.external;
+        try p.embed(script, external, false);
         for (p.scopes[0..p.count]) |*s| s.endLink();
-        p.web_parent = .{ .depth = p.depth - 1, .external = external };
         const reply = &p.programs[p.depth - 1];
+        reply.web_parent_external = parent_external;
+        p.web_depth += 1;
         for (reply.tokens, 0..) |token, i| {
             if (token.kind == .command and (is(token.name, "e") or is(token.name, "z"))) {
                 reply.tokens = reply.tokens[0..i];
@@ -1293,7 +1291,6 @@ pub const Player = struct {
                 const program = &p.programs[p.depth - 1];
                 if (!std.meta.eql(link_item.selected_audio, program.selected_audio)) link_item.selected_audio = null;
                 link_item.profile_only = link_item.profile_only and program.profile_only;
-                if (link_item.authority != p.authority) link_item.authority = .external;
             }
             try s.append(p.gpa, bytes, layout, false, p.speech, !p.external and p.sync == 0);
             if (layoutTag(layout) != .position) try p.markSpeaker(s);
@@ -1349,7 +1346,6 @@ pub const Player = struct {
                 .wallpaper_script = p.wallpaper_script,
                 .profile_only = p.programs[p.depth - 1].profile_only,
                 .selected_audio = p.programs[p.depth - 1].selected_audio,
-                .authority = p.authority,
             });
             p.currentTrace().log(.verbose, .player, "link.begin", "scope={d} index={d} anchor={} inline={}", .{ s.id, s.active.?, anchor, single });
             if (single) {
@@ -1651,7 +1647,7 @@ pub const Player = struct {
             const program = &p.programs[p.depth - 1];
             if (program.pc == program.tokens.len) {
                 if (p.depth > 1) {
-                    const callback = p.web_parent != null;
+                    const callback = program.web_parent_external != null;
                     const caller = &p.programs[p.depth - 2];
                     program.trace.log(.verbose, .player, "program.return", "depth={d} caller_exchange={d} caller_pc={d}", .{ p.depth, caller.trace.exchange, caller.pc });
                     p.confidential = program.parent_confidential;
@@ -1659,7 +1655,7 @@ pub const Player = struct {
                     p.pop();
                     // The session must re-check a synchronous barrier before
                     // consuming even one token from the suspended program.
-                    if (callback and p.web_parent == null) return null;
+                    if (callback) return null;
                     continue;
                 }
                 p.complete(.finished);
@@ -2748,7 +2744,7 @@ test "playback trace follows nested returns and the web barrier back to the exec
     try testing.expectEqual(12, p.currentTrace().exchange);
     try testing.expectEqual(.web_request, (try expectStep(&p, 10, .control)).kind);
     try testing.expectEqual(11, p.currentTrace().exchange);
-    try p.webReply("\\_w[5]\\e\\![raise,Unreachable]");
+    try p.webReply("\\_w[5]\\e\\![raise,Unreachable]", false);
     p.attachTrace(.{ .flow = 6, .exchange = 13 });
     try testing.expect(try p.step(10) == null);
     try testing.expectEqual(6, p.currentTrace().flow);
@@ -2785,7 +2781,7 @@ test "web reply restores only the caller and retains external link and timer pro
     defer p.deinit();
     try p.start("\\_q\\![execute,http-get,https://news.example/1]\\![execute,http-get,https://news.example/2]\\e", false, 0);
     _ = try expectStep(&p, 0, .control);
-    try p.webReply("\\![execute,http-get,https://news.example/blocked]\\q[Choice,OnWebChoice]\\![timerraise,200,1,OnWebLater]\\e");
+    try p.webReply("\\![execute,http-get,https://news.example/blocked]\\q[Choice,OnWebChoice]\\![timerraise,200,1,OnWebLater]\\e", true);
     const timer = try expectStep(&p, 0, .directive);
     var timers: directives.Timers = .{};
     defer timers.deinit(testing.allocator);
@@ -2800,9 +2796,24 @@ test "web reply restores only the caller and retains external link and timer pro
     const later = (try timers.pop(testing.allocator, pool.allocator(), 200)).?;
     try testing.expect(later.external and is(later.id, "OnWebLater"));
     try p.start("\\_qA", true, 0);
-    try p.webReply("B");
+    try p.webReply("B", false);
     try testing.expect(try p.step(0) == null);
     try testing.expect(p.external);
+}
+
+test "nested web replies restore the suspended program's level at each sync barrier" {
+    var p = Player.init(testing.allocator, 0, null);
+    defer p.deinit();
+    try p.start("\\![raise,Root]", false, 0);
+    try p.webReply("\\![execute,http-get,https://news.example/feed]\\![raise,Outer]", false);
+    try testing.expectEqual(.web_request, (try expectStep(&p, 0, .control)).kind);
+    try p.webReply("\\![raise,Inner]\\e", true);
+    try testing.expect((try expectStep(&p, 0, .directive)).external);
+    try testing.expect(try p.step(0) == null);
+    const outer = try expectStep(&p, 0, .directive);
+    try testing.expect(!outer.external and is(outer.id, "Outer"));
+    try testing.expect(try p.step(0) == null);
+    try testing.expectEqualStrings("Root", (try expectStep(&p, 0, .directive)).id);
 }
 
 test "player embedrestart preserves state and never upgrades an external result or its links" {

@@ -5,7 +5,6 @@ const windows = @import("builtin").os.tag == .windows;
 const wine = @import("../wine/paths.zig");
 const mapping = @import("../wine/wellknown_mapping.zig");
 const library = @import("../library.zig");
-const Mode = @import("../permissions.zig").ProgramMode;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Bytes = []const u8;
@@ -21,7 +20,6 @@ pub const Plan = struct {
 };
 
 pub const Options = struct {
-    mode: Mode = .ghost_path,
     map_windows_programs: bool = true,
     prefix: ?Bytes = null,
     env: *const std.process.Environ.Map,
@@ -29,7 +27,7 @@ pub const Options = struct {
     master: Bytes,
 };
 
-test "open,file uses file associations for ordinary paths in every program mode, including Wine paths" {
+test "open,file uses file associations for ordinary paths, including Wine paths" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -44,21 +42,19 @@ test "open,file uses file associations for ordinary paths in every program mode,
     const master = try tmp.dir.realPathFileAlloc(io, "ghost/master", a);
     const dir = try tmp.dir.realPathFileAlloc(io, "音乐/Disc 1", a);
     const file = try tmp.dir.realPathFileAlloc(io, "音乐/Disc 1/list, 2.m3u8", a);
-    for (std.enums.values(Mode)) |mode| {
-        const options: Options = .{ .root = root, .master = master, .mode = mode, .env = &env };
-        for ([_]Bytes{ dir, file }) |real| {
-            const alias = try wine.forWine(a, real, .file);
-            for ([_]Bytes{ real, alias }) |name| {
-                const result = try resolve(io, a, options, name, "");
-                try testing.expectEqual(.association, result.kind);
-                try testing.expectEqualStrings(real, result.path);
-            }
+    const options: Options = .{ .root = root, .master = master, .env = &env };
+    for ([_]Bytes{ dir, file }) |real| {
+        const alias = try wine.forWine(a, real, .file);
+        for ([_]Bytes{ real, alias }) |name| {
+            const result = try resolve(io, a, options, name, "");
+            try testing.expectEqual(.association, result.kind);
+            try testing.expectEqualStrings(real, result.path);
         }
-        try testing.expectError(error.InvalidArguments, resolve(io, a, options, file, "--run"));
     }
+    try testing.expectError(error.InvalidArguments, resolve(io, a, options, file, "--run"));
 }
 
-test "open,file gates physical programs, rejects disguised launchers, and keeps arguments separate" {
+test "open,file resolves programs outside the Ghost, rejects disguised launchers and keeps arguments separate" {
     if (windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -99,32 +95,33 @@ test "open,file gates physical programs, rejects disguised launchers, and keeps 
     try testing.expectEqual(3, local.args.len);
     try testing.expectEqualStrings("a b", local.args[0]);
     try testing.expectEqualStrings(";$(test)", local.args[2]);
-    for ([_]Bytes{ outside, "alias", "../../../pkg2/bin/test-viewer" }) |name|
-        try testing.expectError(error.AccessDenied, resolve(io, a, options, name, ""));
-    try testing.expectError(error.FileNotFound, resolve(io, a, options, "test-viewer", ""));
-    options.mode = .ssp;
-    try testing.expectEqualStrings(outside, (try resolve(io, a, options, "test-viewer", "")).path);
+    for ([_]Bytes{ outside, "alias", "../../../pkg2/bin/test-viewer", "test-viewer" }) |name| {
+        const plan = try resolve(io, a, options, name, "");
+        try testing.expectEqual(.native, plan.kind);
+        try testing.expectEqualStrings(outside, plan.path);
+    }
+    try testing.expectError(error.FileNotFound, resolve(io, a, options, "Docs/test-viewer", ""));
     try tmp.dir.symLink(io, "test-viewer", "pkg2/bin/view", .{});
     const view = try resolve(io, a, options, "view", "");
     try testing.expectEqualStrings(outside, view.path);
     try testing.expectEqualStrings(try path.join(a, &.{ tools, "view" }), view.argv0.?);
-    try testing.expectEqual(.native, (try resolve(io, a, options, outside, "")).kind);
-    options.mode = .restricted;
-    for ([_]Bytes{ "tool", outside }) |name| try testing.expectError(error.AccessDenied, resolve(io, a, options, name, ""));
-    try testing.expectError(error.FileNotFound, resolve(io, a, options, "explorer.exe", master));
     for ([_]Bytes{ "MZ", "\x7fELF", "#!/bin/sh\n", "[Desktop Entry]\nType=Application\n" }) |data| {
         try tmp.dir.writeFile(io, .{ .sub_path = "pkg/ghost/master/renamed.txt", .data = data });
-        try testing.expectError(error.AccessDenied, resolve(io, a, options, "renamed.txt", ""));
+        try testing.expectError(error.InvalidExe, resolve(io, a, options, "renamed.txt", ""));
     }
-    for ([_]Bytes{ "tool.exe", "task.cmd", "run.desktop", "link.lnk", "script.vbs" }) |name| {
+    for ([_]Bytes{ "tool.exe", "run.desktop", "link.lnk", "script.vbs" }) |name| {
         try tmp.dir.writeFile(io, .{ .sub_path = try path.join(a, &.{ "pkg/ghost/master", name }), .data = "payload" });
-        try testing.expectError(error.AccessDenied, resolve(io, a, options, name, ""));
+        try testing.expectError(error.InvalidExe, resolve(io, a, options, name, ""));
     }
-    options.mode = .ghost_path;
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/ghost/master/task.cmd", .data = "echo hello" });
+    try testing.expectEqual(.wine, (try resolve(io, a, options, "task.cmd", "")).kind);
     options.map_windows_programs = false;
-    try testing.expectError(error.FileNotFound, resolve(io, a, options, "explorer.exe", ""));
+    for ([_]Bytes{ "explorer.exe", "calc.exe" }) |name| {
+        const plan = try resolve(io, a, options, name, "");
+        try testing.expectEqual(.wine, plan.kind);
+        try testing.expectEqualStrings(name, plan.path);
+    }
     try testing.expectError(error.UnsafePath, resolve(io, a, options, system_editor, ""));
-    try testing.expectError(error.FileNotFound, resolve(io, a, options, "calc.exe", ""));
     try testing.expectError(error.UnsafePath, resolve(io, a, options, "\\\\server\\tool.exe", ""));
     try testing.expectError(error.UnsafePath, resolve(io, a, options, "https://example.org/file.txt", ""));
 }
@@ -186,7 +183,7 @@ test "mapped Explorer, Notepad and Paint use local operands without changing the
     try testing.expectError(error.FileNotFound, resolve(io, a, opts, "notepad.exe", "missing.ini"));
 }
 
-test "only SSP delegates unsupported Windows options and never forwards them to Linux handlers" {
+test "unsupported Windows options go to Wine but malformed operands are rejected" {
     if (windows) return error.SkipZigTest;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -196,15 +193,12 @@ test "only SSP delegates unsupported Windows options and never forwards them to 
     const a = arena.allocator();
     const env = std.process.Environ.Map.init(a);
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var opts: Options = .{ .env = &env, .root = root, .master = root };
+    const opts: Options = .{ .env = &env, .root = root, .master = root };
     for ([_]struct { Bytes, Bytes, Bytes }{
         .{ "explorer.exe", "/n,/root,D:\\Music", "explorer.exe" },
         .{ "%windir%\\notepad.exe", "/p \"some file.ini\"", "C:\\Windows\\notepad.exe" },
         .{ "calc", "--option", "calc.exe" },
     }) |case| {
-        opts.mode = .ghost_path;
-        try testing.expectError(error.InvalidArguments, resolve(io, a, opts, case[0], case[1]));
-        opts.mode = .ssp;
         const fallback = try resolve(io, a, opts, case[0], case[1]);
         try testing.expectEqual(.wine, fallback.kind);
         try testing.expectEqualStrings(case[2], fallback.path);
@@ -216,8 +210,8 @@ test "only SSP delegates unsupported Windows options and never forwards them to 
     }
     try testing.expectError(error.InvalidArguments, resolve(io, a, opts, "explorer.exe", "/select,"));
     try testing.expectError(error.InvalidArguments, resolve(io, a, opts, "notepad.exe", "\\\\server\\file.ini"));
-    opts.mode = .restricted;
-    try testing.expectError(error.FileNotFound, resolve(io, a, opts, "notepad.exe", "/p \"some file.ini\""));
+    try testing.expectError(error.InvalidArguments, resolve(io, a, opts, "notepad.exe", "\"unterminated"));
+    try testing.expectError(error.InvalidArguments, resolve(io, a, opts, "other.exe", "arg\x00more"));
 }
 
 // The fourth field is one Windows command tail, not a POSIX shell string.
@@ -247,7 +241,7 @@ fn expanded(a: Allocator, opts: Options, name: Bytes) !Bytes {
         if (windows) opts.env.get(key) orelse return error.FileNotFound else opts.env.get("TMPDIR") orelse "/tmp"
     else if (eq(key, "USERPROFILE"))
         opts.env.get(if (windows) "USERPROFILE" else "HOME") orelse return error.FileNotFound
-    else if (windows and opts.mode == .ssp)
+    else if (windows)
         opts.env.get(key) orelse return error.FileNotFound
     else
         return error.UnsafePath;
@@ -394,14 +388,13 @@ fn mappedPlan(io: Io, a: Allocator, opts: Options, target: mapping.Target) !Plan
 }
 
 fn mapped(io: Io, a: Allocator, opts: Options, name: Bytes, params: Bytes) !?Plan {
-    if (windows or !opts.map_windows_programs or opts.mode == .restricted) return null;
+    if (windows or !opts.map_windows_programs) return null;
     const plan = if (mapping.resolve(io, a, opts.env, name, params)) |target|
         mappedPlan(io, a, opts, target orelse return null)
     else |err|
         err;
     return plan catch |err| switch (err) {
         error.UnsupportedArguments => {
-            if (opts.mode != .ssp) return error.InvalidArguments;
             const exe = if (path.extension(name).len == 0) try std.mem.concat(a, u8, &.{ name, ".exe" }) else name;
             return .{ .kind = .wine, .path = exe, .args = try arguments(a, params) };
         },
@@ -434,7 +427,7 @@ pub fn resolve(io: Io, a: Allocator, opts: Options, name: Bytes, params: Bytes) 
             }
         }
         if (try mapped(io, a, opts, value, params)) |plan| return plan;
-        if (!bare or opts.mode != .ssp) return err;
+        if (!bare) return err;
         if (!windows and (std.ascii.endsWithIgnoreCase(value, ".exe") or std.ascii.endsWithIgnoreCase(value, ".com")))
             return .{ .kind = .wine, .path = value, .args = try arguments(a, params) };
         const leaf = if (windows and implicit_exe) try std.mem.concat(a, u8, &.{ value, ".exe" }) else value;
@@ -454,11 +447,6 @@ pub fn resolve(io: Io, a: Allocator, opts: Options, name: Bytes, params: Bytes) 
         return .{ .kind = .association, .path = real };
     }
     if (!bare and kind == .windows_program) if (try mapped(io, a, opts, value, params)) |plan| return plan;
-    switch (opts.mode) {
-        .restricted => return error.AccessDenied,
-        .ghost_path => if (!inside(opts.root, real) or st.nlink > 1) return error.AccessDenied,
-        .ssp => {},
-    }
     if (kind == .launcher) return error.InvalidExe;
     const pe = kind == .windows_program and !windows;
     if (pe) real = try wine.forWine(a, real, .file);

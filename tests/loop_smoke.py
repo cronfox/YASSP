@@ -288,28 +288,34 @@ def run_pair(exe, root):
 
 def peers(exe, root):
     """A call and a following directed event may share one supervisor batch."""
+    for level in ("local", "external"):
+        peer_exchange(exe, root / level / "profile", level)
+
+
+def peer_exchange(exe, root, level):
     from host_smoke import expect
 
-    # A peer's automatic reply cannot close the recipient. Both interpreters
-    # must run past \- before the host requests a normal shutdown.
+    # A downgraded reply cannot close either recipient. Local communication
+    # retains its level even though SenderType identifies a peer.
+    close = r"\-" if level == "external" else ""
     first = install(root, {
         **SSTP_REPLIES,
         "OnBoot": r"\![call,ghost,Second]\![raiseother,Bob,OnRouted,雪,,42]\e",
-        "OnCommunicate": r"\-\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\e",
+        "OnCommunicate": close + r"\![notify,OnCheckReply]\![raiseother,Bob,OnDone]\e",
         "OnClose": FAREWELL,
     })
     second = install_second(root, {
         "OnBoot": r"\e",
-        "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra"},
-        "OnDone": r"\-\![raiseother,Kitsune,OnCheckReady]\e",
+        "OnRouted": {"Value": r"\0Reply\e", "Reference0": "Kitsune", "Reference1": "extra", "SecurityLevel": level},
+        "OnDone": close + r"\![raiseother,Kitsune,OnCheckReady]\e",
     })
     alice, bob = session(exe, root, first), read_events(second)
     check(bob, "OnRouted", Reference0="雪", Reference1="", Reference2="42", SecurityLevel="local")
     check(alice, "OnCommunicate", Reference0="Bob", Reference1=r"\0Reply\e", Reference2="extra",
-          SecurityLevel="external", SenderType="external,communicate")
-    check(alice, "OnCheckReply", "NOTIFY", SecurityLevel="external")
-    check(bob, "OnDone", SecurityLevel="external")
-    check(alice, "OnCheckReady", Sender="Bob", SecurityLevel="external")
+          SecurityLevel=level, SenderType="external,communicate")
+    check(alice, "OnCheckReply", "NOTIFY", SecurityLevel=level)
+    check(bob, "OnDone", SecurityLevel=level)
+    check(alice, "OnCheckReady", Sender="Bob", SecurityLevel=level)
     for events in (alice, bob):
         expect("single load and unload", [e["ID"] for e in events if e["ID"] in ("load", "unload")], ["load", "unload"])
 

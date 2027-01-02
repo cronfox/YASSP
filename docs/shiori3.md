@@ -28,8 +28,8 @@
 | `Sender` | 事件发送者 | 支持。默认 `YASSP`；跨 Ghost、插件回调和 SSTP 按来源填写。SSTP 缺 `Sender` 时可用 `User-Agent` | 未标注 |
 | `SenderType`（2.5.05 起） | 发送者属性，可用逗号组合；`OnTranslate` 继承原事件属性 | 部分。生成下表所列组合，翻译时沿用原属性；解析器按逗号拆项 | 否（SSP 扩展） |
 | `SecurityLevel` | 尽早给出，至少在 `ID` 前；`OnTranslate` 继承安全级别 | 支持。先写级别再写 ID；翻译沿用来源限制，原响应还可把脚本降为外部级别 | 未标注 |
-| `SecurityLevel: local` | 来自本机；与 `SenderType: external` 不冲突 | 支持。本地事件默认 `local`；本地脚本向另一 Ghost 发事件也可为 `external,raise` 加 `local`。本地 Ghost 主动发起的 HTTP 回调使用 `internal` 和 `local`，下载内容及回调脚本仍按外部数据处理 | 未标注 |
-| `SecurityLevel: external` | 来自本机外，需限制脚本权限 | 支持。远程来源、其他 Ghost 自动转来的通信内容及插件回调受限。SSTP 只有本机直连或回环明确指定 `local` 才能使用本地级别，HTTP 还要求本机 Origin；受限模式始终按外部处理 | 未标注 |
+| `SecurityLevel: local` | 来自本机；与 `SenderType: external` 不冲突 | 支持。本地 Ghost 和插件的脚本、HTTP/RSS 回调使用 `local`，下载内容仅作为事件数据传递。向另一 Ghost 发事件时可同时为 `external,raise` 和 `local` | 未标注 |
+| `SecurityLevel: external` | 来自本机外，需限制脚本权限 | 支持。SSTP 只有本机直连或回环明确指定 `local` 才能使用本地级别，HTTP 还要求本机 `Origin`。外部请求的翻译、派生事件和跨 Ghost 通信沿用限制 | 未标注 |
 | `SecurityOrigin` | 来源不明时用 `null`；否则为 `方案://主机` 或 `方案://主机:端口`。方案通常为 `http`、`https`、`sstp`，主机可为域名或 IP，端口用于接收回复 | 部分。SSTP 传入的值作为字符串转交，缺失时填 `null`；翻译沿用。普通内部事件没有来源时省略，不推算或验证服务器地址 | 否（SSP 扩展） |
 | `Status` | 当前状态，多个以逗号分隔 | 部分。根据播放器和会话生成，空闲时可为空。解析器拆分逗号，不解释括号内的状态细节 | 否（SSP 扩展） |
 | `ID` | 事件名或文本资源标识符 | 支持。既发 `OnBoot` 等事件，也读取 `username` 等资源；不接受空白 ID 或控制字符 | 未标注 |
